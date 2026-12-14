@@ -82,7 +82,7 @@ pub struct CovermConfig {
     pub trim_min: f64,
     /// Upper percentile (`0.0..100.0`) retained by `trimmed_mean`.
     pub trim_max: f64,
-    /// Bases excluded from each contig end for `mean`/`trimmed_mean`/`variance` (0 = exact full contig).
+    /// Bases excluded from each contig end for `mean`/`trimmed_mean`/`variance` (default 75, matching CoverM).
     pub contig_end_exclusion: usize,
     pub exclude_supplementary: bool,
     pub include_secondary: bool,
@@ -101,7 +101,7 @@ impl Default for CovermConfig {
             min_covered_fraction: 0.10,
             trim_min: 5.0,
             trim_max: 95.0,
-            contig_end_exclusion: 0,
+            contig_end_exclusion: 75,
             exclude_supplementary: false,
             include_secondary: false,
             proper_pairs_only: false,
@@ -1090,6 +1090,11 @@ fn apply_sam_cigar_to_diff(cigar: &str, start_pos: usize, contig_len: usize, dif
     }
 }
 
+enum BamPassOutcome {
+    Done((Vec<String>, SampleProfile)),
+    NotSorted,
+}
+
 /// Profiles one BAM or SAM file in either genome-bin mode (`bins = Some(...)`) or contig mode (`bins = None`).
 pub fn profile_alignment_file(
     path: &Path,
@@ -1107,6 +1112,27 @@ pub fn profile_alignment_file(
         MinIdentityPolicy::Auto => probe_bam_auto_id(path, cfg, 2000)?,
     };
 
+    match profile_bam_pass(path, bins, cfg, bgzf_threads, resolved_min_id_pct, true)? {
+        BamPassOutcome::Done(res) => Ok(res),
+        BamPassOutcome::NotSorted => {
+            match profile_bam_pass(path, bins, cfg, bgzf_threads, resolved_min_id_pct, false)? {
+                BamPassOutcome::Done(res) => Ok(res),
+                BamPassOutcome::NotSorted => unreachable!("unsorted BAM pass never requests retry"),
+            }
+        }
+    }
+}
+
+/// Streams one BAM file using either the single-contig coordinate-sorted fast path or the unsorted map path.
+/// Returns `BamPassOutcome::NotSorted` if `allow_sorted_stream` is true and records revisit a previously flushed contig.
+fn profile_bam_pass(
+    path: &Path,
+    bins: Option<&[GenomeBin]>,
+    cfg: &CovermConfig,
+    bgzf_threads: usize,
+    resolved_min_id_pct: f64,
+    allow_sorted_stream: bool,
+) -> io::Result<BamPassOutcome> {
     let mut stream = open_bam_stream(path, bgzf_threads)?;
     let header = read_bam_header(&mut stream)?;
     let n_contigs = header.contigs.len();
@@ -1136,8 +1162,8 @@ pub fn profile_alignment_file(
     let mut rec = Vec::with_capacity(4096);
     let mut visited_contig = vec![false; n_contigs];
 
-    // Coordinate-sorted fast path reuses one difference buffer; unsorted fallback stores active contigs in a map.
-    let mut use_sorted_stream = header.coordinate_sorted;
+    // Coordinate-sorted fast path reuses one difference buffer; unsorted path accumulates per-contig diffs in a map.
+    let use_sorted_stream = allow_sorted_stream && header.coordinate_sorted;
     let mut cur_ref: Option<usize> = None;
     let mut active_diff: Vec<i32> = Vec::new();
     let mut unsorted_diffs: HashMap<usize, Vec<i32>> = HashMap::new();
@@ -1233,35 +1259,23 @@ pub fn profile_alignment_file(
             if cur_ref != Some(cid) {
                 if let Some(prev_cid) = cur_ref {
                     if visited_contig[cid] {
-                        // Out-of-order ref_id detected despite SO:coordinate header; flush current and fall back.
-                        let prev_len = header.contigs[prev_cid].1;
-                        if let Some(prev_ent) = contig_to_entity[prev_cid] {
-                            hists[prev_ent].add_contig_diff(
-                                &active_diff,
-                                prev_len,
-                                cfg.contig_end_exclusion,
-                            );
-                        }
-                        active_diff[..=prev_len].fill(0);
-                        cur_ref = None;
-                        use_sorted_stream = false;
-                        // Fall through to unsorted map below.
-                    } else {
-                        let prev_len = header.contigs[prev_cid].1;
-                        if let Some(prev_ent) = contig_to_entity[prev_cid] {
-                            hists[prev_ent].add_contig_diff(
-                                &active_diff,
-                                prev_len,
-                                cfg.contig_end_exclusion,
-                            );
-                        }
-                        active_diff[..=prev_len].fill(0);
-                        if active_diff.len() < clen + 1 {
-                            active_diff.resize(clen + 1, 0);
-                        }
-                        visited_contig[cid] = true;
-                        cur_ref = Some(cid);
+                        // BAM claims SO:coordinate but revisits an already-flushed contig; restart in unsorted mode.
+                        return Ok(BamPassOutcome::NotSorted);
                     }
+                    let prev_len = header.contigs[prev_cid].1;
+                    if let Some(prev_ent) = contig_to_entity[prev_cid] {
+                        hists[prev_ent].add_contig_diff(
+                            &active_diff,
+                            prev_len,
+                            cfg.contig_end_exclusion,
+                        );
+                    }
+                    active_diff[..=prev_len].fill(0);
+                    if active_diff.len() < clen + 1 {
+                        active_diff.resize(clen + 1, 0);
+                    }
+                    visited_contig[cid] = true;
+                    cur_ref = Some(cid);
                 } else {
                     if active_diff.len() < clen + 1 {
                         active_diff.resize(clen + 1, 0);
@@ -1270,13 +1284,11 @@ pub fn profile_alignment_file(
                     cur_ref = Some(cid);
                 }
             }
-            if use_sorted_stream {
-                apply_bam_cigar_to_diff(cigar, pos as usize, clen, &mut active_diff);
-                continue;
-            }
+            apply_bam_cigar_to_diff(cigar, pos as usize, clen, &mut active_diff);
+            continue;
         }
 
-        // Unsorted fallback path.
+        // Unsorted path.
         visited_contig[cid] = true;
         let diff = unsorted_diffs
             .entry(cid)
@@ -1322,7 +1334,7 @@ pub fn profile_alignment_file(
         bins.is_some(),
     );
 
-    Ok((
+    Ok(BamPassOutcome::Done((
         entity_names,
         SampleProfile {
             sample_name: sample_label(path),
@@ -1332,7 +1344,7 @@ pub fn profile_alignment_file(
             unmapped_pct,
             entities,
         },
-    ))
+    )))
 }
 
 /// Profiles a plain or gzipped SAM file.

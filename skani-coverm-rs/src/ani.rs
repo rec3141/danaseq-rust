@@ -854,9 +854,25 @@ pub fn compare_sketches(
         return None;
     }
 
-    // Fast marker pre-filter for normal-sized genomes (keeps >=5% shared MGE/plasmid hits intact).
+    // Marker containment-ANI prefilter (skips full k-mer merge and chaining for distant pairs).
     let min_len = ref_sk.total_len.min(qry_sk.total_len);
-    if min_len >= 100_000 {
+    let min_markers = ref_sk.markers.len().min(qry_sk.markers.len());
+    let k_f64 = ref_sk.k as f64;
+    if cfg.screen_s > 0.0 && min_markers >= 3 {
+        let shared_m = count_shared_markers(&ref_sk.markers, &qry_sk.markers);
+        if min_len >= 100_000 && shared_m < 3 {
+            return None;
+        }
+        let containment = (shared_m as f64) / (min_markers as f64);
+        let screen_ani = if containment > 0.0 {
+            100.0 * containment.powf(1.0 / k_f64)
+        } else {
+            0.0
+        };
+        if screen_ani < cfg.screen_s {
+            return None;
+        }
+    } else if min_len >= 100_000 {
         let shared_m = count_shared_markers(&ref_sk.markers, &qry_sk.markers);
         if shared_m < 3 {
             return None;
@@ -989,7 +1005,6 @@ pub fn compare_sketches(
 
     // Step A & B: Untrimmed length-weighted 20 kb chunked containment ANI + chunk-stratified base verification.
     // Chains already enforce collinearity (`max_indel`), so every interval inside a primary chain stays in the denominator.
-    let k_f64 = ref_sk.k as f64;
     const CHUNK_SPAN: u32 = 20_000;
     let mut chunk_kmer_estimates: Vec<(f64, f64)> = Vec::new();
     let mut chunk_fused_estimates: Vec<(f64, f64)> = Vec::new();
@@ -1113,6 +1128,10 @@ pub fn compare_sketches(
     } else {
         ani_kmer.clamp(0.0, 100.0)
     };
+
+    if cfg.screen_s > 0.0 && min_markers < 3 && ani < cfg.screen_s {
+        return None;
+    }
 
     Some(AniPairResult {
         ref_idx,

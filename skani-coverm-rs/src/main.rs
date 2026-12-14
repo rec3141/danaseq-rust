@@ -30,7 +30,7 @@ USAGE:
 SUBCOMMANDS:
   ani-sketch     Build a binary .skdb genome sketch database
   ani-dist       Compute pairwise ANI and Aligned Fraction between reference and query genomes
-  ani-triangle   Compute all-vs-all pairwise ANI and AF across genomes (7-col TSV + optional PHYLIP)
+  ani-triangle   Compute all-vs-all pairwise ANI and AF across genomes (PHYLIP lower-triangular ANI matrix; -E/--sparse for 7-col TSV)
   ani-search     Search query genomes against a pre-sketched .skdb database
   ani-cluster    Cluster genomes at species/strain ANI+AF thresholds with quality representative selection
   coverm-genome  Quantify MAG/genome abundance across one or more BAM/SAM files
@@ -113,6 +113,34 @@ fn parse_frac_or_pct(s: &str, name: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid float for {}: {}", name, s))?;
     if v > 1.0 {
         Ok(v / 100.0)
+    } else {
+        Ok(v)
+    }
+}
+
+fn parse_ani_threshold(s: &str, name: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid float for {}: {}", name, s))?;
+    if !v.is_finite() || v <= 0.0 || v > 100.0 {
+        return Err(format!("{} must be in (0, 100], got {}", name, s));
+    }
+    if v <= 1.0 {
+        Ok(v * 100.0)
+    } else {
+        Ok(v)
+    }
+}
+
+fn parse_af_threshold(s: &str, name: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid float for {}: {}", name, s))?;
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!("{} must be in [0, 100], got {}", name, s));
+    }
+    if v > 0.0 && v < 1.0 {
+        Ok(v * 100.0)
     } else {
         Ok(v)
     }
@@ -325,7 +353,7 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
     let mut inputs: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
     let mut phylip_path: Option<String> = None;
-    let mut phylip_stdout = false;
+    let mut phylip_stdout = true;
     let mut as_distance = false;
     let mut include_diagonal = false;
 
@@ -449,7 +477,8 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
 
     if let Some(pp) = phylip_path {
         let mut pw = open_output(Some(&pp)).map_err(|e| e.to_string())?;
-        format_phylip_triangle(&mut pw, &sketches, &results, true).map_err(|e| e.to_string())?;
+        format_phylip_triangle(&mut pw, &sketches, &results, as_distance)
+            .map_err(|e| e.to_string())?;
         pw.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -572,19 +601,13 @@ fn run_ani_cluster(args: &[String]) -> Result<(), String> {
             }
             "--ani" => {
                 i += 1;
-                cl_cfg.ani_threshold = args
-                    .get(i)
-                    .ok_or("--ani requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --ani")?;
+                let s = args.get(i).ok_or("--ani requires a value")?;
+                cl_cfg.ani_threshold = parse_ani_threshold(s, "--ani")?;
             }
             "--af" | "--min-af" => {
                 i += 1;
-                cl_cfg.af_threshold = args
-                    .get(i)
-                    .ok_or("--af requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --af")?;
+                let s = args.get(i).ok_or("--af requires a value")?;
+                cl_cfg.af_threshold = parse_af_threshold(s, "--af")?;
             }
             "--both-af" => cl_cfg.af_criterion = AfCriterion::Both,
             "--method" => {
@@ -653,8 +676,11 @@ fn run_ani_cluster(args: &[String]) -> Result<(), String> {
         return Err("ani-cluster requires at least one genome FASTA".to_string());
     }
 
-    // Ensure pairwise comparison retains all edges meeting the clustering AF threshold.
+    // Ensure pairwise comparison retains all edges meeting the clustering ANI/AF thresholds.
     ani_cfg.min_af = cl_cfg.af_threshold.min(ani_cfg.min_af);
+    if cl_cfg.ani_threshold < ani_cfg.screen_s {
+        ani_cfg.screen_s = cl_cfg.ani_threshold;
+    }
 
     let sketches = sketch_files_parallel(&inputs, &ani_cfg).map_err(|e| e.to_string())?;
     let pairs = compute_triangle_parallel(&sketches, &ani_cfg, false);

@@ -34,8 +34,8 @@ impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
             ani_threshold: 95.0,
-            af_threshold: 15.0,
-            method: LinkageMethod::Single,
+            af_threshold: 10.0,
+            method: LinkageMethod::Average,
             af_criterion: AfCriterion::Max,
         }
     }
@@ -252,44 +252,110 @@ pub fn cluster_genomes(
             groups.into_values().collect()
         }
         LinkageMethod::Average => {
-            // Exact agglomerative UPGMA over pairwise ANI matrix (non-edges treated as 0% ANI).
-            let mut active: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-            loop {
-                let k = active.len();
-                if k <= 1 {
-                    break;
+            // Pre-partition genomes into connected components over edges with `ani >= ani_threshold`
+            // (when `ani_threshold > 0`): any cross-component pair has `ani < ani_threshold`, so
+            // average linkage can never merge clusters across components. Within each component,
+            // run exact UPGMA using all `af_ok` edges (including sub-threshold edges) in `pair_map`.
+            let components: Vec<Vec<usize>> = if cfg.ani_threshold > 0.0 {
+                let mut uf = UnionFind::new(n);
+                for (&(i, j), &(ani, _af)) in &pair_map {
+                    if ani >= cfg.ani_threshold {
+                        uf.union(i, j);
+                    }
                 }
-                let mut best_ani = -1.0f64;
-                let mut best_pair = (0usize, 0usize);
+                let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+                for i in 0..n {
+                    let r = uf.find(i);
+                    groups.entry(r).or_default().push(i);
+                }
+                groups.into_values().collect()
+            } else {
+                vec![(0..n).collect()]
+            };
 
-                for a in 0..k {
-                    for b in (a + 1)..k {
-                        let mut sum_ani = 0.0f64;
-                        let total_pairs = (active[a].len() * active[b].len()) as f64;
-                        for &u in &active[a] {
-                            for &v in &active[b] {
-                                let key = if u < v { (u, v) } else { (v, u) };
-                                if let Some(&(ani, _)) = pair_map.get(&key) {
-                                    sum_ani += ani;
-                                }
-                            }
-                        }
-                        let mean_ani = sum_ani / total_pairs;
-                        if mean_ani > best_ani {
-                            best_ani = mean_ani;
-                            best_pair = (a, b);
+            let mut out_clusters: Vec<Vec<usize>> = Vec::with_capacity(components.len());
+            for mut comp in components {
+                let m = comp.len();
+                if m <= 1 {
+                    out_clusters.push(comp);
+                    continue;
+                }
+                comp.sort_unstable();
+                if m == 2 {
+                    let key = (comp[0], comp[1]);
+                    let ani = pair_map.get(&key).map(|&(a, _)| a).unwrap_or(0.0);
+                    if ani >= cfg.ani_threshold {
+                        out_clusters.push(comp);
+                    } else {
+                        out_clusters.push(vec![comp[0]]);
+                        out_clusters.push(vec![comp[1]]);
+                    }
+                    continue;
+                }
+
+                // Exact UPGMA within this component using an incremental pairwise ANI-sum matrix.
+                let mut sum_mat = vec![0.0f64; m * m];
+                for a in 0..m {
+                    for b in (a + 1)..m {
+                        let key = (comp[a], comp[b]);
+                        if let Some(&(ani, _)) = pair_map.get(&key) {
+                            sum_mat[a * m + b] = ani;
+                            sum_mat[b * m + a] = ani;
                         }
                     }
                 }
 
-                if best_ani < cfg.ani_threshold {
-                    break;
+                let mut members: Vec<Vec<usize>> = comp.iter().map(|&g| vec![g]).collect();
+                let mut alive = vec![true; m];
+                let mut n_alive = m;
+
+                while n_alive > 1 {
+                    let mut best_ani = -1.0f64;
+                    let mut best_pair = (0usize, 0usize);
+
+                    for a in 0..m {
+                        if !alive[a] {
+                            continue;
+                        }
+                        let len_a = members[a].len() as f64;
+                        let row = a * m;
+                        for b in (a + 1)..m {
+                            if !alive[b] {
+                                continue;
+                            }
+                            let mean_ani = sum_mat[row + b] / (len_a * (members[b].len() as f64));
+                            if mean_ani > best_ani {
+                                best_ani = mean_ani;
+                                best_pair = (a, b);
+                            }
+                        }
+                    }
+
+                    if best_ani < cfg.ani_threshold {
+                        break;
+                    }
+
+                    let (a, b) = best_pair;
+                    for c in 0..m {
+                        if alive[c] && c != a && c != b {
+                            let merged_sum = sum_mat[a * m + c] + sum_mat[b * m + c];
+                            sum_mat[a * m + c] = merged_sum;
+                            sum_mat[c * m + a] = merged_sum;
+                        }
+                    }
+                    let mut moved = std::mem::take(&mut members[b]);
+                    members[a].append(&mut moved);
+                    alive[b] = false;
+                    n_alive -= 1;
                 }
-                let (a, b) = best_pair;
-                let mut merged = active.remove(b);
-                active[a].append(&mut merged);
+
+                for (idx, is_alive) in alive.into_iter().enumerate() {
+                    if is_alive {
+                        out_clusters.push(std::mem::take(&mut members[idx]));
+                    }
+                }
             }
-            active
+            out_clusters
         }
     };
 

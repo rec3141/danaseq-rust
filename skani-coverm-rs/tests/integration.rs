@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use skani_coverm_rs::ani::{
     compare_sketches, compute_dist_parallel, compute_triangle_parallel, format_phylip_triangle,
-    format_skani_tsv, sketch_contigs, sketch_fasta_file, AniConfig,
+    format_skani_tsv, sketch_contigs, sketch_fasta_file, AniConfig, AniPairResult, GenomeSketch,
 };
 use skani_coverm_rs::cluster::{
     cluster_genomes, AfCriterion, ClusterConfig, GenomeQuality, LinkageMethod,
@@ -525,6 +525,7 @@ fn coverm_genome_trimmed_mean_repeat_spike_and_metrics() {
         min_covered_fraction: 0.10,
         trim_min: 5.0,
         trim_max: 95.0,
+        contig_end_exclusion: 0,
         ..Default::default()
     };
 
@@ -655,6 +656,7 @@ fn coverm_filtering_identity_aligned_proper_pairs_and_min_cov() {
         min_read_percent_identity: MinIdentityPolicy::Fixed(95.0),
         min_read_aligned_percent: 75.0,
         min_covered_fraction: 0.10,
+        contig_end_exclusion: 0,
         exclude_supplementary: true,
         proper_pairs_only: true,
         ..Default::default()
@@ -910,9 +912,27 @@ fn coverm_contig_cli_default_min_covered_fraction_is_zero() {
     let cols: Vec<&str> = lines[1].split('\t').collect();
     assert_eq!(cols[0], "c1");
     let mean: f64 = cols[1].parse().unwrap();
+    // Default contig_end_exclusion=75 excludes [0,75) and [1925,2000), leaving 25 covered bases / 1850 eff bp.
+    let expected_default_mean = 25.0 / 1850.0;
     assert!(
-        (mean - 0.05).abs() < 1e-6,
-        "expected non-zero mean 0.05 under coverm-contig default min_covered_fraction=0.0, got {mean}"
+        (mean - expected_default_mean).abs() < 1e-6,
+        "expected non-zero mean {:.6} under coverm-contig defaults (min_covered_fraction=0.0, contig_end_exclusion=75), got {mean}",
+        expected_default_mean
+    );
+
+    // With --contig-end-exclusion 0, mean is exact 100/2000 = 0.05.
+    let out_no_excl = std::process::Command::new(bin)
+        .args(["coverm-contig", "--contig-end-exclusion", "0", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-contig --contig-end-exclusion 0");
+    assert!(out_no_excl.status.success());
+    let stdout_no_excl = String::from_utf8(out_no_excl.stdout).unwrap();
+    let cols_no_excl: Vec<&str> = stdout_no_excl.lines().nth(1).unwrap().split('\t').collect();
+    let mean_no_excl: f64 = cols_no_excl[1].parse().unwrap();
+    assert!(
+        (mean_no_excl - 0.05).abs() < 1e-6,
+        "expected 0.05 with --contig-end-exclusion 0, got {mean_no_excl}"
     );
 
     // Explicit --min-covered-fraction 10 zeroes the 5%-covered contig.
@@ -1138,6 +1158,7 @@ fn coverm_multi_bam_unifies_permuted_and_differing_sq_headers() {
         let cfg = CovermConfig {
             methods: vec![CovermMethod::Mean, CovermMethod::Count],
             min_covered_fraction: 0.0,
+            contig_end_exclusion: 0,
             threads,
             ..Default::default()
         };
@@ -1164,6 +1185,573 @@ fn coverm_multi_bam_unifies_permuted_and_differing_sq_headers() {
         let tsv_s = String::from_utf8(tsv).unwrap();
         assert_eq!(tsv_s.lines().count(), 4, "header + 3 contigs:\n{tsv_s}");
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_missorted_so_coordinate_bam_recovers_exact_metrics() {
+    let dir = unique_tmp_dir("missorted_so_coord");
+
+    // Interleaved contig records: c1 [0,200), c2 [0,100), c1 [0,200) (overlapping), c1 [200,400), c2 [100,200).
+    let records = vec![
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "r1",
+            cigar_ops: vec![(0, 200)],
+            seq_len: 200,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 1,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "r2",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "r3",
+            cigar_ops: vec![(0, 200)],
+            seq_len: 200,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 200,
+            mapq: 60,
+            flag: 0,
+            qname: "r4",
+            cigar_ops: vec![(0, 200)],
+            seq_len: 200,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 1,
+            pos: 100,
+            mapq: 60,
+            flag: 0,
+            qname: "r5",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+    ];
+
+    let contigs = [("c1", 1000u32), ("c2", 1000u32)];
+    let mislabeled_bam = dir.join("mislabeled_coord.bam");
+    let unsorted_bam = dir.join("honest_unsorted.bam");
+    fs::write(&mislabeled_bam, build_synthetic_bam(&contigs, &records, true)).unwrap();
+    fs::write(&unsorted_bam, build_synthetic_bam(&contigs, &records, false)).unwrap();
+
+    let cfg = CovermConfig {
+        methods: vec![
+            CovermMethod::Mean,
+            CovermMethod::TrimmedMean,
+            CovermMethod::Variance,
+            CovermMethod::CoveredBases,
+            CovermMethod::CoveredFraction,
+            CovermMethod::Count,
+            CovermMethod::RelativeAbundance,
+        ],
+        min_covered_fraction: 0.0,
+        contig_end_exclusion: 0,
+        ..Default::default()
+    };
+
+    // Contig mode: mislabeled SO:coordinate must match SO:unsorted identically.
+    let (_, p_mis) = profile_multi_bam(&[mislabeled_bam.clone()], None, &cfg).unwrap();
+    let (_, p_uns) = profile_multi_bam(&[unsorted_bam.clone()], None, &cfg).unwrap();
+    for idx in 0..2 {
+        let a = &p_mis[0].entities[idx];
+        let b = &p_uns[0].entities[idx];
+        assert!((a.mean - b.mean).abs() < 1e-12, "contig {idx} mean: {} vs {}", a.mean, b.mean);
+        assert!(
+            (a.trimmed_mean - b.trimmed_mean).abs() < 1e-12,
+            "contig {idx} trimmed_mean: {} vs {}",
+            a.trimmed_mean,
+            b.trimmed_mean
+        );
+        assert!(
+            (a.variance - b.variance).abs() < 1e-12,
+            "contig {idx} variance: {} vs {}",
+            a.variance,
+            b.variance
+        );
+        assert_eq!(a.covered_bases, b.covered_bases);
+        assert!((a.covered_fraction - b.covered_fraction).abs() < 1e-12);
+        assert_eq!(a.count, b.count);
+    }
+
+    // Exact analytical check on c1: depth 2 on [0,200), depth 1 on [200,400), depth 0 on [400,1000).
+    let c1 = &p_mis[0].entities[0];
+    assert_eq!(c1.covered_bases, 400);
+    assert!((c1.covered_fraction - 0.40).abs() < 1e-12);
+    assert!((c1.mean - 0.60).abs() < 1e-12);
+    assert_eq!(c1.count, 3);
+
+    // Genome mode: also exact parity with SO:unsorted.
+    let bins = vec![GenomeBin {
+        name: "g1".to_string(),
+        contigs: vec![("c1".to_string(), 1000), ("c2".to_string(), 1000)],
+    }];
+    let (_, g_mis) = profile_multi_bam(&[mislabeled_bam], Some(&bins), &cfg).unwrap();
+    let (_, g_uns) = profile_multi_bam(&[unsorted_bam], Some(&bins), &cfg).unwrap();
+    assert!((g_mis[0].entities[0].mean - g_uns[0].entities[0].mean).abs() < 1e-12);
+    assert_eq!(
+        g_mis[0].entities[0].covered_bases,
+        g_uns[0].entities[0].covered_bases
+    );
+    assert_eq!(g_mis[0].entities[0].covered_bases, 600);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_default_contig_end_exclusion_is_75_bp() {
+    assert_eq!(CovermConfig::default().contig_end_exclusion, 75);
+
+    let dir = unique_tmp_dir("end_excl_75");
+    let mut records = Vec::new();
+    // c1 (1000 bp): 10x spike on first 75 bp [0,75), 2x on interior [75,925), 0x on last 75 bp [925,1000).
+    for _ in 0..10 {
+        records.push(SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "edge",
+            cigar_ops: vec![(0, 75)],
+            seq_len: 75,
+            nm: Some(0),
+        });
+    }
+    for _ in 0..2 {
+        records.push(SyntheticBamRecord {
+            ref_id: 0,
+            pos: 75,
+            mapq: 60,
+            flag: 0,
+            qname: "mid",
+            cigar_ops: vec![(0, 850)],
+            seq_len: 850,
+            nm: Some(0),
+        });
+    }
+    // c2 (100 bp, shorter than 2*75=150): falls back to full contig, 1x over [0,100) => mean 1.0.
+    records.push(SyntheticBamRecord {
+        ref_id: 1,
+        pos: 0,
+        mapq: 60,
+        flag: 0,
+        qname: "short",
+        cigar_ops: vec![(0, 100)],
+        seq_len: 100,
+        nm: Some(0),
+    });
+
+    let bam_path = dir.join("ends.bam");
+    fs::write(
+        &bam_path,
+        build_synthetic_bam(&[("c1", 1000), ("c2", 100)], &records, true),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+    // Default coverm-contig excludes 75 bp at each end of c1 => mean is exactly 2.0; c2 falls back to 1.0.
+    let out = std::process::Command::new(bin)
+        .args(["coverm-contig", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-contig");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected output:\n{stdout}");
+    let c1_mean: f64 = lines[1].split('\t').nth(1).unwrap().parse().unwrap();
+    let c2_mean: f64 = lines[2].split('\t').nth(1).unwrap().parse().unwrap();
+    assert!((c1_mean - 2.0).abs() < 1e-6, "expected 2.0 with default 75bp exclusion, got {c1_mean}");
+    assert!((c2_mean - 1.0).abs() < 1e-6, "short contig fallback should be 1.0, got {c2_mean}");
+
+    // Explicit --contig-end-exclusion 0 includes the 10x edge spike => (75*10 + 850*2)/1000 = 2.45.
+    let out0 = std::process::Command::new(bin)
+        .args(["coverm-contig", "--contig-end-exclusion", "0", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-contig --contig-end-exclusion 0");
+    assert!(out0.status.success());
+    let stdout0 = String::from_utf8(out0.stdout).unwrap();
+    let c1_mean0: f64 = stdout0
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((c1_mean0 - 2.45).abs() < 1e-6, "expected 2.45 with 0bp exclusion, got {c1_mean0}");
+
+    // Default coverm-genome also uses 75 bp end exclusion.
+    let bins_tsv = dir.join("bins.tsv");
+    fs::write(&bins_tsv, "c1\tg1\n").unwrap();
+    let out_g = std::process::Command::new(bin)
+        .args(["coverm-genome", "--bins"])
+        .arg(&bins_tsv)
+        .args(["-m", "mean", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-genome");
+    assert!(out_g.status.success());
+    let stdout_g = String::from_utf8(out_g.stdout).unwrap();
+    let g1_mean: f64 = stdout_g
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((g1_mean - 2.0).abs() < 1e-6, "expected genome mean 2.0 with default 75bp exclusion, got {g1_mean}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ani_screen_s_prefilters_distant_pairs_lib_and_cli() {
+    let dir = unique_tmp_dir("screen_s");
+    let ref_seq = random_dna(300_000, 7101);
+    let close_seq = mutate_dna(&ref_seq, 0.02, 7102); // ~98% ANI
+    let mid_seq = mutate_dna(&ref_seq, 0.10, 7103); // ~90% ANI
+
+    let ref_fa = dir.join("ref.fa");
+    let close_fa = dir.join("close.fa");
+    let mid_fa = dir.join("mid.fa");
+    fs::write(&ref_fa, format!(">c1\n{}\n", String::from_utf8(ref_seq.clone()).unwrap())).unwrap();
+    fs::write(&close_fa, format!(">c1\n{}\n", String::from_utf8(close_seq.clone()).unwrap())).unwrap();
+    fs::write(&mid_fa, format!(">c1\n{}\n", String::from_utf8(mid_seq.clone()).unwrap())).unwrap();
+
+    // Library API check: screen_s = 95 rejects ~90% pair while keeping ~98% pair.
+    let mut cfg80 = AniConfig::default();
+    cfg80.screen_s = 80.0;
+    let sk_ref = sketch_contigs("ref.fa".to_string(), &[("c1", &ref_seq)], &cfg80);
+    let sk_close = sketch_contigs("close.fa".to_string(), &[("c1", &close_seq)], &cfg80);
+    let sk_mid = sketch_contigs("mid.fa".to_string(), &[("c1", &mid_seq)], &cfg80);
+
+    assert!(compare_sketches(&sk_ref, &sk_close, 0, 1, &cfg80).is_some());
+    assert!(compare_sketches(&sk_ref, &sk_mid, 0, 2, &cfg80).is_some());
+
+    let mut cfg95 = cfg80.clone();
+    cfg95.screen_s = 95.0;
+    assert!(compare_sketches(&sk_ref, &sk_close, 0, 1, &cfg95).is_some());
+    assert!(
+        compare_sketches(&sk_ref, &sk_mid, 0, 2, &cfg95).is_none(),
+        "90% ANI pair must be screened out when screen_s=95"
+    );
+
+    // CLI ani-dist check with -s 95 vs -s 80.
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+    let out95 = std::process::Command::new(bin)
+        .args(["ani-dist", "-s", "95", "-r"])
+        .arg(&ref_fa)
+        .arg("-q")
+        .arg(&close_fa)
+        .arg(&mid_fa)
+        .output()
+        .expect("run ani-dist -s 95");
+    assert!(out95.status.success());
+    let s95 = String::from_utf8(out95.stdout).unwrap();
+    let lines95: Vec<&str> = s95.lines().collect();
+    assert_eq!(lines95.len(), 2, "expected header + only close.fa under -s 95:\n{s95}");
+    assert!(lines95[1].contains("close.fa"), "unexpected line: {}", lines95[1]);
+
+    let out80 = std::process::Command::new(bin)
+        .args(["ani-dist", "-s", "80", "-r"])
+        .arg(&ref_fa)
+        .arg("-q")
+        .arg(&close_fa)
+        .arg(&mid_fa)
+        .output()
+        .expect("run ani-dist -s 80");
+    assert!(out80.status.success());
+    let s80 = String::from_utf8(out80.stdout).unwrap();
+    assert_eq!(s80.lines().count(), 3, "expected header + both queries under -s 80:\n{s80}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ani_cluster_default_average_linkage_prevents_chaining_and_partitions_components() {
+    let def = ClusterConfig::default();
+    assert_eq!(def.method, LinkageMethod::Average);
+    assert!((def.af_threshold - 10.0).abs() < 1e-12);
+
+    let make_stub_sketch = |name: &str| GenomeSketch {
+        file_path: name.to_string(),
+        first_contig_name: "c1".to_string(),
+        total_len: 1_000_000,
+        n50: 100_000,
+        contig_lengths: vec![1_000_000],
+        k: 15,
+        c: 125,
+        m: 1000,
+        markers: Vec::new(),
+        kmer_table: Vec::new(),
+        flanks: Vec::new(),
+        contig_kmer_offsets: Vec::new(),
+        contig_kmer_positions: Vec::new(),
+    };
+    let make_pair = |a: usize, b: usize, ani: f64| AniPairResult {
+        ref_idx: a,
+        query_idx: b,
+        ani,
+        af_ref: 80.0,
+        af_query: 80.0,
+        ani_kmer: ani,
+        ani_base: None,
+        num_chains: 1,
+        verified_flanks: 0,
+    };
+
+    // Chain trap: 0-1 = 96%, 1-2 = 96%, 0-2 = 92%.
+    // Average linkage merges {0,1} (96%), then mean({0,1},{2}) = (96+92)/2 = 94% < 95% => 2 clusters.
+    let sketches = vec![
+        make_stub_sketch("g0.fa"),
+        make_stub_sketch("g1.fa"),
+        make_stub_sketch("g2.fa"),
+    ];
+    let pairs = vec![
+        make_pair(0, 1, 96.0),
+        make_pair(1, 2, 96.0),
+        make_pair(0, 2, 92.0),
+    ];
+
+    let avg_assign = cluster_genomes(&sketches, &pairs, &def, None);
+    let avg_clusters: std::collections::HashSet<usize> =
+        avg_assign.iter().map(|a| a.cluster_id).collect();
+    assert_eq!(
+        avg_clusters.len(),
+        2,
+        "default average linkage must not chain 92%-apart genomes at 95% threshold"
+    );
+
+    let single_cfg = ClusterConfig {
+        method: LinkageMethod::Single,
+        ..def.clone()
+    };
+    let single_assign = cluster_genomes(&sketches, &pairs, &single_cfg, None);
+    let single_clusters: std::collections::HashSet<usize> =
+        single_assign.iter().map(|a| a.cluster_id).collect();
+    assert_eq!(single_clusters.len(), 1, "single linkage chains into 1 cluster");
+
+    // Large multi-component graph: 400 genomes forming 200 disjoint pairs at 97% ANI.
+    // Connected-component pre-partitioning keeps this sub-millisecond instead of O(N^3).
+    let many_sketches: Vec<GenomeSketch> = (0..400)
+        .map(|i| make_stub_sketch(&format!("m_{:04}.fa", i)))
+        .collect();
+    let many_pairs: Vec<AniPairResult> = (0..200).map(|p| make_pair(2 * p, 2 * p + 1, 97.0)).collect();
+    let many_assign = cluster_genomes(&many_sketches, &many_pairs, &def, None);
+    let many_clusters: std::collections::HashSet<usize> =
+        many_assign.iter().map(|a| a.cluster_id).collect();
+    assert_eq!(many_clusters.len(), 200);
+    assert!(many_assign.iter().all(|a| a.cluster_size == 2));
+}
+
+#[test]
+fn ani_cluster_cli_normalizes_fractional_ani_and_af() {
+    let dir = unique_tmp_dir("cluster_frac");
+    let g1 = random_dna(200_000, 8101);
+    let g2 = mutate_dna(&g1, 0.02, 8102); // ~98% ANI to g1
+    let g3 = mutate_dna(&g1, 0.10, 8103); // ~90% ANI to g1
+
+    let f1 = dir.join("g1.fa");
+    let f2 = dir.join("g2.fa");
+    let f3 = dir.join("g3.fa");
+    fs::write(&f1, format!(">c1\n{}\n", String::from_utf8(g1).unwrap())).unwrap();
+    fs::write(&f2, format!(">c1\n{}\n", String::from_utf8(g2).unwrap())).unwrap();
+    fs::write(&f3, format!(">c1\n{}\n", String::from_utf8(g3).unwrap())).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+    let out_frac = std::process::Command::new(bin)
+        .args(["ani-cluster", "--ani", "0.95", "--af", "0.10"])
+        .arg(&f1)
+        .arg(&f2)
+        .arg(&f3)
+        .output()
+        .expect("run ani-cluster fractional");
+    assert!(
+        out_frac.status.success(),
+        "ani-cluster failed: {}",
+        String::from_utf8_lossy(&out_frac.stderr)
+    );
+    let out_pct = std::process::Command::new(bin)
+        .args(["ani-cluster", "--ani", "95", "--af", "10"])
+        .arg(&f1)
+        .arg(&f2)
+        .arg(&f3)
+        .output()
+        .expect("run ani-cluster percent");
+    assert!(out_pct.status.success());
+
+    let s_frac = String::from_utf8(out_frac.stdout).unwrap();
+    let s_pct = String::from_utf8(out_pct.stdout).unwrap();
+    assert_eq!(
+        s_frac, s_pct,
+        "fractional --ani 0.95 --af 0.10 must match --ani 95 --af 10"
+    );
+
+    let cluster_ids: std::collections::HashSet<&str> = s_frac
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(cluster_ids.len(), 2, "expected 2 clusters ({{g1,g2}} and {{g3}}):\n{s_frac}");
+
+    // Out-of-range --ani values must be rejected.
+    for bad in ["0", "-5", "105"] {
+        let out_bad = std::process::Command::new(bin)
+            .args(["ani-cluster", "--ani", bad])
+            .arg(&f1)
+            .output()
+            .expect("run ani-cluster invalid");
+        assert!(!out_bad.status.success(), "expected --ani {bad} to fail");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skani_triangle_cli_defaults_to_phylip_ani_and_supports_sparse_and_distance() {
+    let dir = unique_tmp_dir("triangle_phylip");
+    let g0 = random_dna(200_000, 9101);
+    let g1 = mutate_dna(&g0, 0.02, 9102); // ~98% ANI
+
+    let fa0 = dir.join("a.fa");
+    let fa1 = dir.join("b.fa");
+    fs::write(&fa0, format!(">c1\n{}\n", String::from_utf8(g0).unwrap())).unwrap();
+    fs::write(&fa1, format!(">c1\n{}\n", String::from_utf8(g1).unwrap())).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+
+    // Default output is PHYLIP lower-triangular ANI similarity matrix (~98.00).
+    let out_def = std::process::Command::new(bin)
+        .arg("triangle")
+        .arg(&fa0)
+        .arg(&fa1)
+        .output()
+        .expect("run triangle default");
+    assert!(out_def.status.success());
+    let s_def = String::from_utf8(out_def.stdout).unwrap();
+    let lines: Vec<&str> = s_def.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3-line PHYLIP triangle:\n{s_def}");
+    assert_eq!(lines[0], "2");
+    assert!(lines[1].ends_with("a.fa"));
+    let row2: Vec<&str> = lines[2].split('\t').collect();
+    assert_eq!(row2.len(), 2);
+    assert!(row2[0].ends_with("b.fa"));
+    let ani_val: f64 = row2[1].parse().unwrap();
+    assert!(
+        (ani_val - 98.0).abs() < 0.6,
+        "default triangle must report ANI (~98.0), got {ani_val}"
+    );
+
+    // --distance switches PHYLIP values to distance (100 - ANI ~= 2.00).
+    let out_dist = std::process::Command::new(bin)
+        .args(["triangle", "--distance"])
+        .arg(&fa0)
+        .arg(&fa1)
+        .output()
+        .expect("run triangle --distance");
+    assert!(out_dist.status.success());
+    let s_dist = String::from_utf8(out_dist.stdout).unwrap();
+    let dist_val: f64 = s_dist
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (dist_val - 2.0).abs() < 0.6,
+        "--distance must report ~2.0, got {dist_val}"
+    );
+
+    // --sparse / -E selects the 7-column skani TSV.
+    for flag in ["--sparse", "-E"] {
+        let out_sp = std::process::Command::new(bin)
+            .args(["triangle", flag])
+            .arg(&fa0)
+            .arg(&fa1)
+            .output()
+            .expect("run triangle sparse");
+        assert!(out_sp.status.success());
+        let s_sp = String::from_utf8(out_sp.stdout).unwrap();
+        let sp_lines: Vec<&str> = s_sp.lines().collect();
+        assert_eq!(sp_lines.len(), 2, "expected 7-col TSV for {flag}:\n{s_sp}");
+        assert!(sp_lines[0].starts_with("Ref_file\tQuery_file\tANI\t"));
+    }
+
+    // --phylip <FILE> respects as_distance (ANI by default, distance with --distance).
+    let ani_phy = dir.join("ani.phy");
+    let out_phy = std::process::Command::new(bin)
+        .args(["triangle", "--phylip"])
+        .arg(&ani_phy)
+        .arg(&fa0)
+        .arg(&fa1)
+        .output()
+        .expect("run triangle --phylip");
+    assert!(out_phy.status.success());
+    let ani_phy_txt = fs::read_to_string(&ani_phy).unwrap();
+    let phy_val: f64 = ani_phy_txt
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (phy_val - 98.0).abs() < 0.6,
+        "--phylip without --distance must write ANI (~98.0), got {phy_val}"
+    );
+
+    let dist_phy = dir.join("dist.phy");
+    let out_dphy = std::process::Command::new(bin)
+        .args(["triangle", "--phylip"])
+        .arg(&dist_phy)
+        .arg("--distance")
+        .arg(&fa0)
+        .arg(&fa1)
+        .output()
+        .expect("run triangle --phylip --distance");
+    assert!(out_dphy.status.success());
+    let dist_phy_txt = fs::read_to_string(&dist_phy).unwrap();
+    let dphy_val: f64 = dist_phy_txt
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (dphy_val - 2.0).abs() < 0.6,
+        "--phylip with --distance must write distance (~2.0), got {dphy_val}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

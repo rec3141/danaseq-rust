@@ -769,12 +769,21 @@ fn run_mag_pipeline_stages(
         record_stage_or_fail(stages, rec, true)?;
         if count_binned_contigs(&peeled_tsv) > 0 {
             peeled_outputs.push((bname.clone(), peeled_tsv));
+        } else {
+            eprintln!(
+                "[danaseq-rs] stage=05_peel_{} produced 0 binned contigs; dropping '{}' from consensus",
+                bname, bname
+            );
         }
     }
 
     if peeled_outputs.is_empty() {
+        eprintln!(
+            "[danaseq-rs] stage=05_peel produced 0 binned contigs across all binners; falling back to unpeeled binner outputs"
+        );
         peeled_outputs = binner_outputs.clone();
     }
+    state.active_binner_names = peeled_outputs.iter().map(|(n, _)| n.clone()).collect();
 
     // Stage 6: Consensus synthesis (binette-rs AND magscot-rs).
     let s6_dir = cfg.outdir.join("06_consensus");

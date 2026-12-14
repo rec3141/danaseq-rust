@@ -263,3 +263,145 @@ fn failed_stage_overwrites_stale_ok_trace_with_failed_status() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn post_peel_empty_binner_is_omitted_from_trace_binners_used() {
+    let root = unique_dir("peel_drop");
+    let outdir = root.join("out");
+
+    write_fake_tool(&root, "eukscreen-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "orfcall-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -a) shift; printf '>c1_1\\nM*\\n' > \"$1\" ;;\n\
+             -o) shift; printf '##gff-version 3\\n' > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "hmmscan-rs", "#!/bin/sh\nexit 0\n");
+    // Both metabat-rs and semibin-rs produce binned contigs before peeling.
+    write_fake_tool(
+        &root,
+        "metabat-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; printf 'c1\\tbin1\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "semibin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--out\" ]; then shift; printf 'c1\\tbin2\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "comebin-rs", "#!/bin/sh\nexit 0\n");
+    // nclb-peel-rs keeps metabat_rs contigs, but peels semibin_rs down to 0 contigs.
+    write_fake_tool(
+        &root,
+        "nclb-peel-rs",
+        "#!/bin/sh\n\
+         out=''\n\
+         rep=''\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; out=\"$1\" ;;\n\
+             --report) shift; rep=\"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n\
+         printf '{}' > \"$rep\"\n\
+         case \"$out\" in\n\
+           *metabat_rs_peeled.tsv) printf 'c1\\tbin1\\n' > \"$out\" ;;\n\
+           *) : > \"$out\" ;;\n\
+         esac\n",
+    );
+    write_fake_tool(
+        &root,
+        "binette-rs",
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > binette.args\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --out) shift; : > \"$1\" ;;\n\
+             --summary-tsv) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "magscot-rs",
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > magscot.args\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; : > \"$1\" ;;\n\
+             --summary) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "checkm-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "rrna-sort-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "mge-scan-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "bgc-defense-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "vizprep-rs", "#!/bin/sh\nexit 0\n");
+
+    fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+    fs::write(
+        root.join("depths.tsv"),
+        "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+    )
+    .unwrap();
+    fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "input.fa",
+            "--depths",
+            "depths.tsv",
+            "--markers",
+            "pre_markers.json",
+            "--outdir",
+            "out",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "pipeline failed: {stderr}");
+
+    // Consensus tools received only metabat_rs (semibin_rs peeled to empty).
+    let magscot_args = fs::read_to_string(root.join("magscot.args")).unwrap();
+    assert!(magscot_args.contains("metabat_rs="), "{magscot_args}");
+    assert!(!magscot_args.contains("semibin_rs="), "{magscot_args}");
+
+    // pipeline_trace.json must reflect post-peel binners_used accurately.
+    let trace = fs::read_to_string(outdir.join("pipeline_trace.json")).unwrap();
+    assert!(
+        trace.contains("\"binners_used\": [\"metabat_rs\"]"),
+        "expected only post-peel surviving binner metabat_rs in trace:\n{trace}"
+    );
+    assert!(
+        !trace.contains("\"binners_used\": [\"metabat_rs\", \"semibin_rs\"]"),
+        "dropped empty-peel binner must not appear in binners_used:\n{trace}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
