@@ -1,0 +1,470 @@
+//! Comprehensive unit and integration tests for `phylotree-rs`.
+
+use phylotree_rs::genome::{pairwise_genome_distances, sketch_contig, GenomeConfig, GenomeSketch};
+use phylotree_rs::io::DistanceMatrix;
+use phylotree_rs::msa::{run_bootstrap, Alignment, Alphabet, DistanceModel};
+use phylotree_rs::newick::{parse_newick, render_ascii, to_newick};
+use phylotree_rs::rf::{is_monophyletic_clade, robinson_foulds};
+use phylotree_rs::tree::{BuildMethod, RootMode, Tree};
+
+/// Deterministic SplitMix64 PRNG for test simulation.
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+}
+
+/// Builds a synthetic ultrametric ground-truth binary tree with 16 leaves.
+fn make_ultrametric_truth() -> Tree {
+    let nwk = "((((T01:0.05,T02:0.05):0.05,(T03:0.05,T04:0.05):0.05):0.10,\
+               ((T05:0.05,T06:0.05):0.05,(T07:0.05,T08:0.05):0.05):0.10):0.15,\
+               (((T09:0.05,T10:0.05):0.05,(T11:0.05,T12:0.05):0.05):0.10,\
+               ((T13:0.05,T14:0.05):0.05,(T15:0.05,T16:0.05):0.05):0.10):0.15);";
+    parse_newick(nwk).expect("parse ultrametric truth")
+}
+
+/// Builds a synthetic non-ultrametric (heterogeneous branch lengths) ground-truth tree with 12 leaves.
+fn make_non_ultrametric_truth() -> Tree {
+    let nwk = "(((A:0.012,B:0.185):0.074,(C:0.241,D:0.033):0.119):0.095,\
+               ((E:0.062,(F:0.019,G:0.088):0.143):0.051,\
+               ((H:0.310,I:0.045):0.082,(J:0.027,(K:0.155,L:0.071):0.064):0.108):0.039):0.127);";
+    parse_newick(nwk).expect("parse non-ultrametric truth")
+}
+
+#[test]
+fn bionj_exact_ultrametric_and_non_ultrametric_recovery() {
+    for (label, truth) in [
+        ("ultrametric", make_ultrametric_truth()),
+        ("non-ultrametric", make_non_ultrametric_truth()),
+    ] {
+        let dm = truth.patristic_matrix();
+        for method in [BuildMethod::BioNj, BuildMethod::Nj] {
+            let mut rec = Tree::build_distance_tree(&dm, method);
+            let bme_before = rec.pauplin_bme_length(&dm);
+            let stats = rec.bme_nni_refine(&dm);
+
+            // On an exact additive matrix, Pauplin BME length equals sum of true branch lengths.
+            assert!(
+                (bme_before - stats.initial_length).abs() < 1e-10,
+                "{}: Pauplin BME {:.12} vs DP BME {:.12}",
+                label,
+                bme_before,
+                stats.initial_length
+            );
+            assert_eq!(
+                stats.nni_swaps, 0,
+                "{}: exact additive tree should need 0 NNI swaps",
+                label
+            );
+
+            let rf = robinson_foulds(&truth, &rec).expect("RF calculation");
+            assert_eq!(
+                rf.rf_distance, 0,
+                "{} ({:?}): expected RF=0, got RF={}",
+                label, method, rf.rf_distance
+            );
+            assert!(
+                rf.shared_branch_mae < 1e-6,
+                "{} ({:?}): expected branch MAE < 1e-6, got {:.3e}",
+                label,
+                method,
+                rf.shared_branch_mae
+            );
+        }
+    }
+}
+
+#[test]
+fn bme_nni_improves_noisy_and_perturbed_trees() {
+    let truth = make_non_ultrametric_truth();
+    let base_dm = truth.patristic_matrix();
+    let n = base_dm.n();
+
+    // Perturb distances with structured noise so BioNJ starts slightly away from BME optimum,
+    // and also test a deliberately swapped starting topology on the noisy matrix.
+    let mut rng = Rng::new(20261211);
+    let mut noisy = base_dm.clone();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let eps = (rng.next_f64() - 0.5) * 0.22;
+            let v = (base_dm.get(i, j) + eps).max(0.005);
+            noisy.set_sym(i, j, v);
+        }
+    }
+
+    // Create a deliberately scrambled tree over the exact same taxa (`0..n`), then run BME-NNI.
+    let mut scrambled_dm = noisy.clone();
+    // Perturb heavily to get a poor initial BioNJ topology.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            scrambled_dm.set_sym(i, j, 0.5 + rng.next_f64());
+        }
+    }
+    let mut tree = Tree::build_distance_tree(&scrambled_dm, BuildMethod::BioNj);
+    let pauplin_before = tree.pauplin_bme_length(&noisy);
+    let stats = tree.bme_nni_refine(&noisy);
+    let pauplin_after = tree.pauplin_bme_length(&noisy);
+
+    assert!(
+        (pauplin_before - stats.initial_length).abs() < 1e-9,
+        "DP BME initial {:.10} must match Pauplin {:.10}",
+        stats.initial_length,
+        pauplin_before
+    );
+    assert!(
+        (pauplin_after - stats.final_length).abs() < 1e-9,
+        "DP BME final {:.10} must match Pauplin {:.10}",
+        stats.final_length,
+        pauplin_after
+    );
+    assert!(stats.nni_swaps > 0, "expected BME-NNI to perform improving swaps");
+    assert!(
+        stats.final_length < stats.initial_length - 1e-4,
+        "BME-NNI must strictly shorten BME tree length ({:.6} -> {:.6})",
+        stats.initial_length,
+        stats.final_length
+    );
+
+    // Also verify BME-NNI on exact additive distances recovers RF = 0 from a wrong initial tree!
+    let mut wrong = Tree::build_distance_tree(&scrambled_dm, BuildMethod::BioNj);
+    let stats_exact = wrong.bme_nni_refine(&base_dm);
+    assert!(stats_exact.nni_swaps > 0);
+    assert!(stats_exact.final_length < stats_exact.initial_length);
+    let rf = robinson_foulds(&truth, &wrong).expect("RF after NNI");
+    assert_eq!(rf.rf_distance, 0, "BME-NNI should climb to exact additive truth (RF=0)");
+}
+
+/// Simulates DNA or protein sequences evolving down a rooted tree under Jukes-Cantor or Poisson substitution.
+fn simulate_msa_on_tree(tree: &Tree, seq_len: usize, is_dna: bool, seed: u64) -> (Vec<String>, Vec<Vec<u8>>) {
+    let alphabet: &[u8] = if is_dna {
+        b"ACGT"
+    } else {
+        b"ARNDCQEGHILKMFPSTWYV"
+    };
+    let k = alphabet.len();
+    let mut rng = Rng::new(seed);
+    let m = tree.nodes.len();
+    let mut node_seqs: Vec<Vec<u8>> = vec![Vec::new(); m];
+
+    // Generate random root sequence.
+    let mut root_seq = Vec::with_capacity(seq_len);
+    for _ in 0..seq_len {
+        root_seq.push(alphabet[(rng.next_u64() as usize) % k]);
+    }
+    node_seqs[tree.root] = root_seq;
+
+    let mut stack = vec![(tree.root, usize::MAX)];
+    while let Some((u, p)) = stack.pop() {
+        let parent_seq = node_seqs[u].clone();
+        for e in &tree.nodes[u].neighbors {
+            if e.to != p {
+                // Probability of state change along branch length `e.len` under symmetric CTMC:
+                // p_change = ((k - 1) / k) * (1 - exp(-k / (k - 1) * len))
+                let kf = k as f64;
+                let p_change = ((kf - 1.0) / kf) * (1.0 - (-(kf / (kf - 1.0)) * e.len).exp());
+                let mut child_seq = Vec::with_capacity(seq_len);
+                for &base in &parent_seq {
+                    if rng.next_f64() < p_change {
+                        let mut next_b = alphabet[(rng.next_u64() as usize) % k];
+                        while next_b == base {
+                            next_b = alphabet[(rng.next_u64() as usize) % k];
+                        }
+                        child_seq.push(next_b);
+                    } else {
+                        child_seq.push(base);
+                    }
+                }
+                node_seqs[e.to] = child_seq;
+                stack.push((e.to, u));
+            }
+        }
+    }
+
+    let mut names = Vec::new();
+    let mut seqs = Vec::new();
+    for id in tree.leaf_ids() {
+        names.push(tree.nodes[id].name.clone().unwrap());
+        seqs.push(node_seqs[id].clone());
+    }
+    (names, seqs)
+}
+
+#[test]
+fn msa_models_and_bootstrap_support_high_on_well_supported_clades() {
+    let truth_nwk = "(((A1:0.06,A2:0.06):0.18,(B1:0.06,B2:0.06):0.18):0.25,\
+                      ((C1:0.06,C2:0.06):0.18,(D1:0.06,D2:0.06):0.18):0.25);";
+    let truth = parse_newick(truth_nwk).unwrap();
+
+    // 1. Protein MSA with Poisson, BLOSUM62, and reversible BLOSUM-WAG + 100 bootstraps.
+    let (names, mut seqs) = simulate_msa_on_tree(&truth, 600, false, 777);
+    // Inject 10 gap-heavy columns (75% gaps) to test `--max-gap 0.5` filtering.
+    for (i, s) in seqs.iter_mut().enumerate() {
+        for _ in 0..10 {
+            s.push(if i < 6 { b'-' } else { b'A' });
+        }
+    }
+    let aln = Alignment::from_raw(names, seqs, Alphabet::Auto, 0.5).unwrap();
+    assert_eq!(aln.alphabet, Alphabet::Protein);
+    assert_eq!(aln.raw_columns, 610);
+    assert_eq!(aln.kept_columns, 600);
+
+    for model in [DistanceModel::Poisson, DistanceModel::Blosum, DistanceModel::Wag] {
+        let dm = aln.distance_matrix(model, 2);
+        let mut tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+        tree.bme_nni_refine(&dm);
+        let rf = robinson_foulds(&truth, &tree).unwrap();
+        assert_eq!(rf.rf_distance, 0, "protein model {:?} should recover truth RF=0", model);
+    }
+
+    let dm_prot = aln.distance_matrix(DistanceModel::Poisson, 2);
+    let mut bs_tree = Tree::build_distance_tree(&dm_prot, BuildMethod::BioNj);
+    bs_tree.bme_nni_refine(&dm_prot);
+    run_bootstrap(&aln, &mut bs_tree, DistanceModel::Poisson, BuildMethod::BioNj, true, 100, 2, 42)
+        .unwrap();
+    let mean_bs = bs_tree.mean_bootstrap_support().expect("bootstrap support present");
+    assert!(
+        mean_bs >= 0.95,
+        "expected mean bootstrap support >= 0.95 on strong clades, got {:.3}",
+        mean_bs
+    );
+
+    // 2. DNA MSA with Jukes-Cantor & Kimura-2P.
+    let (dna_names, dna_seqs) = simulate_msa_on_tree(&truth, 1000, true, 999);
+    let dna_aln = Alignment::from_raw(dna_names, dna_seqs, Alphabet::Auto, 0.5).unwrap();
+    assert_eq!(dna_aln.alphabet, Alphabet::Dna);
+    for model in [DistanceModel::JukesCantor, DistanceModel::Kimura2P] {
+        let dm = dna_aln.distance_matrix(model, 2);
+        let mut tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+        tree.bme_nni_refine(&dm);
+        let rf = robinson_foulds(&truth, &tree).unwrap();
+        assert_eq!(rf.rf_distance, 0, "DNA model {:?} should recover truth RF=0", model);
+    }
+}
+
+#[test]
+fn midpoint_and_outgroup_rooting_balance() {
+    let truth = make_non_ultrametric_truth();
+    let dm = truth.patristic_matrix();
+    let mut tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+    let diam = tree.diameter();
+    tree.apply_rooting(&RootMode::Midpoint).unwrap();
+    assert!(tree.is_rooted);
+    assert_eq!(tree.nodes[tree.root].neighbors.len(), 2);
+
+    // Verify max root-to-tip in left subtree equals max root-to-tip in right subtree (= diam / 2).
+    let left_edge = &tree.nodes[tree.root].neighbors[0];
+    let right_edge = &tree.nodes[tree.root].neighbors[1];
+    let max_in_sub = |start: usize, init_len: f64| -> f64 {
+        let mut best = 0.0f64;
+        let mut stack = vec![(start, tree.root, init_len)];
+        while let Some((u, p, d)) = stack.pop() {
+            if tree.is_leaf(u) && d > best {
+                best = d;
+            }
+            for e in &tree.nodes[u].neighbors {
+                if e.to != p {
+                    stack.push((e.to, u, d + e.len));
+                }
+            }
+        }
+        best
+    };
+    let max_left = max_in_sub(left_edge.to, left_edge.len);
+    let max_right = max_in_sub(right_edge.to, right_edge.len);
+    assert!(
+        (max_left - max_right).abs() < 1e-9,
+        "midpoint root must balance longest paths: left={:.9}, right={:.9}",
+        max_left,
+        max_right
+    );
+    assert!((max_left - 0.5 * diam).abs() < 1e-9);
+
+    // Outgroup rooting on taxon "A" places "A" directly adjacent to root.
+    tree.apply_rooting(&RootMode::Outgroup("A".to_string())).unwrap();
+    assert!(tree.is_rooted);
+    let root_children: Vec<Option<&str>> = tree.nodes[tree.root]
+        .neighbors
+        .iter()
+        .map(|e| tree.nodes[e.to].name.as_deref())
+        .collect();
+    assert!(root_children.contains(&Some("A")));
+}
+
+#[test]
+fn newick_roundtrip_ascii_and_rf_child_permutation_invariance() {
+    let nwk1 = "(((Alpha:0.12345678,Beta:0.23456789)0.97:0.05000000,(Gamma:0.30000000,Delta:0.15000000)0.88:0.08000000)1.00:0.10000000,(Epsilon:0.22000000,'Zeta sp.':0.18000000)0.95:0.12000000);";
+    // Same topology and branch lengths with permuted child ordering and different rooting!
+    let nwk2 = "('Zeta sp.':0.18000000,Epsilon:0.22000000,((Delta:0.15000000,Gamma:0.30000000)0.88:0.08000000,(Beta:0.23456789,Alpha:0.12345678)0.97:0.05000000)1.00:0.22000000);";
+    // Different topology (swaps Beta and Gamma).
+    let nwk3 = "(((Alpha:0.12345678,Gamma:0.30000000):0.05000000,(Beta:0.23456789,Delta:0.15000000):0.08000000):0.10000000,(Epsilon:0.22000000,'Zeta sp.':0.18000000):0.12000000);";
+
+    let t1 = parse_newick(nwk1).unwrap();
+    let serialized = to_newick(&t1);
+    let t1_rt = parse_newick(&serialized).unwrap();
+    let rf_rt = robinson_foulds(&t1, &t1_rt).unwrap();
+    assert_eq!(rf_rt.rf_distance, 0);
+    assert!(rf_rt.weighted_rf < 1e-7);
+
+    let t2 = parse_newick(nwk2).unwrap();
+    let rf_perm = robinson_foulds(&t1, &t2).unwrap();
+    assert_eq!(
+        rf_perm.rf_distance, 0,
+        "permuted child order & rerooting must yield RF=0"
+    );
+    assert!(rf_perm.weighted_rf < 1e-7);
+
+    let t3 = parse_newick(nwk3).unwrap();
+    let rf_diff = robinson_foulds(&t1, &t3).unwrap();
+    assert_eq!(rf_diff.rf_distance, 4, "single swap changes 2 splits in each tree => RF=4");
+    assert!(rf_diff.normalized_rf > 0.0);
+
+    // Monophyly helper check and ASCII renderer check.
+    assert!(is_monophyletic_clade(&t1, &["Alpha", "Beta"]));
+    assert!(is_monophyletic_clade(&t1, &["Alpha", "Beta", "Gamma", "Delta"]));
+    assert!(!is_monophyletic_clade(&t1, &["Alpha", "Gamma"]));
+
+    let ascii = render_ascii(&t1);
+    assert!(ascii.contains("Alpha"));
+    assert!(ascii.contains("Zeta sp."));
+    assert!(ascii.contains("0.97"));
+}
+
+#[test]
+fn distance_matrix_formats_roundtrip() {
+    let dir = std::env::temp_dir().join("phylotree_rs_test_dm");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. PHYLIP square
+    let phylip_sq = dir.join("sq.phylip");
+    std::fs::write(
+        &phylip_sq,
+        "4\nA 0.0 0.2 0.5 0.6\nB 0.2 0.0 0.5 0.6\nC 0.5 0.5 0.0 0.3\nD 0.6 0.6 0.3 0.0\n",
+    )
+    .unwrap();
+    let dm1 = DistanceMatrix::read_auto(&phylip_sq).unwrap();
+    assert_eq!(dm1.n(), 4);
+    assert!((dm1.get(0, 1) - 0.2).abs() < 1e-9);
+    assert!((dm1.get(2, 3) - 0.3).abs() < 1e-9);
+
+    // 2. PHYLIP lower-triangular
+    let phylip_lt = dir.join("lt.phylip");
+    std::fs::write(&phylip_lt, "4\nA\nB 0.2\nC 0.5 0.5\nD 0.6 0.6 0.3\n").unwrap();
+    let dm2 = DistanceMatrix::read_auto(&phylip_lt).unwrap();
+    assert_eq!(dm2.n(), 4);
+    assert!((dm2.get(0, 3) - 0.6).abs() < 1e-9);
+
+    // 3. Square TSV write + read roundtrip
+    let tsv_sq = dir.join("sq.tsv");
+    dm1.write_tsv(&tsv_sq).unwrap();
+    let dm3 = DistanceMatrix::read_auto(&tsv_sq).unwrap();
+    assert_eq!(dm3.n(), 4);
+    assert!((dm3.get(1, 3) - 0.6).abs() < 1e-6);
+
+    // 4. sketch-rs dist TSV format
+    let sketch_tsv = dir.join("sketch_dist.tsv");
+    std::fs::write(
+        &sketch_tsv,
+        "genome_a\tgenome_b\tjaccard\tcontainment_ab\tcontainment_ba\tmax_containment\tmash_ani\tcontainment_ani\tshared_hashes\thashes_a\thashes_b\n\
+         G1\tG2\t0.80\t0.85\t0.85\t0.85\t99.00\t99.20\t1000\t1100\t1100\n\
+         G1\tG3\t0.10\t0.15\t0.15\t0.15\t88.00\t89.00\t100\t1100\t1100\n\
+         G2\tG3\t0.10\t0.15\t0.15\t0.15\t88.50\t89.20\t105\t1100\t1100\n",
+    )
+    .unwrap();
+    let dm4 = DistanceMatrix::read_auto(&sketch_tsv).unwrap();
+    assert_eq!(dm4.n(), 3);
+    assert!((dm4.get(0, 1) - 0.01).abs() < 1e-6);
+    assert!((dm4.get(0, 2) - 0.12).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dual_dna_and_protein_genome_sketching_recovers_clades() {
+    // Generate synthetic coding-rich genomes on a 4-taxon tree ((A1, A2), (B1, B2))
+    // where A1/A2 share 97% DNA identity, B1/B2 share 96% DNA identity, and A vs B share ~70% DNA
+    // (preserving most synonymous codons so 6-frame reduced-AA AAI signal is strong!).
+    let mut rng = Rng::new(1337);
+    let sense_codons: [&[u8; 3]; 16] = [
+        b"GCT", b"GCC", b"GAT", b"GAC", b"GAA", b"GAG", b"TTT", b"TTC",
+        b"GGT", b"GGC", b"ATT", b"ATC", b"CTG", b"TTG", b"AAA", b"AAG",
+    ];
+    let n_codons = 4000;
+    let mut ancestor = Vec::with_capacity(n_codons * 3);
+    for _ in 0..n_codons {
+        ancestor.extend_from_slice(sense_codons[(rng.next_u64() as usize) % sense_codons.len()]);
+    }
+
+    let mutate = |seq: &[u8], rate: f64, rng: &mut Rng| -> Vec<u8> {
+        let bases = b"ACGT";
+        let mut out = seq.to_vec();
+        for b in &mut out {
+            if rng.next_f64() < rate {
+                let mut nb = bases[(rng.next_u64() as usize) % 4];
+                while nb == *b {
+                    nb = bases[(rng.next_u64() as usize) % 4];
+                }
+                *b = nb;
+            }
+        }
+        out
+    };
+
+    let clade_a = mutate(&ancestor, 0.10, &mut rng);
+    let clade_b = mutate(&ancestor, 0.10, &mut rng);
+    let g_a1 = mutate(&clade_a, 0.015, &mut rng);
+    let g_a2 = mutate(&clade_a, 0.015, &mut rng);
+    let g_b1 = mutate(&clade_b, 0.02, &mut rng);
+    let g_b2 = mutate(&clade_b, 0.02, &mut rng);
+
+    let cfg = GenomeConfig {
+        dna_k: 21,
+        dna_scale: 10,
+        aa_k: 8,
+        aa_scale: 5,
+        min_orf_aa: 30,
+        threads: 2,
+    };
+
+    let make_sketch = |name: &str, seq: &[u8]| -> GenomeSketch {
+        let mut dna = Vec::new();
+        let mut aa = Vec::new();
+        let mut buf = Vec::new();
+        sketch_contig(seq, &cfg, &mut dna, &mut aa, &mut buf);
+        dna.sort_unstable();
+        dna.dedup();
+        aa.sort_unstable();
+        aa.dedup();
+        GenomeSketch {
+            name: name.to_string(),
+            bp: seq.len() as u64,
+            dna_hashes: dna,
+            aa_hashes: aa,
+        }
+    };
+
+    let sketches = vec![
+        make_sketch("A1", &g_a1),
+        make_sketch("A2", &g_a2),
+        make_sketch("B1", &g_b1),
+        make_sketch("B2", &g_b2),
+    ];
+    let dm = pairwise_genome_distances(&sketches, &cfg);
+    assert!(dm.get(0, 1) < dm.get(0, 2));
+    assert!(dm.get(2, 3) < dm.get(1, 2));
+
+    let mut tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+    tree.bme_nni_refine(&dm);
+    assert!(is_monophyletic_clade(&tree, &["A1", "A2"]));
+    assert!(is_monophyletic_clade(&tree, &["B1", "B2"]));
+}

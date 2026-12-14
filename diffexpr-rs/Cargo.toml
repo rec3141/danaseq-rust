@@ -1,0 +1,13 @@
+[package]
+name = "diffexpr-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust differential gene expression (DESeq2/QL-NB Empirical Bayes & limma-voom) and Fisher's exact pathway enrichment engine for danaSeq/illumina_rna"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

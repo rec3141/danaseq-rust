@@ -1,0 +1,11 @@
+[package]
+name = "graph-close-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust assembly-graph circular genome closer and mixed-bin graph detangler"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

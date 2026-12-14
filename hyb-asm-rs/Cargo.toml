@@ -1,0 +1,11 @@
+[package]
+name = "hyb-asm-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust hybrid Nanopore/HiFi + Illumina short-read polisher and local paired-end gap closer"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

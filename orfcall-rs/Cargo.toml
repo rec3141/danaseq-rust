@@ -1,0 +1,11 @@
+[package]
+name = "orfcall-rs"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zero-dependency pure-Rust prokaryotic gene caller with Prodigal 2.6.3 metagenomic parity and multi-genetic-code support"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

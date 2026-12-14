@@ -1,0 +1,14 @@
+[package]
+name = "msa-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust progressive and iterative multiple sequence aligner (k-mer UPGMA/PartTree, affine-gap profile-profile DP, tree-dependent iterative refinement, and multi-marker supermatrix concatenation)."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

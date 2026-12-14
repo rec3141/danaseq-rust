@@ -1,0 +1,11 @@
+[package]
+name = "bedtools-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust genomic interval algebra and sequence-extraction engine (drop-in core bedtools replacement)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

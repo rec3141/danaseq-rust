@@ -1,0 +1,11 @@
+[package]
+name = "covdepth-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust multi-threaded BAM/SAM/PAF contig depth, variance, breadth, and FASTA TNF/k-mer extractor"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

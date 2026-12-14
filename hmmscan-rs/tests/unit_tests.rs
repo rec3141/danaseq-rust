@@ -1,0 +1,426 @@
+use std::io::Cursor;
+use std::path::Path;
+
+use hmmscan_rs::dp::{
+    evaluate_hit_full, exp_pvalue, forward_score_fast, forward_score_scalar, gumbel_inv_pvalue,
+    gumbel_pvalue, msv_score, msv_score_scalar, viterbi_score, viterbi_score_scalar, DpWorkspace,
+    MsvOutcome,
+};
+use hmmscan_rs::fasta::ProteinDb;
+use hmmscan_rs::hmm::{parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG};
+use hmmscan_rs::search::{format_evalue, run_search, write_tblout, CutoffMode, SearchConfig};
+
+/// Builds a compact, well-formed synthetic 10-state HMMER3/f profile whose consensus is `ACDEFGHIKL`.
+fn synthetic_hmm_text(name: &str, acc: &str, ga: f64, tc: f64, nc: f64) -> String {
+    let mut s = String::new();
+    s.push_str("HMMER3/f [3.4 | Aug 2023]\n");
+    s.push_str(&format!("NAME  {}\n", name));
+    s.push_str(&format!("ACC   {}\n", acc));
+    s.push_str("DESC  Synthetic test motif ACDEFGHIKL\n");
+    s.push_str("LENG  10\n");
+    s.push_str("ALPH  amino\n");
+    s.push_str(&format!("GA    {:.2} {:.2}\n", ga, ga));
+    s.push_str(&format!("TC    {:.2} {:.2}\n", tc, tc));
+    s.push_str(&format!("NC    {:.2} {:.2}\n", nc, nc));
+    s.push_str("STATS LOCAL MSV       -6.0000  0.71000\n");
+    s.push_str("STATS LOCAL VITERBI   -6.5000  0.71000\n");
+    s.push_str("STATS LOCAL FORWARD   -3.5000  0.71000\n");
+    s.push_str("HMM          A        C        D        E        F        G        H        I        K        L        M        N        P        Q        R        S        T        V        W        Y\n");
+    s.push_str("            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n");
+
+    let bg_neg_ln: Vec<String> = AA_BG.iter().map(|p| format!("{:.5}", -p.ln())).collect();
+    let bg_line = bg_neg_ln.join("  ");
+    s.push_str(&format!("  COMPO   {}\n", bg_line));
+    s.push_str(&format!("          {}\n", bg_line));
+    s.push_str("          0.01005  5.29832  5.29832  0.69315  0.69315  0.00000        *\n");
+
+    for k in 1..=10usize {
+        let favored = k - 1; // A, C, D, E, F, G, H, I, K, L
+        let mut probs = [0.0_f64; 20];
+        let mut sum = 0.0;
+        for a in 0..20 {
+            probs[a] = if a == favored { 0.81 } else { 0.01 };
+            sum += probs[a];
+        }
+        let em_str: Vec<String> = probs
+            .iter()
+            .map(|p| format!("{:.5}", -(p / sum).ln()))
+            .collect();
+        s.push_str(&format!("     {:>2}   {}      {} - - -\n", k, em_str.join("  "), k));
+        s.push_str(&format!("          {}\n", bg_line));
+        if k < 10 {
+            s.push_str("          0.02020  4.60517  4.60517  0.69315  0.69315  0.51083  0.91629\n");
+        } else {
+            s.push_str("          0.00000        *        *  0.69315  0.69315  0.00000        *\n");
+        }
+    }
+    s.push_str("//\n");
+    s
+}
+
+#[test]
+fn parse_real_checkm_hmms() {
+    let Ok(env_path) = std::env::var("DANASEQ_TEST_HMM_DB") else {
+        return;
+    };
+    let path = Path::new(&env_path);
+    if !path.exists() {
+        return;
+    }
+    let models = parse_hmm_file(path).expect("parse domain_207.hmm");
+    assert_eq!(models.len(), 207);
+
+    let first = &models[0];
+    assert_eq!(first.name, "Ribosomal_L39");
+    assert_eq!(first.acc, "PF00832.15");
+    assert_eq!(first.length, 43);
+    assert!((first.ga.unwrap().seq - 21.60).abs() < 1e-6);
+    assert!((first.tc.unwrap().seq - 21.80).abs() < 1e-6);
+    assert!((first.tc.unwrap().dom - 24.60).abs() < 1e-6);
+    assert!((first.nc.unwrap().seq - 20.60).abs() < 1e-6);
+    assert!((first.stats_fwd.param1 - (-4.4930)).abs() < 1e-4);
+    assert!((first.stats_fwd.lambda - 0.71938).abs() < 1e-5);
+
+    // Every match emission row sums close to 1.0.
+    for m in &models {
+        assert!(m.length >= 20);
+        let sum1: f64 = m.mat_emit[1].iter().sum();
+        assert!((sum1 - 1.0).abs() < 1e-2, "model {} node 1 sum={}", m.name, sum1);
+        let sum_last: f64 = m.mat_emit[m.length].iter().sum();
+        assert!((sum_last - 1.0).abs() < 1e-2);
+    }
+}
+
+#[test]
+fn parse_real_gtdbtk_pfam_and_tigrfam_hmms() {
+    let Ok(gtdb_dir) = std::env::var("GTDBTK_DATA_PATH") else {
+        return;
+    };
+    let base = Path::new(&gtdb_dir);
+    let pfam = base.join("markers/pfam/Pfam-A.hmm");
+    if pfam.exists() {
+        let models = parse_hmm_file(&pfam).expect("parse GTDB-Tk Pfam-A.hmm");
+        assert!(!models.is_empty());
+        assert!(models.iter().all(|m| m.length > 0 && !m.name.is_empty()));
+    }
+    let tigr = base.join("markers/tigrfam/tigrfam.hmm");
+    if tigr.exists() {
+        let models = parse_hmm_file(&tigr).expect("parse GTDB-Tk tigrfam.hmm");
+        assert!(!models.is_empty());
+        assert!(models.iter().all(|m| m.length > 0 && !m.name.is_empty()));
+    }
+}
+
+#[test]
+fn msv_viterbi_forward_mathematical_consistency() {
+    let hmm_txt = synthetic_hmm_text("SynMotif", "SYN0001", 10.0, 15.0, 8.0);
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let prof = Profile::from_model(&models[0], 0);
+
+    let faa = ">exact_hit perfect match\nMMMMACDEFGHIKLMMMM\n\
+               >gapped_hit single insert and delete\nMMMMACDEWFGHKLMMMM\n\
+               >two_domains tandem repeat\nMMACDEFGHIKLMMMMMMACDEFGHIKLMM\n\
+               >decoy unrelated\nWWWWWWWWWWWWWWWWWWWWW\n";
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+    let mut ws = DpWorkspace::new(prof.length);
+
+    for idx in 0..db.len() {
+        let seq = db.seq(idx);
+        let msv_sc = msv_score_scalar(&prof, seq, &mut ws);
+        let msv_simd = msv_score(&prof, seq, &mut ws, 1e9);
+        if let MsvOutcome::Score(simd_val) = msv_simd {
+            assert!(
+                (simd_val - msv_sc).abs() <= 1.2,
+                "seq {} MSV SIMD={} vs scalar={}",
+                db.id(idx),
+                simd_val,
+                msv_sc
+            );
+        }
+
+        let vit_sc = viterbi_score_scalar(&prof, seq, &mut ws);
+        let vit_simd = viterbi_score(&prof, seq, &mut ws);
+        assert!(
+            (vit_simd - vit_sc).abs() < 1e-3,
+            "seq {} Viterbi SIMD={} vs scalar={}",
+            db.id(idx),
+            vit_simd,
+            vit_sc
+        );
+
+        let fwd_sc = forward_score_fast(&prof, seq, &mut ws);
+        assert!(
+            fwd_sc >= vit_sc - 1e-2,
+            "Forward ({}) must be >= Viterbi ({}) for {}",
+            fwd_sc,
+            vit_sc,
+            db.id(idx)
+        );
+    }
+
+    // Homologous hits score far higher than decoy, and tandem 2-domain scores higher than 1-domain.
+    let s_exact = forward_score_fast(&prof, db.seq(0), &mut ws);
+    let s_gap = forward_score_fast(&prof, db.seq(1), &mut ws);
+    let s_two = forward_score_fast(&prof, db.seq(2), &mut ws);
+    let s_decoy = forward_score_fast(&prof, db.seq(3), &mut ws);
+    assert!(s_exact > 20.0);
+    assert!(s_gap > 10.0 && s_gap < s_exact);
+    assert!(s_two > s_exact + 15.0);
+    assert!(s_decoy < 0.0);
+
+    // Tandem 2-domain sequence has expected domain count ~2.0.
+    let eval_two = evaluate_hit_full(&prof, db.seq(2), db.len(), false, Some(10.0), &mut ws);
+    assert!(eval_two.exp_dom > 1.7, "expected ~2 domains, got {}", eval_two.exp_dom);
+    assert!(eval_two.dom_score < eval_two.seq_score);
+}
+
+#[test]
+fn simd_matches_scalar_on_real_hmm_various_lengths() {
+    let Ok(env_path) = std::env::var("DANASEQ_TEST_HMM_DB") else {
+        return;
+    };
+    let path = Path::new(&env_path);
+    if !path.exists() {
+        return;
+    }
+    let models = parse_hmm_file(path).unwrap();
+    // Pick models with non-multiple-of-32/8 lengths: LENG 43, 77, 121, 414.
+    let test_seq = b"MKALIVLGLVLLSVTVQGKVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
+    let faa = format!(">test_prot\n{}\n", std::str::from_utf8(test_seq).unwrap());
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+    let seq = db.seq(0);
+
+    for m_idx in [0usize, 1, 2, 3] {
+        let prof = Profile::from_model(&models[m_idx], m_idx);
+        let mut ws = DpWorkspace::new(prof.length);
+
+        let vit_scalar = viterbi_score_scalar(&prof, seq, &mut ws);
+        let vit_simd = viterbi_score(&prof, seq, &mut ws);
+        assert!(
+            (vit_simd - vit_scalar).abs() < 1e-3,
+            "model {} (M={}): vit_simd={} vs vit_scalar={}",
+            prof.name,
+            prof.length,
+            vit_simd,
+            vit_scalar
+        );
+
+        let fwd_simd = forward_score_fast(&prof, seq, &mut ws);
+        let fwd_scalar = forward_score_scalar(&prof, seq, &mut ws);
+        assert!(
+            (fwd_simd - fwd_scalar).abs() < 0.05,
+            "model {} (M={}): fwd_simd={} vs fwd_scalar={}",
+            prof.name,
+            prof.length,
+            fwd_simd,
+            fwd_scalar
+        );
+        assert!(
+            fwd_simd >= vit_scalar - 1e-2,
+            "model {}: fwd={} < vit={}",
+            prof.name,
+            fwd_simd,
+            vit_scalar
+        );
+
+        let msv_s = msv_score_scalar(&prof, seq, &mut ws);
+        if let MsvOutcome::Score(msv_v) = msv_score(&prof, seq, &mut ws, 1e9) {
+            assert!(
+                (msv_v - msv_s).abs() <= 1.5,
+                "model {} (M={}): msv_simd={} vs msv_scalar={}",
+                prof.name,
+                prof.length,
+                msv_v,
+                msv_s
+            );
+        }
+    }
+}
+
+#[test]
+fn cut_nc_ga_tc_and_evalue_filtering() {
+    let hmm_txt = format!(
+        "{}{}",
+        synthetic_hmm_text("MotifA", "ACC001", 20.0, 28.0, 12.0),
+        synthetic_hmm_text("MotifB", "ACC002", 50.0, 60.0, 45.0),
+    );
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let profiles: Vec<Profile> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Profile::from_model(m, i))
+        .collect();
+
+    let faa = ">hit_strong\nMMMMACDEFGHIKLMMMM\n\
+               >hit_medium\nMMMMACDEFGHMMMMMMM\n\
+               >decoy\nPPPPPPPPPPPPPPPPPP\n";
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+
+    // Strong hit (~32 bits) passes TC(28) on MotifA, fails NC(45) on MotifB.
+    let mut cfg = SearchConfig {
+        cutoff: CutoffMode::CutTc,
+        max_mode: true,
+        use_bias: false,
+        threads: 1,
+        ..Default::default()
+    };
+    let res_tc = run_search(&profiles, &db, &cfg);
+    assert_eq!(res_tc.hits.len(), 1);
+    assert_eq!(db.id(res_tc.hits[0].target_idx), "hit_strong");
+    assert_eq!(profiles[res_tc.hits[0].model_idx].name, "MotifA");
+
+    // Lowering to NC(12) admits both strong and medium hits on MotifA.
+    cfg.cutoff = CutoffMode::CutNc;
+    let res_nc = run_search(&profiles, &db, &cfg);
+    assert_eq!(res_nc.hits.len(), 2);
+
+    // GA(20) admits hits >= 20 bits.
+    cfg.cutoff = CutoffMode::CutGa;
+    let res_ga = run_search(&profiles, &db, &cfg);
+    assert!(res_ga.hits.len() >= 1 && res_ga.hits.len() <= 2);
+
+    // Tight E-value admits strong hit only.
+    cfg.cutoff = CutoffMode::Evalue(1e-8);
+    let res_e = run_search(&profiles, &db, &cfg);
+    assert!(res_e.hits.iter().all(|h| h.eval.seq_evalue <= 1e-8));
+    assert!(res_e.hits.len() >= 2); // strong hit matches both MotifA and MotifB by E-value
+}
+
+#[test]
+fn tblout_exact_19_column_format_and_parallel_determinism() {
+    let hmm_txt = format!(
+        "{}{}{}{}",
+        synthetic_hmm_text("M1", "PF00001.1", 10.0, 10.0, 10.0),
+        synthetic_hmm_text("M2", "PF00002.1", 10.0, 10.0, 10.0),
+        synthetic_hmm_text("M3", "PF00003.1", 10.0, 10.0, 10.0),
+        synthetic_hmm_text("M4", "PF00004.1", 10.0, 10.0, 10.0),
+    );
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let profiles: Vec<Profile> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Profile::from_model(m, i))
+        .collect();
+
+    let mut faa = String::new();
+    for i in 0..40 {
+        if i % 5 == 0 {
+            faa.push_str(&format!(">prot_{:03} hypothetical protein {}\nMMACDEFGHIKLMM\n", i, i));
+        } else {
+            faa.push_str(&format!(">prot_{:03} decoy\nGGGGGGGGGGGGGG\n", i));
+        }
+    }
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+
+    let run_with_threads = |threads: usize| -> String {
+        let cfg = SearchConfig {
+            cutoff: CutoffMode::CutTc,
+            threads,
+            ..Default::default()
+        };
+        let res = run_search(&profiles, &db, &cfg);
+        let mut buf = Vec::new();
+        write_tblout(&mut buf, &profiles, &db, &res.hits, "q.hmm", "t.faa").unwrap();
+        String::from_utf8(buf).unwrap()
+    };
+
+    let t1 = run_with_threads(1);
+    let t2 = run_with_threads(2);
+    let t4 = run_with_threads(4);
+    assert_eq!(t1, t2, "1-thread vs 2-thread tblout must be byte-identical");
+    assert_eq!(t1, t4, "1-thread vs 4-thread tblout must be byte-identical");
+
+    // Verify exact 19-column layout on every non-comment data line.
+    let data_lines: Vec<&str> = t1
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert_eq!(data_lines.len(), 4 * 8);
+    for line in data_lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        assert!(cols.len() >= 19, "expected >=19 whitespace fields: {}", line);
+        assert_eq!(cols[1], "-");
+        assert!(cols[3].starts_with("PF0000"));
+        assert!(cols[4].parse::<f64>().is_ok(), "col5 E-value: {}", cols[4]);
+        assert!(cols[5].parse::<f64>().is_ok(), "col6 score: {}", cols[5]);
+        assert!(cols[6].parse::<f64>().is_ok(), "col7 bias: {}", cols[6]);
+        assert!(cols[7].parse::<f64>().is_ok(), "col8 dom E-value: {}", cols[7]);
+        assert!(cols[8].parse::<f64>().is_ok(), "col9 dom score: {}", cols[8]);
+        assert!(cols[9].parse::<f64>().is_ok(), "col10 dom bias: {}", cols[9]);
+        assert!(cols[10].parse::<f64>().is_ok(), "col11 exp: {}", cols[10]);
+        for c in 11..18 {
+            assert!(cols[c].parse::<u32>().is_ok(), "col{} int: {}", c + 1, cols[c]);
+        }
+    }
+}
+
+#[test]
+fn evd_and_evalue_formatting_roundtrip() {
+    let stats = EvdStats {
+        param1: -8.9932,
+        lambda: 0.71861,
+    };
+    for &p in &[0.5, 0.02, 0.001, 1e-5] {
+        let sc = gumbel_inv_pvalue(p, stats);
+        let p_back = gumbel_pvalue(sc, stats);
+        assert!((p_back - p).abs() / p < 1e-6, "p={} -> sc={} -> {}", p, sc, p_back);
+    }
+
+    let fwd_stats = EvdStats {
+        param1: -4.0129,
+        lambda: 0.71861,
+    };
+    let e = 128085.0 * exp_pvalue(122.2, fwd_stats);
+    assert!((e - 5.25e-35).abs() / 5.25e-35 < 0.02, "e={}", e);
+    assert_eq!(format_evalue(5.3e-35), "5.3e-35");
+    assert_eq!(format_evalue(0.0), "0");
+}
+
+/// Minimal RFC 1952 + RFC 1951 stored-block gzip encoder for self-contained multi-member tests.
+fn gzip_stored_member(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 65535);
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    crc = !crc;
+    let len = data.len() as u16;
+    let nlen = !len;
+
+    let mut out = Vec::with_capacity(data.len() + 23);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]); // gzip header
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&nlen.to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn gzip_multi_member_fasta_and_hmm_reading() {
+    use hmmscan_rs::zlib::GzReader;
+
+    let faa_part1 = b">p1 first protein\nMMACDEFGHIKLMM\n";
+    let faa_part2 = b">p2 second protein\nWWWWWWWWWWWWWW\n";
+    let mut gz_faa = gzip_stored_member(faa_part1);
+    gz_faa.extend_from_slice(&gzip_stored_member(faa_part2));
+
+    let db = ProteinDb::from_reader(GzReader::new(Cursor::new(gz_faa)).unwrap()).unwrap();
+    assert_eq!(db.len(), 2);
+    assert_eq!(db.id(0), "p1");
+    assert_eq!(db.desc(0), "first protein");
+    assert_eq!(db.id(1), "p2");
+
+    let hmm_txt = synthetic_hmm_text("GzModel", "GZ0001", 10.0, 15.0, 8.0);
+    let gz_hmm = gzip_stored_member(hmm_txt.as_bytes());
+    let models = parse_hmm_reader(GzReader::new(Cursor::new(gz_hmm)).unwrap()).unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].name, "GzModel");
+    assert_eq!(models[0].acc, "GZ0001");
+}
+

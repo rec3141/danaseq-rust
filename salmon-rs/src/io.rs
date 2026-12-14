@@ -1,0 +1,743 @@
+//! Transparent plain-text and gzip I/O via system `libz`, FxHash collections,
+//! FASTA/FASTQ streaming parsers, and GFF3/bin table loaders.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::path::Path;
+
+/// Fast non-cryptographic hasher for integer and short-string maps.
+#[derive(Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x517cc1b727220a95;
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.add_to_hash(chunk);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            self.add_to_hash(chunk);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+}
+
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+#[inline]
+pub fn fx_hashmap_with_capacity<K, V>(cap: usize) -> FxHashMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, FxBuildHasher::default())
+}
+
+#[inline]
+pub fn fx_hashset_with_capacity<K>(cap: usize) -> FxHashSet<K> {
+    HashSet::with_capacity_and_hasher(cap, FxBuildHasher::default())
+}
+
+#[link(name = "z")]
+extern "C" {
+    fn gzopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
+    fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
+    fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
+    fn gzwrite(file: *mut c_void, buf: *const c_void, len: c_uint) -> c_int;
+    fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
+}
+
+const IO_BUF_SIZE: usize = 256 * 1024;
+const GZ_BUF_SIZE: u32 = 256 * 1024;
+
+/// Streaming gzip reader backed by system `libz`.
+pub struct GzReader {
+    handle: *mut c_void,
+}
+
+unsafe impl Send for GzReader {}
+
+impl GzReader {
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let c_path = path_to_cstring(path.as_ref())?;
+        let mode = CString::new("rb").unwrap();
+        let handle = unsafe { gzopen(c_path.as_ptr(), mode.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            gzbuffer(handle, GZ_BUF_SIZE);
+        }
+        Ok(Self { handle })
+    }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::other(format!("zlib error ({errnum}): {msg}"))
+    }
+}
+
+impl Read for GzReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_len = buf.len().min(c_uint::MAX as usize) as c_uint;
+        let ret = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, chunk_len) };
+        if ret < 0 {
+            Err(self.last_gz_error())
+        } else {
+            Ok(ret as usize)
+        }
+    }
+}
+
+impl Drop for GzReader {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                gzclose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Streaming gzip writer backed by system `libz`.
+pub struct GzWriter {
+    handle: *mut c_void,
+}
+
+unsafe impl Send for GzWriter {}
+
+impl GzWriter {
+    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let c_path = path_to_cstring(path.as_ref())?;
+        let mode = CString::new("wb6").unwrap();
+        let handle = unsafe { gzopen(c_path.as_ptr(), mode.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            gzbuffer(handle, GZ_BUF_SIZE);
+        }
+        Ok(Self { handle })
+    }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::other(format!("zlib error ({errnum}): {msg}"))
+    }
+}
+
+impl Write for GzWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_len = buf.len().min(c_uint::MAX as usize) as c_uint;
+        let ret = unsafe { gzwrite(self.handle, buf.as_ptr() as *const c_void, chunk_len) };
+        if ret <= 0 {
+            Err(self.last_gz_error())
+        } else {
+            Ok(ret as usize)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for GzWriter {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                gzclose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL byte"))
+}
+
+/// Returns true when the file begins with the 2-byte gzip magic header `0x1f 0x8b`.
+pub fn is_gzip_file(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    Ok(n == 2 && magic[0] == 0x1f && magic[1] == 0x8b)
+}
+
+/// Opens a buffered reader that transparently handles plain-text and gzipped files.
+pub fn open_reader<P: AsRef<Path>>(path: P) -> Result<Box<dyn BufRead + Send>, String> {
+    let p = path.as_ref();
+    let gz = is_gzip_file(p).map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
+    if gz {
+        let r = GzReader::open(p).map_err(|e| format!("Cannot open gzip {}: {e}", p.display()))?;
+        Ok(Box::new(BufReader::with_capacity(IO_BUF_SIZE, r)))
+    } else {
+        let f = File::open(p).map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
+        Ok(Box::new(BufReader::with_capacity(IO_BUF_SIZE, f)))
+    }
+}
+
+/// Opens a buffered writer, using gzip compression automatically when the path ends with `.gz`.
+pub fn open_writer<P: AsRef<Path>>(path: P) -> Result<Box<dyn Write + Send>, String> {
+    let p = path.as_ref();
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let is_gz = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("gz"))
+        .unwrap_or(false);
+    if is_gz {
+        let w =
+            GzWriter::create(p).map_err(|e| format!("Cannot create gzip {}: {e}", p.display()))?;
+        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, w)))
+    } else {
+        let f = File::create(p).map_err(|e| format!("Cannot create {}: {e}", p.display()))?;
+        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f)))
+    }
+}
+
+/// Strips trailing `\r` and `\n` bytes from a buffer in place.
+#[inline]
+pub fn trim_bytes_end(buf: &mut Vec<u8>) {
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+}
+
+/// Strips trailing `\r` and `\n` characters from a string in place.
+#[inline]
+pub fn trim_line_end(s: &mut String) {
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+}
+
+/// Escapes a string for JSON emission.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Single FASTA record (name and uppercase DNA sequence).
+pub struct FastaRecord {
+    pub name: String,
+    pub seq: Vec<u8>,
+}
+
+/// Streaming FASTA reader supporting plain and gzipped inputs.
+pub struct FastaReader {
+    reader: Box<dyn BufRead + Send>,
+    pending_header: Option<Vec<u8>>,
+    line_buf: Vec<u8>,
+}
+
+impl FastaReader {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let reader = open_reader(path)?;
+        Ok(Self {
+            reader,
+            pending_header: None,
+            line_buf: Vec::with_capacity(4096),
+        })
+    }
+
+    pub fn next_record(&mut self) -> Result<Option<FastaRecord>, String> {
+        let header_bytes = match self.pending_header.take() {
+            Some(h) => h,
+            None => loop {
+                self.line_buf.clear();
+                let n = self
+                    .reader
+                    .read_until(b'\n', &mut self.line_buf)
+                    .map_err(|e| format!("FASTA read error: {e}"))?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                trim_bytes_end(&mut self.line_buf);
+                if self.line_buf.is_empty() {
+                    continue;
+                }
+                if self.line_buf[0] == b'>' {
+                    break self.line_buf[1..].to_vec();
+                }
+            },
+        };
+
+        // Extract first whitespace-delimited token as transcript ID.
+        let name_end = header_bytes
+            .iter()
+            .position(|&b| b == b' ' || b == b'\t')
+            .unwrap_or(header_bytes.len());
+        let name = String::from_utf8_lossy(&header_bytes[..name_end]).into_owned();
+
+        let mut seq = Vec::with_capacity(1024);
+        loop {
+            self.line_buf.clear();
+            let n = self
+                .reader
+                .read_until(b'\n', &mut self.line_buf)
+                .map_err(|e| format!("FASTA read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            trim_bytes_end(&mut self.line_buf);
+            if self.line_buf.is_empty() {
+                continue;
+            }
+            if self.line_buf[0] == b'>' {
+                self.pending_header = Some(self.line_buf[1..].to_vec());
+                break;
+            }
+            seq.extend_from_slice(&self.line_buf);
+        }
+
+        Ok(Some(FastaRecord { name, seq }))
+    }
+}
+
+/// Streaming FASTQ/FASTA sequence reader returning read nucleotide sequences.
+pub struct FastqReader {
+    reader: Box<dyn BufRead + Send>,
+    line_buf: Vec<u8>,
+}
+
+impl FastqReader {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let reader = open_reader(path)?;
+        Ok(Self {
+            reader,
+            line_buf: Vec::with_capacity(512),
+        })
+    }
+
+    /// Reads the next FASTQ record sequence into `out_seq`, returning `false` at EOF.
+    #[inline]
+    pub fn next_seq(&mut self, out_seq: &mut Vec<u8>) -> Result<bool, String> {
+        // Line 1: header (`@...`)
+        loop {
+            self.line_buf.clear();
+            let n = self
+                .reader
+                .read_until(b'\n', &mut self.line_buf)
+                .map_err(|e| format!("FASTQ header read error: {e}"))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            trim_bytes_end(&mut self.line_buf);
+            if !self.line_buf.is_empty() {
+                break;
+            }
+        }
+        if self.line_buf[0] != b'@' {
+            return Err(format!(
+                "Expected FASTQ '@' header, found byte 0x{:02x}",
+                self.line_buf[0]
+            ));
+        }
+
+        // Line 2: sequence
+        out_seq.clear();
+        let n = self
+            .reader
+            .read_until(b'\n', out_seq)
+            .map_err(|e| format!("FASTQ sequence read error: {e}"))?;
+        if n == 0 {
+            return Err("Truncated FASTQ record at sequence line".to_string());
+        }
+        trim_bytes_end(out_seq);
+
+        // Line 3: `+` separator
+        self.line_buf.clear();
+        let n = self
+            .reader
+            .read_until(b'\n', &mut self.line_buf)
+            .map_err(|e| format!("FASTQ '+' read error: {e}"))?;
+        if n == 0 {
+            return Err("Truncated FASTQ record at '+' line".to_string());
+        }
+
+        // Line 4: quality scores
+        self.line_buf.clear();
+        let n = self
+            .reader
+            .read_until(b'\n', &mut self.line_buf)
+            .map_err(|e| format!("FASTQ quality read error: {e}"))?;
+        if n == 0 {
+            return Err("Truncated FASTQ record at quality line".to_string());
+        }
+
+        Ok(true)
+    }
+
+    /// Reads up to `batch_size` sequences into `batch`.
+    pub fn read_batch(&mut self, batch: &mut Vec<Vec<u8>>, batch_size: usize) -> Result<usize, String> {
+        batch.clear();
+        let mut seq = Vec::with_capacity(200);
+        while batch.len() < batch_size {
+            if !self.next_seq(&mut seq)? {
+                break;
+            }
+            batch.push(std::mem::take(&mut seq));
+        }
+        Ok(batch.len())
+    }
+}
+
+/// Reads paired batches of up to `batch_size` read pairs from R1 and R2 readers.
+pub fn read_paired_batch(
+    r1: &mut FastqReader,
+    r2: &mut FastqReader,
+    batch: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    batch_size: usize,
+) -> Result<usize, String> {
+    batch.clear();
+    let mut s1 = Vec::with_capacity(200);
+    let mut s2 = Vec::with_capacity(200);
+    while batch.len() < batch_size {
+        let ok1 = r1.next_seq(&mut s1)?;
+        let ok2 = r2.next_seq(&mut s2)?;
+        match (ok1, ok2) {
+            (true, true) => {
+                batch.push((std::mem::take(&mut s1), std::mem::take(&mut s2)));
+            }
+            (false, false) => break,
+            _ => {
+                return Err(
+                    "Paired FASTQ files have different numbers of records".to_string()
+                );
+            }
+        }
+    }
+    Ok(batch.len())
+}
+
+/// Extracts a GFF3 attribute value by key (e.g., `locus_tag` or `ID`).
+pub fn extract_gff_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    for part in attrs.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Loads a `contig -> bin` mapping from a 2-column TSV (plain or `.gz`), skipping headers.
+pub fn load_contig_to_bin<P: AsRef<Path>>(path: P) -> Result<FxHashMap<String, String>, String> {
+    let mut reader = open_reader(path.as_ref())?;
+    let mut map = fx_hashmap_with_capacity(4096);
+    let mut line = String::with_capacity(256);
+    let mut first = true;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Error reading bins file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        trim_line_end(&mut line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let c1 = match cols.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        let c2 = match cols.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        if first {
+            first = false;
+            let l1 = c1.to_ascii_lowercase();
+            let l2 = c2.to_ascii_lowercase();
+            if (l1 == "contig" || l1 == "contig_id" || l1 == "seqid" || l1 == "node")
+                && (l2 == "bin" || l2 == "bin_id" || l2 == "mag" || l2 == "cluster")
+            {
+                continue;
+            }
+        }
+        if !c1.is_empty() && !c2.is_empty() {
+            map.insert(c1.to_string(), c2.to_string());
+        }
+    }
+    Ok(map)
+}
+
+/// Loads a `gene_id -> contig` mapping from a GFF3 file (matching `locus_tag`, `ID`, or `gene_id`).
+pub fn load_gff_gene_to_contig<P: AsRef<Path>>(
+    path: P,
+) -> Result<FxHashMap<String, String>, String> {
+    let mut reader = open_reader(path.as_ref())?;
+    let mut map = fx_hashmap_with_capacity(16384);
+    let mut line = String::with_capacity(512);
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Error reading GFF3 file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if line.starts_with("##FASTA") {
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        trim_line_end(&mut line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let seqid = match cols.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let _source = cols.next();
+        let ftype = match cols.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if ftype == "region" {
+            continue;
+        }
+        let attrs = match cols.nth(5) {
+            Some(v) => v,
+            None => continue,
+        };
+        if let Some(lt) = extract_gff_attr(attrs, "locus_tag") {
+            map.insert(lt.to_string(), seqid.to_string());
+        }
+        if let Some(id) = extract_gff_attr(attrs, "ID") {
+            map.entry(id.to_string())
+                .or_insert_with(|| seqid.to_string());
+        }
+        if let Some(gid) = extract_gff_attr(attrs, "gene_id") {
+            map.entry(gid.to_string())
+                .or_insert_with(|| seqid.to_string());
+        }
+    }
+    Ok(map)
+}
+
+/// Reverse-complements a DNA sequence slice into a new `Vec<u8>`.
+pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len());
+    for &b in seq.iter().rev() {
+        out.push(match b {
+            b'A' | b'a' => b'T',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            b'T' | b't' | b'U' | b'u' => b'A',
+            _ => b'N',
+        });
+    }
+    out
+}
+
+/// Extracts CDS (or specified feature-type) nucleotide sequences from an assembly FASTA + GFF3.
+pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
+    assembly_path: P,
+    gff_path: Q,
+    feature_type: &str,
+) -> Result<Vec<FastaRecord>, String> {
+    // Parse feature intervals grouped by contig first.
+    struct FeatureSpec {
+        name: String,
+        start: usize, // 0-based inclusive
+        end: usize,   // 0-based exclusive
+        is_minus: bool,
+        order: usize,
+    }
+
+    let mut per_contig: FxHashMap<String, Vec<FeatureSpec>> = fx_hashmap_with_capacity(16384);
+    let mut reader = open_reader(gff_path.as_ref())?;
+    let mut line = String::with_capacity(512);
+    let mut order = 0usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Error reading GFF3: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if line.starts_with("##FASTA") {
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        trim_line_end(&mut line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let seqid = match cols.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let _source = cols.next();
+        let ftype = match cols.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if feature_type != "*" && ftype != feature_type {
+            continue;
+        }
+        let start_1: usize = match cols.next().and_then(|v| v.parse().ok()) {
+            Some(v) if v >= 1 => v,
+            _ => continue,
+        };
+        let end_1: usize = match cols.next().and_then(|v| v.parse().ok()) {
+            Some(v) if v >= start_1 => v,
+            _ => continue,
+        };
+        let _score = cols.next();
+        let strand = cols.next().unwrap_or("+");
+        let _phase = cols.next();
+        let attrs = cols.next().unwrap_or("");
+        let name = extract_gff_attr(attrs, "locus_tag")
+            .or_else(|| extract_gff_attr(attrs, "ID"))
+            .or_else(|| extract_gff_attr(attrs, "gene_id"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{seqid}_{start_1}_{end_1}"));
+        per_contig
+            .entry(seqid.to_string())
+            .or_default()
+            .push(FeatureSpec {
+                name,
+                start: start_1 - 1,
+                end: end_1,
+                is_minus: strand == "-",
+                order,
+            });
+        order += 1;
+    }
+
+    let mut extracted: Vec<(usize, FastaRecord)> = Vec::with_capacity(order);
+    let mut fa = FastaReader::open(assembly_path)?;
+    while let Some(rec) = fa.next_record()? {
+        if let Some(specs) = per_contig.remove(&rec.name) {
+            let clen = rec.seq.len();
+            for spec in specs {
+                if spec.end <= clen && spec.start < spec.end {
+                    let sub = &rec.seq[spec.start..spec.end];
+                    let seq = if spec.is_minus {
+                        reverse_complement(sub)
+                    } else {
+                        sub.to_vec()
+                    };
+                    extracted.push((
+                        spec.order,
+                        FastaRecord {
+                            name: spec.name,
+                            seq,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    extracted.sort_unstable_by_key(|(ord, _)| *ord);
+    Ok(extracted.into_iter().map(|(_, rec)| rec).collect())
+}

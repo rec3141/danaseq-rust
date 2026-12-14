@@ -1,0 +1,14 @@
+[package]
+name = "myloasm-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust strain-aware long-read OLC string-graph assembler (myloasm essence)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

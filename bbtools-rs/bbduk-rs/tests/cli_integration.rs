@@ -1,0 +1,552 @@
+//! End-to-end CLI integration tests exercising every BBTools `key=value` workflow:
+//! `bbduk` (`ktrim=r mink=11 hdist=1 tbo tpe`, `ref=phix outm/outu`, `entropy=0.95`,
+//! `qtrim=rl trimq=10`, `stdin.fq -> stdout.fq` piping, `stats=`), `bbmerge` (merge + `ecco=t`
+//! + `ihist=`), `clumpify` (SRA + native optical), and `filterbytile` (SRA passthrough + native).
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_bbduk-rs")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "bbduk_rs_test_{}_{}_{}",
+        std::process::id(),
+        id,
+        tag
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn pseudo_seq(seed: u64, len: usize) -> String {
+    let bases = ['A', 'C', 'G', 'T'];
+    let mut s = seed;
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push(bases[((s >> 62) & 3) as usize]);
+    }
+    out
+}
+
+fn revcomp_str(seq: &str) -> String {
+    seq.bytes()
+        .rev()
+        .map(|b| match b {
+            b'A' => 'T',
+            b'C' => 'G',
+            b'G' => 'C',
+            b'T' => 'A',
+            _ => 'N',
+        })
+        .collect()
+}
+
+fn read_fastq_records(path: &PathBuf) -> Vec<(String, String, String)> {
+    let txt = fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = txt.lines().collect();
+    let mut out = Vec::new();
+    for chunk in lines.chunks_exact(4) {
+        out.push((
+            chunk[0].to_string(),
+            chunk[1].to_string(),
+            chunk[3].to_string(),
+        ));
+    }
+    out
+}
+
+#[test]
+fn test_bbduk_ktrim_mink_hdist_tbo_tpe_ftm_and_stats() {
+    let dir = temp_dir("ktrim");
+    let in_fq = dir.join("in.fq");
+    let out_fq = dir.join("out.fq");
+    let stats_tsv = dir.join("stats.tsv");
+
+    let truseq = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"; // in adapters.fa
+    let mut truseq_1mm = truseq.as_bytes().to_vec();
+    truseq_1mm[6] = b'T';
+    let truseq_1mm = String::from_utf8(truseq_1mm).unwrap();
+
+    // Pair 1: 90bp insert + 35bp TruSeq adapter with 1 mismatch on R1, clean 125bp R2 ->
+    // ktrim=r trims R1 to 90bp, tpe trims R2 evenly to 90bp!
+    let p1_r1 = format!("{}{}", pseudo_seq(101, 90), &truseq_1mm[..30]);
+    let p1_r2 = pseudo_seq(102, 120);
+
+    // Pair 2: Short 80bp insert read-through (both mates read 40bp past insert into random junk,
+    // no adapter sequence!) -> tbo trims both mates to 80bp!
+    let p2_ins = pseudo_seq(201, 80);
+    let p2_r1 = format!("{}{}", p2_ins, pseudo_seq(202, 40));
+    let p2_r2 = format!("{}{}", revcomp_str(&p2_ins), pseudo_seq(203, 40));
+
+    // Pair 3: 151bp clean reads -> ftm=5 trims both to 150bp
+    let p3_r1 = pseudo_seq(301, 151);
+    let p3_r2 = pseudo_seq(302, 151);
+
+    let mut content = String::new();
+    for (idx, (r1, r2)) in [(p1_r1, p1_r2), (p2_r1, p2_r2), (p3_r1, p3_r2)]
+        .iter()
+        .enumerate()
+    {
+        content.push_str(&format!(
+            "@SRR999.{i} length={l1}\n{r1}\n+\n{q1}\n@SRR999.{i} length={l2}\n{r2}\n+\n{q2}\n",
+            i = idx + 1,
+            l1 = r1.len(),
+            l2 = r2.len(),
+            q1 = "I".repeat(r1.len()),
+            q2 = "I".repeat(r2.len())
+        ));
+    }
+    fs::write(&in_fq, content).unwrap();
+
+    let status = Command::new(bin_path())
+        .args([
+            "-Xmx2g",
+            &format!("in={}", in_fq.display()),
+            "interleaved=t",
+            &format!("out={}", out_fq.display()),
+            "ktrim=r",
+            "k=23",
+            "mink=11",
+            "hdist=1",
+            "tbo",
+            "tpe",
+            "ftm=5",
+            "minlen=50",
+            "ref=adapters",
+            &format!("stats={}", stats_tsv.display()),
+            "ordered",
+            "--threads",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    assert!(stderr.contains("Input:"));
+    assert!(stderr.contains("Result:"));
+
+    let recs = read_fastq_records(&out_fq);
+    assert_eq!(recs.len(), 6);
+    assert_eq!(recs[0].1.len(), 90);
+    assert_eq!(recs[1].1.len(), 90);
+    assert_eq!(recs[2].1.len(), 80);
+    assert_eq!(recs[3].1.len(), 80);
+    assert_eq!(recs[4].1.len(), 150);
+    assert_eq!(recs[5].1.len(), 150);
+
+    let stats_txt = fs::read_to_string(&stats_tsv).unwrap();
+    assert!(stats_txt.contains("#Total\t6"));
+    assert!(stats_txt.contains("#Matched\t1"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_phix_outm_outu_split_and_entropy() {
+    let dir = temp_dir("phix_entropy");
+    let in_fq = dir.join("in.fq");
+    let outu = dir.join("unmatched.fq");
+    let outm = dir.join("matched.fq");
+
+    // Extract an exact 60bp slice of PhiX174 genome (NC_001422: GAGTTTTATCGCTTCCATGACGCAGAAGTTAACACTTTCGGATATTTCTGATGAGTCGAA)
+    let phix_seq = "GAGTTTTATCGCTTCCATGACGCAGAAGTTAACACTTTCGGATATTTCTGATGAGTCGAAAAATTATCTTGATAAAGCAGGAATTACTACTGCTTGTTTACGAATTAAATCGAAGTGGACTGCTGGCGGAAAATGAGAAAATTCGACC";
+    let clean_r1 = pseudo_seq(401, 150);
+    let clean_r2 = pseudo_seq(402, 150);
+    let low_ent = "AT".repeat(75);
+
+    let mut content = String::new();
+    // Pair 1: PhiX contaminated (R1 is PhiX, R2 is clean -> entire pair must go to outm!)
+    content.push_str(&format!(
+        "@SRR1.1\n{phix_seq}\n+\n{q1}\n@SRR1.1\n{clean_r2}\n+\n{q2}\n",
+        q1 = "I".repeat(phix_seq.len()),
+        q2 = "I".repeat(clean_r2.len())
+    ));
+    // Pair 2: Clean high-entropy pair -> must go to outu
+    content.push_str(&format!(
+        "@SRR1.2\n{clean_r1}\n+\n{q}\n@SRR1.2\n{clean_r2}\n+\n{q}\n",
+        q = "I".repeat(150)
+    ));
+    // Pair 3: Low entropy repeat -> discarded (neither outu nor outm)
+    content.push_str(&format!(
+        "@SRR1.3\n{low_ent}\n+\n{q}\n@SRR1.3\n{clean_r2}\n+\n{q}\n",
+        q = "I".repeat(150)
+    ));
+    fs::write(&in_fq, content).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            &format!("in={}", in_fq.display()),
+            "interleaved=t",
+            &format!("outu={}", outu.display()),
+            &format!("outm={}", outm.display()),
+            "ref=phix",
+            "k=31",
+            "entropy=0.95",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let clean_recs = read_fastq_records(&outu);
+    let phix_recs = read_fastq_records(&outm);
+    assert_eq!(clean_recs.len(), 2);
+    assert_eq!(clean_recs[0].0, "@SRR1.2");
+    assert_eq!(phix_recs.len(), 2);
+    assert_eq!(phix_recs[0].0, "@SRR1.1");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_qtrim_rl_and_stdin_stdout_pipe() {
+    let seq = pseudo_seq(501, 100);
+    let qual = format!("{}{}{}", "!".repeat(12), "I".repeat(76), "!".repeat(12));
+    let input_fq = format!("@read1\n{seq}\n+\n{qual}\n");
+
+    let mut child = Command::new(bin_path())
+        .args([
+            "in=stdin.fq",
+            "out=stdout.fq",
+            "qtrim=rl",
+            "trimq=10",
+            "minlen=50",
+            "t=2",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input_fq.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_txt = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout_txt.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1], &seq[12..88]);
+    assert_eq!(lines[3].len(), 76);
+}
+
+#[test]
+fn test_bbmerge_normal_and_ecco_with_ihist() {
+    let dir = temp_dir("bbmerge");
+    let in_fq = dir.join("pairs.fq");
+    let merged_fq = dir.join("merged.fq");
+    let unmerged_fq = dir.join("unmerged.fq");
+    let ecco_fq = dir.join("ecco.fq");
+    let ihist = dir.join("ihist.txt");
+
+    // Pair 1: 180bp fragment with 60bp overlap and 1 low-Q sequencing error in R1 at pos 90
+    let frag = pseudo_seq(601, 180);
+    let mut r1_bytes = frag[..120].as_bytes().to_vec();
+    let orig_b = r1_bytes[90];
+    r1_bytes[90] = if orig_b == b'A' { b'C' } else { b'A' };
+    let r1 = String::from_utf8(r1_bytes).unwrap();
+    let mut q1_bytes = vec![b'I'; 120];
+    q1_bytes[90] = b'#'; // Q2 sequencing error
+    let q1 = String::from_utf8(q1_bytes).unwrap();
+    let r2 = revcomp_str(&frag[60..180]);
+    let q2 = "I".repeat(120);
+
+    // Pair 2: non-overlapping unrelated pair
+    let u1 = pseudo_seq(602, 120);
+    let u2 = pseudo_seq(603, 120);
+
+    let content = format!(
+        "@p1\n{r1}\n+\n{q1}\n@p1\n{r2}\n+\n{q2}\n@p2\n{u1}\n+\n{q2}\n@p2\n{u2}\n+\n{q2}\n"
+    );
+    fs::write(&in_fq, content).unwrap();
+
+    // 1) Normal merge mode
+    let out1 = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", merged_fq.display()),
+            &format!("outu={}", unmerged_fq.display()),
+            &format!("ihist={}", ihist.display()),
+            "strict",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let m_recs = read_fastq_records(&merged_fq);
+    let u_recs = read_fastq_records(&unmerged_fq);
+    assert_eq!(m_recs.len(), 1);
+    assert_eq!(m_recs[0].1, frag); // Error at pos 90 corrected by higher-Q R2!
+    assert_eq!(u_recs.len(), 2);
+    let ihist_txt = fs::read_to_string(&ihist).unwrap();
+    assert!(ihist_txt.contains("180\t1"));
+
+    // 2) Overlap error-correction mode (ecco=t mix)
+    let out2 = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", ecco_fq.display()),
+            "ecco=t",
+            "mix",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let e_recs = read_fastq_records(&ecco_fq);
+    assert_eq!(e_recs.len(), 4); // Both pairs preserved
+    assert_eq!(e_recs[0].1, &frag[..120]); // R1's Q2 error at pos 90 fixed in place!
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_clumpify_sra_and_native_headers() {
+    let dir = temp_dir("clumpify");
+    let sra_in = dir.join("sra.fq");
+    let sra_out = dir.join("sra_out.fq");
+
+    let s1 = pseudo_seq(701, 100);
+    let s2 = pseudo_seq(702, 100);
+    let q_hi = "I".repeat(100);
+    let q_lo = "5".repeat(100);
+
+    // Duplicate SRA pairs (optical flag must NOT crash/hang on SRA headers)
+    let sra_txt = format!(
+        "@SRR100.1\n{s1}\n+\n{q_lo}\n@SRR100.1\n{s2}\n+\n{q_lo}\n\
+         @SRR100.2\n{s1}\n+\n{q_hi}\n@SRR100.2\n{s2}\n+\n{q_hi}\n"
+    );
+    fs::write(&sra_in, sra_txt).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "clumpify",
+            &format!("in={}", sra_in.display()),
+            "interleaved=t",
+            &format!("out={}", sra_out.display()),
+            "dedupe",
+            "optical",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let recs = read_fastq_records(&sra_out);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].0, "@SRR100.2"); // Kept higher-Q duplicate
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_filterbytile_sra_passthrough_and_native_outlier() {
+    let dir = temp_dir("filterbytile");
+    let sra_in = dir.join("sra.fq");
+    let sra_out = dir.join("sra_out.fq");
+    let seq = pseudo_seq(801, 80);
+    let q_hi = "I".repeat(80);
+    let q_bad = "#".repeat(80);
+
+    // 1) SRA headers -> instant passthrough preserves everything
+    let sra_txt = format!("@SRR55.1\n{seq}\n+\n{q_bad}\n@SRR55.2\n{seq}\n+\n{q_hi}\n");
+    fs::write(&sra_in, &sra_txt).unwrap();
+    let out1 = Command::new(bin_path())
+        .args([
+            "filterbytile",
+            &format!("in={}", sra_in.display()),
+            &format!("out={}", sra_out.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success());
+    assert_eq!(fs::read_to_string(&sra_out).unwrap(), sra_txt);
+
+    // 2) Native Illumina headers: 3 healthy tiles (Q40) + 1 bad tile (Q2) -> bad tile filtered out
+    let nat_in = dir.join("native.fq");
+    let nat_out = dir.join("native_out.fq");
+    let mut nat_txt = String::new();
+    for tile in [1101, 1102, 1103, 1104] {
+        let qual = if tile == 1104 { &q_bad } else { &q_hi };
+        for i in 0..15 {
+            nat_txt.push_str(&format!(
+                "@INST:1:FC1:1:{tile}:{x}:{y} 1:N:0:1\n{seq}\n+\n{qual}\n",
+                x = 100 + i * 10,
+                y = 200 + i * 10
+            ));
+        }
+    }
+    fs::write(&nat_in, &nat_txt).unwrap();
+    let out2 = Command::new(bin_path())
+        .args([
+            "filterbytile",
+            &format!("in={}", nat_in.display()),
+            &format!("out={}", nat_out.display()),
+            "minreads=10",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let kept = read_fastq_records(&nat_out);
+    assert_eq!(kept.len(), 45);
+    assert!(kept.iter().all(|(h, _, _)| !h.contains(":1104:")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_two_stage_unix_pipe_and_gz_roundtrip() {
+    let dir = temp_dir("pipe_gz");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let final_gz = dir.join("final.qc.fq.gz");
+    let final_plain = dir.join("final.plain.fq");
+
+    let truseq = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
+    let phix = "GAGTTTTATCGCTTCCATGACGCAGAAGTTAACACTTTCGGATATTTCTGATGAGTCGAAAAATTATCTTGATAAAGCAGGAATTACTACTGCTTGTTTACGAATTAAATCGAAGTGGACTGCTGGCGGAAAATGAGAAAATTCGACC";
+    let mut s_r1 = String::new();
+    let mut s_r2 = String::new();
+
+    // Pair 1: clean genomic with adapter tail on R1 (should survive stage 1 trimmed + stage 2)
+    let p1a = format!("{}{}", pseudo_seq(901, 100), &truseq[..25]);
+    let p1b = pseudo_seq(902, 125);
+    s_r1.push_str(&format!("@SRR2.1\n{p1a}\n+\n{}\n", "I".repeat(p1a.len())));
+    s_r2.push_str(&format!("@SRR2.1\n{p1b}\n+\n{}\n", "I".repeat(p1b.len())));
+
+    // Pair 2: PhiX (should survive stage 1, removed in stage 2)
+    s_r1.push_str(&format!("@SRR2.2\n{phix}\n+\n{}\n", "I".repeat(phix.len())));
+    s_r2.push_str(&format!("@SRR2.2\n{}\n+\n{}\n", pseudo_seq(903, 150), "I".repeat(150)));
+
+    fs::write(&r1, s_r1).unwrap();
+    fs::write(&r2, s_r2).unwrap();
+
+    // Stage 1: in1/in2 -> stdout.fq (interleaved)
+    let mut stage1 = Command::new(bin_path())
+        .args([
+            &format!("in1={}", r1.display()),
+            &format!("in2={}", r2.display()),
+            "out=stdout.fq",
+            "ktrim=r",
+            "k=23",
+            "mink=11",
+            "hdist=1",
+            "tbo",
+            "tpe",
+            "minlen=50",
+            "ref=adapters",
+            "ftm=5",
+            "ordered",
+            "t=2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Stage 2: stdin.fq interleaved=t -> final.qc.fq.gz
+    let stage2 = Command::new(bin_path())
+        .args([
+            "in=stdin.fq",
+            "interleaved=t",
+            &format!("out={}", final_gz.display()),
+            "k=31",
+            "ref=artifacts,phix",
+            "entropy=0.95",
+            "ordered",
+            "t=2",
+        ])
+        .stdin(stage1.stdout.take().unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    let s1_out = stage1.wait_with_output().unwrap();
+    assert!(s1_out.status.success(), "s1: {}", String::from_utf8_lossy(&s1_out.stderr));
+    assert!(stage2.status.success(), "s2: {}", String::from_utf8_lossy(&stage2.stderr));
+
+    // Read back the gzipped output via bbduk passthrough to verify valid gzip & trimmed content
+    let dec = Command::new(bin_path())
+        .args([
+            &format!("in={}", final_gz.display()),
+            "interleaved=t",
+            &format!("out={}", final_plain.display()),
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+    let recs = read_fastq_records(&final_plain);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].0, "@SRR2.1");
+    assert_eq!(recs[0].1.len(), 100);
+    assert_eq!(recs[1].1.len(), 100);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multithreaded_ordered_determinism_and_filters() {
+    let dir = temp_dir("determinism");
+    let in_fq = dir.join("in.fq");
+    let out_t1 = dir.join("out_t1.fq");
+    let out_t2 = dir.join("out_t2.fq");
+
+    let mut content = String::new();
+    for i in 0..5000u64 {
+        let mut seq = pseudo_seq(1000 + i, 120);
+        if i % 10 == 0 {
+            seq.replace_range(50..55, "NNNNN"); // fails maxns=2
+        }
+        let qual = if i % 7 == 0 {
+            "#".repeat(120) // fails maq=20
+        } else {
+            "I".repeat(120)
+        };
+        content.push_str(&format!("@r{i}\n{seq}\n+\n{qual}\n"));
+    }
+    fs::write(&in_fq, content).unwrap();
+
+    for (t, out_p) in [(1, &out_t1), (2, &out_t2)] {
+        let out = Command::new(bin_path())
+            .args([
+                &format!("in={}", in_fq.display()),
+                &format!("out={}", out_p.display()),
+                "maq=20",
+                "maxns=2",
+                "minlen=50",
+                "maxlen=150",
+                "ordered",
+                "--threads",
+                &t.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let b1 = fs::read(&out_t1).unwrap();
+    let b2 = fs::read(&out_t2).unwrap();
+    assert_eq!(b1, b2, "t=1 and --threads 2 outputs must match byte-for-byte");
+    let recs = read_fastq_records(&out_t1);
+    assert!(recs.len() > 3500 && recs.len() < 4200);
+    let _ = fs::remove_dir_all(&dir);
+}

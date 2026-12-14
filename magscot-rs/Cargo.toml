@@ -1,0 +1,13 @@
+[package]
+name = "magscot-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust MAGScoT consensus bin refinement and FracMinHash ANI bin dereplication"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

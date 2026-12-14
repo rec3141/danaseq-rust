@@ -1,0 +1,25 @@
+# Rust build outputs
+target/
+**/target/
+
+# Installed shim / binary directory
+/bin/
+
+# Logs, temporary files, and editor artifacts
+*.log
+*.tmp
+*.bak
+*.orig
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Runtime-downloaded reference databases and indices
+*.dmnd
+*.pdbidx
+*.eukodb
+*.cvdb
+*.k2d
+*.hmm
+*.hmm.h3*

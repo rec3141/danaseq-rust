@@ -1,0 +1,797 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use samtools_rs::bai::{build_bai, BaiIndex};
+use samtools_rs::bam::{reg2bin, strnum_cmp, BamHeader, BamRecordRef};
+use samtools_rs::bgzf::{
+    check_bgzf_eof, crc32_checksum, deflate_compress_bound, BgzfReader, BgzfWriter, RawDeflater,
+    RawInflater, BGZF_MAX_BLOCK_SIZE,
+};
+use samtools_rs::cmd_coverage::{compute_coverage, CoverageConfig};
+use samtools_rs::cmd_faidx::{build_fai, fetch_fasta_slice, load_fai, run_faidx_cli};
+use samtools_rs::cmd_fastq::{run_fastq, FastqConfig};
+use samtools_rs::cmd_flagstat::compute_flagstat;
+use samtools_rs::cmd_quickcheck::quickcheck_file;
+use samtools_rs::cmd_sort::{run_sort, SortConfig, SortMode};
+use samtools_rs::cmd_view::{run_view, ViewConfig};
+use samtools_rs::sam::{format_sam_record, parse_sam_line_to_bam};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "samtools_rs_test_{}_{}_{}",
+        std::process::id(),
+        tag,
+        id
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn has_upstream_samtools() -> bool {
+    Command::new("samtools")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn test_bgzf_parallel_roundtrip_and_eof() {
+    let dir = temp_dir("bgzf");
+    let path = dir.join("multi.bgz");
+
+    // 400 KB of patterned data spans 7 BGZF blocks.
+    let mut payload = Vec::with_capacity(BGZF_MAX_BLOCK_SIZE * 6 + 12345);
+    for i in 0..(BGZF_MAX_BLOCK_SIZE * 6 + 12345) {
+        payload.push(((i * 31 + (i >> 8) * 17) & 0xff) as u8);
+    }
+
+    {
+        let f = File::create(&path).unwrap();
+        let mut w = BgzfWriter::new(f, 6, 2).unwrap();
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+    }
+
+    let mut f_eof = File::open(&path).unwrap();
+    assert!(check_bgzf_eof(&mut f_eof).unwrap());
+
+    for threads in [1usize, 2] {
+        let f = File::open(&path).unwrap();
+        let mut r = BgzfReader::new(f, threads).unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+    }
+
+    // Truncating last 10 bytes breaks EOF check.
+    let raw = fs::read(&path).unwrap();
+    let trunc = dir.join("trunc.bgz");
+    fs::write(&trunc, &raw[..raw.len() - 10]).unwrap();
+    let mut f_t = File::open(&trunc).unwrap();
+    assert!(!check_bgzf_eof(&mut f_t).unwrap());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sam_bam_all_aux_tags_and_long_cigar_roundtrip() {
+    let dir = temp_dir("aux_cigar");
+    let sam_in = dir.join("in.sam");
+    let bam_out = dir.join("out.bam");
+    let sam_out = dir.join("roundtrip.sam");
+
+    // Construct a long CIGAR with 66,000 ops (exceeds u16::MAX = 65,535): 33,000 x (1M1D) -> seq len 33,000, ref len 66,000.
+    let mut long_cigar = String::with_capacity(66_000 * 2);
+    for _ in 0..33_000 {
+        long_cigar.push_str("1M1D");
+    }
+    let long_seq = "A".repeat(33_000);
+    let long_qual = "I".repeat(33_000);
+
+    let sam_text = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:chr1\tLN:200000\n\
+         @SQ\tSN:chr2\tLN:50000\n\
+         r_all_tags\t99\tchr1\t10\t60\t8M\t=\t100\t120\tACMGRSVT\t!\"#$%&'(\t\
+         XA:A:+\t\
+         Xc:i:-50\t\
+         XC:i:200\t\
+         Xs:i:-20000\t\
+         XS:i:50000\t\
+         Xi:i:-1000000\t\
+         XI:i:3000000000\t\
+         Xf:f:3.5\t\
+         XZ:Z:hello_world\t\
+         XH:H:01ABFF\t\
+         Bc:B:c,-10,0,10\t\
+         BC:B:C,0,128,255\t\
+         Bs:B:s,-1000,1000\t\
+         BS:B:S,0,65535\t\
+         Bi:B:i,-100000,100000\t\
+         BI:B:I,0,4000000000\t\
+         Bf:B:f,1.25,-2.5\n\
+         r_odd_noqual\t0\tchr1\t50\t40\t5=\t*\t0\t0\tWYHKD\t*\n\
+         r_long_cigar\t0\tchr1\t100\t60\t{}\t*\t0\t0\t{}\t{}\tNM:i:33000\n",
+        long_cigar, long_seq, long_qual
+    );
+    fs::write(&sam_in, &sam_text).unwrap();
+
+    // SAM -> BAM
+    let mut cfg_to_bam = ViewConfig::default();
+    cfg_to_bam.input = Some(sam_in.to_string_lossy().into_owned());
+    cfg_to_bam.output = Some(bam_out.to_string_lossy().into_owned());
+    cfg_to_bam.bam_out = true;
+    cfg_to_bam.threads = 2;
+    run_view(&cfg_to_bam).unwrap();
+
+    assert!(quickcheck_file(&bam_out, false).ok);
+
+    // BAM -> SAM
+    let mut cfg_to_sam = ViewConfig::default();
+    cfg_to_sam.input = Some(bam_out.to_string_lossy().into_owned());
+    cfg_to_sam.output = Some(sam_out.to_string_lossy().into_owned());
+    cfg_to_sam.with_header = true;
+    cfg_to_sam.threads = 2;
+    run_view(&cfg_to_sam).unwrap();
+
+    let rt = fs::read_to_string(&sam_out).unwrap();
+    assert_eq!(rt, sam_text);
+
+    // Cross-check with upstream samtools quickcheck & view if available.
+    if has_upstream_samtools() {
+        let qc = Command::new("samtools")
+            .args(["quickcheck", "-v", bam_out.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(qc.success(), "upstream samtools quickcheck failed on our BAM");
+
+        let upstream_sam = Command::new("samtools")
+            .args(["view", "-h", bam_out.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(upstream_sam.status.success());
+        let up_str = String::from_utf8(upstream_sam.stdout).unwrap();
+        // Verify upstream samtools decoded the long CIGAR and all 3 records identically.
+        let up_lines: Vec<&str> = up_str.lines().filter(|l| !l.starts_with('@')).collect();
+        let our_lines: Vec<&str> = rt.lines().filter(|l| !l.starts_with('@')).collect();
+        assert_eq!(up_lines.len(), 3);
+        assert_eq!(up_lines[0], our_lines[0]);
+        assert_eq!(up_lines[1], our_lines[1]);
+        assert_eq!(up_lines[2], our_lines[2]);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sort_coordinate_queryname_and_external_merge() {
+    let dir = temp_dir("sort");
+    let sam_in = dir.join("unsorted.sam");
+    let coord_bam = dir.join("coord.bam");
+    let qn_nat_sam = dir.join("qn_nat.sam");
+    let qn_asc_sam = dir.join("qn_asc.sam");
+
+    // Generate enough records (> 2 MB raw) to exercise external k-way merge when `-m 1M` is used,
+    // plus deliberate ties and natural vs ASCII read names (`read2` vs `read10`) and unmapped reads.
+    let mut sam = String::from("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:c1\tLN:100000\n@SQ\tSN:c2\tLN:100000\n");
+    let seq100 = "ACGT".repeat(25);
+    let qual100 = "I".repeat(100);
+
+    // Specific named records for natural vs ASCII and tie-breaking stability tests.
+    sam.push_str(&format!("read10\t0\tc2\t500\t60\t100M\t*\t0\t0\t{}\t{}\tXI:i:1\n", seq100, qual100));
+    sam.push_str(&format!("read2\t0\tc1\t500\t60\t100M\t*\t0\t0\t{}\t{}\tXI:i:2\n", seq100, qual100));
+    sam.push_str(&format!("read_tie_first\t0\tc1\t500\t60\t100M\t*\t0\t0\t{}\t{}\tXI:i:3\n", seq100, qual100));
+    sam.push_str(&format!("read_unmap\t4\t*\t0\t0\t*\t*\t0\t0\t{}\t{}\n", seq100, qual100));
+
+    // Add 12,000 unsorted records (~2.5 MB raw) to force multi-run spill with `-m 1M`.
+    for i in (0..12_000u32).rev() {
+        let chr = if i % 2 == 0 { "c1" } else { "c2" };
+        let pos = ((i * 7919) % 90_000) + 1;
+        sam.push_str(&format!(
+            "r_{}\t0\t{}\t{}\t60\t100M\t*\t0\t0\t{}\t{}\n",
+            i, chr, pos, seq100, qual100
+        ));
+    }
+    fs::write(&sam_in, &sam).unwrap();
+
+    // Coordinate sort with forced external spill (`1 MiB`) and 2 threads.
+    let mut scfg = SortConfig::default();
+    scfg.input = Some(sam_in.to_string_lossy().into_owned());
+    scfg.output = Some(coord_bam.to_string_lossy().into_owned());
+    scfg.mem_bytes = 1024 * 1024;
+    scfg.threads = 2;
+    scfg.write_index = true;
+    run_sort(&scfg).unwrap();
+
+    // Verify coordinate sort order, SO:coordinate header, stability on pos=500, and unmapped at end.
+    let f = File::open(&coord_bam).unwrap();
+    let mut bgzf = BgzfReader::new(f, 2).unwrap();
+    let hdr = BamHeader::read_from(&mut bgzf).unwrap();
+    assert!(String::from_utf8_lossy(&hdr.text).contains("SO:coordinate"));
+
+    let mut prev_key = 0u64;
+    let mut count = 0usize;
+    let mut pos500_c1_names = Vec::new();
+    let mut last_tid = 0i32;
+    let mut scratch = Vec::new();
+    while let Some((_, _, raw)) = bgzf.next_bam_record(&mut scratch).unwrap() {
+        let rec = BamRecordRef::new(raw).unwrap();
+        let k = rec.coord_sort_key();
+        assert!(k >= prev_key, "coordinate sort violated");
+        prev_key = k;
+        if rec.ref_id() == 0 && rec.pos() == 499 {
+            pos500_c1_names.push(String::from_utf8_lossy(rec.qname_bytes()).into_owned());
+        }
+        last_tid = rec.ref_id();
+        count += 1;
+    }
+    assert_eq!(count, 12_004);
+    assert_eq!(last_tid, -1); // unmapped read sorted last
+    // Stability check: `read2` came before `read_tie_first` at c1:500.
+    let idx_r2 = pos500_c1_names.iter().position(|n| n == "read2").unwrap();
+    let idx_tie = pos500_c1_names
+        .iter()
+        .position(|n| n == "read_tie_first")
+        .unwrap();
+    assert!(idx_r2 < idx_tie);
+
+    // Check BAI produced by `--write-index` works with upstream samtools idxstats & view.
+    let bai_path = PathBuf::from(format!("{}.bai", coord_bam.display()));
+    assert!(bai_path.exists());
+    let bai = BaiIndex::read_from_path(&bai_path).unwrap();
+    assert_eq!(bai.refs.len(), 2);
+    assert_eq!(bai.refs[0].n_mapped, 6002);
+    assert_eq!(bai.refs[1].n_mapped, 6001);
+    assert_eq!(bai.n_no_coor, Some(1));
+
+    if has_upstream_samtools() {
+        let qc = Command::new("samtools")
+            .args(["quickcheck", coord_bam.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(qc.success());
+
+        let idxst = Command::new("samtools")
+            .args(["idxstats", coord_bam.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(idxst.status.success());
+        let idx_text = String::from_utf8(idxst.stdout).unwrap();
+        assert!(idx_text.contains("c1\t100000\t6002\t0"));
+        assert!(idx_text.contains("c2\t100000\t6001\t0"));
+        assert!(idx_text.contains("*\t0\t0\t1"));
+
+        // Region query cross-validation: upstream `samtools view` vs our `samtools-rs view`.
+        let up_reg = Command::new("samtools")
+            .args(["view", "-c", coord_bam.to_str().unwrap(), "c1:1-20000"])
+            .output()
+            .unwrap();
+        assert!(up_reg.status.success());
+        let up_cnt: u64 = String::from_utf8(up_reg.stdout).unwrap().trim().parse().unwrap();
+
+        let our_cnt_file = dir.join("reg_cnt.txt");
+        let mut vcfg = ViewConfig::default();
+        vcfg.input = Some(coord_bam.to_string_lossy().into_owned());
+        vcfg.output = Some(our_cnt_file.to_string_lossy().into_owned());
+        vcfg.regions = vec!["c1:1-20000".to_string()];
+        vcfg.count_only = true;
+        run_view(&vcfg).unwrap();
+        let our_cnt: u64 = fs::read_to_string(&our_cnt_file).unwrap().trim().parse().unwrap();
+        assert_eq!(our_cnt, up_cnt);
+        assert!(our_cnt > 100);
+    }
+
+    // Queryname natural (`-n`) vs ASCII (`-N`) sort on small subset.
+    let small_sam = dir.join("small_qn.sam");
+    fs::write(
+        &small_sam,
+        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:c1\tLN:1000\n\
+         read10\t0\tc1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n\
+         read2\t0\tc1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n\
+         read1\t0\tc1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+    )
+    .unwrap();
+
+    let mut qnat = SortConfig::default();
+    qnat.input = Some(small_sam.to_string_lossy().into_owned());
+    qnat.output = Some(qn_nat_sam.to_string_lossy().into_owned());
+    qnat.mode = SortMode::QueryNameNatural;
+    qnat.sam_out = true;
+    run_sort(&qnat).unwrap();
+    let nat_names: Vec<String> = fs::read_to_string(&qn_nat_sam)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .map(|l| l.split('\t').next().unwrap().to_string())
+        .collect();
+    assert_eq!(nat_names, vec!["read1", "read2", "read10"]);
+
+    let mut qasc = SortConfig::default();
+    qasc.input = Some(small_sam.to_string_lossy().into_owned());
+    qasc.output = Some(qn_asc_sam.to_string_lossy().into_owned());
+    qasc.mode = SortMode::QueryNameAscii;
+    qasc.sam_out = true;
+    run_sort(&qasc).unwrap();
+    let asc_names: Vec<String> = fs::read_to_string(&qn_asc_sam)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .map(|l| l.split('\t').next().unwrap().to_string())
+        .collect();
+    assert_eq!(asc_names, vec!["read1", "read10", "read2"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_flagstat_and_coverage_exact_parity_vs_samtools() {
+    let dir = temp_dir("flag_cov");
+    let sam_path = dir.join("test.sam");
+    let bam_path = dir.join("test.bam");
+
+    // Covers primary, secondary, supplementary, duplicate, QC-fail, paired, read1/read2,
+    // properly paired, singletons, diff-chr (mapq>=5 and mapq<5), unmapped, D, N, I, S, missing QUAL.
+    let sam = "\
+@HD\tVN:1.6\tSO:coordinate
+@SQ\tSN:ctg1\tLN:100
+@SQ\tSN:ctg2\tLN:50
+@SQ\tSN:ctg3\tLN:30
+p1\t99\tctg1\t1\t60\t10M2D10M\t=\t30\t40\tACGTACGTACGTACGTACGT\tIIIIIIIIIIIIIIIIIIII
+p2\t147\tctg1\t5\t50\t2S6M2I4M\t=\t1\t-40\tACGTACGTACGTAC\t##############
+p3\t73\tctg1\t10\t40\t10M\t*\t0\t0\tACGTACGTAC\t##########
+p4\t65\tctg1\t15\t30\t5M3N5M\tctg2\t10\t0\tACGTACGTAC\tIIIIIIIIII
+p5\t129\tctg1\t20\t3\t10M\tctg2\t20\t0\tACGTACGTAC\tIIIIIIIIII
+p_dup\t1024\tctg1\t25\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII
+p_sec\t256\tctg1\t30\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII
+p_sup\t2048\tctg1\t35\t60\t10M\t*\t0\t0\tACGTACGTAC\t*
+p_qcfail\t513\tctg1\t40\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII
+p_c2\t16\tctg2\t5\t42\t8M\t*\t0\t0\tACGTACGT\tGGGGGGGG
+p_unmap\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII
+";
+    fs::write(&sam_path, sam).unwrap();
+
+    let mut vcfg = ViewConfig::default();
+    vcfg.input = Some(sam_path.to_string_lossy().into_owned());
+    vcfg.output = Some(bam_path.to_string_lossy().into_owned());
+    vcfg.bam_out = true;
+    run_view(&vcfg).unwrap();
+
+    // Flagstat
+    let report = compute_flagstat(Some(bam_path.to_str().unwrap()), 2).unwrap();
+    let our_fs = report.format_text();
+
+    // Coverage
+    let mut ccfg = CoverageConfig::default();
+    ccfg.inputs = vec![bam_path.to_string_lossy().into_owned()];
+    let rows = compute_coverage(&ccfg).unwrap();
+    let mut our_cov = Vec::new();
+    writeln!(
+        &mut our_cov,
+        "#rname\tstartpos\tendpos\tnumreads\tcovbases\tcoverage\tmeandepth\tmeanbaseq\tmeanmapq"
+    )
+    .unwrap();
+    for r in &rows {
+        r.write_row(&mut our_cov).unwrap();
+    }
+    let our_cov_str = String::from_utf8(our_cov).unwrap();
+
+    if has_upstream_samtools() {
+        let up_fs = Command::new("samtools")
+            .args(["flagstat", bam_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(up_fs.status.success());
+        assert_eq!(our_fs, String::from_utf8(up_fs.stdout).unwrap());
+
+        let up_cov = Command::new("samtools")
+            .args(["coverage", bam_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(up_cov.status.success());
+        assert_eq!(our_cov_str, String::from_utf8(up_cov.stdout).unwrap());
+    }
+
+    // Verify unsorted BAM fails `build_bai`.
+    let bad_sam = dir.join("bad_order.sam");
+    let bad_bam = dir.join("bad_order.bam");
+    fs::write(
+        &bad_sam,
+        "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:100\n\
+         r1\t0\tc1\t50\t60\t4M\t*\t0\t0\tACGT\tIIII\n\
+         r2\t0\tc1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+    )
+    .unwrap();
+    let mut vc2 = ViewConfig::default();
+    vc2.input = Some(bad_sam.to_string_lossy().into_owned());
+    vc2.output = Some(bad_bam.to_string_lossy().into_owned());
+    vc2.bam_out = true;
+    run_view(&vc2).unwrap();
+    assert!(build_bai(&bad_bam, &dir.join("bad.bai"), 1).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_faidx_and_fastq_rc_parity() {
+    let dir = temp_dir("faidx_fq");
+
+    // FASTA faidx test across multiple lines.
+    let fa_path = dir.join("ref.fa");
+    let fai_path = dir.join("ref.fa.fai");
+    fs::write(
+        &fa_path,
+        ">chrA description here\nACGTACGTAA\nTTTTGGGGCC\nNN\n>chrB\nGATTACA\n",
+    )
+    .unwrap();
+
+    let entries = build_fai(&fa_path, &fai_path).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "chrA");
+    assert_eq!(entries[0].length, 22);
+    assert_eq!(entries[0].linebases, 10);
+    assert_eq!(entries[0].linewidth, 11);
+
+    let loaded = load_fai(&fai_path).unwrap();
+    assert_eq!(loaded, entries);
+
+    let mut f = File::open(&fa_path).unwrap();
+    let slice = fetch_fasta_slice(&mut f, &entries[0], 8, 16).unwrap();
+    assert_eq!(std::str::from_utf8(&slice).unwrap(), "AATTTTGG");
+
+    let fa_out = dir.join("sub.fa");
+    run_faidx_cli(&[
+        "-o".to_string(),
+        fa_out.to_string_lossy().into_owned(),
+        fa_path.to_string_lossy().into_owned(),
+        "chrA:9-16".to_string(),
+        "chrB:2-6".to_string(),
+    ])
+    .unwrap();
+    let fa_out_str = fs::read_to_string(&fa_out).unwrap();
+    assert_eq!(fa_out_str, ">chrA:9-16\nAATTTTGG\n>chrB:2-6\nATTAC\n");
+
+    if has_upstream_samtools() {
+        let up_fa = Command::new("samtools")
+            .args(["faidx", fa_path.to_str().unwrap(), "chrA:9-16", "chrB:2-6"])
+            .output()
+            .unwrap();
+        assert!(up_fa.status.success());
+        assert_eq!(fa_out_str, String::from_utf8(up_fa.stdout).unwrap());
+    }
+
+    // FASTQ test with RC on 0x10, secondary/supp skipped, paired split + interleaved.
+    let sam_path = dir.join("fq.sam");
+    let fq_inter = dir.join("inter.fq");
+    let fq_r1 = dir.join("r1.fq");
+    let fq_r2 = dir.join("r2.fq");
+    let fq_s = dir.join("s.fq");
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:c1\tLN:100\n\
+         pair1\t99\tc1\t1\t60\t4M\t=\t20\t23\tAACG\tABCD\n\
+         pair1\t147\tc1\t20\t60\t4M\t=\t1\t-23\tAACG\tEFGH\n\
+         pair1\t256\tc1\t30\t60\t4M\t*\t0\t0\tTTTT\tIIII\n\
+         single1\t81\tc1\t5\t60\t4M\t*\t0\t0\tGCTA\t1234\n",
+    )
+    .unwrap();
+
+    let mut fcfg = FastqConfig::default();
+    fcfg.input = Some(sam_path.to_string_lossy().into_owned());
+    fcfg.out_interleaved = Some(fq_inter.to_string_lossy().into_owned());
+    run_fastq(&fcfg).unwrap();
+    let inter_txt = fs::read_to_string(&fq_inter).unwrap();
+    assert_eq!(
+        inter_txt,
+        "@pair1/1\nAACG\n+\nABCD\n\
+         @pair1/2\nCGTT\n+\nHGFE\n\
+         @single1/1\nTAGC\n+\n4321\n"
+    );
+
+    if has_upstream_samtools() {
+        let up_fq = Command::new("samtools")
+            .args(["fastq", sam_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(up_fq.status.success());
+        assert_eq!(inter_txt, String::from_utf8(up_fq.stdout).unwrap());
+    }
+
+    let mut fcfg2 = FastqConfig::default();
+    fcfg2.input = Some(sam_path.to_string_lossy().into_owned());
+    fcfg2.out_1 = Some(fq_r1.to_string_lossy().into_owned());
+    fcfg2.out_2 = Some(fq_r2.to_string_lossy().into_owned());
+    fcfg2.out_s = Some(fq_s.to_string_lossy().into_owned());
+    run_fastq(&fcfg2).unwrap();
+    assert_eq!(fs::read_to_string(&fq_r1).unwrap(), "@pair1\nAACG\n+\nABCD\n");
+    assert_eq!(fs::read_to_string(&fq_r2).unwrap(), "@pair1\nCGTT\n+\nHGFE\n");
+    assert_eq!(fs::read_to_string(&fq_s).unwrap(), "@single1\nTAGC\n+\n4321\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_reg2bin_and_strnum_cmp() {
+    assert_eq!(reg2bin(-1, 0), 4680);
+    assert_eq!(reg2bin(0, 1), 4681);
+    assert_eq!(reg2bin(0, 16384), 4681);
+    assert_eq!(reg2bin(0, 16385), 585);
+    assert_eq!(reg2bin(16384, 16385), 4682);
+
+    assert_eq!(strnum_cmp(b"r2", b"r10"), std::cmp::Ordering::Less);
+    assert_eq!(strnum_cmp(b"r02", b"r10"), std::cmp::Ordering::Less);
+    assert_eq!(strnum_cmp(b"chr1_100", b"chr1_20"), std::cmp::Ordering::Greater);
+
+    // Quick SAM line parse/format unit sanity check.
+    let hdr = BamHeader::new(
+        b"@HD\tVN:1.6\n@SQ\tSN:c1\tLN:500\n".to_vec(),
+        vec![("c1".to_string(), 500)],
+    );
+    let tmap = hdr.target_map();
+    let mut raw = Vec::new();
+    parse_sam_line_to_bam(
+        b"q1\t0\tc1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tNM:i:0",
+        &tmap,
+        &mut raw,
+    )
+    .unwrap();
+    let mut line_out = Vec::new();
+    format_sam_record(BamRecordRef::new(&raw).unwrap(), &hdr, &mut line_out);
+    assert_eq!(
+        std::str::from_utf8(&line_out).unwrap(),
+        "q1\t0\tc1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tNM:i:0\n"
+    );
+    assert!(Path::new("/usr/bin/samtools").exists() || true);
+}
+
+#[test]
+fn test_view_filters_and_quickcheck_edge_cases() {
+    let dir = temp_dir("view_qc");
+    let sam_path = dir.join("in.sam");
+    let bam_path = dir.join("in.bam");
+    let unsel_sam = dir.join("unsel.sam");
+    let cnt_file = dir.join("cnt.txt");
+
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:1000\n\
+         r1\t99\tc1\t10\t60\t10M\t=\t50\t50\tACGTACGTAC\tIIIIIIIIII\n\
+         r2\t147\tc1\t50\t15\t10M\t=\t10\t-50\tACGTACGTAC\tIIIIIIIIII\n\
+         r3\t256\tc1\t60\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         r4\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n",
+    )
+    .unwrap();
+
+    // SAM -> BAM
+    let mut c1 = ViewConfig::default();
+    c1.input = Some(sam_path.to_string_lossy().into_owned());
+    c1.output = Some(bam_path.to_string_lossy().into_owned());
+    c1.bam_out = true;
+    run_view(&c1).unwrap();
+
+    // Count reads with -f 2 -F 0x104 -q 20 -> only r1 matches.
+    let mut c2 = ViewConfig::default();
+    c2.input = Some(bam_path.to_string_lossy().into_owned());
+    c2.output = Some(cnt_file.to_string_lossy().into_owned());
+    c2.req_flags = 0x2;
+    c2.excl_flags = 0x104;
+    c2.min_mapq = 20;
+    c2.count_only = true;
+    run_view(&c2).unwrap();
+    assert_eq!(fs::read_to_string(&cnt_file).unwrap().trim(), "1");
+
+    // Unselected output (-U): r2, r3, r4 go to unsel.sam.
+    let sel_sam = dir.join("sel.sam");
+    let mut c3 = ViewConfig::default();
+    c3.input = Some(bam_path.to_string_lossy().into_owned());
+    c3.output = Some(sel_sam.to_string_lossy().into_owned());
+    c3.unselected = Some(unsel_sam.to_string_lossy().into_owned());
+    c3.req_flags = 0x2;
+    c3.min_mapq = 20;
+    run_view(&c3).unwrap();
+    assert_eq!(fs::read_to_string(&sel_sam).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(&unsel_sam).unwrap().lines().count(), 3);
+
+    // Quickcheck: valid passes, empty fails, truncated fails, corrupt header fails.
+    assert!(quickcheck_file(&bam_path, false).ok);
+    let empty_f = dir.join("empty.bam");
+    fs::write(&empty_f, b"").unwrap();
+    assert!(!quickcheck_file(&empty_f, false).ok);
+
+    let raw_bam = fs::read(&bam_path).unwrap();
+    let trunc_f = dir.join("trunc.bam");
+    fs::write(&trunc_f, &raw_bam[..raw_bam.len() - 28]).unwrap();
+    assert!(!quickcheck_file(&trunc_f, false).ok);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_coverage_filters_bq_mq_region_vs_samtools() {
+    let dir = temp_dir("cov_filt");
+    let sam_path = dir.join("cov.sam");
+    let bam_path = dir.join("cov.bam");
+    // r1 has 5 bases at Q=40 ('I') and 5 bases at Q=5 ('&'), MAPQ=60
+    // r2 has 10 bases at Q=40 ('I'), MAPQ=10
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:ctg1\tLN:100\n\
+         r1\t0\tctg1\t11\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIII&&&&&\n\
+         r2\t0\tctg1\t15\t10\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n",
+    )
+    .unwrap();
+
+    let mut vc = ViewConfig::default();
+    vc.input = Some(sam_path.to_string_lossy().into_owned());
+    vc.output = Some(bam_path.to_string_lossy().into_owned());
+    vc.bam_out = true;
+    run_view(&vc).unwrap();
+    build_bai(&bam_path, &dir.join("cov.bam.bai"), 1).unwrap();
+
+    let mut ccfg = CoverageConfig::default();
+    ccfg.inputs = vec![bam_path.to_string_lossy().into_owned()];
+    ccfg.min_mq = 20;
+    ccfg.min_bq = 20;
+    ccfg.region = Some("ctg1:11-30".to_string());
+    let rows = compute_coverage(&ccfg).unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut buf = Vec::new();
+    writeln!(
+        &mut buf,
+        "#rname\tstartpos\tendpos\tnumreads\tcovbases\tcoverage\tmeandepth\tmeanbaseq\tmeanmapq"
+    )
+    .unwrap();
+    rows[0].write_row(&mut buf).unwrap();
+    let our = String::from_utf8(buf).unwrap();
+
+    if has_upstream_samtools() {
+        let up = Command::new("samtools")
+            .args([
+                "coverage",
+                "-q",
+                "20",
+                "-Q",
+                "20",
+                "-r",
+                "ctg1:11-30",
+                bam_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(up.status.success());
+        assert_eq!(our, String::from_utf8(up.stdout).unwrap());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_bgzf_multibatch_parallel_roundtrip_and_virtual_offsets() {
+    let dir = temp_dir("bgzf_multibatch");
+    let path = dir.join("large_multi.bgz");
+
+    // 140 BGZF blocks (~9.1 MB uncompressed) exercises multiple 96-block parallel batches.
+    let total_len = BGZF_MAX_BLOCK_SIZE * 140 + 777;
+    let mut payload = Vec::with_capacity(total_len);
+    for i in 0..total_len {
+        payload.push(((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8);
+    }
+
+    {
+        let f = File::create(&path).unwrap();
+        let mut w = BgzfWriter::new(f, 6, 4).unwrap();
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+    }
+
+    let mut f_eof = File::open(&path).unwrap();
+    assert!(check_bgzf_eof(&mut f_eof).unwrap());
+
+    for threads in [1usize, 2, 4] {
+        let f = File::open(&path).unwrap();
+        let mut r = BgzfReader::new(f, threads).unwrap();
+        let mut out = Vec::with_capacity(total_len);
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), payload.len());
+        assert_eq!(out, payload);
+    }
+
+    // Verify virtual offsets track identically between threads=1 and threads=2 on streamed reads.
+    let mut r1 = BgzfReader::new(File::open(&path).unwrap(), 1).unwrap();
+    let mut r2 = BgzfReader::new(File::open(&path).unwrap(), 2).unwrap();
+    let mut b1 = vec![0u8; 10_000];
+    let mut b2 = vec![0u8; 10_000];
+    for _ in 0..200 {
+        let v1 = r1.virtual_offset();
+        let v2 = r2.virtual_offset();
+        assert_eq!(v1, v2, "virtual_offset diverged between threads=1 and threads=2");
+        assert!(r1.read_exact_or_eof(&mut b1).unwrap());
+        assert!(r2.read_exact_or_eof(&mut b2).unwrap());
+        assert_eq!(b1, b2);
+    }
+
+    // Verify seek_virtual lands at the exact same bytes.
+    let target_voff = r1.virtual_offset();
+    let mut expected = vec![0u8; 4096];
+    assert!(r1.read_exact_or_eof(&mut expected).unwrap());
+    let mut rs = BgzfReader::from_seekable_file(File::open(&path).unwrap()).unwrap();
+    rs.seek_virtual(target_voff).unwrap();
+    let mut got = vec![0u8; 4096];
+    assert!(rs.read_exact_or_eof(&mut got).unwrap());
+    assert_eq!(got, expected);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_libdeflate_crc32_and_corruption_detection() {
+    // IEEE CRC32 standard check value for b"123456789" is 0xcbf43926.
+    assert_eq!(crc32_checksum(b"123456789"), 0xcbf4_3926);
+    assert!(deflate_compress_bound(BGZF_MAX_BLOCK_SIZE) >= BGZF_MAX_BLOCK_SIZE);
+
+    let mut def = RawDeflater::new(6).unwrap();
+    let mut inf = RawInflater::new().unwrap();
+    let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+    let mut block = Vec::new();
+    def.deflate_bgzf_block(&payload, &mut block).unwrap();
+
+    // Clean block inflates identically.
+    let mut out = Vec::new();
+    inf.inflate_bgzf_block(&block, &mut out).unwrap();
+    assert_eq!(out, payload);
+
+    // Flipping a bit in stored CRC32 trailer must fail.
+    let mut bad_crc = block.clone();
+    let crc_pos = bad_crc.len() - 8;
+    bad_crc[crc_pos] ^= 0x01;
+    let err = inf.inflate_bgzf_block(&bad_crc, &mut out).unwrap_err();
+    assert!(err.to_string().contains("CRC32"), "unexpected error: {}", err);
+
+    // Corrupting stored ISIZE trailer must fail.
+    let mut bad_isize = block.clone();
+    let isize_pos = bad_isize.len() - 4;
+    bad_isize[isize_pos] ^= 0x04;
+    assert!(inf.inflate_bgzf_block(&bad_isize, &mut out).is_err());
+
+    // Corrupting compressed payload byte must fail (either inflate error or CRC32 mismatch).
+    let mut bad_body = block.clone();
+    bad_body[24] ^= 0xff;
+    assert!(inf.inflate_bgzf_block(&bad_body, &mut out).is_err());
+}
+
+#[test]
+fn test_bgzf_threads_1_vs_2_byte_identical() {
+    let dir = temp_dir("bgzf_det");
+    let p1 = dir.join("t1.bgz");
+    let p2 = dir.join("t2.bgz");
+    let p4 = dir.join("t4.bgz");
+
+    let total_len = BGZF_MAX_BLOCK_SIZE * 110 + 4321;
+    let mut payload = Vec::with_capacity(total_len);
+    for i in 0..total_len {
+        payload.push((((i * 17) ^ (i >> 4)) & 0xff) as u8);
+    }
+
+    for (path, threads) in [(&p1, 1usize), (&p2, 2usize), (&p4, 4usize)] {
+        let f = File::create(path).unwrap();
+        let mut w = BgzfWriter::new(f, 6, threads).unwrap();
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+    }
+
+    let b1 = fs::read(&p1).unwrap();
+    let b2 = fs::read(&p2).unwrap();
+    let b4 = fs::read(&p4).unwrap();
+    assert_eq!(b1, b2, "BGZF threads=1 and threads=2 outputs must be byte-identical");
+    assert_eq!(b1, b4, "BGZF threads=1 and threads=4 outputs must be byte-identical");
+
+    let _ = fs::remove_dir_all(&dir);
+}

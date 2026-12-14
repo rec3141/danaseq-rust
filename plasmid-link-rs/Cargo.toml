@@ -1,0 +1,11 @@
+[package]
+name = "plasmid-link-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust plasmid and phage host-MAG linker and pre-binning MGE extraction evaluator"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

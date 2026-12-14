@@ -1,0 +1,11 @@
+[package]
+name = "nclb-peel-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust deterministic chimera peeling, stealth-tail purification, and orphan contig rescue (NCLB v4.6)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,590 @@
+//! Zero-dependency pure-Rust AMR, point-mutation, virulence, and CAZyme (dbCAN) scanner.
+
+pub mod align;
+pub mod amr;
+pub mod blosum;
+pub mod builtin_amr;
+pub mod cazy;
+pub mod io;
+pub mod zlib;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::align::{banded_gotoh_align, SearchWorkspace};
+    use crate::amr::{run_amr, AmrConfig, AMR_TSV_HEADER};
+    use crate::blosum::{blosum62_score, encode_aa, GAP_EXTEND, GAP_OPEN};
+    use crate::builtin_amr::{
+        BUILTIN_AMR_REFS, BUILTIN_POINT_REFS, RRNA_23S_POS2058_OFFSET, RRNA_23S_WINDOW,
+    };
+    use crate::cazy::{
+        cazy_major_class, extract_cazy_families, run_cazy, CazyConfig, DBCAN_OVERVIEW_HEADER,
+    };
+    use crate::zlib::gzip_compress;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "amr_scan_rs_test_{}_{}_{}",
+            std::process::id(),
+            id,
+            tag
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mutate_seq(seq: &str, muts: &[(usize, u8)]) -> String {
+        let mut bytes = seq.as_bytes().to_vec();
+        for &(pos1, aa) in muts {
+            bytes[pos1 - 1] = aa;
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn introduce_substitutions(seq: &str, every_n: usize) -> String {
+        let alts = b"ARNDCQEGHILKMFPSTWYV";
+        let mut bytes = seq.as_bytes().to_vec();
+        for i in (0..bytes.len()).step_by(every_n) {
+            let cur = bytes[i];
+            let repl = alts
+                .iter()
+                .copied()
+                .find(|&b| b != cur)
+                .unwrap_or(b'A');
+            bytes[i] = repl;
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn test_banded_gotoh_traceback_score_exactness() {
+        let ref_seq = BUILTIN_AMR_REFS[0].sequence; // blaTEM-1
+        // Create a query with a 4-aa deletion and a 3-aa insertion + substitutions.
+        let mut q = String::new();
+        q.push_str(&ref_seq[..60]);
+        q.push_str(&ref_seq[64..140]); // 4-aa deletion
+        q.push_str("GSA"); // 3-aa insertion
+        q.push_str(&ref_seq[140..]);
+        let q = mutate_seq(&q, &[(20, b'V'), (100, b'K'), (200, b'D')]);
+
+        let q_enc: Vec<u8> = q.bytes().map(encode_aa).collect();
+        let t_enc: Vec<u8> = ref_seq.bytes().map(encode_aa).collect();
+        let mut ws = SearchWorkspace::default();
+        let aln = banded_gotoh_align(&q_enc, &t_enc, 0, 32, t_enc.len(), true, &mut ws)
+            .expect("expected alignment");
+
+        // Recompute exact BLOSUM62 + affine-gap score from traced pairs.
+        let mut score = 0i32;
+        let mut in_qgap = false;
+        let mut in_tgap = false;
+        let mut ident = 0usize;
+        for &(qo, to) in &aln.aligned_pairs {
+            match (qo, to) {
+                (Some(qi), Some(ti)) => {
+                    in_qgap = false;
+                    in_tgap = false;
+                    score += blosum62_score(q_enc[qi as usize], t_enc[ti as usize]);
+                    if q_enc[qi as usize] == t_enc[ti as usize] {
+                        ident += 1;
+                    }
+                }
+                (None, Some(_)) => {
+                    score -= if in_qgap { GAP_EXTEND } else { GAP_OPEN + GAP_EXTEND };
+                    in_qgap = true;
+                    in_tgap = false;
+                }
+                (Some(_), None) => {
+                    score -= if in_tgap { GAP_EXTEND } else { GAP_OPEN + GAP_EXTEND };
+                    in_tgap = true;
+                    in_qgap = false;
+                }
+                (None, None) => panic!("invalid empty alignment column"),
+            }
+        }
+
+        assert_eq!(score, aln.raw_score, "traced score must match DP raw_score");
+        assert_eq!(ident, aln.n_ident);
+        assert_eq!(aln.aligned_pairs.len(), aln.aln_len);
+        assert!(aln.pident > 93.0 && aln.ref_cov > 98.0);
+    }
+
+    #[test]
+    fn test_amr_exact_allele_and_92pct_homolog_detection() {
+        let dir = temp_dir("amr_homolog");
+        let tet_a = BUILTIN_AMR_REFS
+            .iter()
+            .find(|r| r.gene_symbol == "tet(A)")
+            .unwrap();
+        let bla_tem = BUILTIN_AMR_REFS
+            .iter()
+            .find(|r| r.gene_symbol == "blaTEM-1")
+            .unwrap();
+        let bla_ndm = BUILTIN_AMR_REFS
+            .iter()
+            .find(|r| r.gene_symbol == "blaNDM-1")
+            .unwrap();
+
+        // 1) Exact tet(A) -> EXACTX
+        // 2) Exact blaTEM-1 -> ALLELEX
+        // 3) ~92% identity blaNDM-1 (1 substitution every 13 aa -> 92.2% id) -> BLASTX
+        // 4) ~83% identity blaNDM-1 (1 substitution every 6 aa -> 83.3% id) -> rejected at ident_min=0.90
+        let ndm_92 = introduce_substitutions(bla_ndm.sequence, 13);
+        let ndm_83 = introduce_substitutions(bla_ndm.sequence, 6);
+
+        let faa = dir.join("queries.faa");
+        fs::write(
+            &faa,
+            format!(
+                ">ctg1_1 exact tetA\n{}\n>ctg1_2 exact blaTEM1\n{}\n>ctg1_3 92pct blaNDM1\n{}\n>ctg1_4 83pct blaNDM1\n{}\n",
+                tet_a.sequence, bla_tem.sequence, ndm_92, ndm_83
+            ),
+        )
+        .unwrap();
+
+        let gff = dir.join("annot.gff3");
+        fs::write(
+            &gff,
+            "##gff-version 3\n\
+ctg1\tProdigal\tCDS\t100\t1299\t.\t+\t0\tID=ctg1_1;locus_tag=ctg1_1;product=tetracycline efflux protein\n\
+ctg1\tProdigal\tCDS\t2000\t2860\t.\t-\t0\tID=ctg1_2;locus_tag=ctg1_2;product=class A beta-lactamase\n\
+ctg1\tProdigal\tCDS\t3000\t3812\t.\t+\t0\tID=ctg1_3;locus_tag=ctg1_3;product=metallo-beta-lactamase\n\
+ctg1\tProdigal\tCDS\t4000\t4812\t.\t+\t0\tID=ctg1_4;locus_tag=ctg1_4;product=hypothetical protein\n",
+        )
+        .unwrap();
+
+        let out_tsv = dir.join("amr.tsv");
+        let cfg = AmrConfig {
+            protein_fasta: Some(faa),
+            gff3: Some(gff),
+            output: Some(out_tsv.clone()),
+            ident_min: 0.90,
+            coverage_min: 0.50,
+            seq_only: true,
+            threads: 2,
+            ..Default::default()
+        };
+
+        let (hits, _summary) = run_amr(&cfg).unwrap();
+        assert_eq!(hits.len(), 3, "expected 3 hits (83% homolog must be filtered out)");
+
+        let h1 = hits.iter().find(|h| h.protein_id == "ctg1_1").unwrap();
+        assert_eq!(h1.gene_symbol, "tet(A)");
+        assert_eq!(h1.method, "EXACTX");
+        assert_eq!(h1.class, "TETRACYCLINE");
+        assert_eq!(h1.contig_id, "ctg1");
+        assert_eq!(h1.start, "100");
+        assert_eq!(h1.stop, "1299");
+        assert_eq!(h1.strand, "+");
+
+        let h2 = hits.iter().find(|h| h.protein_id == "ctg1_2").unwrap();
+        assert_eq!(h2.gene_symbol, "blaTEM-1");
+        assert_eq!(h2.method, "ALLELEX");
+        assert_eq!(h2.class, "BETA-LACTAM");
+        assert_eq!(h2.strand, "-");
+
+        let h3 = hits.iter().find(|h| h.protein_id == "ctg1_3").unwrap();
+        assert_eq!(h3.gene_symbol, "blaNDM-1");
+        assert_eq!(h3.method, "BLASTX");
+        assert_eq!(h3.class, "BETA-LACTAM");
+        assert_eq!(h3.subclass, "CARBAPENEM");
+        assert!(h3.pident_pct >= 90.0 && h3.pident_pct < 95.0);
+
+        // Validate exact 20-column AMRFinderPlus TSV format.
+        let content = fs::read_to_string(&out_tsv).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines[0], AMR_TSV_HEADER);
+        assert_eq!(lines[0].split('\t').count(), 20);
+        for row in &lines[1..] {
+            assert_eq!(row.split('\t').count(), 20, "each AMR row must have 20 cols");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_point_mutations_gyra_rpob_parc_rpsl_23s_and_zero_wt_fp() {
+        let dir = temp_dir("amr_point");
+        let gyra = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "gyrA").unwrap();
+        let parc = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "parC").unwrap();
+        let rpob = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "rpoB").unwrap();
+        let rpsl = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "rpsL").unwrap();
+
+        let gyra_mut = mutate_seq(gyra.sequence, &[(83, b'L'), (87, b'N')]);
+        let parc_mut = mutate_seq(parc.sequence, &[(80, b'I')]);
+        let rpob_mut = mutate_seq(rpob.sequence, &[(531, b'L'), (526, b'Y')]);
+        let rpsl_mut = mutate_seq(rpsl.sequence, &[(43, b'R')]);
+
+        let faa = dir.join("point.faa");
+        fs::write(
+            &faa,
+            format!(
+                ">wt_gyrA\n{}\n>mut_gyrA\n{}\n>wt_parC\n{}\n>mut_parC\n{}\n>wt_rpoB\n{}\n>mut_rpoB\n{}\n>wt_rpsL\n{}\n>mut_rpsL\n{}\n",
+                gyra.sequence, gyra_mut, parc.sequence, parc_mut, rpob.sequence, rpob_mut, rpsl.sequence, rpsl_mut
+            ),
+        )
+        .unwrap();
+
+        // Nucleotide 23S rRNA: wild-type + A2058G mutant on forward strand + A2058G on reverse strand.
+        let mut mut_23s = RRNA_23S_WINDOW.to_vec();
+        mut_23s[RRNA_23S_POS2058_OFFSET] = b'G';
+        let rc_mut_23s: Vec<u8> = mut_23s
+            .iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'N',
+            })
+            .collect();
+
+        let fna = dir.join("contigs.fna");
+        fs::write(
+            &fna,
+            format!(
+                ">ctg_23s_wt\nAAAAAAAAAA{}TTTTTTTTTT\n>ctg_23s_fwd_mut\nCCCCCCCCCC{}GGGGGGGGGG\n>ctg_23s_rev_mut\nTTTTTTTTTT{}AAAAAAAAAA\n",
+                std::str::from_utf8(RRNA_23S_WINDOW).unwrap(),
+                std::str::from_utf8(&mut_23s).unwrap(),
+                std::str::from_utf8(&rc_mut_23s).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let out_tsv = dir.join("point_amr.tsv");
+        let cfg = AmrConfig {
+            protein_fasta: Some(faa),
+            nucleotide_fasta: Some(fna),
+            output: Some(out_tsv),
+            threads: 2,
+            ..Default::default()
+        };
+
+        let (hits, _) = run_amr(&cfg).unwrap();
+
+        // Zero false positives on any wild-type protein or wild-type 23S contig!
+        assert!(
+            !hits.iter().any(|h| h.protein_id.starts_with("wt_") || h.contig_id == "ctg_23s_wt"),
+            "wild-type gyrA/parC/rpoB/rpsL/23S must produce 0 false positives, got: {:?}",
+            hits
+        );
+
+        let syms: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|h| (h.gene_symbol.as_str(), h.method.as_str()))
+            .collect();
+        assert!(syms.contains(&("gyrA_S83L", "POINTX")));
+        assert!(syms.contains(&("gyrA_D87N", "POINTX")));
+        assert!(syms.contains(&("parC_S80I", "POINTX")));
+        assert!(syms.contains(&("rpoB_S531L", "POINTX")));
+        assert!(syms.contains(&("rpoB_H526Y", "POINTX")));
+        assert!(syms.contains(&("rpsL_K43R", "POINTX")));
+
+        let r23_fwd = hits
+            .iter()
+            .find(|h| h.contig_id == "ctg_23s_fwd_mut" && h.gene_symbol == "23S_A2058G")
+            .expect("expected forward 23S_A2058G");
+        assert_eq!(r23_fwd.strand, "+");
+        assert_eq!(r23_fwd.class, "MACROLIDE");
+
+        let r23_rev = hits
+            .iter()
+            .find(|h| h.contig_id == "ctg_23s_rev_mut" && h.gene_symbol == "23S_A2058G")
+            .expect("expected reverse-strand 23S_A2058G");
+        assert_eq!(r23_rev.strand, "-");
+
+        assert_eq!(hits.len(), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cazy_six_classes_overview_schema_and_mag_rollup() {
+        let dir = temp_dir("cazy_full");
+
+        // Verify CAZy family parser covers all 6 classes + subfamilies and rejects non-CAZy tokens.
+        let fams = extract_cazy_families("ACC123|GH13_20|GT2|PL7_5|CE4|AA2|CBM50|NOTGH99");
+        assert_eq!(fams, vec!["AA2", "CBM50", "CE4", "GH13_20", "GT2", "PL7_5"]);
+        for f in &fams {
+            assert!(cazy_major_class(f).is_some());
+        }
+
+        // Build synthetic CAZy DB + Bakta TSV + HMMER domtblout + Bins TSV covering all 6 classes.
+        let ref_gh19 = "MKKLLVAVSLAGFAAPVLAADGKTWYVGTNGVSVQLGTSPQGHILVDGTTGKGAQVVAANIRAMGFKLSDVKYILSTHSHEDHAGGISAMQKLTGATVLAGAANVDTLRTGVSPKSDPQFGSLSNFPGSAKVRAVADGELVKLGPLAVKAHATPGHTEGGITWTWQSCEQGKCKDVVFADSLTAVSADSYRFSDHPEVVASLRGSFEAVEKLSCDIAIAAHPEVNDMWTRQQRAAKEGNSAYVDNGACRAIAAAGRKRLETRLASEKR";
+        let cazy_db = dir.join("cazy_db.faa");
+        fs::write(&cazy_db, format!(">CAZ001|GH19 chitinase\n{}\n", ref_gh19)).unwrap();
+
+        let non_gh19_seq = "MSEVQRPFWNYHCDIKLMSTVAGQERDFWKYHNPCSATIVLMQERPFWNYHCDIKLMST";
+        let prot = dir.join("prots.faa");
+        fs::write(
+            &prot,
+            format!(
+                ">g1 Glycoside hydrolase family 19 protein\n{}\n\
+>g2 Cellulose synthase catalytic subunit\n{}\n\
+>g3 Alginate lyase\n{}\n\
+>g4 Chitooligosaccharide deacetylase\n{}\n\
+>g5 Catalase-peroxidase\n{}\n\
+>g6 LysM domain-containing protein\n{}\n\
+>g7 Adenylosuccinate lyase\n{}\n",
+                ref_gh19,
+                non_gh19_seq,
+                non_gh19_seq,
+                non_gh19_seq,
+                non_gh19_seq,
+                non_gh19_seq,
+                non_gh19_seq,
+            ),
+        )
+        .unwrap();
+
+        let bakta = dir.join("bakta.tsv");
+        fs::write(
+            &bakta,
+            "#Sequence Id\tType\tStart\tStop\tStrand\tLocus Tag\tGene\tProduct\tDbXrefs\n\
+ctgA\tcds\t1\t800\t+\tg1\tchiA\tGlycoside hydrolase family 19 protein\tPFAM:PF00182.22\n\
+ctgA\tcds\t900\t1500\t+\tg2\tbcsA\tCellulose synthase catalytic subunit\tPFAM:PF00535.29\n\
+ctgA\tcds\t1600\t2200\t+\tg3\talyA\tAlginate lyase\tPFAM:PF05426.15\n\
+ctgB\tcds\t100\t700\t-\tg4\t\tChitooligosaccharide deacetylase\tPFAM:PF01522.24\n\
+ctgB\tcds\t800\t1500\t+\tg5\tkatG\tCatalase-peroxidase\tPFAM:PF00141.26\n\
+ctgB\tcds\t1600\t2100\t+\tg6\t\tLysM domain-containing protein\tPFAM:PF01476.23\n\
+ctgB\tcds\t2200\t3000\t+\tg7\tpurB\tAdenylosuccinate lyase\tSO:0001217\n",
+        )
+        .unwrap();
+
+        let bins = dir.join("bins.tsv");
+        fs::write(&bins, "ctgA\tbinette_001\nctgB\tbinette_002\n").unwrap();
+
+        let overview = dir.join("overview.txt");
+        let mag_out = dir.join("mag_cazy.tsv");
+
+        let cfg = CazyConfig {
+            protein_fasta: Some(prot),
+            bakta_tsv: Some(bakta),
+            cazy_db: Some(cazy_db),
+            bins_tsv: Some(bins),
+            output: Some(overview.clone()),
+            mag_summary: Some(mag_out.clone()),
+            threads: 2,
+            ..Default::default()
+        };
+
+        let (rows, summary) = run_cazy(&cfg).unwrap();
+
+        // Non-CAZyme Adenylosuccinate lyase (g7) MUST NOT be reported!
+        assert!(!rows.iter().any(|r| r.gene_id == "g7"));
+        assert_eq!(rows.len(), 6);
+
+        // g1 has HMMER (PF00182 -> GH19) + dbCAN_sub (product -> GH19) + DIAMOND (cazy_db -> GH19) = 3 tools!
+        let r1 = rows.iter().find(|r| r.gene_id == "g1").unwrap();
+        assert_eq!(r1.n_tools, 3);
+        assert_eq!(r1.hmmer, "GH19");
+        assert_eq!(r1.dbcan_sub, "GH19");
+        assert_eq!(r1.diamond, "GH19");
+
+        // All 6 CAZyme classes present!
+        for cls in ["GH", "GT", "PL", "CE", "AA", "CBM"] {
+            assert_eq!(summary.by_class.get(cls).copied().unwrap_or(0), 1, "missing class {}", cls);
+        }
+
+        // Exact 6-column dbCAN overview.txt schema.
+        let ov_txt = fs::read_to_string(&overview).unwrap();
+        let lines: Vec<&str> = ov_txt.lines().collect();
+        assert_eq!(lines[0], DBCAN_OVERVIEW_HEADER);
+        assert_eq!(lines[0].split('\t').count(), 6);
+        for row in &lines[1..] {
+            assert_eq!(row.split('\t').count(), 6);
+        }
+
+        // MAG rollup verified.
+        assert_eq!(summary.by_mag["binette_001"].total_cazymes, 3);
+        assert_eq!(summary.by_mag["binette_002"].total_cazymes, 3);
+        assert!(mag_out.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gzip_io_and_thread_determinism() {
+        let dir = temp_dir("gzip_det");
+        let van_a = BUILTIN_AMR_REFS.iter().find(|r| r.gene_symbol == "vanA").unwrap();
+        let gyra = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "gyrA").unwrap();
+        let gyra_s83l = mutate_seq(gyra.sequence, &[(83, b'L')]);
+
+        let raw_faa = format!(">p1 vanA\n{}\n>p2 gyrA_mut\n{}\n", van_a.sequence, gyra_s83l);
+        let plain_faa = dir.join("in.faa");
+        let gz_faa = dir.join("in.faa.gz");
+        fs::write(&plain_faa, &raw_faa).unwrap();
+        fs::write(&gz_faa, gzip_compress(raw_faa.as_bytes()).unwrap()).unwrap();
+
+        let out_plain_t1 = dir.join("plain_t1.tsv");
+        let out_gz_t2 = dir.join("gz_t2.tsv");
+
+        run_amr(&AmrConfig {
+            protein_fasta: Some(plain_faa),
+            output: Some(out_plain_t1.clone()),
+            threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        run_amr(&AmrConfig {
+            protein_fasta: Some(gz_faa),
+            output: Some(out_gz_t2.clone()),
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let s1 = fs::read_to_string(&out_plain_t1).unwrap();
+        let s2 = fs::read_to_string(&out_gz_t2).unwrap();
+        assert_eq!(s1, s2, "gzip + 2-thread output must match plain + 1-thread output byte-for-byte");
+        assert_eq!(s1.lines().count(), 3); // header + vanA + gyrA_S83L
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_db_and_custom_mutations_tsv() {
+        let dir = temp_dir("ext_db_mut");
+        let seq_wt = "MKKLLVAVSLAGFAAPVLAADGKTWYVGTNGVSVQLGTSPQGHILVDGTTGKGAQVVAANIRAMGFKLSDVKYILSTHSHEDHAGGISAMQKLTGATVLAGAANVDTLRTGVSPKSDPQFGSLSNFPGSAKVRAVADGELVKLGPLAVKAHATPGHTEGGITWTWQSCEQGKCKDVVFADSLTAVSADSYRFSDHPEVVASLRGSFEAVEKLSCDIAIAAHPEVNDMWTRQQRAAKEGNSAYVDNGACRAIAAAGRKRLETRLASEKR";
+        let seq_mut = mutate_seq(seq_wt, &[(50, b'Y')]); // T50Y
+
+        let db_fa = dir.join("custom_amr.faa");
+        fs::write(
+            &db_fa,
+            format!(
+                ">EXT_001.1|1|1|blaCUSTOM-1|blaCUSTOM|hydrolase|2|CARBAPENEM|BETA-LACTAM|custom_carbapenemase\n{}\n\
+>EXT_MUT.1|1|1|folP|folP|mutation|2|||dihydropteroate_synthase_FolP\n{}\n",
+                BUILTIN_AMR_REFS[2].sequence, seq_wt
+            ),
+        )
+        .unwrap();
+
+        let mut_tsv = dir.join("custom_muts.tsv");
+        fs::write(
+            &mut_tsv,
+            "EXT_MUT.1\t50\tT\tY\tSULFONAMIDE\tSULFONAMIDE\tsulfonamide resistant FolP\n",
+        )
+        .unwrap();
+
+        let q_fa = dir.join("q.faa");
+        fs::write(
+            &q_fa,
+            format!(
+                ">q_carb\n{}\n>q_folp_wt\n{}\n>q_folp_mut\n{}\n",
+                BUILTIN_AMR_REFS[2].sequence, seq_wt, seq_mut
+            ),
+        )
+        .unwrap();
+
+        let out_tsv = dir.join("out.tsv");
+        let (hits, _) = run_amr(&AmrConfig {
+            protein_fasta: Some(q_fa),
+            db_fasta: Some(db_fa),
+            mutations_tsv: Some(mut_tsv),
+            output: Some(out_tsv),
+            include_builtin: false,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h.protein_id == "q_carb" && h.gene_symbol == "blaCUSTOM-1" && h.method == "ALLELEX"));
+        assert!(hits.iter().any(|h| h.protein_id == "q_folp_mut" && h.gene_symbol == "EXT_MUT.1_T50Y" && h.method == "POINTX"));
+        assert!(!hits.iter().any(|h| h.protein_id == "q_folp_wt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hmmer_domtblout_and_substrate_map_and_min_tools() {
+        let dir = temp_dir("hmmer_sub");
+        let domtbl = dir.join("hmmer.domtblout");
+        // Minimal valid HMMER3 domtblout line (19+ space-separated fields)
+        fs::write(
+            &domtbl,
+            "# target name accession tlen query name accession qlen E-value score bias # of c-Evalue i-Evalue score bias hmm_from hmm_to ali_from ali_to env_from env_to acc\n\
+PL7.hmm - 200 gene_pl7 - 300 1e-40 140.0 0.1 1 1 1e-42 1e-40 139.5 0.1 5 195 10 205 8 210 0.95\n\
+GH16.hmm - 250 gene_gh16_only - 350 1e-35 120.0 0.1 1 1 1e-37 1e-35 119.5 0.1 10 240 15 245 10 250 0.94\n",
+        )
+        .unwrap();
+
+        let bakta = dir.join("bakta.tsv");
+        fs::write(
+            &bakta,
+            "#Sequence Id\tType\tStart\tStop\tStrand\tLocus Tag\tGene\tProduct\tDbXrefs\n\
+ctg1\tcds\t1\t900\t+\tgene_pl7\talyA\tAlginate lyase\tSO:0001217\n\
+ctg1\tcds\t1000\t2000\t+\tgene_gh16_only\t\thypothetical protein\tSO:0001217\n",
+        )
+        .unwrap();
+
+        let sub_map = dir.join("fam-substrate-mapping.tsv");
+        fs::write(
+            &sub_map,
+            "Substrate_high_level\tSubstrate_curated\tFamily\tName\tEC_Number\n\
+alginate\talginate\tPL7\talginate lyase\t4.2.2.3\n\
+agarose\tagarose\tGH16\tbeta-agarase\t3.2.1.81\n",
+        )
+        .unwrap();
+
+        let out = dir.join("overview.txt");
+        let (rows, summary) = run_cazy(&CazyConfig {
+            bakta_tsv: Some(bakta),
+            hmmer_domtblout: Some(domtbl),
+            substrate_map: Some(sub_map),
+            output: Some(out),
+            min_tools: 2,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(rows.len(), 1, "min_tools=2 must retain only gene_pl7");
+        assert_eq!(rows[0].gene_id, "gene_pl7");
+        assert_eq!(rows[0].hmmer, "PL7(10-205)");
+        assert_eq!(rows[0].dbcan_sub, "PL7");
+        assert_eq!(rows[0].n_tools, 2);
+        assert_eq!(summary.by_substrate.get("alginate").copied().unwrap_or(0), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wildtype_gyra_rpob_with_bakta_annotations_zero_fp() {
+        let dir = temp_dir("wt_bakta");
+        let gyra = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "gyrA").unwrap();
+        let rpob = BUILTIN_POINT_REFS.iter().find(|p| p.gene_symbol == "rpoB").unwrap();
+
+        let faa = dir.join("wt.faa");
+        fs::write(&faa, format!(">wt1\n{}\n>wt2\n{}\n", gyra.sequence, rpob.sequence)).unwrap();
+
+        let bakta = dir.join("wt.tsv");
+        fs::write(
+            &bakta,
+            "#Sequence Id\tType\tStart\tStop\tStrand\tLocus Tag\tGene\tProduct\tDbXrefs\n\
+ctg1\tcds\t1\t2634\t+\twt1\tgyrA\tDNA gyrase subunit A\tSO:0001217\n\
+ctg1\tcds\t3000\t7026\t+\twt2\trpoB\tDNA-directed RNA polymerase subunit beta\tSO:0001217\n",
+        )
+        .unwrap();
+
+        let out = dir.join("wt_amr.tsv");
+        let (hits, _) = run_amr(&AmrConfig {
+            protein_fasta: Some(faa),
+            bakta_tsv: Some(bakta),
+            output: Some(out),
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(hits.is_empty(), "wild-type gyrA/rpoB with Bakta annotations must have 0 hits, got: {:?}", hits);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

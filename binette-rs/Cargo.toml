@@ -1,0 +1,11 @@
+[package]
+name = "binette-rs"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Fast pure-Rust cross-binner set-operation bin synthesizer with observable CheckM1 Q5 dereplication"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

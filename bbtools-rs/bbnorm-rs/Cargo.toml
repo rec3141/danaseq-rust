@@ -1,0 +1,11 @@
+[package]
+name = "bbnorm-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust k-mer coverage normalization, spectrum error correction, and de Bruijn unitig assembly (BBTools bbnorm + tadpole essence)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

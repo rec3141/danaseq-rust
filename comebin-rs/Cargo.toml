@@ -1,0 +1,14 @@
+[package]
+name = "comebin-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust metagenomic binner implementing multi-view contrastive representation learning (InfoNCE) and marker-guided Leiden community detection."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,11 @@
+[package]
+name = "bandage-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust headless replacement for Bandage assembly-graph inspection, subgraph reduction, path-aware marker search, and standalone SVG rendering"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

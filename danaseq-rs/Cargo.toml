@@ -1,0 +1,13 @@
+[package]
+name = "danaseq-rs"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust unified CLI driver, drop-in shim installer, and end-to-end MAG pipeline for danaSeq"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

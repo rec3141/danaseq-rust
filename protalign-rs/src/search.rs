@@ -1,0 +1,650 @@
+//! Multi-threaded shape-streaming protein search engine.
+//!
+//! Stage 1 streams one spaced-seed CSR shape table at a time across query batches,
+//! performs O(1) lookup with generation-stamped diagonal deduplication, and runs
+//! fast ungapped BLOSUM62 X-drop extension.
+//! Stage 2 runs L1-cache-resident banded Gotoh affine-gap Smith-Waterman alignment
+//! in parallel across candidate subjects, applies Karlin-Altschul E-value / identity /
+//! coverage cutoffs, and ranks hits per query.
+
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::align::{banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch};
+use crate::blosum::{bitscore, evalue, KA_K, KA_LAMBDA};
+use crate::fasta::ProteinRecord;
+use crate::index::{PdbIndexMeta, ShapeTable};
+use crate::seeds::reduce_seq;
+
+/// X-drop threshold (raw BLOSUM62 score) for ungapped diagonal extension.
+const UNGAPPED_XDROP: i32 = 20;
+/// Size of per-worker open-addressed diagonal deduplication cache (power of two).
+const DIAG_CACHE_SIZE: usize = 4096;
+const DIAG_CACHE_MASK: usize = DIAG_CACHE_SIZE - 1;
+
+/// Supported tabular output fields for `--outfmt 6`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutField {
+    Qseqid,
+    Sseqid,
+    Pident,
+    Length,
+    Mismatch,
+    Gapopen,
+    Qstart,
+    Qend,
+    Sstart,
+    Send,
+    Evalue,
+    Bitscore,
+    Score,
+    Stitle,
+    Qlen,
+    Slen,
+    Qcovhsp,
+    Scovhsp,
+}
+
+impl OutField {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "qseqid" => Some(Self::Qseqid),
+            "sseqid" => Some(Self::Sseqid),
+            "pident" => Some(Self::Pident),
+            "length" => Some(Self::Length),
+            "mismatch" => Some(Self::Mismatch),
+            "gapopen" => Some(Self::Gapopen),
+            "qstart" => Some(Self::Qstart),
+            "qend" => Some(Self::Qend),
+            "sstart" => Some(Self::Sstart),
+            "send" => Some(Self::Send),
+            "evalue" => Some(Self::Evalue),
+            "bitscore" => Some(Self::Bitscore),
+            "score" => Some(Self::Score),
+            "stitle" => Some(Self::Stitle),
+            "qlen" => Some(Self::Qlen),
+            "slen" => Some(Self::Slen),
+            "qcovhsp" => Some(Self::Qcovhsp),
+            "scovhsp" => Some(Self::Scovhsp),
+            _ => None,
+        }
+    }
+}
+
+/// Default MarFERReT / BLASTP tabular columns:
+/// `qseqid sseqid pident length evalue bitscore stitle`.
+pub fn default_outfmt_fields() -> Vec<OutField> {
+    vec![
+        OutField::Qseqid,
+        OutField::Sseqid,
+        OutField::Pident,
+        OutField::Length,
+        OutField::Evalue,
+        OutField::Bitscore,
+        OutField::Stitle,
+    ]
+}
+
+/// Parameters controlling `blastp` search sensitivity, filtering, and parallelism.
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub max_target_seqs: usize,
+    pub max_evalue: f64,
+    pub min_pident: f64,
+    pub min_qcov: f64,
+    pub min_scov: f64,
+    pub min_length: usize,
+    pub threads: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            max_target_seqs: 25,
+            max_evalue: 1e-5,
+            min_pident: 0.0,
+            min_qcov: 0.0,
+            min_scov: 0.0,
+            min_length: 0,
+            threads: 2,
+        }
+    }
+}
+
+/// A validated gapped hit returned by `search_queries`.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub query_idx: usize,
+    pub subject_idx: u32,
+    pub raw_score: i32,
+    pub bitscore: f64,
+    pub evalue: f64,
+    pub pident: f64,
+    pub aln_len: usize,
+    pub mismatches: usize,
+    pub gap_opens: usize,
+    /// 1-based inclusive alignment coordinates.
+    pub qstart: usize,
+    pub qend: usize,
+    pub sstart: usize,
+    pub send: usize,
+    pub qlen: usize,
+    pub slen: usize,
+    pub qcovhsp: f64,
+    pub scovhsp: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiagCandidate {
+    seq_id: u32,
+    diag: i32,
+    score: i32,
+    q_start: u32,
+    q_end: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DiagCacheSlot {
+    stamp: u32,
+    seq_id: u32,
+    diag: i32,
+    q_end: u32,
+}
+
+impl Default for DiagCacheSlot {
+    fn default() -> Self {
+        Self {
+            stamp: 0,
+            seq_id: 0,
+            diag: 0,
+            q_end: 0,
+        }
+    }
+}
+
+#[inline(always)]
+fn diag_slot_idx(seq_id: u32, diag: i32) -> usize {
+    let x = (seq_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ((diag as u32 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    ((x ^ (x >> 32)) as usize) & DIAG_CACHE_MASK
+}
+
+/// Runs the two-stage DIAMOND-style protein search for `queries` against `.pdbidx` at `db_path`.
+/// Returns a flat vector of hits ordered by `(query_idx, -raw_score, evalue, subject_idx)`.
+pub fn search_queries(
+    meta: &PdbIndexMeta,
+    db_path: &Path,
+    queries: &[ProteinRecord],
+    opts: &SearchOptions,
+) -> io::Result<Vec<SearchHit>> {
+    if queries.is_empty() || meta.num_seqs == 0 {
+        return Ok(Vec::new());
+    }
+
+    let threads = opts.threads.max(1);
+    let typical_min_raw =
+        min_raw_score_for_evalue(250, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
+    let stage1_min_ungapped = (typical_min_raw * 34 / 100).clamp(24, 38);
+
+    // Precompute reduced Murphy-11 sequences once for all queries.
+    let mut query_reduced: Vec<Vec<u8>> = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut r = Vec::with_capacity(q.seq.len());
+        reduce_seq(&q.seq, &mut r);
+        query_reduced.push(r);
+    }
+
+    // Per-query surviving ungapped diagonal candidates accumulated across shapes.
+    let mut per_query_cands: Vec<Vec<DiagCandidate>> =
+        (0..queries.len()).map(|_| Vec::new()).collect();
+
+    // Stage 1: stream one shape CSR table at a time to bound peak RSS.
+    for shape_idx in 0..meta.shapes.len() {
+        let shape = meta.shapes[shape_idx].shape;
+        let table = meta.read_shape(db_path, shape_idx)?;
+
+        let chunk_size = (queries.len() + threads - 1) / threads;
+        std::thread::scope(|s| {
+            let mut rem_cands = per_query_cands.as_mut_slice();
+            let mut start_q = 0usize;
+            for _ in 0..threads {
+                if start_q >= queries.len() {
+                    break;
+                }
+                let take = chunk_size.min(queries.len() - start_q);
+                let (slice, rest) = rem_cands.split_at_mut(take);
+                rem_cands = rest;
+                let q_slice = &queries[start_q..start_q + take];
+                let qr_slice = &query_reduced[start_q..start_q + take];
+                let table_ref: &ShapeTable = &table;
+                s.spawn(move || {
+                    seed_extend_worker(
+                        meta,
+                        table_ref,
+                        shape,
+                        stage1_min_ungapped,
+                        q_slice,
+                        qr_slice,
+                        slice,
+                    );
+                });
+                start_q += take;
+            }
+        });
+        // `table` drops here before loading the next shape.
+    }
+
+    // Stage 2: parallel banded Gotoh affine-gap alignment with dynamic chunk stealing.
+    let mut per_query_hits: Vec<Vec<SearchHit>> = (0..queries.len()).map(|_| Vec::new()).collect();
+    let next_idx = AtomicUsize::new(0);
+    let batch = 32usize;
+
+    // Collect results into per-thread buckets, then merge in query order.
+    let thread_results: Vec<Vec<(usize, Vec<SearchHit>)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next_idx;
+            let cands_ref = &per_query_cands;
+            handles.push(s.spawn(move || {
+                let mut scratch = AlignScratch::default();
+                let mut local = Vec::new();
+                loop {
+                    let lo = next_ref.fetch_add(batch, Ordering::Relaxed);
+                    if lo >= queries.len() {
+                        break;
+                    }
+                    let hi = (lo + batch).min(queries.len());
+                    for qi in lo..hi {
+                        if cands_ref[qi].is_empty() {
+                            continue;
+                        }
+                        let hits = align_query_candidates(
+                            meta,
+                            qi,
+                            &queries[qi].seq,
+                            &cands_ref[qi],
+                            opts,
+                            &mut scratch,
+                        );
+                        if !hits.is_empty() {
+                            local.push((qi, hits));
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for bucket in thread_results {
+        for (qi, hits) in bucket {
+            per_query_hits[qi] = hits;
+        }
+    }
+
+    let total_hits: usize = per_query_hits.iter().map(|v| v.len()).sum();
+    let mut all_hits = Vec::with_capacity(total_hits);
+    for mut v in per_query_hits {
+        all_hits.append(&mut v);
+    }
+    Ok(all_hits)
+}
+
+fn seed_extend_worker(
+    meta: &PdbIndexMeta,
+    table: &ShapeTable,
+    shape: crate::seeds::SpacedSeed,
+    min_ungapped_score: i32,
+    queries: &[ProteinRecord],
+    query_reduced: &[Vec<u8>],
+    out_cands: &mut [Vec<DiagCandidate>],
+) {
+    let span = shape.span as usize;
+    let mut diag_cache = vec![DiagCacheSlot::default(); DIAG_CACHE_SIZE];
+    let mut stamp = 1u32;
+
+    for idx in 0..queries.len() {
+        let q_seq = &queries[idx].seq;
+        let q_red = &query_reduced[idx];
+        if q_seq.len() < span {
+            continue;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            for slot in &mut diag_cache {
+                slot.stamp = 0;
+            }
+            stamp = 1;
+        }
+
+        let cands = &mut out_cands[idx];
+        // Pre-populate cache with diagonals already discovered by previous shapes.
+        for c in cands.iter() {
+            let sidx = diag_slot_idx(c.seq_id, c.diag);
+            diag_cache[sidx] = DiagCacheSlot {
+                stamp,
+                seq_id: c.seq_id,
+                diag: c.diag,
+                q_end: c.q_end,
+            };
+        }
+
+        let max_q = q_seq.len() - span;
+        for q_pos in 0..=max_q {
+            let key = match shape.extract(q_red, q_pos) {
+                Some(k) => k,
+                None => continue,
+            };
+            let entries = table.lookup(key);
+            if entries.is_empty() {
+                continue;
+            }
+            let qp32 = q_pos as u32;
+            for entry in entries {
+                let seq_id = entry.seq_id;
+                let s_pos = entry.pos as usize;
+                let diag = s_pos as i32 - q_pos as i32;
+                let sidx = diag_slot_idx(seq_id, diag);
+                let slot = diag_cache[sidx];
+                if slot.stamp == stamp
+                    && slot.seq_id == seq_id
+                    && slot.diag == diag
+                    && qp32 < slot.q_end
+                {
+                    continue;
+                }
+
+                let s_seq = meta.seq(seq_id);
+                let hit = ungapped_extend(q_seq, s_seq, q_pos, s_pos, UNGAPPED_XDROP);
+                let cover_end = hit.q_end.max(qp32 + span as u32);
+                diag_cache[sidx] = DiagCacheSlot {
+                    stamp,
+                    seq_id,
+                    diag,
+                    q_end: cover_end,
+                };
+
+                if hit.score >= min_ungapped_score {
+                    cands.push(DiagCandidate {
+                        seq_id,
+                        diag,
+                        score: hit.score,
+                        q_start: hit.q_start,
+                        q_end: hit.q_end,
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct SubjectGroup {
+    seq_id: u32,
+    rank_score: i32,
+    best_ungapped: i32,
+    d_lo_core: i32,
+    d_hi_core: i32,
+}
+
+/// Computes the minimum integer raw score that can satisfy `evalue <= max_evalue` for a query.
+fn min_raw_score_for_evalue(qlen: usize, db_residues: u64, db_seqs: u64, max_evalue: f64) -> i32 {
+    if max_evalue <= 0.0 {
+        return i32::MAX;
+    }
+    // Analytic conservative lower bound using unadjusted space, then tighten downward if needed.
+    let eff = (qlen as f64 * db_residues as f64).max(1.0);
+    let raw_est = ((eff * KA_K / max_evalue).ln() / KA_LAMBDA).floor() as i32;
+    let mut s = raw_est.max(1);
+    while s > 1 && evalue(s - 1, qlen, db_residues, db_seqs) <= max_evalue {
+        s -= 1;
+    }
+    while evalue(s, qlen, db_residues, db_seqs) > max_evalue && s < 100_000 {
+        s += 1;
+    }
+    s
+}
+
+fn align_query_candidates(
+    meta: &PdbIndexMeta,
+    query_idx: usize,
+    q_seq: &[u8],
+    raw_cands: &[DiagCandidate],
+    opts: &SearchOptions,
+    scratch: &mut AlignScratch,
+) -> Vec<SearchHit> {
+    let qlen = q_seq.len();
+    let min_raw = min_raw_score_for_evalue(qlen, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
+
+    // Group diagonal hits by subject and deduplicate identical diagonals.
+    let mut sorted = raw_cands.to_vec();
+    sorted.sort_unstable_by(|a, b| {
+        a.seq_id
+            .cmp(&b.seq_id)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.diag.cmp(&b.diag))
+    });
+
+    let min_chain_score = (min_raw * 38 / 100).clamp(24, 44);
+    let mut groups: Vec<SubjectGroup> = Vec::new();
+    let mut idx = 0usize;
+    while idx < sorted.len() {
+        let sid = sorted[idx].seq_id;
+        let start = idx;
+        while idx < sorted.len() && sorted[idx].seq_id == sid {
+            idx += 1;
+        }
+        let slice = &sorted[start..idx];
+        let best = slice[0];
+
+        // Chain non-overlapping ungapped HSPs within +-192 of the best diagonal to rank indel-rich homologs accurately.
+        let mut chain_score = best.score;
+        let mut d_lo = best.diag;
+        let mut d_hi = best.diag;
+        let mut kept: [(u32, u32); 4] = [(best.q_start, best.q_end), (0, 0), (0, 0), (0, 0)];
+        let mut kept_n = 1usize;
+
+        for c in &slice[1..] {
+            if (c.diag - best.diag).abs() > 192 {
+                continue;
+            }
+            if c.diag == best.diag && c.q_start < best.q_end && c.q_end > best.q_start {
+                continue;
+            }
+            let overlaps = kept[..kept_n]
+                .iter()
+                .any(|&(qs, qe)| c.q_start < qe && c.q_end > qs);
+            if !overlaps && kept_n < 4 {
+                chain_score += c.score.saturating_sub(12);
+                d_lo = d_lo.min(c.diag);
+                d_hi = d_hi.max(c.diag);
+                kept[kept_n] = (c.q_start, c.q_end);
+                kept_n += 1;
+            }
+        }
+
+        if chain_score < min_chain_score {
+            continue;
+        }
+
+        groups.push(SubjectGroup {
+            seq_id: sid,
+            rank_score: chain_score,
+            best_ungapped: best.score,
+            d_lo_core: d_lo,
+            d_hi_core: d_hi,
+        });
+    }
+
+    groups.sort_unstable_by(|a, b| {
+        b.rank_score
+            .cmp(&a.rank_score)
+            .then_with(|| b.best_ungapped.cmp(&a.best_ungapped))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
+    });
+
+    let max_eval = (opts.max_target_seqs.saturating_mul(8)).clamp(20, 128);
+    if groups.len() > max_eval {
+        groups.truncate(max_eval);
+    }
+
+    let mut hits: Vec<SearchHit> = Vec::with_capacity(opts.max_target_seqs.min(groups.len()));
+    let mut worst_kept_score = min_raw;
+
+    for (rank, g) in groups.iter().enumerate() {
+        // Early stop if we already filled max_target_seqs and remaining ungapped ranks are far weaker.
+        if hits.len() >= opts.max_target_seqs
+            && rank >= opts.max_target_seqs.max(6)
+            && (g.rank_score * 2 + 30) < worst_kept_score
+        {
+            break;
+        }
+
+        let s_seq = meta.seq(g.seq_id);
+        let min_len = qlen.min(s_seq.len());
+        let screen_pad = (min_len / 14).clamp(28, 56) as i32;
+        let (raw_score, _, _) = banded_gotoh_score_only(
+            q_seq,
+            s_seq,
+            g.d_lo_core - screen_pad,
+            g.d_hi_core + screen_pad,
+            scratch,
+        );
+        if raw_score < min_raw {
+            continue;
+        }
+        if hits.len() >= opts.max_target_seqs && raw_score < worst_kept_score {
+            continue;
+        }
+
+        let align_pad = (min_len / 8).clamp(48, 128) as i32;
+        let aln = match banded_gotoh_align(
+            q_seq,
+            s_seq,
+            g.d_lo_core - align_pad,
+            g.d_hi_core + align_pad,
+            scratch,
+        ) {
+            Some(a) => a,
+            None => continue,
+        };
+        let ev = evalue(aln.score, qlen, meta.total_residues, meta.num_seqs as u64);
+        if ev > opts.max_evalue {
+            continue;
+        }
+        let pid = aln.pident();
+        let qcov = aln.qcov(qlen);
+        let scov = aln.scov(s_seq.len());
+        if pid < opts.min_pident
+            || qcov < opts.min_qcov
+            || scov < opts.min_scov
+            || aln.aln_len < opts.min_length
+        {
+            continue;
+        }
+
+        hits.push(SearchHit {
+            query_idx,
+            subject_idx: g.seq_id,
+            raw_score: aln.score,
+            bitscore: bitscore(aln.score),
+            evalue: ev,
+            pident: pid,
+            aln_len: aln.aln_len,
+            mismatches: aln.mismatches,
+            gap_opens: aln.gap_opens,
+            qstart: aln.q_start + 1,
+            qend: aln.q_end,
+            sstart: aln.s_start + 1,
+            send: aln.s_end,
+            qlen,
+            slen: s_seq.len(),
+            qcovhsp: qcov,
+            scovhsp: scov,
+        });
+
+        if hits.len() > opts.max_target_seqs {
+            hits.sort_unstable_by(|a, b| {
+                b.raw_score
+                    .cmp(&a.raw_score)
+                    .then_with(|| a.evalue.total_cmp(&b.evalue))
+                    .then_with(|| a.subject_idx.cmp(&b.subject_idx))
+            });
+            hits.truncate(opts.max_target_seqs);
+            worst_kept_score = hits.last().unwrap().raw_score;
+        } else if hits.len() == opts.max_target_seqs {
+            worst_kept_score = hits
+                .iter()
+                .map(|h| h.raw_score)
+                .min()
+                .unwrap_or(min_raw)
+                .max(min_raw);
+        }
+    }
+
+    hits.sort_unstable_by(|a, b| {
+        b.raw_score
+            .cmp(&a.raw_score)
+            .then_with(|| a.evalue.total_cmp(&b.evalue))
+            .then_with(|| a.subject_idx.cmp(&b.subject_idx))
+    });
+    hits.truncate(opts.max_target_seqs);
+    hits
+}
+
+/// Formats bitscore matching DIAMOND/BLAST conventions (`690` for `>= 100`, `51.6` for `< 100`).
+pub fn format_bitscore(bs: f64) -> String {
+    if bs >= 100.0 {
+        format!("{:.0}", bs)
+    } else {
+        format!("{:.1}", bs)
+    }
+}
+
+/// Formats E-value in compact scientific notation matching DIAMOND/BLAST (`2.02e-46` or `0.0`).
+pub fn format_evalue(ev: f64) -> String {
+    if ev == 0.0 {
+        "0.0".to_string()
+    } else if ev < 1e-3 || ev >= 1e4 {
+        format!("{:.2e}", ev)
+    } else {
+        format!("{:.4}", ev)
+    }
+}
+
+/// Formats a single `SearchHit` as a tab-separated `--outfmt 6` line.
+pub fn format_outfmt6_line(
+    hit: &SearchHit,
+    queries: &[ProteinRecord],
+    meta: &PdbIndexMeta,
+    fields: &[OutField],
+) -> String {
+    let mut line = String::with_capacity(128);
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            line.push('\t');
+        }
+        match field {
+            OutField::Qseqid => line.push_str(&queries[hit.query_idx].id),
+            OutField::Sseqid => line.push_str(meta.id(hit.subject_idx)),
+            OutField::Pident => line.push_str(&format!("{:.1}", hit.pident)),
+            OutField::Length => line.push_str(&hit.aln_len.to_string()),
+            OutField::Mismatch => line.push_str(&hit.mismatches.to_string()),
+            OutField::Gapopen => line.push_str(&hit.gap_opens.to_string()),
+            OutField::Qstart => line.push_str(&hit.qstart.to_string()),
+            OutField::Qend => line.push_str(&hit.qend.to_string()),
+            OutField::Sstart => line.push_str(&hit.sstart.to_string()),
+            OutField::Send => line.push_str(&hit.send.to_string()),
+            OutField::Evalue => line.push_str(&format_evalue(hit.evalue)),
+            OutField::Bitscore => line.push_str(&format_bitscore(hit.bitscore)),
+            OutField::Score => line.push_str(&hit.raw_score.to_string()),
+            OutField::Stitle => line.push_str(meta.title(hit.subject_idx)),
+            OutField::Qlen => line.push_str(&hit.qlen.to_string()),
+            OutField::Slen => line.push_str(&hit.slen.to_string()),
+            OutField::Qcovhsp => line.push_str(&format!("{:.1}", hit.qcovhsp)),
+            OutField::Scovhsp => line.push_str(&format!("{:.1}", hit.scovhsp)),
+        }
+    }
+    line
+}

@@ -1,0 +1,477 @@
+mod encoder;
+mod features;
+mod graph;
+mod io;
+mod louvain;
+
+use encoder::{build_marker_conflict_pairs, ContrastiveMlp};
+use features::{build_features_from_contigs, build_features_from_precomputed};
+use graph::{build_knn_graph, MarkerBitset};
+use io::{
+    read_depths, read_fasta, read_features_tsv, read_markers, write_bin_fastas, write_contig2bin,
+    write_features_tsv, DepthTable,
+};
+use louvain::{cluster_leiden, recluster_with_markers, ClusterObjective};
+
+use std::collections::HashMap;
+use std::env;
+use std::path::PathBuf;
+use std::process;
+use std::time::Instant;
+
+struct Config {
+    fasta: Option<PathBuf>,
+    depths: Option<PathBuf>,
+    features_in: Option<PathBuf>,
+    save_features: Option<PathBuf>,
+    markers: Option<PathBuf>,
+    out: PathBuf,
+    out_bins_dir: Option<PathBuf>,
+    bin_prefix: String,
+    min_len: usize,
+    ml_min_len: usize,
+    min_bin_bp: usize,
+    threads: usize,
+    seed: u64,
+    epochs: usize,
+    knn: usize,
+    objective: ClusterObjective,
+    resolution: f64,
+    restarts: usize,
+}
+
+fn print_usage() {
+    eprintln!(
+        "semibin-rs 0.2.0 — Pure-Rust self-supervised contrastive metagenomic binner\n\n\
+         USAGE:\n\
+         \tsemibin-rs --fasta contigs.fa --depths depths.txt --out out_contig2bin.tsv [OPTIONS]\n\
+         \tsemibin-rs --features features.tsv --out out_contig2bin.tsv [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \t--fasta <PATH>          Input assembly FASTA\n\
+         \t--depths <PATH>         MetaBAT2 JGI depth table or contig\\tdepth TSV\n\
+         \t--features <PATH>       Precomputed features TSV (alternative to --fasta/--depths)\n\
+         \t--save-features <PATH>  Write extracted TNF+depth features TSV for reuse\n\
+         \t--markers <PATH>        Optional SCG markers (.json or contig\\tmarker TSV)\n\
+         \t--out <PATH>            Output contig2bin TSV (required)\n\
+         \t--out-bins-dir <DIR>    Optional directory to write per-bin FASTA files\n\
+         \t--bin-prefix <STR>      Bin ID prefix (default: semibin_rs)\n\
+         \t--min-len <INT>         Minimum contig length in bp (default: 2000)\n\
+         \t--ml-min-len <INT>      Minimum contig length to split for must-link pairs (default: 4000)\n\
+         \t--min-bin-bp <INT>      Minimum total bin size in bp (default: 200000)\n\
+         \t--threads <INT>         Worker threads (default: 8)\n\
+         \t--seed <INT>            Deterministic RNG seed (default: 42)\n\
+         \t--epochs <INT>          Contrastive MLP training epochs (default: 15)\n\
+         \t--knn <INT>             kNN neighborhood size (default: 25)\n\
+         \t--objective <STR>       Leiden objective: map, cpm, or modularity (default: map)\n\
+         \t--resolution <FLOAT>    Clustering resolution parameter gamma (default: 1.0)\n\
+         \t--restarts <INT>        Parallel Leiden restarts (default: 6)\n\
+         \t-h, --help              Print help"
+    );
+}
+
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() <= 1 {
+        print_usage();
+        process::exit(1);
+    }
+
+    let mut cfg = Config {
+        fasta: None,
+        depths: None,
+        features_in: None,
+        save_features: None,
+        markers: None,
+        out: PathBuf::new(),
+        out_bins_dir: None,
+        bin_prefix: "semibin_rs".to_string(),
+        min_len: 2000,
+        ml_min_len: 4000,
+        min_bin_bp: 200_000,
+        threads: 8,
+        seed: 42,
+        epochs: 15,
+        knn: 25,
+        objective: ClusterObjective::MapEquation,
+        resolution: 1.0,
+        restarts: 6,
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("Missing value for {}", flag))
+        };
+        match flag {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--fasta" | "-i" => cfg.fasta = Some(PathBuf::from(next_val(&mut i)?)),
+            "--depths" | "-d" => cfg.depths = Some(PathBuf::from(next_val(&mut i)?)),
+            "--features" => cfg.features_in = Some(PathBuf::from(next_val(&mut i)?)),
+            "--save-features" => cfg.save_features = Some(PathBuf::from(next_val(&mut i)?)),
+            "--markers" => cfg.markers = Some(PathBuf::from(next_val(&mut i)?)),
+            "--out" | "-o" => cfg.out = PathBuf::from(next_val(&mut i)?),
+            "--out-bins-dir" => cfg.out_bins_dir = Some(PathBuf::from(next_val(&mut i)?)),
+            "--bin-prefix" => cfg.bin_prefix = next_val(&mut i)?,
+            "--min-len" => {
+                cfg.min_len = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --min-len".to_string())?
+            }
+            "--ml-min-len" => {
+                cfg.ml_min_len = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --ml-min-len".to_string())?
+            }
+            "--min-bin-bp" => {
+                cfg.min_bin_bp = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --min-bin-bp".to_string())?
+            }
+            "--threads" | "-t" | "-p" => {
+                cfg.threads = next_val(&mut i)?
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid --threads".to_string())?
+                    .max(1)
+            }
+            "--seed" => {
+                cfg.seed = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --seed".to_string())?
+            }
+            "--epochs" => {
+                cfg.epochs = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --epochs".to_string())?
+            }
+            "--knn" | "-k" => {
+                cfg.knn = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --knn".to_string())?
+            }
+            "--objective" => {
+                cfg.objective = ClusterObjective::from_str(&next_val(&mut i)?)?;
+            }
+            "--resolution" => {
+                cfg.resolution = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --resolution".to_string())?
+            }
+            "--restarts" => {
+                cfg.restarts = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid --restarts".to_string())?
+            }
+            other => return Err(format!("Unknown argument: {}", other)),
+        }
+        i += 1;
+    }
+
+    if cfg.out.as_os_str().is_empty() {
+        return Err("Missing required argument --out".to_string());
+    }
+    if cfg.fasta.is_none() && cfg.features_in.is_none() {
+        return Err("Must provide either --fasta or --features".to_string());
+    }
+    Ok(cfg)
+}
+
+fn run(cfg: &Config) -> Result<(), String> {
+    let t0 = Instant::now();
+
+    // Stage 1: Load inputs and extract canonical 136-dim TNF + depth features.
+    let (contigs_opt, names, lengths, ds) = if let Some(ref feat_path) = cfg.features_in {
+        let pf = read_features_tsv(feat_path, cfg.min_len)?;
+        let ds = build_features_from_precomputed(
+            pf.tnf,
+            &pf.lengths,
+            pf.n_samples,
+            pf.has_var,
+            pf.depth_mean,
+            pf.depth_var,
+            cfg.ml_min_len,
+            cfg.seed,
+        );
+        (None, pf.names, pf.lengths, ds)
+    } else {
+        let fasta_path = cfg.fasta.as_ref().unwrap();
+        let contigs = read_fasta(fasta_path, cfg.min_len)?;
+        let depths = if let Some(ref dp) = cfg.depths {
+            read_depths(dp)?
+        } else {
+            DepthTable {
+                n_samples: 0,
+                has_var: false,
+                map: HashMap::new(),
+            }
+        };
+        let names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+        let lengths: Vec<usize> = contigs.iter().map(|c| c.seq.len()).collect();
+        let ds = build_features_from_contigs(&contigs, &depths, cfg.ml_min_len, cfg.threads);
+        (Some(contigs), names, lengths, ds)
+    };
+
+    if let Some(ref sf) = cfg.save_features {
+        write_features_tsv(
+            sf,
+            &names,
+            &lengths,
+            &ds.raw_tnf,
+            ds.n_samples,
+            ds.has_var,
+            &ds.depth_mean,
+            &ds.depth_var,
+        )?;
+    }
+
+    let t_feat = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "[semibin-rs] Stage 1 features: {} contigs (>={} bp, {:.2} Mb), {} samples (var={}), {} must-link pairs, dim={} ({:.2}s)",
+        ds.n_contigs,
+        cfg.min_len,
+        lengths.iter().sum::<usize>() as f64 / 1e6,
+        ds.n_samples,
+        ds.has_var,
+        ds.ml_parent.len(),
+        ds.feat_dim,
+        t_feat
+    );
+
+    if ds.n_contigs == 0 {
+        write_contig2bin(&cfg.out, &[])?;
+        return Ok(());
+    }
+
+    let markers_opt = match cfg.markers {
+        Some(ref mp) => Some(read_markers(mp)?),
+        None => None,
+    };
+    let marker_conflicts = match markers_opt {
+        Some(ref m) => build_marker_conflict_pairs(&names, m, 200_000),
+        None => Vec::new(),
+    };
+    if !marker_conflicts.is_empty() {
+        eprintln!(
+            "[semibin-rs] Loaded {} marker-conflict cannot-link pairs",
+            marker_conflicts.len()
+        );
+    }
+
+    // Stage 2: Self-supervised contrastive MLP embedding.
+    let t2 = Instant::now();
+    let mut model = ContrastiveMlp::new(ds.feat_dim, cfg.seed);
+    let final_loss = model.train(&ds, &marker_conflicts, cfg.epochs, cfg.seed, cfg.threads);
+    let emb = model.embed_all(&ds.x, ds.n_contigs, cfg.threads);
+    let t_train = t2.elapsed().as_secs_f64();
+    eprintln!(
+        "[semibin-rs] Stage 2 contrastive MLP: {} epochs, final_loss={:.4}, emb={}x64 ({:.2}s)",
+        cfg.epochs, final_loss, ds.n_contigs, t_train
+    );
+
+    // Stage 3: kNN cosine + abundance-weighted depth affinity graph + multi-level Leiden clustering.
+    let t3 = Instant::now();
+    let marker_bits = match markers_opt {
+        Some(ref m) => MarkerBitset::from_markers(&names, m),
+        None => MarkerBitset::empty(ds.n_contigs),
+    };
+    let edges = build_knn_graph(&ds, &emb, cfg.knn, &marker_bits, cfg.seed, cfg.threads);
+    let t_graph = t3.elapsed().as_secs_f64();
+
+    let t4 = Instant::now();
+    let (mut labels, obj_score) = cluster_leiden(
+        ds.n_contigs,
+        &edges,
+        cfg.objective,
+        cfg.resolution,
+        cfg.restarts,
+        cfg.seed,
+        cfg.threads,
+    );
+    let mut n_splits = 0usize;
+    if let Some(ref m) = markers_opt {
+        n_splits = recluster_with_markers(
+            &mut labels,
+            &lengths,
+            &names,
+            m,
+            &ds,
+            &emb,
+            &edges,
+            cfg.objective,
+            cfg.resolution,
+            cfg.min_bin_bp,
+            cfg.seed,
+        );
+    }
+    let t_cluster = t4.elapsed().as_secs_f64();
+    eprintln!(
+        "[semibin-rs] Stage 3 graph+Leiden({}): {} edges ({:.2}s), score={:.4}, scg_splits={} ({:.2}s)",
+        cfg.objective.as_str(),
+        edges.len(),
+        t_graph,
+        obj_score,
+        n_splits,
+        t_cluster
+    );
+
+    // Filter bins by minimum total bp and sort deterministically by descending total bp.
+    let max_lbl = labels.iter().copied().max().unwrap_or(0);
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); max_lbl + 1];
+    let mut group_bp: Vec<usize> = vec![0; max_lbl + 1];
+    for (ci, &lbl) in labels.iter().enumerate() {
+        groups[lbl].push(ci);
+        group_bp[lbl] += lengths[ci];
+    }
+
+    let mut kept: Vec<(usize, usize, String)> = Vec::new();
+    for (lbl, members) in groups.iter().enumerate() {
+        if group_bp[lbl] >= cfg.min_bin_bp && !members.is_empty() {
+            let first_name = names[members[0]].clone();
+            kept.push((group_bp[lbl], lbl, first_name));
+        }
+    }
+    kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut assignments: Vec<(String, String)> = Vec::new();
+    let mut bin_members: Vec<(String, Vec<usize>)> = Vec::with_capacity(kept.len());
+    let mut total_binned_bp = 0usize;
+
+    for (rank, &(bp, lbl, _)) in kept.iter().enumerate() {
+        let bin_id = format!("{}_{:03}", cfg.bin_prefix, rank + 1);
+        total_binned_bp += bp;
+        let members = &groups[lbl];
+        for &ci in members {
+            assignments.push((names[ci].clone(), bin_id.clone()));
+        }
+        bin_members.push((bin_id, members.clone()));
+    }
+
+    write_contig2bin(&cfg.out, &assignments)?;
+    if let Some(ref bin_dir) = cfg.out_bins_dir {
+        if let Some(ref contigs) = contigs_opt {
+            write_bin_fastas(bin_dir, contigs, &bin_members)?;
+        } else {
+            return Err("--out-bins-dir requires --fasta input".to_string());
+        }
+    }
+
+    eprintln!(
+        "[semibin-rs] Done: {} bins (>={} kb), {} contigs binned ({:.2} Mb), total {:.2}s",
+        kept.len(),
+        cfg.min_bin_bp / 1000,
+        assignments.len(),
+        total_binned_bp as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+
+    Ok(())
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[semibin-rs] Error: {}", e);
+            process::exit(1);
+        }
+    };
+    if let Err(e) = run(&cfg) {
+        eprintln!("[semibin-rs] Error: {}", e);
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use encoder::Rng;
+    use io::Contig;
+
+    fn make_genome_seq(rng: &mut Rng, len: usize, gc_prob: f32) -> Vec<u8> {
+        let mut seq = Vec::with_capacity(len);
+        for _ in 0..len {
+            let u = rng.next_f32();
+            let b = if u < gc_prob * 0.5 {
+                b'G'
+            } else if u < gc_prob {
+                b'C'
+            } else if u < gc_prob + (1.0 - gc_prob) * 0.5 {
+                b'A'
+            } else {
+                b'T'
+            };
+            seq.push(b);
+        }
+        seq
+    }
+
+    #[test]
+    fn end_to_end_synthetic_two_species_deterministic() {
+        let mut rng = Rng::from_seed(777);
+        let mut contigs = Vec::new();
+        let mut depth_map = HashMap::new();
+
+        // Species A: GC 0.35, depth ~8x, 30 contigs of 8 kb (240 kb total).
+        for i in 0..30 {
+            let name = format!("spA_{}", i);
+            let seq = make_genome_seq(&mut rng, 8000, 0.35);
+            contigs.push(Contig { name: name.clone(), seq });
+            let d = 8.0 + (rng.next_f32() - 0.5) * 1.5;
+            depth_map.insert(name, (vec![d], vec![12.0]));
+        }
+        // Species B: GC 0.65, depth ~25x, 30 contigs of 8 kb (240 kb total).
+        for i in 0..30 {
+            let name = format!("spB_{}", i);
+            let seq = make_genome_seq(&mut rng, 8000, 0.65);
+            contigs.push(Contig { name: name.clone(), seq });
+            let d = 25.0 + (rng.next_f32() - 0.5) * 2.5;
+            depth_map.insert(name, (vec![d], vec![35.0]));
+        }
+
+        let depths = DepthTable {
+            n_samples: 1,
+            has_var: true,
+            map: depth_map,
+        };
+
+        let ds = build_features_from_contigs(&contigs, &depths, 4000, 4);
+        assert_eq!(ds.n_contigs, 60);
+        assert_eq!(ds.ml_parent.len(), 60);
+
+        let mut m1 = ContrastiveMlp::new(ds.feat_dim, 42);
+        m1.train(&ds, &[], 12, 42, 4);
+        let e1 = m1.embed_all(&ds.x, ds.n_contigs, 4);
+
+        let mut m2 = ContrastiveMlp::new(ds.feat_dim, 42);
+        m2.train(&ds, &[], 12, 42, 4);
+        let e2 = m2.embed_all(&ds.x, ds.n_contigs, 4);
+        assert_eq!(e1, e2, "training and inference must be deterministic");
+
+        let empty_bits = MarkerBitset::empty(ds.n_contigs);
+        let edges = build_knn_graph(&ds, &e1, 25, &empty_bits, 42, 4);
+        let (labels, _score) = cluster_leiden(
+            ds.n_contigs,
+            &edges,
+            ClusterObjective::MapEquation,
+            1.0,
+            4,
+            42,
+            4,
+        );
+
+        // Verify all Species A contigs share one bin and all Species B contigs share another.
+        let lbl_a = labels[0];
+        let lbl_b = labels[30];
+        assert_ne!(lbl_a, lbl_b);
+        for i in 0..30 {
+            assert_eq!(labels[i], lbl_a, "spA contig {} misassigned", i);
+            assert_eq!(labels[30 + i], lbl_b, "spB contig {} misassigned", i);
+        }
+    }
+}

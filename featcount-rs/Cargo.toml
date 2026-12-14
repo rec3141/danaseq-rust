@@ -1,0 +1,11 @@
+[package]
+name = "featcount-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust multi-threaded BAM/SAM feature quantification (counts, TPM/RPKM/CPM) and per-gene depth/breadth calculator"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

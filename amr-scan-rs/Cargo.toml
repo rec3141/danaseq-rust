@@ -1,0 +1,13 @@
+[package]
+name = "amr-scan-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust AMR, point-mutation, virulence, and CAZyme (dbCAN) scanner"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

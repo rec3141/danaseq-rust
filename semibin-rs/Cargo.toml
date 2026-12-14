@@ -1,0 +1,14 @@
+[package]
+name = "semibin-rs"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust metagenomic binner implementing self-supervised must-link/cannot-link contrastive embedding, IVF-accelerated affinity graph, and Leiden MapEquation/CPM clustering."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

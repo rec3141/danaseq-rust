@@ -1,0 +1,11 @@
+[package]
+name = "protalign-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust DIAMOND-style protein aligner with Murphy-11 spaced seeds, BLOSUM62 Gotoh alignment, and MarFERReT contig rollup"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,11 @@
+[package]
+name = "sketch-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust offline MinHash/FracMinHash 31-mer sketcher and taxonomic classifier for danaSeq"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,1284 @@
+//! End-to-end CheckM2 prediction pipeline: bin discovery, parallel gene calling
+//! (`orfcall-rs` or `prodigal`), protein alignment (`diamond` or `protalign-rs`),
+//! pure-Rust feature extraction, LightGBM + Keras CNN inference, and eukaryote guard.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::features::{
+    compute_coding_density_from_gff, compute_genome_stats, compute_protein_metadata,
+    parse_diamond_results, GenomeStats, KeggSchema, ProteinMetadata, DIAMOND_HEADER_SEPARATOR,
+};
+use crate::json::parse_json;
+use crate::lgbm::LgbmModel;
+use crate::specific::{cosine_decider, divergence_note, MinMaxScaler, SparseRefMatrix, SpecificCnn};
+use crate::zlib::open_maybe_gz;
+
+const DIAMOND_QUERY_COVER: &str = "80";
+const DIAMOND_SUBJECT_COVER: &str = "80";
+const DIAMOND_PERCENT_ID: &str = "30";
+const DIAMOND_EVALUE: &str = "1e-05";
+const DIAMOND_CHUNK_SIZE: usize = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelMode {
+    Auto,
+    General,
+    Specific,
+    AllModels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneCaller {
+    Auto,
+    OrfcallRs,
+    Prodigal,
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictConfig {
+    pub inputs: Vec<PathBuf>,
+    pub output_dir: PathBuf,
+    pub extension: String,
+    pub genes_supplied: bool,
+    pub diamond_results: Option<PathBuf>,
+    pub protein_dir: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub database_path: Option<PathBuf>,
+    pub threads: usize,
+    pub mode: ModelMode,
+    pub gene_caller: GeneCaller,
+    pub ttable: Option<u8>,
+    pub lowmem: bool,
+    pub force: bool,
+    pub resume: bool,
+    pub stdout: bool,
+    pub remove_intermediates: bool,
+    pub dbg_cos: bool,
+    pub euk_guard: bool,
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinInput {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinCallResult {
+    pub name: String,
+    pub faa_path: PathBuf,
+    pub ttable: u8,
+    pub coding_density: f64,
+    pub genome_stats: GenomeStats,
+    pub protein_meta: ProteinMetadata,
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictionRow {
+    pub name: String,
+    pub completeness: f64,
+    pub completeness_general: f64,
+    pub completeness_specific: f64,
+    pub contamination: f64,
+    pub model_used: String,
+    pub cosine_similarity: f64,
+    pub ttable: Option<u8>,
+    pub coding_density: Option<f64>,
+    pub contig_n50: Option<u64>,
+    pub avg_gene_len: Option<f64>,
+    pub genome_size: Option<u64>,
+    pub gc_content: Option<f64>,
+    pub total_cds: Option<u64>,
+    pub total_contigs: Option<u64>,
+    pub max_contig_len: Option<u64>,
+    pub additional_notes: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedAssets {
+    pub models_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+/// Resolves CheckM2 models and data directories from CLI overrides, environment variables,
+/// or standard system installation locations.
+pub fn resolve_assets(
+    models_override: Option<&Path>,
+    data_override: Option<&Path>,
+) -> Result<ResolvedAssets, String> {
+    let mut model_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = models_override {
+        model_candidates.push(p.to_path_buf());
+    }
+    if let Ok(env_p) = std::env::var("CHECKM2_MODELS_DIR") {
+        if !env_p.is_empty() {
+            model_candidates.push(PathBuf::from(env_p));
+        }
+    }
+    if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
+        if !conda_prefix.is_empty() {
+            let cp = PathBuf::from(conda_prefix);
+            model_candidates.push(cp.join("models"));
+            if let Ok(lib_entries) = fs::read_dir(cp.join("lib")) {
+                for ent in lib_entries.flatten() {
+                    let p = ent.path().join("site-packages/checkm2/models");
+                    if p.is_dir() {
+                        model_candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let models_dir = model_candidates
+        .into_iter()
+        .find(|d| d.join("general_model_COMP.gbm").is_file() && d.join("model_CONT.gbm").is_file())
+        .ok_or_else(|| {
+            "Could not locate CheckM2 model files (general_model_COMP.gbm, model_CONT.gbm). Pass --models-dir <dir> or set CHECKM2_MODELS_DIR.".to_string()
+        })?;
+
+    let mut data_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = data_override {
+        data_candidates.push(p.to_path_buf());
+    }
+    if let Ok(env_p) = std::env::var("CHECKM2_DATA_DIR") {
+        if !env_p.is_empty() {
+            data_candidates.push(PathBuf::from(env_p));
+        }
+    }
+    if let Some(parent) = models_dir.parent() {
+        data_candidates.push(parent.join("data"));
+    }
+    data_candidates.push(models_dir.clone());
+    if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
+        if !conda_prefix.is_empty() {
+            let cp = PathBuf::from(conda_prefix);
+            if let Ok(lib_entries) = fs::read_dir(cp.join("lib")) {
+                for ent in lib_entries.flatten() {
+                    let p = ent.path().join("site-packages/checkm2/data");
+                    if p.is_dir() {
+                        data_candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let data_dir = data_candidates
+        .into_iter()
+        .find(|d| {
+            d.join("feature_ordering.json").is_file()
+                && d.join("kegg_path_category_mapping.json").is_file()
+                && d.join("module_definitions.json").is_file()
+        })
+        .ok_or_else(|| {
+            "Could not locate CheckM2 data JSONs (feature_ordering.json, etc.). Pass --data-dir <dir>.".to_string()
+        })?;
+
+    Ok(ResolvedAssets {
+        models_dir,
+        data_dir,
+    })
+}
+
+pub fn resolve_database_path(override_path: Option<&Path>, models_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(p) = override_path {
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(p) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e == "dmnd" || e == "pdbidx")
+                        .unwrap_or(false)
+                    {
+                        return Ok(ep);
+                    }
+                }
+            }
+            return Err(format!("No .dmnd or .pdbidx database found in '{}'", p.display()));
+        }
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!("Database path '{}' does not exist", p.display()));
+    }
+
+    if let Ok(env_db) = std::env::var("CHECKM2DB") {
+        let p = PathBuf::from(env_db);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    if let Some(parent) = models_dir.parent() {
+        let dp_json = parent.join("version").join("diamond_path.json");
+        if let Ok(text) = fs::read_to_string(&dp_json) {
+            if let Ok(val) = parse_json(&text) {
+                if let Some(db_str) = val.get("DBPATH").and_then(|v| v.as_str()) {
+                    let p = PathBuf::from(db_str);
+                    if p.is_file() {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    }
+
+    Err("Could not locate CheckM2 DIAMOND database. Pass --database_path <file.dmnd> or set CHECKM2DB.".to_string())
+}
+
+/// Discovers input bins from either a directory or explicit file list.
+pub fn discover_bins(inputs: &[PathBuf], extension: &str) -> Result<Vec<BinInput>, String> {
+    let ext_dot = if extension.starts_with('.') {
+        extension.to_string()
+    } else {
+        format!(".{}", extension)
+    };
+    let ext_gz = format!("{}.gz", ext_dot);
+
+    let mut bins = Vec::new();
+    if inputs.len() == 1 && inputs[0].is_dir() {
+        let dir = &inputs[0];
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("Failed to read input directory '{}': {}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = match path.file_name().and_then(|n| n.to_str()) {
+                Some(s) => s,
+                None => continue,
+            };
+            if !(fname.ends_with(&ext_dot) || fname.ends_with(&ext_gz)) {
+                continue;
+            }
+            if fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
+                continue;
+            }
+            let name = strip_bin_name(fname);
+            bins.push(BinInput { name, path });
+        }
+    } else {
+        for p in inputs {
+            if p.is_dir() {
+                continue;
+            }
+            if !p.is_file() {
+                return Err(format!("Input file '{}' does not exist", p.display()));
+            }
+            if fs::metadata(p).map(|m| m.len() == 0).unwrap_or(true) {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("Invalid filename '{}'", p.display()))?;
+            let name = strip_bin_name(fname);
+            bins.push(BinInput {
+                name,
+                path: p.clone(),
+            });
+        }
+    }
+
+    if bins.is_empty() {
+        return Err(format!(
+            "No non-empty input bins found (extension '{}'). Check -i and -x.",
+            ext_dot
+        ));
+    }
+
+    bins.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(bins)
+}
+
+/// Strips `.gz` and the FASTA/FAA extension to recover CheckM2's bin basename.
+pub fn strip_bin_name(filename: &str) -> String {
+    let base = filename.strip_suffix(".gz").unwrap_or(filename);
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => base[..idx].to_string(),
+        _ => base.to_string(),
+    }
+}
+
+fn find_executable(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(bin_dir) = std::env::var("DANASEQ_BIN_DIR") {
+        if !bin_dir.is_empty() {
+            let cand = Path::new(&bin_dir).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_gene_caller(pref: GeneCaller) -> Result<(GeneCaller, PathBuf), String> {
+    let extra_rust: [&str; 0] = [];
+    let extra_std = ["/usr/local/bin", "/usr/bin"];
+    match pref {
+        GeneCaller::OrfcallRs => {
+            let bin = find_executable("orfcall-rs", &extra_rust)
+                .ok_or_else(|| "Requested --gene-caller orfcall-rs but binary not found".to_string())?;
+            Ok((GeneCaller::OrfcallRs, bin))
+        }
+        GeneCaller::Prodigal => {
+            let bin = find_executable("prodigal", &extra_std)
+                .ok_or_else(|| "Requested --gene-caller prodigal but binary not found".to_string())?;
+            Ok((GeneCaller::Prodigal, bin))
+        }
+        GeneCaller::Auto => {
+            if let Some(bin) = find_executable("orfcall-rs", &extra_rust) {
+                Ok((GeneCaller::OrfcallRs, bin))
+            } else if let Some(bin) = find_executable("prodigal", &extra_std) {
+                Ok((GeneCaller::Prodigal, bin))
+            } else {
+                Err("Neither orfcall-rs nor prodigal found in PATH".to_string())
+            }
+        }
+    }
+}
+
+fn run_single_bin_gene_call(
+    bin: &BinInput,
+    protein_dir: &Path,
+    caller: GeneCaller,
+    caller_bin: &Path,
+    forced_ttable: Option<u8>,
+) -> Result<BinCallResult, String> {
+    let genome_stats = compute_genome_stats(&bin.path)?;
+    let tables: Vec<u8> = match forced_ttable {
+        Some(t) => vec![t],
+        None => vec![11, 4],
+    };
+
+    // Prodigal cannot read .gz directly, so decompress into a temporary FASTA when needed.
+    let mut temp_decompressed: Option<PathBuf> = None;
+    let input_for_caller = if caller == GeneCaller::Prodigal
+        && bin
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gz"))
+            .unwrap_or(false)
+    {
+        let tmp_fa = protein_dir.join(format!(".tmp_{}.fna", bin.name));
+        let mut reader = open_maybe_gz(&bin.path)
+            .map_err(|e| format!("Failed to decompress '{}': {}", bin.path.display(), e))?;
+        let mut out = BufWriter::new(
+            File::create(&tmp_fa)
+                .map_err(|e| format!("Failed to create '{}': {}", tmp_fa.display(), e))?,
+        );
+        std::io::copy(&mut reader, &mut out)
+            .map_err(|e| format!("Failed copying decompressed FASTA: {}", e))?;
+        out.flush().map_err(|e| e.to_string())?;
+        temp_decompressed = Some(tmp_fa.clone());
+        tmp_fa
+    } else {
+        bin.path.clone()
+    };
+
+    let mut cd_by_table: HashMap<u8, f64> = HashMap::new();
+    for &tt in &tables {
+        let faa_t = protein_dir.join(format!("{}.faa.{}", bin.name, tt));
+        let gff_t = protein_dir.join(format!("{}.gff.{}", bin.name, tt));
+
+        match caller {
+            GeneCaller::OrfcallRs => {
+                let status = Command::new(caller_bin)
+                    .arg("-i")
+                    .arg(&input_for_caller)
+                    .arg("-a")
+                    .arg(&faa_t)
+                    .arg("-o")
+                    .arg(&gff_t)
+                    .arg("-g")
+                    .arg(tt.to_string())
+                    .arg("-t")
+                    .arg("1")
+                    .arg("-q")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("Failed to launch orfcall-rs: {}", e))?;
+                if !status.success() {
+                    return Err(format!(
+                        "orfcall-rs failed on '{}' (table {}) with status {}",
+                        bin.name, tt, status
+                    ));
+                }
+            }
+            GeneCaller::Prodigal | GeneCaller::Auto => {
+                let proc_mode = if genome_stats.genome_size < 100_000 {
+                    "meta"
+                } else {
+                    "single"
+                };
+                let run_prod = |mode: &str| -> Result<(), String> {
+                    let gff_file = File::create(&gff_t)
+                        .map_err(|e| format!("Failed to create '{}': {}", gff_t.display(), e))?;
+                    let status = Command::new(caller_bin)
+                        .arg("-p")
+                        .arg(mode)
+                        .arg("-q")
+                        .arg("-m")
+                        .arg("-f")
+                        .arg("gff")
+                        .arg("-g")
+                        .arg(tt.to_string())
+                        .arg("-a")
+                        .arg(&faa_t)
+                        .arg("-i")
+                        .arg(&input_for_caller)
+                        .stdout(Stdio::from(gff_file))
+                        .stderr(Stdio::null())
+                        .status()
+                        .map_err(|e| format!("Failed to launch prodigal: {}", e))?;
+                    if !status.success() {
+                        return Err(format!("prodigal exited with {}", status));
+                    }
+                    Ok(())
+                };
+                let _ = run_prod(proc_mode);
+                let has_orfs = fs::metadata(&faa_t).map(|m| m.len() > 0).unwrap_or(false);
+                if !has_orfs && proc_mode == "single" {
+                    run_prod("meta")?;
+                }
+            }
+        }
+
+        let cd = if gff_t.is_file() {
+            compute_coding_density_from_gff(&gff_t, genome_stats.genome_size)?
+        } else {
+            0.0
+        };
+        cd_by_table.insert(tt, cd);
+    }
+
+    if let Some(tmp_fa) = temp_decompressed {
+        let _ = fs::remove_file(tmp_fa);
+    }
+
+    // Exact CheckM2 translation-table selection rule (`prodigal.py:143-148`).
+    let best_tt = if let Some(t) = forced_ttable {
+        t
+    } else {
+        let cd11 = cd_by_table.get(&11).copied().unwrap_or(0.0);
+        let cd4 = cd_by_table.get(&4).copied().unwrap_or(0.0);
+        if (cd4 - cd11 > 0.05) && cd4 > 0.7 {
+            4
+        } else {
+            11
+        }
+    };
+
+    let final_faa = protein_dir.join(format!("{}.faa", bin.name));
+    let winner_faa = protein_dir.join(format!("{}.faa.{}", bin.name, best_tt));
+    fs::rename(&winner_faa, &final_faa).map_err(|e| {
+        format!(
+            "Failed to finalize '{}' -> '{}': {}",
+            winner_faa.display(),
+            final_faa.display(),
+            e
+        )
+    })?;
+
+    for &tt in &tables {
+        let _ = fs::remove_file(protein_dir.join(format!("{}.faa.{}", bin.name, tt)));
+        let _ = fs::remove_file(protein_dir.join(format!("{}.gff.{}", bin.name, tt)));
+    }
+
+    let protein_meta = compute_protein_metadata(&final_faa)?;
+    let coding_density = cd_by_table.get(&best_tt).copied().unwrap_or(0.0);
+
+    Ok(BinCallResult {
+        name: bin.name.clone(),
+        faa_path: final_faa,
+        ttable: best_tt,
+        coding_density,
+        genome_stats,
+        protein_meta,
+    })
+}
+
+fn run_diamond_alignment(
+    faa_entries: &[(String, PathBuf)],
+    diamond_dir: &Path,
+    db_path: &Path,
+    threads: usize,
+    lowmem: bool,
+) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(diamond_dir)
+        .map_err(|e| format!("Failed to create '{}': {}", diamond_dir.display(), e))?;
+
+    let is_pdbidx = db_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdbidx"))
+        .unwrap_or(false);
+
+    let aligner_bin = if is_pdbidx {
+        find_executable("protalign-rs", &[])
+            .ok_or_else(|| "Database is .pdbidx but protalign-rs was not found in PATH".to_string())?
+    } else {
+        find_executable("diamond", &["/usr/local/bin", "/usr/bin"])
+            .ok_or_else(|| "DIAMOND binary not found in PATH".to_string())?
+    };
+
+    let mut out_files = Vec::new();
+    let chunks: Vec<&[(String, PathBuf)]> = faa_entries.chunks(DIAMOND_CHUNK_SIZE).collect();
+
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let out_tsv = if chunks.len() == 1 {
+            diamond_dir.join("DIAMOND_RESULTS.tsv")
+        } else {
+            diamond_dir.join(format!("DIAMOND_RESULTS_{}.tsv", ci))
+        };
+        let query_faa = diamond_dir.join(format!(".query_chunk_{}.faa", ci));
+        write_concatenated_faa(chunk, &query_faa)?;
+
+        let status = if is_pdbidx {
+            Command::new(&aligner_bin)
+                .arg("blastp")
+                .arg("--db")
+                .arg(db_path)
+                .arg("--query")
+                .arg(&query_faa)
+                .arg("-o")
+                .arg(&out_tsv)
+                .arg("-k")
+                .arg("1")
+                .arg("--query-cover")
+                .arg(DIAMOND_QUERY_COVER)
+                .arg("--subject-cover")
+                .arg(DIAMOND_SUBJECT_COVER)
+                .arg("--id")
+                .arg(DIAMOND_PERCENT_ID)
+                .arg("-e")
+                .arg(DIAMOND_EVALUE)
+                .arg("-t")
+                .arg(threads.max(1).to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("Failed to run protalign-rs: {}", e))?
+        } else {
+            let block_size = if lowmem { "0.5" } else { "2.0" };
+            let tmp_dir = diamond_dir.join(".tmp_diamond");
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("Failed to create '{}': {}", tmp_dir.display(), e))?;
+            let st = Command::new(&aligner_bin)
+                .arg("blastp")
+                .arg("--outfmt")
+                .arg("6")
+                .arg("--max-target-seqs")
+                .arg("1")
+                .arg("--query")
+                .arg(&query_faa)
+                .arg("-o")
+                .arg(&out_tsv)
+                .arg("--threads")
+                .arg(threads.max(1).to_string())
+                .arg("--db")
+                .arg(db_path)
+                .arg("--query-cover")
+                .arg(DIAMOND_QUERY_COVER)
+                .arg("--subject-cover")
+                .arg(DIAMOND_SUBJECT_COVER)
+                .arg("--id")
+                .arg(DIAMOND_PERCENT_ID)
+                .arg("--evalue")
+                .arg(DIAMOND_EVALUE)
+                .arg("--block-size")
+                .arg(block_size)
+                .arg("--tmpdir")
+                .arg(&tmp_dir)
+                .arg("--quiet")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("Failed to run diamond blastp: {}", e))?;
+            let _ = fs::remove_dir_all(&tmp_dir);
+            st
+        };
+
+        let _ = fs::remove_file(&query_faa);
+
+        if !status.success() {
+            return Err(format!("Protein aligner failed with status {}", status));
+        }
+        out_files.push(out_tsv);
+    }
+
+    Ok(out_files)
+}
+
+fn write_concatenated_faa(entries: &[(String, PathBuf)], dest: &Path) -> Result<(), String> {
+    let mut writer = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(dest).map_err(|e| format!("Failed to create '{}': {}", dest.display(), e))?,
+    );
+    for (bin_name, faa_path) in entries {
+        let mut reader = open_maybe_gz(faa_path)
+            .map_err(|e| format!("Failed to open '{}': {}", faa_path.display(), e))?;
+        let mut line = String::new();
+        let mut cur_seq = String::new();
+        let mut cur_id: Option<String> = None;
+
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Error reading '{}': {}", faa_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(|c| c == '\n' || c == '\r');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(hdr) = trimmed.strip_prefix('>') {
+                if let Some(id) = cur_id.take() {
+                    writeln!(writer, ">{}{}{}", bin_name, DIAMOND_HEADER_SEPARATOR, id)
+                        .map_err(|e| e.to_string())?;
+                    writeln!(writer, "{}", cur_seq).map_err(|e| e.to_string())?;
+                }
+                cur_id = Some(hdr.split(' ').next().unwrap_or("").to_string());
+                cur_seq.clear();
+            } else if cur_id.is_some() {
+                cur_seq.push_str(trimmed);
+            }
+        }
+        if let Some(id) = cur_id.take() {
+            writeln!(writer, ">{}{}{}", bin_name, DIAMOND_HEADER_SEPARATOR, id)
+                .map_err(|e| e.to_string())?;
+            writeln!(writer, "{}", cur_seq).map_err(|e| e.to_string())?;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Evaluates whether a bin exhibits eukaryotic genomic/proteomic signatures
+/// (for `--euk-guard`, disabled by default for strict CheckM2 compatibility).
+///
+/// Uses signals available directly from CheckM2's own feature vector and assembly stats:
+/// 1. Presence of eukaryotic-specific KEGG pathways (Spliceosome, Ribosome biogenesis in
+///    eukaryotes, Cell cycle - yeast, Meiosis - yeast, mRNA surveillance, Ubiquitin-mediated
+///    proteolysis) with multiple distinct KOs.
+/// 2. Large bin size with depressed prokaryotic coding density and/or low prokaryotic
+///    UniRef100-KO annotation rate per CDS (typical of fungal/protist bins processed with a
+///    prokaryotic ORF caller).
+pub fn evaluate_euk_guard(
+    schema: &KeggSchema,
+    feature_vec: &[f64],
+    total_ko_hits: u64,
+    cds_count: u64,
+    coding_density: Option<f64>,
+    genome_size: Option<u64>,
+) -> Option<String> {
+    const EUK_PATHWAY_PREFIXES: &[&str] = &[
+        "03040 ", // Spliceosome [PATH:ko03040]
+        "03041 ", // Spliceosome [BR:ko03041]
+        "03008 ", // Ribosome biogenesis in eukaryotes
+        "03015 ", // mRNA surveillance pathway
+        "04111 ", // Cell cycle - yeast
+        "04113 ", // Meiosis - yeast
+        "04120 ", // Ubiquitin mediated proteolysis
+        "04138 ", // Autophagy - yeast
+        "04139 ", // Mitophagy - yeast
+        "04011 ", // MAPK signaling pathway - yeast
+        "04144 ", // Endocytosis
+    ];
+
+    let pw_base = schema.metadata_len + schema.ko_count;
+    let mut euk_pw_sum = 0.0f64;
+    let mut euk_pw_hits = 0usize;
+    let mut euk_ko_present = 0usize;
+
+    for (pi, name) in schema.pathway_names.iter().enumerate() {
+        if EUK_PATHWAY_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            let frac = feature_vec.get(pw_base + pi).copied().unwrap_or(0.0);
+            if frac > 0.0 {
+                euk_pw_sum += frac;
+                let n_present = (frac * schema.pathways[pi].denominator).round() as usize;
+                euk_ko_present += n_present;
+                if frac >= 0.05 {
+                    euk_pw_hits += 1;
+                }
+            }
+        }
+    }
+
+    let ko_hit_rate = if cds_count > 0 {
+        (total_ko_hits as f64) / (cds_count as f64)
+    } else {
+        0.0
+    };
+    let cd = coding_density.unwrap_or(1.0);
+    let gsize = genome_size.unwrap_or(0);
+
+    // Trigger 1: Strong eukaryotic pathway signal (e.g. fungi/protists hitting spliceosome,
+    // eukaryotic ribosome biogenesis, yeast cell cycle/meiosis, mRNA surveillance).
+    let strong_euk_pathways = euk_ko_present >= 15 && euk_pw_hits >= 3;
+    // Trigger 2: Moderate eukaryotic pathway signal coupled with low prokaryotic coding density
+    // or low prokaryotic KO hit rate.
+    let moderate_euk_with_structure =
+        euk_ko_present >= 8 && (cd < 0.78 || (gsize >= 4_000_000 && ko_hit_rate < 0.35));
+    // Trigger 3: Classic eukaryotic assembly/ORF signature even when UniRef100-KO prokaryotic DB
+    // lacks eukaryotic orthologs: large genome (>4 Mb) with low prokaryotic coding density (<0.74)
+    // and depressed prokaryotic KO annotation rate (<0.20).
+    let structural_euk = gsize >= 4_000_000 && cd < 0.74 && ko_hit_rate < 0.20;
+
+    if strong_euk_pathways || moderate_euk_with_structure || structural_euk {
+        let mut reasons = Vec::new();
+        if euk_ko_present >= 8 {
+            reasons.push(format!(
+                "euk_pathways={} (euk_KOs={}, sum={:.2})",
+                euk_pw_hits, euk_ko_present, euk_pw_sum
+            ));
+        }
+        if coding_density.is_some() && cd < 0.78 {
+            reasons.push(format!("low_prok_coding_density={:.3}", cd));
+        }
+        if gsize >= 4_000_000 {
+            reasons.push(format!("size={:.2}Mb", (gsize as f64) / 1_000_000.0));
+        }
+        if ko_hit_rate < 0.35 {
+            reasons.push(format!("prok_ko_rate={:.2}", ko_hit_rate));
+        }
+        Some(format!(
+            "EUK_GUARD: likely eukaryotic bin ({}) - prokaryotic completeness/contamination unreliable",
+            reasons.join(", ")
+        ))
+    } else {
+        None
+    }
+}
+
+/// Runs the complete `checkm2-rs predict` workflow and writes `quality_report.tsv`.
+pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
+    let assets = resolve_assets(cfg.models_dir.as_deref(), cfg.data_dir.as_deref())?;
+    let threads = cfg.threads.max(1);
+
+    // Prepare output directory.
+    if !cfg.resume {
+        if cfg.output_dir.exists() {
+            let is_non_empty = fs::read_dir(&cfg.output_dir)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            if is_non_empty && !cfg.force {
+                return Err(format!(
+                    "Output directory '{}' is not empty (use --force to overwrite)",
+                    cfg.output_dir.display()
+                ));
+            }
+        }
+        fs::create_dir_all(&cfg.output_dir)
+            .map_err(|e| format!("Failed to create '{}': {}", cfg.output_dir.display(), e))?;
+    } else if !cfg.output_dir.is_dir() {
+        return Err(format!(
+            "Output directory '{}' does not exist for --resume",
+            cfg.output_dir.display()
+        ));
+    }
+
+    let protein_dir = cfg
+        .protein_dir
+        .clone()
+        .unwrap_or_else(|| cfg.output_dir.join("protein_files"));
+    let diamond_dir = cfg.output_dir.join("diamond_output");
+
+    // 1. Load KEGG feature schema and LightGBM models.
+    let schema = KeggSchema::load(&assets.data_dir)?;
+    let general_comp_model = LgbmModel::from_file(&assets.models_dir.join("general_model_COMP.gbm"))?;
+    let cont_model = LgbmModel::from_file(&assets.models_dir.join("model_CONT.gbm"))?;
+
+    let need_specific = matches!(
+        cfg.mode,
+        ModelMode::Auto | ModelMode::Specific | ModelMode::AllModels
+    );
+    let (scaler, specific_cnn, ref_matrix) = if need_specific {
+        let sc = MinMaxScaler::from_pickle_file(&assets.models_dir.join("scaler.sav"))?;
+        let cnn = SpecificCnn::from_keras_file(&assets.models_dir.join("specific_model_COMP.keras"))?;
+        let ref_m = if matches!(cfg.mode, ModelMode::Auto | ModelMode::AllModels) || cfg.dbg_cos {
+            Some(SparseRefMatrix::from_npz_file(
+                &assets.data_dir.join("min_ref_rsdata_v1.npz"),
+                schema.specific_len,
+            )?)
+        } else {
+            None
+        };
+        (Some(sc), Some(cnn), ref_m)
+    } else {
+        (None, None, None)
+    };
+
+    // 2. Gather per-bin protein metadata and (when nucleotide genomes are supplied) assembly stats.
+    let mut bin_names: Vec<String> = Vec::new();
+    let mut faa_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut meta_by_bin: HashMap<String, ProteinMetadata> = HashMap::new();
+    let mut call_stats_by_bin: HashMap<String, BinCallResult> = HashMap::new();
+    let mut has_genome_cols = false;
+
+    if cfg.resume {
+        let entries = fs::read_dir(&protein_dir)
+            .map_err(|e| format!("Failed to read '{}': {}", protein_dir.display(), e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    let name = strip_bin_name(fname);
+                    faa_entries.push((name, p));
+                }
+            }
+        }
+        faa_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if faa_entries.is_empty() {
+            return Err(format!("No protein files found in '{}'", protein_dir.display()));
+        }
+        for (name, p) in &faa_entries {
+            meta_by_bin.insert(name.clone(), compute_protein_metadata(p)?);
+            bin_names.push(name.clone());
+        }
+    } else if cfg.genes_supplied {
+        let bins = discover_bins(&cfg.inputs, &cfg.extension)?;
+        if cfg.diamond_results.is_none() {
+            fs::create_dir_all(&protein_dir)
+                .map_err(|e| format!("Failed to create '{}': {}", protein_dir.display(), e))?;
+        }
+        for b in &bins {
+            faa_entries.push((b.name.clone(), b.path.clone()));
+            meta_by_bin.insert(b.name.clone(), compute_protein_metadata(&b.path)?);
+            bin_names.push(b.name.clone());
+        }
+    } else if cfg.diamond_results.is_some() && cfg.protein_dir.is_some() {
+        // Precomputed protein files + DIAMOND TSV + nucleotide bins for full 14-column output.
+        let bins = discover_bins(&cfg.inputs, &cfg.extension)?;
+        has_genome_cols = true;
+        for b in &bins {
+            let faa_path = protein_dir.join(format!("{}.faa", b.name));
+            if !faa_path.is_file() {
+                return Err(format!(
+                    "Expected protein file '{}' for bin '{}'",
+                    faa_path.display(),
+                    b.name
+                ));
+            }
+            let genome_stats = compute_genome_stats(&b.path)?;
+            let protein_meta = compute_protein_metadata(&faa_path)?;
+            let approx_cd = if genome_stats.genome_size > 0 {
+                ((protein_meta.aa_length * 3) as f64 / genome_stats.genome_size as f64).min(1.0)
+            } else {
+                0.0
+            };
+            call_stats_by_bin.insert(
+                b.name.clone(),
+                BinCallResult {
+                    name: b.name.clone(),
+                    faa_path: faa_path.clone(),
+                    ttable: cfg.ttable.unwrap_or(11),
+                    coding_density: approx_cd,
+                    genome_stats,
+                    protein_meta: protein_meta.clone(),
+                },
+            );
+            faa_entries.push((b.name.clone(), faa_path));
+            meta_by_bin.insert(b.name.clone(), protein_meta);
+            bin_names.push(b.name.clone());
+        }
+    } else {
+        // Full nucleotide bin workflow: call genes in parallel across `threads`.
+        let bins = discover_bins(&cfg.inputs, &cfg.extension)?;
+        fs::create_dir_all(&protein_dir)
+            .map_err(|e| format!("Failed to create '{}': {}", protein_dir.display(), e))?;
+        let (caller, caller_bin) = resolve_gene_caller(cfg.gene_caller)?;
+        has_genome_cols = true;
+
+        let next_idx = AtomicUsize::new(0);
+        let results_mutex: Mutex<Vec<Result<BinCallResult, String>>> = Mutex::new(Vec::new());
+        let n_workers = threads.min(bins.len()).max(1);
+
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                let next_idx = &next_idx;
+                let results_mutex = &results_mutex;
+                let bins = &bins;
+                let protein_dir = &protein_dir;
+                let caller_bin = &caller_bin;
+                s.spawn(move || loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= bins.len() {
+                        break;
+                    }
+                    let res = run_single_bin_gene_call(
+                        &bins[idx],
+                        protein_dir,
+                        caller,
+                        caller_bin,
+                        cfg.ttable,
+                    );
+                    results_mutex.lock().unwrap().push(res);
+                });
+            }
+        });
+
+        let mut called = Vec::with_capacity(bins.len());
+        for res in results_mutex.into_inner().unwrap() {
+            called.push(res?);
+        }
+        called.sort_by(|a, b| a.name.cmp(&b.name));
+        for c in called {
+            bin_names.push(c.name.clone());
+            faa_entries.push((c.name.clone(), c.faa_path.clone()));
+            meta_by_bin.insert(c.name.clone(), c.protein_meta.clone());
+            call_stats_by_bin.insert(c.name.clone(), c);
+        }
+    }
+
+    // 3. Obtain DIAMOND KO annotation files.
+    let diamond_files: Vec<PathBuf> = if let Some(ref precomp) = cfg.diamond_results {
+        if !precomp.is_file() {
+            return Err(format!(
+                "Precomputed DIAMOND results file '{}' does not exist",
+                precomp.display()
+            ));
+        }
+        vec![precomp.clone()]
+    } else if cfg.resume {
+        let mut found = Vec::new();
+        let entries = fs::read_dir(&diamond_dir)
+            .map_err(|e| format!("Failed to read '{}': {}", diamond_dir.display(), e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with("DIAMOND_RESULTS") {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        found.sort();
+        if found.is_empty() {
+            return Err(format!(
+                "No DIAMOND_RESULTS* files found in '{}' for --resume",
+                diamond_dir.display()
+            ));
+        }
+        found
+    } else {
+        let db_path = resolve_database_path(cfg.database_path.as_deref(), &assets.models_dir)?;
+        run_diamond_alignment(&faa_entries, &diamond_dir, &db_path, threads, cfg.lowmem)?
+    };
+
+    let diamond_refs: Vec<&Path> = diamond_files.iter().map(|p| p.as_path()).collect();
+    let single_fallback = if bin_names.len() == 1 {
+        Some(bin_names[0].as_str())
+    } else {
+        None
+    };
+    let annot = parse_diamond_results(&diamond_refs, &schema, single_fallback)?;
+
+    // 4. Construct exact 21,241-column feature vectors in sorted bin order.
+    let empty_ko_map: HashMap<usize, u32> = HashMap::new();
+    let feature_rows: Vec<Vec<f64>> = bin_names
+        .iter()
+        .map(|name| {
+            let meta = &meta_by_bin[name];
+            let kos = annot.ko_counts_by_genome.get(name).unwrap_or(&empty_ko_map);
+            schema.build_feature_vector(meta, kos)
+        })
+        .collect();
+
+    // 5. Run pure-Rust LightGBM General Completeness & Contamination models.
+    let mut general_comps = general_comp_model.predict_batch(&feature_rows, threads);
+    let mut conts = cont_model.predict_batch(&feature_rows, threads);
+    for v in &mut general_comps {
+        *v = v.clamp(0.0, 100.0);
+    }
+    for v in &mut conts {
+        if *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+
+    // 6. Run pure-Rust MinMaxScaler + Specific 1D CNN + Sparse Cosine Router when requested.
+    let (specific_comps, csm_vals) = if need_specific {
+        let sc = scaler.as_ref().unwrap();
+        let cnn = specific_cnn.as_ref().unwrap();
+        let scaled_rows: Vec<Vec<f64>> = feature_rows.iter().map(|r| sc.transform(r)).collect();
+        let specs = cnn.predict_batch(&scaled_rows, threads);
+        let csms = if let Some(ref rm) = ref_matrix {
+            rm.max_cosine_batch(&scaled_rows, threads)
+        } else {
+            vec![0.0; feature_rows.len()]
+        };
+        (specs, csms)
+    } else {
+        (vec![0.0; feature_rows.len()], vec![0.0; feature_rows.len()])
+    };
+
+    // 7. Combine predictions, apply cosine router & optional eukaryote guard.
+    let mut rows = Vec::with_capacity(bin_names.len());
+    for i in 0..bin_names.len() {
+        let name = &bin_names[i];
+        let gen_c = general_comps[i];
+        let spec_c = specific_comps[i];
+        let cont = conts[i];
+        let cos = csm_vals[i];
+        let aa_len = feature_rows[i][20];
+
+        let (final_comp, model_used) = match cfg.mode {
+            ModelMode::General => (gen_c, "Gradient Boost (General Model)"),
+            ModelMode::Specific => (spec_c, "Neural Network (Specific Model)"),
+            ModelMode::Auto | ModelMode::AllModels => cosine_decider(gen_c, spec_c, cos, aa_len),
+        };
+
+        let mut note = if need_specific {
+            divergence_note(gen_c, spec_c)
+        } else {
+            "None".to_string()
+        };
+
+        let call_info = call_stats_by_bin.get(name);
+        if cfg.euk_guard {
+            let total_hits = annot.total_hits_by_genome.get(name).copied().unwrap_or(0);
+            let cds = meta_by_bin[name].cds_count;
+            let cd = call_info.map(|c| c.coding_density);
+            let gsize = call_info.map(|c| c.genome_stats.genome_size);
+            if let Some(euk_msg) =
+                evaluate_euk_guard(&schema, &feature_rows[i], total_hits, cds, cd, gsize)
+            {
+                if note == "None" {
+                    note = euk_msg;
+                } else {
+                    note = format!("{}; {}", note, euk_msg);
+                }
+            }
+        }
+
+        rows.push(PredictionRow {
+            name: name.clone(),
+            completeness: final_comp,
+            completeness_general: gen_c,
+            completeness_specific: spec_c,
+            contamination: cont,
+            model_used: model_used.to_string(),
+            cosine_similarity: cos,
+            ttable: if has_genome_cols {
+                call_info.map(|c| c.ttable)
+            } else {
+                None
+            },
+            coding_density: if has_genome_cols {
+                call_info.map(|c| c.coding_density)
+            } else {
+                None
+            },
+            contig_n50: if has_genome_cols {
+                call_info.map(|c| c.genome_stats.contig_n50)
+            } else {
+                None
+            },
+            avg_gene_len: if has_genome_cols {
+                call_info.map(|c| c.protein_meta.avg_gene_len)
+            } else {
+                None
+            },
+            genome_size: if has_genome_cols {
+                call_info.map(|c| c.genome_stats.genome_size)
+            } else {
+                None
+            },
+            gc_content: if has_genome_cols {
+                call_info.map(|c| c.genome_stats.gc_content)
+            } else {
+                None
+            },
+            total_cds: if has_genome_cols {
+                call_info.map(|c| c.protein_meta.cds_count)
+            } else {
+                None
+            },
+            total_contigs: if has_genome_cols {
+                call_info.map(|c| c.genome_stats.total_contigs)
+            } else {
+                None
+            },
+            max_contig_len: if has_genome_cols {
+                call_info.map(|c| c.genome_stats.max_contig_length)
+            } else {
+                None
+            },
+            additional_notes: note,
+        });
+    }
+
+    // 8. Write exact CheckM2 1.1.0 quality_report.tsv.
+    let report_path = cfg.output_dir.join("quality_report.tsv");
+    let tsv_content = format_quality_report(&rows, cfg.mode, has_genome_cols, cfg.dbg_cos);
+    fs::write(&report_path, &tsv_content)
+        .map_err(|e| format!("Failed to write '{}': {}", report_path.display(), e))?;
+
+    if !cfg.quiet {
+        eprintln!(
+            "[checkm2-rs] Scored {} bins -> {}",
+            rows.len(),
+            report_path.display()
+        );
+    }
+
+    if cfg.stdout {
+        print!("{}", tsv_content);
+    }
+
+    if cfg.remove_intermediates {
+        if protein_dir.starts_with(&cfg.output_dir) {
+            let _ = fs::remove_dir_all(&protein_dir);
+        }
+        if diamond_dir.starts_with(&cfg.output_dir) {
+            let _ = fs::remove_dir_all(&diamond_dir);
+        }
+    }
+
+    Ok(rows)
+}
+
+pub fn round_dp(val: f64, dp: i32) -> f64 {
+    let factor = 10f64.powi(dp);
+    let r = (val * factor).round() / factor;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// Formats `quality_report.tsv` matching CheckM2 1.1.0 column names and rounding.
+pub fn format_quality_report(
+    rows: &[PredictionRow],
+    mode: ModelMode,
+    include_genome_cols: bool,
+    dbg_cos: bool,
+) -> String {
+    let mut out = String::new();
+    let mut header: Vec<&str> = vec!["Name"];
+    match mode {
+        ModelMode::Auto => {
+            header.push("Completeness");
+            header.push("Contamination");
+            header.push("Completeness_Model_Used");
+        }
+        ModelMode::General => {
+            header.push("Completeness_General");
+            header.push("Contamination");
+        }
+        ModelMode::Specific => {
+            header.push("Completeness_Specific");
+            header.push("Contamination");
+        }
+        ModelMode::AllModels => {
+            header.push("Completeness_General");
+            header.push("Contamination");
+            header.push("Completeness_Specific");
+            header.push("Completeness_Model_Used");
+        }
+    }
+    if include_genome_cols {
+        header.extend_from_slice(&[
+            "Translation_Table_Used",
+            "Coding_Density",
+            "Contig_N50",
+            "Average_Gene_Length",
+            "Genome_Size",
+            "GC_Content",
+            "Total_Coding_Sequences",
+            "Total_Contigs",
+            "Max_Contig_Length",
+        ]);
+    }
+    if dbg_cos {
+        header.push("Cosine_Similarity");
+    }
+    header.push("Additional_Notes");
+    out.push_str(&header.join("\t"));
+    out.push('\n');
+
+    for r in rows {
+        let mut cols: Vec<String> = vec![r.name.clone()];
+        match mode {
+            ModelMode::Auto => {
+                cols.push(format!("{}", round_dp(r.completeness, 2)));
+                cols.push(format!("{}", round_dp(r.contamination, 2)));
+                cols.push(r.model_used.clone());
+            }
+            ModelMode::General => {
+                cols.push(format!("{}", round_dp(r.completeness_general, 2)));
+                cols.push(format!("{}", round_dp(r.contamination, 2)));
+            }
+            ModelMode::Specific => {
+                cols.push(format!("{}", round_dp(r.completeness_specific, 2)));
+                cols.push(format!("{}", round_dp(r.contamination, 2)));
+            }
+            ModelMode::AllModels => {
+                cols.push(format!("{}", round_dp(r.completeness_general, 2)));
+                cols.push(format!("{}", round_dp(r.contamination, 2)));
+                cols.push(format!("{}", round_dp(r.completeness_specific, 2)));
+                cols.push(r.model_used.clone());
+            }
+        }
+        if include_genome_cols {
+            cols.push(format!("{}", r.ttable.unwrap_or(11)));
+            cols.push(format!("{}", round_dp(r.coding_density.unwrap_or(0.0), 3)));
+            cols.push(format!("{}", r.contig_n50.unwrap_or(0)));
+            cols.push(format!("{}", r.avg_gene_len.unwrap_or(0.0)));
+            cols.push(format!("{}", r.genome_size.unwrap_or(0)));
+            cols.push(format!("{}", round_dp(r.gc_content.unwrap_or(0.0), 2)));
+            cols.push(format!("{}", r.total_cds.unwrap_or(0)));
+            cols.push(format!("{}", r.total_contigs.unwrap_or(0)));
+            cols.push(format!("{}", r.max_contig_len.unwrap_or(0)));
+        }
+        if dbg_cos {
+            cols.push(format!("{}", round_dp(r.cosine_similarity, 2)));
+        }
+        cols.push(r.additional_notes.clone());
+        out.push_str(&cols.join("\t"));
+        out.push('\n');
+    }
+
+    out
+}

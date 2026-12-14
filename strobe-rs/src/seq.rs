@@ -1,0 +1,236 @@
+//! Sequence utilities, FASTA reference loading, and streaming FASTQ reading.
+
+use std::io::{self, BufRead};
+
+use crate::gz::open_reader;
+
+/// Lookup table mapping ASCII bases to 2-bit codes (`A=0, C=1, G=2, T=3, other=4`).
+pub const BASE_TO_2BIT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t
+};
+
+/// Lookup table mapping ASCII bases to uppercase DNA (`A/C/G/T/N`).
+pub const NORM_BASE: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'A';
+    t[b'a' as usize] = b'A';
+    t[b'C' as usize] = b'C';
+    t[b'c' as usize] = b'C';
+    t[b'G' as usize] = b'G';
+    t[b'g' as usize] = b'G';
+    t[b'T' as usize] = b'T';
+    t[b't' as usize] = b'T';
+    t
+};
+
+/// Lookup table mapping ASCII bases to their uppercase Watson-Crick complement.
+pub const COMP_BASE: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T';
+    t[b'a' as usize] = b'T';
+    t[b'C' as usize] = b'G';
+    t[b'c' as usize] = b'G';
+    t[b'G' as usize] = b'C';
+    t[b'g' as usize] = b'C';
+    t[b'T' as usize] = b'A';
+    t[b't' as usize] = b'A';
+    t
+};
+
+/// Computes the uppercase reverse complement of `seq` into `out`.
+pub fn revcomp_into(seq: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(seq.len());
+    for &b in seq.iter().rev() {
+        out.push(COMP_BASE[b as usize]);
+    }
+}
+
+/// Returns the uppercase reverse complement of `seq`.
+pub fn revcomp(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len());
+    revcomp_into(seq, &mut out);
+    out
+}
+
+/// Normalizes a sequence to uppercase `A/C/G/T/N` in place.
+pub fn normalize_seq(seq: &mut [u8]) {
+    for b in seq.iter_mut() {
+        *b = NORM_BASE[*b as usize];
+    }
+}
+
+/// A reference contig/transcript loaded from FASTA.
+#[derive(Clone, Debug)]
+pub struct RefContig {
+    pub name: String,
+    pub seq: Vec<u8>,
+}
+
+/// Loads all reference contigs from a plain or gzipped FASTA file.
+/// Uses the first whitespace-delimited header token as contig name so `@SQ` SN matches GFF seqids.
+pub fn load_fasta(path: &str) -> io::Result<Vec<RefContig>> {
+    let mut reader = open_reader(path)?;
+    let mut contigs = Vec::new();
+    let mut line = Vec::with_capacity(4096);
+    let mut cur_name: Option<String> = None;
+    let mut cur_seq: Vec<u8> = Vec::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        trim_newline(&mut line);
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b'>' {
+            if let Some(name) = cur_name.take() {
+                contigs.push(RefContig {
+                    name,
+                    seq: std::mem::take(&mut cur_seq),
+                });
+            }
+            let header = &line[1..];
+            let end = header
+                .iter()
+                .position(|&c| c == b' ' || c == b'\t')
+                .unwrap_or(header.len());
+            cur_name = Some(String::from_utf8_lossy(&header[..end]).into_owned());
+        } else {
+            cur_seq.reserve(line.len());
+            for &b in &line {
+                if !b.is_ascii_whitespace() {
+                    cur_seq.push(NORM_BASE[b as usize]);
+                }
+            }
+        }
+    }
+    if let Some(name) = cur_name {
+        contigs.push(RefContig { name, seq: cur_seq });
+    }
+    Ok(contigs)
+}
+
+/// A single FASTQ read record with normalized uppercase bases.
+#[derive(Clone, Debug)]
+pub struct FastqRecord {
+    pub name: Vec<u8>,
+    pub seq: Vec<u8>,
+    pub qual: Vec<u8>,
+}
+
+/// Streaming FASTQ reader (handles plain text and gzip via `BufRead`).
+pub struct FastqReader {
+    reader: Box<dyn BufRead + Send>,
+    line_buf: Vec<u8>,
+}
+
+impl FastqReader {
+    pub fn open(path: &str) -> io::Result<Self> {
+        Ok(Self {
+            reader: open_reader(path)?,
+            line_buf: Vec::with_capacity(512),
+        })
+    }
+
+    pub fn from_bufread(reader: Box<dyn BufRead + Send>) -> Self {
+        Self {
+            reader,
+            line_buf: Vec::with_capacity(512),
+        }
+    }
+
+    /// Reads the next FASTQ record, returning `Ok(None)` at EOF.
+    /// Normalizes QNAME to the first header token and strips trailing `/1` or `/2` when `strip_pair_suffix` is true.
+    pub fn next_record(&mut self, strip_pair_suffix: bool) -> io::Result<Option<FastqRecord>> {
+        // Line 1: header
+        loop {
+            self.line_buf.clear();
+            let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            trim_newline(&mut self.line_buf);
+            if !self.line_buf.is_empty() {
+                break;
+            }
+        }
+        let header = if self.line_buf[0] == b'@' {
+            &self.line_buf[1..]
+        } else {
+            &self.line_buf[..]
+        };
+        let mut end = header
+            .iter()
+            .position(|&c| c == b' ' || c == b'\t')
+            .unwrap_or(header.len());
+        if strip_pair_suffix
+            && end >= 2
+            && header[end - 2] == b'/'
+            && (header[end - 1] == b'1' || header[end - 1] == b'2')
+        {
+            end -= 2;
+        }
+        let name = header[..end].to_vec();
+
+        // Line 2: sequence
+        self.line_buf.clear();
+        let n2 = self.reader.read_until(b'\n', &mut self.line_buf)?;
+        if n2 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FASTQ record at sequence line",
+            ));
+        }
+        trim_newline(&mut self.line_buf);
+        let mut seq = self.line_buf.clone();
+        normalize_seq(&mut seq);
+
+        // Line 3: '+' separator
+        self.line_buf.clear();
+        let n3 = self.reader.read_until(b'\n', &mut self.line_buf)?;
+        if n3 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FASTQ record at '+' line",
+            ));
+        }
+
+        // Line 4: quality
+        self.line_buf.clear();
+        let n4 = self.reader.read_until(b'\n', &mut self.line_buf)?;
+        if n4 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FASTQ record at quality line",
+            ));
+        }
+        trim_newline(&mut self.line_buf);
+        let qual = if self.line_buf.len() == seq.len() {
+            self.line_buf.clone()
+        } else {
+            vec![b'I'; seq.len()]
+        };
+
+        Ok(Some(FastqRecord { name, seq, qual }))
+    }
+}
+
+#[inline]
+fn trim_newline(buf: &mut Vec<u8>) {
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+}

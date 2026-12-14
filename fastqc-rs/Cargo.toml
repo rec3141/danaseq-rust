@@ -1,0 +1,11 @@
+[package]
+name = "fastqc-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust streaming replacement for FastQC with native interleaved paired-end support"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

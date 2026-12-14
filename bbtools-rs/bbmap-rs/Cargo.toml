@@ -1,0 +1,11 @@
+[package]
+name = "bbmap-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust short-read mapper and host decontamination tool (BBMap + removehuman essence for danaSeq)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,11 @@
+[package]
+name = "multiqc-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust unified metagenomic QC and interactive HTML/SVG report generator (MultiQC + Krona sunburst) for danaSeq"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,14 @@
+[package]
+name = "bakta-annot-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust prokaryotic genome & metagenome annotator (rRNA, tRNA, tmRNA, CRISPR, CDS, functional transfer, GFF3/GBFF/TSV/FAA/FFN/TXT)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

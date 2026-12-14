@@ -1,0 +1,15 @@
+[package]
+name = "rrna-sort-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust rRNA subtraction, taxonomy classification, and MIMAG rRNA gene scanner for danaSeq"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

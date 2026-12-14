@@ -1,0 +1,488 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+
+use protalign_rs::align::{
+    banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch,
+};
+use protalign_rs::blosum::{
+    bitscore, blosum62_score, encode_aa, encode_seq, evalue, ALPHABET_SIZE, BLOSUM62, GAP_EXTEND,
+    GAP_OPEN, KA_K, KA_LAMBDA,
+};
+use protalign_rs::fasta::{read_fasta_file, ProteinRecord};
+use protalign_rs::index::{build_index, PdbIndexMeta};
+use protalign_rs::marferret::{
+    build_marferret_rollup, extract_contig_id, load_pfam, load_taxonomy, write_marferret_contigs,
+    write_marferret_proteins,
+};
+use protalign_rs::search::{search_queries, SearchOptions};
+use protalign_rs::seeds::{
+    default_shapes, mix34, reduce_seq, sensitive_shapes, split_seed_key, SpacedSeed, REDUCED_AA,
+};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("protalign_test_{}_{}", tag, process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Deterministic xorshift64 PRNG for reproducible simulation tests.
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+/// Mutates a protein sequence to a target amino-acid identity using BLOSUM62-weighted
+/// evolutionary substitutions (conservative mutations are more probable than radical ones).
+fn mutate_protein_blosum(seq: &[u8], target_identity: f64, rng: &mut Rng) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len());
+    for &aa in seq {
+        if rng.next_f64() < target_identity {
+            out.push(aa);
+        } else {
+            // Sample a different amino acid weighted by exp(0.35 * BLOSUM62[aa][alt]).
+            let mut weights = [0.0f64; 20];
+            let mut sum = 0.0f64;
+            for alt in 0..20usize {
+                if alt == aa as usize {
+                    continue;
+                }
+                let w = (0.35 * (BLOSUM62[aa as usize][alt] as f64)).exp();
+                weights[alt] = w;
+                sum += w;
+            }
+            let mut r = rng.next_f64() * sum;
+            let mut chosen = ((aa as usize + 1) % 20) as u8;
+            for alt in 0..20usize {
+                if weights[alt] == 0.0 {
+                    continue;
+                }
+                r -= weights[alt];
+                if r <= 0.0 {
+                    chosen = alt as u8;
+                    break;
+                }
+            }
+            out.push(chosen);
+        }
+    }
+    out
+}
+
+#[test]
+fn test_blosum62_symmetry_and_karlin_altschul() {
+    for i in 0..ALPHABET_SIZE {
+        for j in 0..ALPHABET_SIZE {
+            assert_eq!(
+                BLOSUM62[i][j], BLOSUM62[j][i],
+                "BLOSUM62 asymmetric at ({}, {})",
+                i, j
+            );
+        }
+    }
+    // Check canonical BLOSUM62 entries
+    assert_eq!(blosum62_score(encode_aa(b'W'), encode_aa(b'W')), 11);
+    assert_eq!(blosum62_score(encode_aa(b'C'), encode_aa(b'C')), 9);
+    assert_eq!(blosum62_score(encode_aa(b'H'), encode_aa(b'H')), 8);
+    assert_eq!(blosum62_score(encode_aa(b'D'), encode_aa(b'E')), 2);
+    assert_eq!(blosum62_score(encode_aa(b'I'), encode_aa(b'V')), 3);
+    assert_eq!(blosum62_score(encode_aa(b'W'), encode_aa(b'D')), -4);
+    assert_eq!(blosum62_score(encode_aa(b'X'), encode_aa(b'A')), -1);
+
+    // Exact Karlin-Altschul bitscore: (0.267 * 374 - ln(0.041)) / ln(2) = 148.67
+    let bs = bitscore(374);
+    let expected_bs = (KA_LAMBDA * 374.0 - KA_K.ln()) / std::f64::consts::LN_2;
+    assert!((bs - expected_bs).abs() < 1e-12);
+    assert!((bs - 148.67).abs() < 0.05);
+
+    // E-value monotonicity with raw score and DB size
+    let e_low = evalue(200, 300, 10_000_000, 30_000);
+    let e_high = evalue(400, 300, 10_000_000, 30_000);
+    assert!(e_high < e_low);
+    assert!(e_high < 1e-35);
+    assert!(evalue(200, 300, 20_000_000, 60_000) > e_low);
+}
+
+#[test]
+fn test_murphy11_classes_and_mix34_bijection() {
+    // Verify exact Murphy-11 equivalence groups
+    assert_eq!(REDUCED_AA[encode_aa(b'K') as usize], REDUCED_AA[encode_aa(b'R') as usize]);
+    let ednq = REDUCED_AA[encode_aa(b'E') as usize];
+    for aa in [b'D', b'N', b'Q'] {
+        assert_eq!(REDUCED_AA[encode_aa(aa) as usize], ednq);
+    }
+    assert_eq!(REDUCED_AA[encode_aa(b'S') as usize], REDUCED_AA[encode_aa(b'T') as usize]);
+    let ilvm = REDUCED_AA[encode_aa(b'I') as usize];
+    for aa in [b'L', b'V', b'M'] {
+        assert_eq!(REDUCED_AA[encode_aa(aa) as usize], ilvm);
+    }
+    let fyw = REDUCED_AA[encode_aa(b'F') as usize];
+    for aa in [b'Y', b'W'] {
+        assert_eq!(REDUCED_AA[encode_aa(aa) as usize], fyw);
+    }
+    // Singletons are distinct from each other and from multi-member groups
+    let classes: HashSet<u8> = [b'K', b'E', b'S', b'A', b'G', b'P', b'C', b'I', b'F', b'H']
+        .iter()
+        .map(|&aa| REDUCED_AA[encode_aa(aa) as usize])
+        .collect();
+    assert_eq!(classes.len(), 10);
+    assert_eq!(REDUCED_AA[encode_aa(b'X') as usize], 10);
+
+    // Check zero collisions across 50,000 consecutive keys under mix34 + split_seed_key
+    let mut seen = HashSet::with_capacity(50_000);
+    for k in 0u64..50_000 {
+        let pair = split_seed_key(k, 18);
+        assert!(seen.insert(pair), "collision at key {}", k);
+        assert!(mix34(k) < (1u64 << 34));
+    }
+}
+
+#[test]
+fn test_murphy11_spaced_seed_sensitivity_100_70_50_40_percent() {
+    let shapes = default_shapes();
+    let sens_shapes = sensitive_shapes();
+    assert_eq!(shapes.len(), 4);
+    for s in &shapes {
+        assert_eq!(s.weight, 10);
+        assert!(s.span >= 14 && s.span <= 16);
+    }
+
+    let mut rng = Rng(0x2026_1211_CAFE_BABE);
+    let n_trials = 200usize;
+    let prot_len = 250usize;
+
+    let mut measure_sensitivity = |id_frac: f64, test_shapes: &[SpacedSeed]| -> f64 {
+        let mut hits = 0usize;
+        let mut red_ref = Vec::new();
+        let mut red_q = Vec::new();
+        for _ in 0..n_trials {
+            let ref_seq: Vec<u8> = (0..prot_len).map(|_| rng.next_usize(20) as u8).collect();
+            let q_seq = mutate_protein_blosum(&ref_seq, id_frac, &mut rng);
+            reduce_seq(&ref_seq, &mut red_ref);
+            reduce_seq(&q_seq, &mut red_q);
+
+            let mut matched = false;
+            'shape_loop: for sh in test_shapes {
+                let span = sh.span as usize;
+                for pos in 0..=(prot_len - span) {
+                    if sh.extract(&red_ref, pos) == sh.extract(&red_q, pos) {
+                        matched = true;
+                        break 'shape_loop;
+                    }
+                }
+            }
+            if matched {
+                hits += 1;
+            }
+        }
+        hits as f64 / n_trials as f64
+    };
+
+    let s100 = measure_sensitivity(1.00, &shapes);
+    let s70 = measure_sensitivity(0.70, &shapes);
+    let s50 = measure_sensitivity(0.50, &shapes);
+    let s40 = measure_sensitivity(0.40, &shapes);
+    let s40_sens = measure_sensitivity(0.40, &sens_shapes);
+
+    assert_eq!(s100, 1.0, "100% identity must achieve 100% seed hit rate");
+    assert!(s70 >= 0.99, "70% identity sensitivity too low: {:.3}", s70);
+    assert!(s50 >= 0.92, "50% identity sensitivity too low: {:.3}", s50);
+    assert!(
+        s40 >= 0.50,
+        "40% identity i.i.d. sensitivity too low: {:.3} (exact 20-AA 10-mer baseline is ~0.025)",
+        s40
+    );
+    assert!(
+        s40_sens >= 0.70,
+        "40% identity sensitive-mode sensitivity too low: {:.3}",
+        s40_sens
+    );
+    assert!(s40_sens > s40, "sensitive weight-9 shapes must exceed weight-10 recall at 40% id");
+}
+
+#[test]
+fn test_ungapped_and_gapped_gotoh_exact_scores_and_indels() {
+    // 1. Exact ungapped alignment
+    let q_str = b"MKVLAIGTGPVGRTVAQLARELGHEVTVVERDP";
+    let s_str = b"MKVLAIGTGPVGRTVAQLARELGHEVTVVERDP";
+    let q = encode_seq(q_str);
+    let s = encode_seq(s_str);
+
+    let expected_self_score: i32 = q.iter().map(|&a| blosum62_score(a, a)).sum();
+    let uh = ungapped_extend(&q, &s, 10, 10, 20);
+    assert_eq!(uh.score, expected_self_score);
+    assert_eq!(uh.q_start, 0);
+    assert_eq!(uh.q_end as usize, q.len());
+
+    let mut scratch = AlignScratch::default();
+    let aln = banded_gotoh_align(&q, &s, -32, 32, &mut scratch).unwrap();
+    assert_eq!(aln.score, expected_self_score);
+    assert_eq!(aln.aln_len, q.len());
+    assert_eq!(aln.ident, q.len());
+    assert_eq!(aln.mismatches, 0);
+    assert_eq!(aln.gap_opens, 0);
+    assert!((aln.pident() - 100.0).abs() < 1e-9);
+
+    // 2. Gapped alignment with a 3-residue deletion in query (gap in query) + a 2-residue insertion in query (gap in subject)
+    let left = b"MKVLAIGTGPVGRTVAQLARELGHEVTV";
+    let mid = b"VERDPKAFWYNQSTILVMCH";
+    let right = b"GAKDLFPWYRQSTVMLKCHDE";
+
+    let mut s_bytes = Vec::new();
+    s_bytes.extend_from_slice(left);
+    s_bytes.extend_from_slice(b"AAA"); // 3-aa insertion in subject (gap in query: cost = 11 + 3*1 = 14)
+    s_bytes.extend_from_slice(mid);
+    s_bytes.extend_from_slice(right);
+
+    let mut q_bytes = Vec::new();
+    q_bytes.extend_from_slice(left);
+    q_bytes.extend_from_slice(mid);
+    q_bytes.extend_from_slice(b"GG"); // 2-aa insertion in query (gap in subject: cost = 11 + 2*1 = 13)
+    q_bytes.extend_from_slice(right);
+
+    let q_enc = encode_seq(&q_bytes);
+    let s_enc = encode_seq(&s_bytes);
+
+    let expected_match_score: i32 = [left.as_slice(), mid.as_slice(), right.as_slice()]
+        .iter()
+        .flat_map(|seg| seg.iter())
+        .map(|&b| {
+            let a = encode_aa(b);
+            blosum62_score(a, a)
+        })
+        .sum();
+    let expected_gapped_score =
+        expected_match_score - (GAP_OPEN + 3 * GAP_EXTEND) - (GAP_OPEN + 2 * GAP_EXTEND);
+
+    let (score_only, end_i, end_j) = banded_gotoh_score_only(&q_enc, &s_enc, -32, 32, &mut scratch);
+    let gapped = banded_gotoh_align(&q_enc, &s_enc, -32, 32, &mut scratch).unwrap();
+
+    assert_eq!(score_only, expected_gapped_score);
+    assert_eq!(gapped.score, expected_gapped_score);
+    assert_eq!(end_i, gapped.q_end);
+    assert_eq!(end_j, gapped.s_end);
+    assert_eq!(gapped.gap_opens, 2);
+    assert_eq!(gapped.mismatches, 0);
+    assert_eq!(gapped.ident, left.len() + mid.len() + right.len());
+    assert_eq!(gapped.aln_len, gapped.ident + 5);
+    let expected_pident = 100.0 * (gapped.ident as f64) / (gapped.aln_len as f64);
+    assert!((gapped.pident() - expected_pident).abs() < 1e-9);
+
+    // 3. Fuzz-verify banded_gotoh_score_only == banded_gotoh_align across varied bands and offsets
+    let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+    for _ in 0..40 {
+        let m = 25 + rng.next_usize(60);
+        let n = 25 + rng.next_usize(60);
+        let rq: Vec<u8> = (0..m).map(|_| rng.next_usize(20) as u8).collect();
+        let rs: Vec<u8> = (0..n).map(|_| rng.next_usize(20) as u8).collect();
+        let center = rng.next_usize(41) as i32 - 20;
+        let half = 8 + rng.next_usize(20) as i32;
+        let d_lo = center - half;
+        let d_hi = center + half;
+        let (sc_only, ei, ej) = banded_gotoh_score_only(&rq, &rs, d_lo, d_hi, &mut scratch);
+        let aln_opt = banded_gotoh_align(&rq, &rs, d_lo, d_hi, &mut scratch);
+        if sc_only == 0 {
+            assert!(aln_opt.is_none());
+        } else {
+            let a = aln_opt.unwrap();
+            assert_eq!(a.score, sc_only, "score mismatch for band [{}, {}]", d_lo, d_hi);
+            assert_eq!(a.q_end, ei);
+            assert_eq!(a.s_end, ej);
+        }
+    }
+}
+
+#[test]
+fn test_pdbidx_roundtrip_and_end_to_end_search() {
+    let dir = tmp_dir("roundtrip");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+
+    let seq1 = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    let seq2 = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+    let seq3 = "MSQPTGLVIKRDFWYHCEANQSTPVGLIMKRDFWYHCEANQSTPVGLIMKRDFWYHCEANQSTPVGLIM";
+
+    fs::write(
+        &ref_faa,
+        format!(
+            ">ref_001 Catalase-peroxidase [E. coli]\n{}\n>ref_002 Pyruvate kinase [B. subtilis]\n{}\n>ref_003 ATP synthase [S. cerevisiae]\n{}\n",
+            seq1, seq2, seq3
+        ),
+    )
+    .unwrap();
+
+    let records = read_fasta_file(&ref_faa).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].id, "ref_001");
+    assert_eq!(records[0].title, "ref_001 Catalase-peroxidase [E. coli]");
+
+    let shapes = default_shapes();
+    let (total_res, total_seeds) = build_index(&records, &shapes, 2000, &idx_path).unwrap();
+    assert_eq!(total_res, (seq1.len() + seq2.len() + seq3.len()) as u64);
+    assert!(total_seeds > 0);
+
+    // Reload and verify metadata + exact sequence bytes + CSR lookups
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+    assert_eq!(meta.num_seqs, 3);
+    assert_eq!(meta.total_residues, total_res);
+    assert_eq!(meta.shapes.len(), shapes.len());
+    assert_eq!(meta.id(1), "ref_002");
+    assert_eq!(meta.title(1), "ref_002 Pyruvate kinase [B. subtilis]");
+    assert_eq!(meta.seq(2), records[2].seq.as_slice());
+
+    // Query with a mutated + indel version of seq2
+    let q_seq_mut = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFAAKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+    let queries = vec![ProteinRecord {
+        id: "contig_7|gene_1".to_string(),
+        title: "contig_7|gene_1 query".to_string(),
+        seq: encode_seq(q_seq_mut.as_bytes()),
+    }];
+
+    let opts = SearchOptions {
+        max_target_seqs: 1,
+        max_evalue: 1e-5,
+        threads: 2,
+        ..Default::default()
+    };
+    let hits = search_queries(&meta, &idx_path, &queries, &opts).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(meta.id(hits[0].subject_idx), "ref_002");
+    assert!(hits[0].pident > 95.0);
+    assert_eq!(hits[0].gap_opens, 1);
+    assert!(hits[0].bitscore > 100.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_marferret_per_contig_rollup() {
+    let dir = tmp_dir("marferret");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+    let tax_path = dir.join("taxonomies.tab");
+    let pfam_path = dir.join("pfam.csv");
+    let out_prot = dir.join("marferret_proteins.tsv");
+    let out_contigs = dir.join("marferret_contigs.tsv");
+
+    assert_eq!(extract_contig_id("contig_42|pred_1|+"), "contig_42");
+    assert_eq!(extract_contig_id("plain_id"), "plain_id");
+
+    let s1 = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    let s2 = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+    let s3 = "MSQPTGLVIKRDFWYHCEANQSTPVGLIMKRDFWYHCEANQSTPVGLIMKRDFWYHCEANQSTPVGLIM";
+
+    fs::write(
+        &ref_faa,
+        format!(">MF_001 Diatom protA\n{}\n>MF_002 Diatom protB\n{}\n>MF_003 Dino protC\n{}\n", s1, s2, s3),
+    )
+    .unwrap();
+    fs::write(
+        &tax_path,
+        "ref_name\ttaxon_id\tlineage\n\
+         MF_001\t2836\tEukaryota;Stramenopiles;Bacillariophyta\n\
+         MF_002\t2836\tEukaryota;Stramenopiles;Bacillariophyta\n\
+         MF_003\t2864\tEukaryota;Alveolata;Dinophyceae\n",
+    )
+    .unwrap();
+    fs::write(
+        &pfam_path,
+        "ref_name,best_pfam\n\
+         MF_001,PF00005;PF00100\n\
+         MF_002,PF00005\n\
+         MF_003,PF00200\n",
+    )
+    .unwrap();
+
+    let records = read_fasta_file(&ref_faa).unwrap();
+    build_index(&records, &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    // Contig A has 2 diatom hits and 1 dino hit -> majority vote = Bacillariophyta, Pfams = PF00005;PF00100;PF00200
+    // Contig B has 1 dino hit -> top_taxonomy = Dinophyceae
+    let queries = vec![
+        ProteinRecord {
+            id: "contig_A|prot_1".to_string(),
+            title: "contig_A|prot_1".to_string(),
+            seq: encode_seq(s1.as_bytes()),
+        },
+        ProteinRecord {
+            id: "contig_A|prot_2".to_string(),
+            title: "contig_A|prot_2".to_string(),
+            seq: encode_seq(s2.as_bytes()),
+        },
+        ProteinRecord {
+            id: "contig_A|prot_3".to_string(),
+            title: "contig_A|prot_3".to_string(),
+            seq: encode_seq(s3.as_bytes()),
+        },
+        ProteinRecord {
+            id: "contig_B|prot_1".to_string(),
+            title: "contig_B|prot_1".to_string(),
+            seq: encode_seq(s3.as_bytes()),
+        },
+    ];
+
+    let opts = SearchOptions {
+        max_target_seqs: 1,
+        max_evalue: 1e-5,
+        threads: 2,
+        ..Default::default()
+    };
+    let hits = search_queries(&meta, &idx_path, &queries, &opts).unwrap();
+    assert_eq!(hits.len(), 4);
+
+    let tax_map = load_taxonomy(&tax_path).unwrap();
+    let pfam_map = load_pfam(&pfam_path).unwrap();
+    let (prot_rows, contig_rows) =
+        build_marferret_rollup(&hits, &queries, &meta, &tax_map, &pfam_map);
+
+    assert_eq!(prot_rows.len(), 4);
+    assert_eq!(contig_rows.len(), 2);
+
+    let by_cid: HashMap<&str, _> = contig_rows
+        .iter()
+        .map(|r| (r.contig_id.as_str(), r))
+        .collect();
+    let ca = by_cid["contig_A"];
+    assert_eq!(ca.n_proteins, 3);
+    assert_eq!(ca.n_classified, 3);
+    assert_eq!(ca.top_taxonomy, "Eukaryota;Stramenopiles;Bacillariophyta");
+    assert_eq!(ca.pfam_domains, "PF00005;PF00100;PF00200");
+
+    let cb = by_cid["contig_B"];
+    assert_eq!(cb.n_proteins, 1);
+    assert_eq!(cb.n_classified, 1);
+    assert_eq!(cb.top_taxonomy, "Eukaryota;Alveolata;Dinophyceae");
+    assert_eq!(cb.pfam_domains, "PF00200");
+
+    write_marferret_proteins(&out_prot, &prot_rows).unwrap();
+    write_marferret_contigs(&out_contigs, &contig_rows).unwrap();
+
+    let contigs_tsv = fs::read_to_string(&out_contigs).unwrap();
+    let lines: Vec<&str> = contigs_tsv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "contig_id\tn_proteins\tn_classified\ttop_taxonomy\tpfam_domains"
+    );
+    assert_eq!(
+        lines[1],
+        "contig_A\t3\t3\tEukaryota;Stramenopiles;Bacillariophyta\tPF00005;PF00100;PF00200"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

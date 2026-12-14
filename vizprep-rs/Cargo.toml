@@ -1,0 +1,11 @@
+[package]
+name = "vizprep-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust visualization preprocessing, canonical tetramer/pentamer CLR + PCA/t-SNE projection, and RNA expression summary stack for danaSeq"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

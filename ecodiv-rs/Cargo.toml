@@ -1,0 +1,13 @@
+[package]
+name = "ecodiv-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust metagenomic community ecology and diversity engine (alpha, rarefy, beta, pcoa, permanova, betadisper, indicator, inline SVG)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

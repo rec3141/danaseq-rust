@@ -1,0 +1,11 @@
+[package]
+name = "linclust-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust O(N) linear-time protein and nucleotide sequence clustering engine (Linclust / CD-HIT)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

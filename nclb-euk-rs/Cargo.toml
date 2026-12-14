@@ -1,0 +1,11 @@
+[package]
+name = "nclb-euk-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust eukaryotic/fungal MAG binner, megachimera peeler, and universal marker QC estimator"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

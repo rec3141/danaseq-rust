@@ -1,0 +1,13 @@
+[package]
+name = "quickclade-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency offline pure-Rust multi-signal taxonomic classifier (1-5-mer composition spectra + 25-mer FracMinHash + built-in 16S/18S SSU rRNA)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

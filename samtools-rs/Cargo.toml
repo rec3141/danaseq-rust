@@ -1,0 +1,11 @@
+[package]
+name = "samtools-rs"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust multi-threaded core replacement for samtools linked to system libdeflate (view, sort, index, flagstat, coverage, quickcheck, faidx, fastq)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

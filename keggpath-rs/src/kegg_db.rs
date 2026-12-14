@@ -1,0 +1,88 @@
+//! Embedded KEGG-Decoder biogeochemical function panel derived from MIT-licensed
+//! KEGG-Decoder (Graham et al. 2018; https://github.com/bjtully/BioData/tree/master/KEGGDecoder).
+//!
+//! KEGG module definitions and KEGG pathway->KO mappings are not bundled here; supply
+//! user-downloaded files at runtime via `--modules` / `KEGG_MODULES_PATH` and
+//! `--pathway-map` / `KEGG_PATHWAYS_PATH`.
+
+/// Curated KEGG-Decoder biogeochemical function definition.
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderFunction {
+    pub name: &'static str,
+    pub definition: &'static str,
+}
+
+/// Curated KEGG-Decoder (Graham et al. 2018, MIT) biogeochemical function panel
+/// evaluated alongside user-supplied KEGG modules to emit `kegg_decoder_matrix.tsv`.
+pub const DECODER_FUNCTIONS: &[DecoderFunction] = &[
+    DecoderFunction { name: "glycolysis", definition: "(K00844,K12407,K00845,K00886) (K01810,K06859) (K00850,K16370,K21071) (K01623,K01624,K11645) K01803 (K00134,K00150) K00927 (K01834,K15633,K15634,K15635) K01689 (K00873,K12406)" },
+    DecoderFunction { name: "gluconeogenesis", definition: "(K01596,K01610) K01689 K00927 (K00134,K00150) (K01623,K01624) (K03841,K02446,K11532)" },
+    DecoderFunction { name: "TCA_cycle", definition: "K01647 (K01681,K01682) (K00031,K00030) (K00164,K00174) (K01902,K01903,K18118) (K00239,K00240) (K01676,K01679) (K00024,K00025,K00026)" },
+    DecoderFunction { name: "pentose_phosphate", definition: "K00036 (K01057,K07404) K00033 K00615 K00616 (K01807,K01808) K01783" },
+    DecoderFunction { name: "pyruvate_oxidation", definition: "(K00161,K00162,K00163) K00627 K00382" },
+    DecoderFunction { name: "glyoxylate_shunt", definition: "K01637 K01638" },
+    DecoderFunction { name: "CBB_cycle", definition: "K00855 (K01601,K01602) K00927 (K00134,K00150) (K01623,K01624) (K03841,K11532) K00615 (K01807,K01808)" },
+    DecoderFunction { name: "rTCA_cycle", definition: "(K00169,K00170,K00171,K00172) (K01648,K15230) (K01902,K01903) (K00174,K00175)" },
+    DecoderFunction { name: "Wood_Ljungdahl", definition: "K00198 (K14138,K00197,K00194) K01938 K01491 K00297" },
+    DecoderFunction { name: "3HP_bicycle", definition: "K09709 (K14468,K14469) K08691 (K01964,K01961,K01962)" },
+    DecoderFunction { name: "NADH_quinone_oxidoreductase", definition: "(K00330,K00331) (K00332,K00333) (K00334,K00335) (K00336,K00337) (K00338,K00339) (K00340,K00341) (K00342,K00343)" },
+    DecoderFunction { name: "F_type_ATPase", definition: "K02111 K02112 K02113 K02114 K02115 K02108 K02109 K02110" },
+    DecoderFunction { name: "V_type_ATPase", definition: "K02117 K02118 K02119 K02120 K02121 K02122 K02123 K02124" },
+    DecoderFunction { name: "cytochrome_c_oxidase_aa3", definition: "K02274 K02275 K02276" },
+    DecoderFunction { name: "cytochrome_c_oxidase_cbb3", definition: "K00404 K00405 K00406 K00407" },
+    DecoderFunction { name: "cytochrome_bd_complex", definition: "K00425 K00426" },
+    DecoderFunction { name: "cytochrome_bc1", definition: "K00411 K00412 K00413" },
+    DecoderFunction { name: "photosystem_II", definition: "K02703 K02704 K02705 K02706" },
+    DecoderFunction { name: "photosystem_I", definition: "K02689 K02690 K02694" },
+    DecoderFunction { name: "bacteriorhodopsin", definition: "K04641" },
+    DecoderFunction { name: "nitrogen_fixation", definition: "K02588 K02586 K02591" },
+    DecoderFunction { name: "ammonia_oxidation_amo", definition: "K10944 K10945 K10946" },
+    DecoderFunction { name: "hydroxylamine_oxidation_hao", definition: "K10535" },
+    DecoderFunction { name: "nitrite_oxidation_nxr", definition: "K00370 K00371" },
+    DecoderFunction { name: "nitrate_reduction_nar", definition: "K00370 K00371 K00374" },
+    DecoderFunction { name: "nitrate_reduction_nap", definition: "K02567 K02568" },
+    DecoderFunction { name: "nitrite_reduction_nirK", definition: "K00368" },
+    DecoderFunction { name: "nitrite_reduction_nirS", definition: "K15864" },
+    DecoderFunction { name: "nitric_oxide_reduction", definition: "(K04561+K02305,K15877)" },
+    DecoderFunction { name: "nitrous_oxide_reduction", definition: "K00376" },
+    DecoderFunction { name: "DNRA_nrfAH", definition: "K03385 K15876" },
+    DecoderFunction { name: "DNRA_nirBD", definition: "K00362 K00363" },
+    DecoderFunction { name: "anammox", definition: "K20932 K20933 K20934 K20935" },
+    DecoderFunction { name: "dissimilatory_sulfate_reduction", definition: "K00958 K00394 K00395 K11180 K11181" },
+    DecoderFunction { name: "assimilatory_sulfate_reduction", definition: "K00958 K00860 K00390 (K00380,K00381)" },
+    DecoderFunction { name: "thiosulfate_oxidation_sox", definition: "K17222 K17223 K17224 (K17225,K17226,K22622)" },
+    DecoderFunction { name: "sulfide_oxidation_sqr", definition: "(K17218,K17229)" },
+    DecoderFunction { name: "sulfite_oxidation_sor", definition: "(K05301,K00387)" },
+    DecoderFunction { name: "methanogenesis_mcr", definition: "K00399 K00401 K00402" },
+    DecoderFunction { name: "methanogenesis_CO2", definition: "(K00200,K00201) K00672 K01499 (K00319,K00320) (K00577,K00578) (K00399,K00401,K00402)" },
+    DecoderFunction { name: "methanotrophy_pmo", definition: "K10944 K10945 K10946" },
+    DecoderFunction { name: "methanotrophy_mmo", definition: "K16157 K16158 K16159 K16160 K16161 K16162" },
+    DecoderFunction { name: "methanol_dehydrogenase", definition: "(K14028,K14029,K23995)" },
+    DecoderFunction { name: "NiFe_hydrogenase", definition: "K06281 K06282" },
+    DecoderFunction { name: "FeFe_hydrogenase", definition: "K00533 K00534" },
+    DecoderFunction { name: "ethanol_fermentation", definition: "K01568 (K00001,K13953,K00121)" },
+    DecoderFunction { name: "lactate_fermentation", definition: "K00016" },
+    DecoderFunction { name: "acetate_production_pta_ackA", definition: "K00625 K00925" },
+    DecoderFunction { name: "formate_dehydrogenase", definition: "(K00122,K00123,K00124,K00127)" },
+    DecoderFunction { name: "catechol_ortho_cleavage", definition: "K03381 K01856 K03464" },
+    DecoderFunction { name: "catechol_meta_cleavage", definition: "(K00446,K07104) K01666" },
+    DecoderFunction { name: "riboflavin_biosynthesis", definition: "K01497 K14652 K00794 K00793" },
+    DecoderFunction { name: "thiamine_biosynthesis", definition: "K03147 K00941 K00788 K00946" },
+    DecoderFunction { name: "cobalamin_biosynthesis", definition: "K02227 (K02228,K02229) (K02231,K02232) K02225 K02233" },
+    DecoderFunction { name: "biotin_biosynthesis", definition: "K00652 K00833 K01012" },
+    DecoderFunction { name: "folate_biosynthesis", definition: "K01633 K01737 K00796 K00287" },
+    DecoderFunction { name: "NAD_biosynthesis", definition: "K00278 K03517 K00767 K00969 K01916" },
+    DecoderFunction { name: "pantothenate_CoA", definition: "K01918 K00867 K02201 K00954 K00859" },
+    DecoderFunction { name: "phosphate_ABC_transport", definition: "K02036 K02037 K02038 K02040" },
+    DecoderFunction { name: "iron_ABC_transport", definition: "K02010 K02011 K02012 K02013" },
+    DecoderFunction { name: "osmoprotectant_ABC", definition: "K02000 K02001 K02002" },
+    DecoderFunction { name: "type_II_secretion", definition: "K02452 K02453 K02454 K02455 K02456 K02459" },
+    DecoderFunction { name: "type_III_secretion", definition: "K03219 K03222 K03224 K03225 K03226 K03230" },
+    DecoderFunction { name: "type_IV_secretion", definition: "K03194 K03197 K03199 K03200 K03201 K03203" },
+    DecoderFunction { name: "type_VI_secretion", definition: "K11891 K11892 K11903 K11904 K11906 K11907" },
+    DecoderFunction { name: "flagellum", definition: "K02400 K02406 K02407 K02408 K02409 K02410 K02412 K02416" },
+    DecoderFunction { name: "chemotaxis", definition: "K03406 K03407 K03408 K03412 K03413 K03415" },
+    DecoderFunction { name: "urea_degradation", definition: "K01428 K01429 K01430" },
+    DecoderFunction { name: "arsenate_reduction", definition: "(K00537,K03741)" },
+    DecoderFunction { name: "selenate_reduction", definition: "(K17050,K17051,K17052)" },
+];
