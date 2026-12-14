@@ -16,7 +16,7 @@ use derep::{
 };
 use io::{
     load_binner_tsv, load_contig_markers, load_contigs_meta, load_marker_sets, write_bins_fasta,
-    write_contig2bin_tsv, write_summary_tsv,
+    write_contig2bin_tsv, write_summary_tsv, DEFAULT_MAX_EVALUE,
 };
 
 fn print_root_usage() {
@@ -48,7 +48,9 @@ REQUIRED:
     -o, --output <PATH>        Output `contig_id\\tbin_id` TSV
 
 OPTIONS:
-    --marker-sets <PATH>       CheckM1 `marker_sets.json` or MAGScoT profile TSV (auto-discovered if omitted)
+    --marker-sets <PATH>       CheckM1 `marker_sets.json` or MAGScoT profile TSV (auto-discovered sibling
+                               `marker_sets.json` or embedded CheckM1 Bacteria/Archaea sets if omitted)
+    --max-evalue <FLOAT>       Maximum E-value for HMMER tblout / 3-col TSV hits [default: 1e-5]
     --bins-dir <DIR>           Extract per-bin FASTA files into DIR (requires FASTA input)
     --summary <PATH>           Write per-bin quality summary TSV (default: <output_stem>_summary.tsv)
     --score-weight-c <FLOAT>   Completeness weight [default: 1.0]
@@ -169,6 +171,7 @@ fn run_consensus_cli(args: &[String]) -> Result<(), String> {
     let mut summary_tsv: Option<PathBuf> = None;
     let mut bins_dir: Option<PathBuf> = None;
 
+    let mut max_evalue: f64 = DEFAULT_MAX_EVALUE;
     let mut weight_c: f64 = 1.0;
     let mut weight_x: f64 = 0.5;
     let mut min_score: f64 = 0.5;
@@ -201,6 +204,13 @@ fn run_consensus_cli(args: &[String]) -> Result<(), String> {
             }
             "--marker-sets" => {
                 marker_sets_path = Some(PathBuf::from(next_arg(args, &mut i, "--marker-sets")?));
+            }
+            "--max-evalue" | "--tblout-evalue" => {
+                let v = parse_f64(&next_arg(args, &mut i, "--max-evalue")?, "--max-evalue")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("--max-evalue must be finite and >= 0.0, got {}", v));
+                }
+                max_evalue = v;
             }
             "--fasta" | "--contigs-meta" => {
                 fasta_path = Some(PathBuf::from(next_arg(args, &mut i, "--fasta")?));
@@ -301,7 +311,8 @@ fn run_consensus_cli(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let marker_refs: Vec<&Path> = marker_paths.iter().map(PathBuf::as_path).collect();
-    let (model, contig_markers) = load_contig_markers(&marker_refs, &contigs, explicit_model)?;
+    let (model, contig_markers) =
+        load_contig_markers(&marker_refs, &contigs, explicit_model, max_evalue)?;
     let t_markers = t1.elapsed().as_secs_f64();
 
     let t2 = Instant::now();

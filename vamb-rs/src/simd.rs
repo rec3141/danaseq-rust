@@ -1027,7 +1027,7 @@ unsafe fn adam_update_avx2(
     }
 }
 
-/// Portable scalar cosine distance `1.0 - dot(query, v_i)` clamped to `[0, 2]`.
+/// Portable scalar cosine distance `0.5 * (1.0 - dot(query, v_i))` clamped to `[0, 1]`.
 pub fn cosine_dist_batch_scalar(query: &[f32], vecs: &[f32], stride: usize, out: &mut [f32]) {
     let n = out.len();
     for i in 0..n {
@@ -1036,11 +1036,11 @@ pub fn cosine_dist_batch_scalar(query: &[f32], vecs: &[f32], stride: usize, out:
         for j in 0..stride {
             dot += query[j] * v[j];
         }
-        out[i] = (1.0 - dot).clamp(0.0, 2.0);
+        out[i] = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
     }
 }
 
-/// Dispatch cosine distance `1.0 - dot(query, v_i)` clamped to `[0, 2]` across `out.len()` rows
+/// Dispatch cosine distance `0.5 * (1.0 - dot(query, v_i))` clamped to `[0, 1]` across `out.len()` rows
 /// of `vecs` with row stride `stride` (zero-padded to a multiple of 8 when using AVX2).
 #[inline]
 pub fn cosine_dist_batch(query: &[f32], vecs: &[f32], stride: usize, out: &mut [f32]) {
@@ -1103,8 +1103,8 @@ pub unsafe fn cosine_dist_dim32_avx2(query: *const f32, vecs: *const f32, n: usi
     let q3 = _mm256_loadu_ps(query.add(24));
 
     let v_zero = _mm_setzero_ps();
+    let v_half = _mm_set1_ps(0.5);
     let v_one = _mm_set1_ps(1.0);
-    let v_two = _mm_set1_ps(2.0);
 
     let mut i = 0usize;
     while i + 4 <= n {
@@ -1137,7 +1137,8 @@ pub unsafe fn cosine_dist_dim32_avx2(query: *const f32, vecs: *const f32, n: usi
         let h23 = _mm256_hadd_ps(a2, a3);
         let h = _mm256_hadd_ps(h01, h23);
         let dots = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
-        let dist = _mm_min_ps(_mm_max_ps(_mm_sub_ps(v_one, dots), v_zero), v_two);
+        let raw = _mm_mul_ps(v_half, _mm_sub_ps(v_one, dots));
+        let dist = _mm_min_ps(_mm_max_ps(raw, v_zero), v_one);
         _mm_storeu_ps(out.add(i), dist);
         i += 4;
     }
@@ -1149,7 +1150,7 @@ pub unsafe fn cosine_dist_dim32_avx2(query: *const f32, vecs: *const f32, n: usi
         acc = _mm256_fmadd_ps(q2, _mm256_loadu_ps(p.add(16)), acc);
         acc = _mm256_fmadd_ps(q3, _mm256_loadu_ps(p.add(24)), acc);
         let dot = hsum256_ps(acc);
-        *out.add(i) = (1.0 - dot).clamp(0.0, 2.0);
+        *out.add(i) = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
         i += 1;
     }
 }
@@ -1170,8 +1171,8 @@ unsafe fn cosine_dist_padded8_avx2(
     use std::arch::x86_64::*;
 
     let v_zero = _mm_setzero_ps();
+    let v_half = _mm_set1_ps(0.5);
     let v_one = _mm_set1_ps(1.0);
-    let v_two = _mm_set1_ps(2.0);
 
     let mut i = 0usize;
     while i + 4 <= n {
@@ -1199,7 +1200,8 @@ unsafe fn cosine_dist_padded8_avx2(
         let h23 = _mm256_hadd_ps(a2, a3);
         let h = _mm256_hadd_ps(h01, h23);
         let dots = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
-        let dist = _mm_min_ps(_mm_max_ps(_mm_sub_ps(v_one, dots), v_zero), v_two);
+        let raw = _mm_mul_ps(v_half, _mm_sub_ps(v_one, dots));
+        let dist = _mm_min_ps(_mm_max_ps(raw, v_zero), v_one);
         _mm_storeu_ps(out.add(i), dist);
         i += 4;
     }
@@ -1214,7 +1216,7 @@ unsafe fn cosine_dist_padded8_avx2(
             j += 8;
         }
         let dot = hsum256_ps(acc);
-        *out.add(i) = (1.0 - dot).clamp(0.0, 2.0);
+        *out.add(i) = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
         i += 1;
     }
 }

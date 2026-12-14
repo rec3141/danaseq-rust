@@ -6,6 +6,12 @@ use std::path::Path;
 use crate::json::{parse_marker_sets_json, stream_contig_markers_json};
 use crate::markers::{normalize_marker_name, ContigMarkers, MarkerModel};
 
+/// Default E-value cutoff for HMMER tblout and 3-column hit files.
+pub const DEFAULT_MAX_EVALUE: f64 = 1e-5;
+
+/// Embedded CheckM1 Bacteria and Archaea collocated marker sets JSON fallback.
+pub const DEFAULT_MARKER_SETS_JSON: &str = include_str!("default_marker_sets.json");
+
 /// Dense contig index mapping contig names to compact `u32` IDs and lengths.
 #[derive(Debug)]
 pub struct ContigIndex {
@@ -254,12 +260,22 @@ pub fn load_marker_sets(path: &Path) -> Result<MarkerModel, String> {
     }
 }
 
+/// Loads the embedded default CheckM1 Bacteria and Archaea marker sets.
+pub fn load_default_marker_sets() -> Result<MarkerModel, String> {
+    let sets = parse_marker_sets_json(DEFAULT_MARKER_SETS_JSON.as_bytes())
+        .map_err(|e| format!("Failed to parse embedded default marker sets: {}", e))?;
+    Ok(MarkerModel::from_marker_sets(&sets))
+}
+
 /// Loads contig markers from one or more files (JSON, 2-col TSV, 3-col MAGScoT HMM TSV, or HMMER tblout).
-/// If `model` is `None`, builds a uniform single-domain fallback `MarkerModel` from observed markers.
+/// Filters HMMER tblout and 3-col TSV hits to finite `evalue <= max_evalue`.
+/// If `explicit_model` is `None`, falls back to the embedded CheckM1 Bacteria/Archaea marker sets
+/// and returns an error if observed markers do not match any built-in marker accession.
 pub fn load_contig_markers(
     paths: &[&Path],
     contigs: &ContigIndex,
     explicit_model: Option<MarkerModel>,
+    max_evalue: f64,
 ) -> Result<(MarkerModel, ContigMarkers), String> {
     // Collect raw (contig_id, marker_name) hits across all marker files.
     // For HMMER tblout / 3-col gene-marker-evalue TSV, keep the best e-value hit per gene.
@@ -289,7 +305,13 @@ pub fn load_contig_markers(
         } else {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|e| format!("Invalid UTF-8 in markers {}: {}", path.display(), e))?;
-            parse_text_markers(text, contigs, &mut best_gene_hit, &mut direct_contig_hits);
+            parse_text_markers(
+                text,
+                contigs,
+                max_evalue,
+                &mut best_gene_hit,
+                &mut direct_contig_hits,
+            );
         }
     }
 
@@ -308,14 +330,25 @@ pub fn load_contig_markers(
     let model = match explicit_model {
         Some(m) => m,
         None => {
-            let mut uniq: BTreeMap<String, ()> = BTreeMap::new();
-            for (_, m) in &direct_contig_hits {
-                uniq.insert(m.clone(), ());
+            let default_model = load_default_marker_sets()?;
+            let matched = direct_contig_hits
+                .iter()
+                .filter(|(_, m)| default_model.lookup_marker(m).is_some())
+                .count();
+            if !direct_contig_hits.is_empty() && matched == 0 {
+                eprintln!(
+                    "[magscot-rs consensus] ERROR: 0/{} observed marker hits matched the embedded CheckM1 Bacteria/Archaea marker sets",
+                    direct_contig_hits.len()
+                );
+                return Err(
+                    "No observed markers matched the embedded CheckM1 Bacteria/Archaea marker sets; provide --marker-sets <PATH> for custom marker sets".to_string()
+                );
             }
-            let sets: Vec<Vec<String>> = uniq.into_keys().map(|m| vec![m]).collect();
-            let mut by_dom = BTreeMap::new();
-            by_dom.insert("Bacteria".to_string(), sets);
-            MarkerModel::from_marker_sets(&by_dom)
+            eprintln!(
+                "[magscot-rs consensus] --marker-sets not provided; using embedded CheckM1 Bacteria/Archaea marker sets ({} matched hits)",
+                matched
+            );
+            default_model
         }
     };
 
@@ -335,6 +368,7 @@ pub fn load_contig_markers(
 fn parse_text_markers(
     text: &str,
     contigs: &ContigIndex,
+    max_evalue: f64,
     best_gene_hit: &mut HashMap<String, (f64, String)>,
     direct_contig_hits: &mut Vec<(u32, String)>,
 ) {
@@ -347,6 +381,9 @@ fn parse_text_markers(
         let ws_cols: Vec<&str> = s.split_whitespace().collect();
         if ws_cols.len() >= 6 {
             if let Ok(evalue) = ws_cols[4].parse::<f64>() {
+                if !evalue.is_finite() || evalue > max_evalue {
+                    continue;
+                }
                 let gene_id = ws_cols[0];
                 // Use Pfam/TIGR accession (col 3) if present and not '-', else query name (col 2).
                 let raw_marker = if ws_cols[3] != "-" {
@@ -372,6 +409,9 @@ fn parse_text_markers(
         let tab_cols: Vec<&str> = s.split('\t').collect();
         if tab_cols.len() == 3 {
             if let Ok(evalue) = tab_cols[2].trim().parse::<f64>() {
+                if !evalue.is_finite() || evalue > max_evalue {
+                    continue;
+                }
                 let gene_id = tab_cols[0].trim();
                 let marker = normalize_marker_name(tab_cols[1]);
                 match best_gene_hit.get_mut(gene_id) {
@@ -646,9 +686,120 @@ ctg2_4 - TIGR01080    -          2.0e-40 150.0 0.2 2.0e-40 150.0 0.2
 ";
         let mut best_gene = HashMap::new();
         let mut direct = Vec::new();
-        parse_text_markers(tblout, &contigs, &mut best_gene, &mut direct);
+        parse_text_markers(tblout, &contigs, DEFAULT_MAX_EVALUE, &mut best_gene, &mut direct);
         assert_eq!(best_gene.len(), 2);
         assert_eq!(best_gene["ctg1_1"].1, "PF00181");
         assert_eq!(best_gene["ctg2_4"].1, "TIGR01080");
+    }
+
+    #[test]
+    fn test_parse_text_markers_enforces_max_evalue() {
+        let mut name_to_id = HashMap::new();
+        name_to_id.insert("ctg1".to_string(), 0);
+        name_to_id.insert("ctg2".to_string(), 1);
+        let contigs = ContigIndex {
+            names: vec!["ctg1".to_string(), "ctg2".to_string()],
+            lengths: vec![5000, 4000],
+            name_to_id,
+            is_fasta: false,
+        };
+
+        let mixed = "\
+# tblout strong and weak hits
+ctg1_1 - Strong_Hit   PF00181.18 1.2e-30 120.0 1.0 1.2e-30 120.0 1.0
+ctg1_2 - Boundary_Hit PF00189.10 1.0e-5  40.0  0.1 1.0e-5  40.0  0.1
+ctg1_3 - Weak_Noise   PF00380.1  5.0     10.0  0.1 5.0     10.0  0.1
+ctg1_4 - NaN_Hit      PF00572.1  NaN     10.0  0.1 NaN     10.0  0.1
+# 3-col MAGScoT TSV strong and weak hits
+ctg2_1\tTIGR01080\t2.0e-20
+ctg2_2\tPF00900\t1.0e-4
+ctg2_3\tPF00312\tinf
+";
+        let mut best_gene = HashMap::new();
+        let mut direct = Vec::new();
+        parse_text_markers(mixed, &contigs, DEFAULT_MAX_EVALUE, &mut best_gene, &mut direct);
+        assert!(direct.is_empty(), "Weak tblout/3-col rows must not fall through to 2-col parser");
+        assert_eq!(best_gene.len(), 3);
+        assert_eq!(best_gene["ctg1_1"].1, "PF00181");
+        assert_eq!(best_gene["ctg1_2"].1, "PF00189");
+        assert_eq!(best_gene["ctg2_1"].1, "TIGR01080");
+        assert!(!best_gene.contains_key("ctg1_3"));
+        assert!(!best_gene.contains_key("ctg1_4"));
+        assert!(!best_gene.contains_key("ctg2_2"));
+        assert!(!best_gene.contains_key("ctg2_3"));
+
+        // Relaxing max_evalue to 1e-3 admits ctg2_2 (1e-4) while still rejecting E=5.0 and NaN/inf.
+        let mut relaxed = HashMap::new();
+        let mut direct2 = Vec::new();
+        parse_text_markers(mixed, &contigs, 1e-3, &mut relaxed, &mut direct2);
+        assert!(relaxed.contains_key("ctg2_2"));
+        assert!(!relaxed.contains_key("ctg1_3"));
+        assert!(!relaxed.contains_key("ctg1_4"));
+        assert!(!relaxed.contains_key("ctg2_3"));
+    }
+
+    #[test]
+    fn test_default_marker_sets_fallback_and_unknown_marker_error() {
+        let mut name_to_id = HashMap::new();
+        name_to_id.insert("bac_ctg".to_string(), 0);
+        name_to_id.insert("arc_ctg".to_string(), 1);
+        let contigs = ContigIndex {
+            names: vec!["bac_ctg".to_string(), "arc_ctg".to_string()],
+            lengths: vec![5000, 5000],
+            name_to_id,
+            is_fasta: false,
+        };
+
+        let dir = std::env::temp_dir().join("magscot_rs_test_default_ms");
+        let _ = fs::create_dir_all(&dir);
+
+        // Mixed Bacteria + Archaea markers loaded without explicit --marker-sets should use
+        // the embedded CheckM1 Bacteria/Archaea model (keeping domains separate).
+        let mixed_path = dir.join("mixed_markers.tsv");
+        fs::write(
+            &mixed_path,
+            "bac_ctg_1\tPF00411\t1e-25\n\
+             bac_ctg_2\tPF00238\t1e-25\n\
+             arc_ctg_1\tPF00900\t1e-25\n\
+             arc_ctg_2\tTIGR01080\t1e-25\n",
+        )
+        .unwrap();
+
+        let (model, cm) = load_contig_markers(
+            &[mixed_path.as_path()],
+            &contigs,
+            None,
+            DEFAULT_MAX_EVALUE,
+        )
+        .expect("embedded CheckM1 marker sets fallback should load cleanly");
+        assert!(model.domain_names.iter().any(|d| d == "Bacteria"));
+        assert!(model.domain_names.iter().any(|d| d == "Archaea"));
+        assert!(
+            model.domain_names.len() >= 2,
+            "Bacteria and Archaea must not be pooled into a single domain"
+        );
+        assert_eq!(cm.markers_of(0).len(), 2);
+        assert_eq!(cm.markers_of(1).len(), 2);
+
+        // Unknown custom marker names without --marker-sets must error instead of silently pooling.
+        let unknown_path = dir.join("unknown_markers.tsv");
+        fs::write(
+            &unknown_path,
+            "bac_ctg_1\tCUSTOM_MARKER_A\t1e-25\n\
+             arc_ctg_1\tCUSTOM_MARKER_B\t1e-25\n",
+        )
+        .unwrap();
+        let err = load_contig_markers(
+            &[unknown_path.as_path()],
+            &contigs,
+            None,
+            DEFAULT_MAX_EVALUE,
+        );
+        assert!(
+            err.is_err(),
+            "Unknown marker names without --marker-sets must return an error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

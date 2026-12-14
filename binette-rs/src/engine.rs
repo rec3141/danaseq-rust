@@ -10,6 +10,8 @@ pub struct BinetteConfig {
     pub min_input_bp: u64,
     pub min_bp: u64,
     pub min_q5: f64,
+    pub synth_min_q5: f64,
+    pub synth_max_contam: f64,
     pub min_overlap_bp: u64,
     pub min_overlap_jaccard: f64,
     pub min_consensus_frac: f64,
@@ -23,6 +25,8 @@ impl Default for BinetteConfig {
             min_input_bp: 50_000,
             min_bp: 200_000,
             min_q5: 20.0,
+            synth_min_q5: 50.0,
+            synth_max_contam: 15.0,
             min_overlap_bp: 50_000,
             min_overlap_jaccard: 0.05,
             min_consensus_frac: 0.50,
@@ -611,12 +615,12 @@ impl<'a> CandidatePool<'a> {
                 return;
             }
         }
-        // Synthetic candidates require MQ-grade Q5 (>= 50) and low contamination (<= 15%),
-        // because CheckM1 duplicate-marker detection loses power below 50% completeness.
+        // Synthetic candidates require `Q5 >= max(min_q5, synth_min_q5)` and
+        // `contamination <= synth_max_contam` (default MQ precision guard: 50.0 / 15.0).
         // Unmodified input bins remain eligible down to `min_q5`.
         if kind != CandidateKind::Input {
-            let synth_min_q5 = self.cfg.min_q5.max(50.0);
-            if score.q5 < synth_min_q5 || score.contamination > 15.0 {
+            let synth_min_q5 = self.cfg.min_q5.max(self.cfg.synth_min_q5);
+            if score.q5 < synth_min_q5 || score.contamination > self.cfg.synth_max_contam {
                 return;
             }
         }
@@ -1895,5 +1899,126 @@ mod tests {
         assert_eq!(sel1[0].contigs, sel2[0].contigs);
         assert!((sel1[0].contamination - 0.0).abs() < 1e-6);
         assert_eq!(sel1[0].contigs, (0..20).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn test_synth_min_q5_and_synth_max_contam_controls() {
+        // 10 markers (10% each):
+        //   Shared core (contigs 0..4): 4 markers -> C=40%, X=0%, Q5=40 (clean intersection).
+        //   Bin 1 (contigs 0..4 + 4..6): core + 2 dup markers (M0, M1) -> C=40%, X=20%, Q5=-60.
+        //   Bin 2 (contigs 0..4 + 6..8): core + 2 dup markers (M2, M3) -> C=40%, X=20%, Q5=-60.
+        // Neither input bin passes min_q5=10, while their intersection has Q5=40, X=0.
+        let model = make_test_model(10);
+        let contigs = make_contigs(8, 60_000);
+        let per_contig = vec![
+            vec![model.marker_to_id["M0"]],
+            vec![model.marker_to_id["M1"]],
+            vec![model.marker_to_id["M2"]],
+            vec![model.marker_to_id["M3"]],
+            vec![model.marker_to_id["M0"]],
+            vec![model.marker_to_id["M1"]],
+            vec![model.marker_to_id["M2"]],
+            vec![model.marker_to_id["M3"]],
+        ];
+        let cm = ContigMarkers::from_per_contig(8, per_contig);
+        let b1 = InputBin {
+            binner_idx: 0,
+            contigs: vec![0, 1, 2, 3, 4, 5],
+            total_bp: 360_000,
+        };
+        let b2 = InputBin {
+            binner_idx: 1,
+            contigs: vec![0, 1, 2, 3, 6, 7],
+            total_bp: 360_000,
+        };
+
+        // Under default synth_min_q5=50.0, even with min_q5=10.0, the Q5=40 intersection is gated out.
+        let mut cfg_default_guard = BinetteConfig::default();
+        cfg_default_guard.min_q5 = 10.0;
+        let (sel_gated, _) = run_binette(
+            &contigs,
+            &model,
+            &cm,
+            &[b1.clone(), b2.clone()],
+            2,
+            &cfg_default_guard,
+        );
+        assert!(
+            sel_gated.is_empty(),
+            "Default synth_min_q5=50 guard should block Q5=40 synthetic bin"
+        );
+
+        // Lowering synth_min_q5 to 10.0 admits the clean Q5=40 intersection.
+        let mut cfg_lowered = BinetteConfig::default();
+        cfg_lowered.min_q5 = 10.0;
+        cfg_lowered.synth_min_q5 = 10.0;
+        let (sel_ok, _) = run_binette(&contigs, &model, &cm, &[b1, b2], 2, &cfg_lowered);
+        assert_eq!(sel_ok.len(), 1);
+        assert_eq!(sel_ok[0].origin_kind, CandidateKind::Intersect);
+        assert_eq!(sel_ok[0].contigs, vec![0, 1, 2, 3]);
+        assert!((sel_ok[0].q5 - 40.0).abs() < 1e-6);
+
+        // Verify synth_max_contam gates synthetic bins with X > synth_max_contam.
+        // 25 markers (4% each): 25 unique + 4 dups in shared core => C=100%, X=16%, Q5=20.0.
+        let model25 = make_test_model(25);
+        let contigs25 = make_contigs(33, 20_000);
+        let mut pc25: Vec<Vec<u16>> = (0..25)
+            .map(|i| vec![model25.marker_to_id[&format!("M{}", i)]])
+            .collect();
+        // Contigs 25..29 carry 4 duplicate markers (X=16% in the shared core 0..29).
+        for i in 0..4 {
+            pc25.push(vec![model25.marker_to_id[&format!("M{}", i)]]);
+        }
+        // Contigs 29..31 extra dups in Bin A; 31..33 extra dups in Bin B (input bins have X=24%, Q5=-20).
+        pc25.push(vec![model25.marker_to_id["M5"]]);
+        pc25.push(vec![model25.marker_to_id["M6"]]);
+        pc25.push(vec![model25.marker_to_id["M7"]]);
+        pc25.push(vec![model25.marker_to_id["M8"]]);
+        let cm25 = ContigMarkers::from_per_contig(33, pc25);
+        let mut c_a: Vec<u32> = (0..29).collect();
+        c_a.extend([29, 30]);
+        let mut c_b: Vec<u32> = (0..29).collect();
+        c_b.extend([31, 32]);
+        let bin_a = InputBin {
+            binner_idx: 0,
+            total_bp: (c_a.len() as u64) * 20_000,
+            contigs: c_a,
+        };
+        let bin_b = InputBin {
+            binner_idx: 1,
+            total_bp: (c_b.len() as u64) * 20_000,
+            contigs: c_b,
+        };
+
+        let mut cfg_strict_x = BinetteConfig::default();
+        cfg_strict_x.min_q5 = 10.0;
+        cfg_strict_x.synth_min_q5 = 10.0;
+        cfg_strict_x.synth_max_contam = 15.0;
+        let (sel_strict_x, _) = run_binette(
+            &contigs25,
+            &model25,
+            &cm25,
+            &[bin_a.clone(), bin_b.clone()],
+            2,
+            &cfg_strict_x,
+        );
+        assert!(
+            sel_strict_x.is_empty(),
+            "synth_max_contam=15.0 should reject synthetic intersection with X=16%"
+        );
+
+        let mut cfg_relaxed_x = cfg_strict_x;
+        cfg_relaxed_x.synth_max_contam = 20.0;
+        let (sel_relaxed_x, _) = run_binette(
+            &contigs25,
+            &model25,
+            &cm25,
+            &[bin_a, bin_b],
+            2,
+            &cfg_relaxed_x,
+        );
+        assert_eq!(sel_relaxed_x.len(), 1);
+        assert_eq!(sel_relaxed_x[0].origin_kind, CandidateKind::Intersect);
+        assert!((sel_relaxed_x[0].contamination - 16.0).abs() < 1e-6);
     }
 }

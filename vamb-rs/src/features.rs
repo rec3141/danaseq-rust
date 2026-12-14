@@ -20,6 +20,9 @@ pub struct FeatureDataset {
     pub abundance: Vec<f32>,
     /// Length `n_contigs` z-scored `log10(total_depth + 1.0)` scalar (used in multi-sample mode).
     pub log_total_depth: Vec<f32>,
+    /// Number of FASTA contigs missing from the depth/abundance table.
+    #[allow(dead_code)]
+    pub missing_depths: usize,
 }
 
 impl FeatureDataset {
@@ -52,6 +55,8 @@ impl FeatureDataset {
 }
 
 /// Normalize raw per-contig depths into VAMB abundance targets and log10 total depth.
+/// In multi-sample mode, scales each non-zero sample column to `1e6` total abundance
+/// (library-size normalization) before row-L1 co-abundance normalization.
 pub fn normalize_abundances(
     raw_depths: &[f32],
     n_contigs: usize,
@@ -61,6 +66,34 @@ pub fn normalize_abundances(
         return (Vec::new(), Vec::new());
     }
     if n_samples > 1 {
+        let mut col_sums = vec![0.0f64; n_samples];
+        for i in 0..n_contigs {
+            let src = &raw_depths[i * n_samples..(i + 1) * n_samples];
+            for s in 0..n_samples {
+                let vc = if src[s].is_finite() && src[s] > 0.0 {
+                    src[s] as f64
+                } else {
+                    0.0
+                };
+                col_sums[s] += vc;
+            }
+        }
+        let mut col_scales = vec![0.0f64; n_samples];
+        let mut zero_cols = 0usize;
+        for s in 0..n_samples {
+            if col_sums[s] > 1e-12 {
+                col_scales[s] = 1_000_000.0 / col_sums[s];
+            } else {
+                zero_cols += 1;
+            }
+        }
+        if zero_cols > 0 {
+            eprintln!(
+                "[vamb-rs] WARNING: {}/{} sample column(s) have zero total abundance",
+                zero_cols, n_samples
+            );
+        }
+
         let mut coab = vec![0.0f32; n_contigs * n_samples];
         let mut log_tot = vec![0.0f32; n_contigs];
         let uniform = 1.0f32 / (n_samples as f32);
@@ -70,15 +103,23 @@ pub fn normalize_abundances(
             let src = &raw_depths[i * n_samples..(i + 1) * n_samples];
             let dst = &mut coab[i * n_samples..(i + 1) * n_samples];
             let mut tot = 0.0f64;
-            for &v in src {
-                let vc = if v.is_finite() && v > 0.0 { v as f64 } else { 0.0 };
+            for s in 0..n_samples {
+                let vc = if src[s].is_finite() && src[s] > 0.0 {
+                    (src[s] as f64) * col_scales[s]
+                } else {
+                    0.0
+                };
                 tot += vc;
             }
             if tot > 1e-12 {
-                let inv = (1.0 / tot) as f32;
+                let inv = 1.0 / tot;
                 for s in 0..n_samples {
-                    let vc = if src[s].is_finite() && src[s] > 0.0 { src[s] } else { 0.0 };
-                    dst[s] = vc * inv;
+                    let vc = if src[s].is_finite() && src[s] > 0.0 {
+                        (src[s] as f64) * col_scales[s]
+                    } else {
+                        0.0
+                    };
+                    dst[s] = (vc * inv) as f32;
                 }
             } else {
                 for s in 0..n_samples {
@@ -176,13 +217,28 @@ pub fn build_features_from_fasta(
     let mut raw_depths = vec![0.0f32; n_contigs * n_samples];
     let mut names = Vec::with_capacity(n_contigs);
     let mut lengths = Vec::with_capacity(n_contigs);
+    let mut missing_depths = 0usize;
     for (i, rec) in contigs.iter().enumerate() {
         names.push(rec.name.clone());
         lengths.push(rec.seq.len());
         if let Some(vals) = depth_table.depths.get(&rec.name) {
             let copy_len = vals.len().min(n_samples);
             raw_depths[i * n_samples..i * n_samples + copy_len].copy_from_slice(&vals[..copy_len]);
+        } else {
+            missing_depths += 1;
         }
+    }
+    if missing_depths == n_contigs {
+        return Err(format!(
+            "Depth/abundance table matched 0 of {} contigs; check contig IDs between FASTA and depth table",
+            n_contigs
+        ));
+    }
+    if missing_depths > 0 {
+        eprintln!(
+            "[vamb-rs] WARNING: {}/{} contigs are missing from depth/abundance table; treating missing coverages as 0.0",
+            missing_depths, n_contigs
+        );
     }
 
     let (abundance, log_total_depth) = normalize_abundances(&raw_depths, n_contigs, n_samples);
@@ -195,6 +251,7 @@ pub fn build_features_from_fasta(
         tnf,
         abundance,
         log_total_depth,
+        missing_depths,
     })
 }
 
@@ -232,5 +289,6 @@ pub fn build_features_from_precomputed(
         tnf,
         abundance,
         log_total_depth,
+        missing_depths: 0,
     })
 }

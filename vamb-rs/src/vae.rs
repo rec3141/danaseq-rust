@@ -866,15 +866,17 @@ impl VaeModel {
         self.out_head
             .forward(dec_last, batch, &mut ws.recon[..batch * in_d]);
 
-        // Compute exact VAMB reconstruction loss and output gradients.
+        // Compute VAMB-style reconstruction loss (TNF SSE, co-abundance cross-entropy,
+        // log-total-depth MSE) and output gradients.
         let w_tnf = alpha / (N_TNF_KERNEL as f32);
         let w_kld = 1.0 / ((lat_d as f32) * beta);
         let mut total_loss = 0.0f64;
 
         if n_samples > 1 {
-            let ln_s = (n_samples as f32).ln().max(1e-6);
-            let w_coab = (1.0 - alpha) * 0.85 / ln_s;
-            let w_tot = (1.0 - alpha) * 0.15;
+            let s_f = n_samples as f32;
+            let ln_s = s_f.ln().max(1e-6);
+            let w_coab = (1.0 - alpha) * (s_f - 1.0) / (s_f * ln_s);
+            let w_tot = (1.0 - alpha) / s_f;
             let tot_idx = N_TNF_KERNEL + n_samples;
             if ws.ab_exp.len() < n_samples {
                 ws.ab_exp.resize(n_samples, 0.0);
@@ -1255,9 +1257,10 @@ impl VaeModel {
 }
 
 /// Train the pure-Rust VAMB VAE and return L2-normalized latent embeddings.
-/// Fixed deterministic virtual GhostBN chunking (`max(4, threads)`) preserves
-/// bit-identical results across `--threads 1`, `--threads 2`, and `--threads 4`.
+/// Fixed virtual GhostBN chunking (`VIRTUAL_CHUNKS = 4`, independent of `--threads`)
+/// yields bit-identical training and embeddings for any `--threads >= 1`.
 pub fn train_and_encode_vae(dataset: &FeatureDataset, cfg: &VaeConfig) -> EncodeResult {
+    const VIRTUAL_CHUNKS: usize = 4;
     let n = dataset.n_contigs;
     let in_d = dataset.input_dim();
     let lat_d = cfg.latent_dim;
@@ -1270,7 +1273,7 @@ pub fn train_and_encode_vae(dataset: &FeatureDataset, cfg: &VaeConfig) -> Encode
     let mut model = VaeModel::new(in_d, cfg.hidden_dim, cfg.hidden_layers, lat_d, &mut rng);
 
     let n_threads = cfg.threads.max(1);
-    let max_chunks = n_threads.max(4);
+    let max_chunks = VIRTUAL_CHUNKS;
     let mut pool = WorkerPool::new(n_threads);
 
     let mut order: Vec<usize> = (0..n).collect();
@@ -1337,7 +1340,7 @@ pub fn train_and_encode_vae(dataset: &FeatureDataset, cfg: &VaeConfig) -> Encode
             pos = end;
 
             // Deterministic virtual GhostBN chunking: keeping each chunk >= 32 rows
-            // yields identical training trajectories for threads in {1, 2, 4}.
+            // yields bit-identical training trajectories across all thread counts.
             let n_chunks = max_chunks.min((b_total / 32).max(1));
             let chunk_rows = (b_total + n_chunks - 1) / n_chunks;
             for c in 0..n_chunks {
@@ -1471,8 +1474,10 @@ pub fn encode_linear_whitened(
             }
         }
         total_ab_var /= n.max(1) as f64;
-        let w_coab = (((1.0 - alpha) * 0.85) as f64 / total_ab_var.max(1e-8)).sqrt() as f32;
-        let w_tot = ((1.0 - alpha) * 0.15).sqrt();
+        let s_f = s as f32;
+        let w_coab =
+            (((1.0 - alpha) * (s_f - 1.0) / s_f) as f64 / total_ab_var.max(1e-8)).sqrt() as f32;
+        let w_tot = ((1.0 - alpha) / s_f).sqrt();
 
         for i in 0..n {
             let row = &mut x[i * d..(i + 1) * d];
@@ -1594,31 +1599,28 @@ pub fn encode_linear_whitened(
     }
 }
 
-/// Center each coordinate and L2-normalize every contig latent vector to unit length.
+/// L2-normalize every contig latent vector to unit length without mean-centering
+/// (matching upstream VAMB `cluster._normalize`, with uniform unit fallback for zero rows).
 pub fn l2_normalize_rows(mat: &mut [f32], n_rows: usize, dim: usize) {
     if n_rows == 0 || dim == 0 {
         return;
     }
-    let mut mean = vec![0.0f64; dim];
-    for i in 0..n_rows {
-        let row = &mat[i * dim..(i + 1) * dim];
-        for j in 0..dim {
-            mean[j] += row[j] as f64;
-        }
-    }
-    let inv_n = 1.0 / (n_rows as f64);
-    let mean_f: Vec<f32> = mean.iter().map(|&m| (m * inv_n) as f32).collect();
-
+    let zero_fill = 1.0 / (dim as f32).sqrt();
     for i in 0..n_rows {
         let row = &mut mat[i * dim..(i + 1) * dim];
         let mut n2 = 0.0f32;
-        for j in 0..dim {
-            row[j] -= mean_f[j];
-            n2 += row[j] * row[j];
+        for &v in row.iter() {
+            n2 += v * v;
         }
-        let inv = if n2 > 1e-12 { 1.0 / n2.sqrt() } else { 0.0 };
-        for v in row.iter_mut() {
-            *v *= inv;
+        if n2 > 1e-12 {
+            let inv = 1.0 / n2.sqrt();
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        } else {
+            for v in row.iter_mut() {
+                *v = zero_fill;
+            }
         }
     }
 }

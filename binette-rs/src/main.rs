@@ -36,7 +36,11 @@ fn print_usage() {
          OPTIONS:\n\
            --min-bp <U64>                 Minimum output bin bp (default: 200000)\n\
            --min-input-bp <U64>           Minimum input bin bp for synthesis (default: 50000)\n\
-           --min-q5 <F64>                 Minimum CheckM1 Q5 = C - 5*X (default: 20.0)\n\
+           --min-q5 <F64>                 Minimum CheckM1 Q5 = C - 5*X (default: 20.0; if passed\n\
+                                          without --synth-min-q5, also sets the synthetic Q5 floor)\n\
+           --synth-min-q5 <F64>           Minimum CheckM1 Q5 for synthesized bins (default: 50.0;\n\
+                                          MQ precision guard; effective floor is max(--min-q5, value))\n\
+           --synth-max-contam <F64>       Maximum CheckM1 contamination % for synthesized bins (default: 15.0)\n\
            --min-overlap-bp <U64>         Minimum shared bp for overlap edge (default: 50000)\n\
            --min-overlap-jaccard <F64>    Minimum bp Jaccard for overlap edge (default: 0.05)\n\
            --min-consensus-frac <F64>     Minimum binner fraction ceil(K*f) for consensus (default: 0.50)\n\
@@ -59,7 +63,10 @@ fn parse_args() -> Result<CliArgs, String> {
         println!("binette-rs {}", env!("CARGO_PKG_VERSION"));
         process::exit(0);
     }
+    parse_args_from(&args)
+}
 
+fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
     let mut contigs_meta: Option<PathBuf> = None;
     let mut markers: Option<PathBuf> = None;
     let mut marker_sets: Option<PathBuf> = None;
@@ -67,6 +74,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut out: Option<PathBuf> = None;
     let mut summary_tsv: Option<PathBuf> = None;
     let mut cfg = BinetteConfig::default();
+    let mut min_q5_set = false;
+    let mut synth_min_q5_set = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -122,9 +131,38 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--min-q5" => {
                 let v = next_val(&mut i, "--min-q5")?;
-                cfg.min_q5 = v
+                let q5 = v
                     .parse::<f64>()
                     .map_err(|e| format!("Invalid --min-q5 '{}': {}", v, e))?;
+                if !q5.is_finite() {
+                    return Err(format!("--min-q5 must be finite, got '{}'", v));
+                }
+                cfg.min_q5 = q5;
+                min_q5_set = true;
+            }
+            "--synth-min-q5" => {
+                let v = next_val(&mut i, "--synth-min-q5")?;
+                let q5 = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid --synth-min-q5 '{}': {}", v, e))?;
+                if !q5.is_finite() {
+                    return Err(format!("--synth-min-q5 must be finite, got '{}'", v));
+                }
+                cfg.synth_min_q5 = q5;
+                synth_min_q5_set = true;
+            }
+            "--synth-max-contam" => {
+                let v = next_val(&mut i, "--synth-max-contam")?;
+                let max_x = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid --synth-max-contam '{}': {}", v, e))?;
+                if !max_x.is_finite() || max_x < 0.0 {
+                    return Err(format!(
+                        "--synth-max-contam must be finite and >= 0.0, got '{}'",
+                        v
+                    ));
+                }
+                cfg.synth_max_contam = max_x;
             }
             "--min-overlap-bp" => {
                 let v = next_val(&mut i, "--min-overlap-bp")?;
@@ -169,6 +207,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
         }
         i += 1;
+    }
+
+    if min_q5_set && !synth_min_q5_set {
+        cfg.synth_min_q5 = cfg.min_q5;
     }
 
     let contigs_meta = contigs_meta.ok_or("Missing required argument --contigs-meta")?;
@@ -317,5 +359,58 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("Error: {}", e);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_args() -> Vec<String> {
+        vec![
+            "--contigs-meta".into(),
+            "c.tsv".into(),
+            "--markers".into(),
+            "m.json".into(),
+            "--marker-sets".into(),
+            "ms.json".into(),
+            "--binners".into(),
+            "b1.tsv".into(),
+            "b2.tsv".into(),
+            "--out".into(),
+            "out.tsv".into(),
+        ]
+    }
+
+    #[test]
+    fn test_cli_synth_defaults_and_overrides() {
+        // Default keeps MQ synthetic guard (50.0 / 15.0) while input min_q5 is 20.0.
+        let cli_def = parse_args_from(&base_args()).unwrap();
+        assert!((cli_def.cfg.min_q5 - 20.0).abs() < 1e-9);
+        assert!((cli_def.cfg.synth_min_q5 - 50.0).abs() < 1e-9);
+        assert!((cli_def.cfg.synth_max_contam - 15.0).abs() < 1e-9);
+
+        // Explicitly lowering --min-q5 without --synth-min-q5 lowers the synthetic floor cleanly.
+        let mut args_low = base_args();
+        args_low.extend(["--min-q5".into(), "10".into()]);
+        let cli_low = parse_args_from(&args_low).unwrap();
+        assert!((cli_low.cfg.min_q5 - 10.0).abs() < 1e-9);
+        assert!((cli_low.cfg.synth_min_q5 - 10.0).abs() < 1e-9);
+        assert!((cli_low.cfg.synth_max_contam - 15.0).abs() < 1e-9);
+
+        // Explicit --synth-min-q5 and --synth-max-contam override independently.
+        let mut args_exp = base_args();
+        args_exp.extend([
+            "--min-q5".into(),
+            "10".into(),
+            "--synth-min-q5".into(),
+            "45".into(),
+            "--synth-max-contam".into(),
+            "20".into(),
+        ]);
+        let cli_exp = parse_args_from(&args_exp).unwrap();
+        assert!((cli_exp.cfg.min_q5 - 10.0).abs() < 1e-9);
+        assert!((cli_exp.cfg.synth_min_q5 - 45.0).abs() < 1e-9);
+        assert!((cli_exp.cfg.synth_max_contam - 20.0).abs() < 1e-9);
     }
 }

@@ -77,8 +77,8 @@ fn print_usage() {
          \t--batch-size <INT>      VAE base mini-batch size (default: 256)\n\
          \t--lr <FLOAT>            VAE Adam learning rate (default: 0.001)\n\
          \t--alpha <FLOAT>         TNF weight override (default: 0.15 multi, 0.50 single)\n\
-         \t--medoid-radius <FLOAT> Medoid KDE wandering radius in 1-cos (default: 0.05)\n\
-         \t--max-radius <FLOAT>    Max cluster radius in 1-cos (default: 0.30)\n\
+         \t--medoid-radius <FLOAT> Medoid KDE wandering radius in 0.5*(1-cos) (default: 0.05)\n\
+         \t--max-radius <FLOAT>    Max cluster radius in 0.5*(1-cos) (default: 0.30)\n\
          \t-V, --version           Print version\n\
          \t-h, --help              Print this help message"
     );
@@ -469,19 +469,41 @@ mod tests {
 
     #[test]
     fn test_abundance_normalization_multi_and_single() {
-        // Multi-sample: L1 co-abundance + z-scored log10(total+1)
+        // Multi-sample: per-sample library-size normalization (col *= 1e6 / col_sum),
+        // then row-L1 co-abundance + z-scored log10(total + 1).
         let raw_multi = vec![
-            10.0, 30.0, 0.0, // sum 40
+            10.0, 30.0, 0.0, // col sums = [15, 35, 10]
             0.0, 0.0, 0.0, // all-zero -> uniform 1/3
-            5.0, 5.0, 10.0, // sum 20
+            5.0, 5.0, 10.0,
         ];
         let (coab, log_tot) = normalize_abundances(&raw_multi, 3, 3);
-        assert!((coab[0] - 0.25).abs() < 1e-6);
-        assert!((coab[1] - 0.75).abs() < 1e-6);
+        // Row 0 scaled: [10/15, 30/35, 0] * 1e6 = [2/3, 6/7, 0] * 1e6 -> [14/32, 18/32, 0]
+        assert!((coab[0] - 14.0 / 32.0).abs() < 1e-6);
+        assert!((coab[1] - 18.0 / 32.0).abs() < 1e-6);
+        assert!((coab[2] - 0.0).abs() < 1e-6);
+        // Row 1 all-zero -> uniform 1/3
         assert!((coab[3] - 1.0 / 3.0).abs() < 1e-6);
-        assert!((coab[8] - 0.5).abs() < 1e-6);
+        // Row 2 scaled: [5/15, 5/35, 10/10] * 1e6 = [1/3, 1/7, 1] * 1e6 -> [7/31, 3/31, 21/31]
+        assert!((coab[6] - 7.0 / 31.0).abs() < 1e-6);
+        assert!((coab[7] - 3.0 / 31.0).abs() < 1e-6);
+        assert!((coab[8] - 21.0 / 31.0).abs() < 1e-6);
         let mean_lt: f32 = log_tot.iter().sum::<f32>() / 3.0;
         assert!(mean_lt.abs() < 1e-5);
+
+        // Library-size invariance: multiplying any sample column by 100x must not alter
+        // normalized co-abundance profiles or z-scored log total depth.
+        let raw_scaled = vec![
+            10.0, 3000.0, 0.0,
+            0.0, 0.0, 0.0,
+            5.0, 500.0, 10.0,
+        ];
+        let (coab_s, log_tot_s) = normalize_abundances(&raw_scaled, 3, 3);
+        for (a, b) in coab.iter().zip(coab_s.iter()) {
+            assert!((a - b).abs() < 1e-6, "coab mismatch after 100x sample scaling: {} vs {}", a, b);
+        }
+        for (a, b) in log_tot.iter().zip(log_tot_s.iter()) {
+            assert!((a - b).abs() < 1e-5, "log_tot mismatch after 100x sample scaling: {} vs {}", a, b);
+        }
 
         // Single-sample: z-scored ln(depth + 0.1)
         let raw_single = vec![1.0, 10.0, 100.0, 0.0];
@@ -560,6 +582,7 @@ mod tests {
             tnf,
             abundance,
             log_total_depth,
+            missing_depths: 0,
         };
 
         // Test both VAE and linear encoders recover the 3 clusters with >=95% purity.
@@ -823,6 +846,7 @@ mod tests {
             tnf,
             abundance,
             log_total_depth,
+            missing_depths: 0,
         };
 
         let early = train_and_encode_vae(
@@ -866,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn test_determinism_and_thread_parity_1_vs_4() {
+    fn test_determinism_and_thread_parity_1_vs_4_vs_8() {
         let mut rng = Rng::seed_from_u64(271828);
         // Use n = 600 (> 512) so clustering exercises both parallel AVX2 and shortlist paths.
         let n = 600;
@@ -906,6 +930,7 @@ mod tests {
             tnf,
             abundance,
             log_total_depth,
+            missing_depths: 0,
         };
 
         let r1 = train_and_encode_vae(
@@ -940,8 +965,26 @@ mod tests {
                 threads: 4,
             },
         );
+        let r8 = train_and_encode_vae(
+            &ds,
+            &VaeConfig {
+                hidden_dim: 64,
+                hidden_layers: 1,
+                latent_dim: 32,
+                epochs: 8,
+                batch_size: 256,
+                lr: 1e-3,
+                dropout: 0.1,
+                beta: 200.0,
+                alpha_override: None,
+                seed: 42,
+                threads: 8,
+            },
+        );
         assert_eq!(r1.final_loss.to_bits(), r4.final_loss.to_bits());
+        assert_eq!(r1.final_loss.to_bits(), r8.final_loss.to_bits());
         assert_eq!(r1.embeddings, r4.embeddings);
+        assert_eq!(r1.embeddings, r8.embeddings);
 
         let (c1, s1) = cluster_medoid_density(
             &r1.embeddings,
@@ -963,9 +1006,138 @@ mod tests {
                 ..ClusterConfig::default()
             },
         );
+        let (c8, s8) = cluster_medoid_density(
+            &r8.embeddings,
+            &ds.lengths,
+            n,
+            32,
+            &ClusterConfig {
+                threads: 8,
+                ..ClusterConfig::default()
+            },
+        );
         assert_eq!(s1.n_raw_clusters, s4.n_raw_clusters);
+        assert_eq!(s1.n_raw_clusters, s8.n_raw_clusters);
         assert_eq!(s1.n_medoid_evals, s4.n_medoid_evals);
+        assert_eq!(s1.n_medoid_evals, s8.n_medoid_evals);
         assert_eq!(c1, c4);
+        assert_eq!(c1, c8);
+    }
+
+    #[test]
+    fn test_cosine_dist_vamb_half_scale_exact() {
+        use super::simd::{cosine_dist_batch, cosine_dist_batch_scalar};
+
+        // Verify VAMB [0, 1] cosine distance scale 0.5 * (1 - dot) across identical,
+        // orthogonal, and antipodal unit vectors on both dim=32 and padded strides.
+        for &stride in &[8usize, 16, 32] {
+            let mut query = vec![0.0f32; stride];
+            query[0] = 1.0;
+
+            let mut vecs = vec![0.0f32; 3 * stride];
+            vecs[0] = 1.0; // identical -> 0.5 * (1 - 1) = 0.0
+            vecs[stride + 1] = 1.0; // orthogonal -> 0.5 * (1 - 0) = 0.5
+            vecs[2 * stride] = -1.0; // antipodal -> 0.5 * (1 - (-1)) = 1.0
+
+            let mut out_fast = vec![-1.0f32; 3];
+            let mut out_scalar = vec![-1.0f32; 3];
+            cosine_dist_batch(&query, &vecs, stride, &mut out_fast);
+            cosine_dist_batch_scalar(&query, &vecs, stride, &mut out_scalar);
+
+            let expected = [0.0f32, 0.5, 1.0];
+            for k in 0..3 {
+                assert!(
+                    (out_fast[k] - expected[k]).abs() < 1e-6,
+                    "fast cosine dist stride={} idx={}: got {}, expected {}",
+                    stride,
+                    k,
+                    out_fast[k],
+                    expected[k]
+                );
+                assert!(
+                    (out_scalar[k] - expected[k]).abs() < 1e-6,
+                    "scalar cosine dist stride={} idx={}: got {}, expected {}",
+                    stride,
+                    k,
+                    out_scalar[k],
+                    expected[k]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_missing_depth_rows_warn_and_zero_overlap_errors() {
+        use super::features::build_features_from_fasta;
+        use super::io::{ContigRecord, DepthTable};
+
+        let contigs = vec![
+            ContigRecord {
+                name: "ctg_a".to_string(),
+                seq: b"ACGTACGTACGTACGTACGTACGTACGTACGT".to_vec(),
+            },
+            ContigRecord {
+                name: "ctg_b".to_string(),
+                seq: b"TTAAGGCCGGCCAATTTTAAGGCCGGCCAATT".to_vec(),
+            },
+            ContigRecord {
+                name: "ctg_c".to_string(),
+                seq: b"CCCCGGGGAAAATTTTCCCCGGGGAAAATTTT".to_vec(),
+            },
+        ];
+
+        // 0% overlap must return an error.
+        let mut disjoint_map = HashMap::new();
+        disjoint_map.insert("other_1".to_string(), vec![10.0, 20.0]);
+        let disjoint = DepthTable {
+            n_samples: 2,
+            sample_names: vec!["s1".to_string(), "s2".to_string()],
+            depths: disjoint_map,
+        };
+        let err = build_features_from_fasta(&contigs, &disjoint, 1);
+        assert!(err.is_err(), "0% contig-ID overlap with depth table must error");
+
+        // Partial overlap records missing_depths and succeeds with warning.
+        let mut partial_map = HashMap::new();
+        partial_map.insert("ctg_a".to_string(), vec![10.0, 20.0]);
+        partial_map.insert("ctg_b".to_string(), vec![30.0, 5.0]);
+        let partial = DepthTable {
+            n_samples: 2,
+            sample_names: vec!["s1".to_string(), "s2".to_string()],
+            depths: partial_map,
+        };
+        let ds = build_features_from_fasta(&contigs, &partial, 1)
+            .expect("partial overlap should succeed with warning");
+        assert_eq!(ds.missing_depths, 1);
+        // Missing contig ctg_c gets zero raw depths -> uniform [0.5, 0.5].
+        assert!((ds.abundance[4] - 0.5).abs() < 1e-6);
+        assert!((ds.abundance[5] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_l2_normalize_rows_no_mean_centering_and_zero_row_unit_fallback() {
+        use super::simd::cosine_dist_batch;
+
+        // A single tight cluster away from the origin must remain tightly clustered
+        // rather than shattering across the sphere by mean-centering.
+        let mut mat = vec![
+            10.0f32, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            10.0, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        l2_normalize_rows(&mut mat, 3, 8);
+        let mut dists = [0.0f32; 3];
+        cosine_dist_batch(&mat[0..8], &mat, 8, &mut dists);
+        assert!(dists[0] < 1e-6);
+        assert!(
+            dists[1] < 0.001,
+            "Non-centered tight cluster should stay close: dist={}",
+            dists[1]
+        );
+        // Zero row gets a valid unit vector with self-distance 0.0.
+        let mut self_zero = [0.0f32; 1];
+        cosine_dist_batch(&mat[16..24], &mat[16..24], 8, &mut self_zero);
+        assert!(self_zero[0] < 1e-6);
     }
 
     #[test]

@@ -11,13 +11,13 @@ use std::collections::{HashMap, HashSet};
 pub struct ClusterConfig {
     pub seed: u64,
     pub threads: usize,
-    /// Radius in `1 - cos` space for local medoid density wandering (VAMB default: 0.05).
+    /// Radius in `0.5 * (1 - cos)` space for local medoid density wandering (VAMB default: 0.05).
     pub medoid_radius: f32,
     /// Maximum wandering evaluations per seed.
     pub max_wander_steps: usize,
-    /// Upper bound on extracted cluster radius in `1 - cos` space (VAMB default: 0.30).
+    /// Upper bound on extracted cluster radius in `0.5 * (1 - cos)` space (VAMB default: 0.30).
     pub max_radius: f32,
-    /// Histogram bin width in `1 - cos` space (VAMB default: 0.005).
+    /// Histogram bin width in `0.5 * (1 - cos)` space (VAMB default: 0.005).
     pub bin_width: f32,
 }
 
@@ -64,7 +64,7 @@ fn slab_as_f32_mut(slab: &mut [Aligned8]) -> &mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(slab.as_mut_ptr() as *mut f32, slab.len() * 8) }
 }
 
-/// Compute cosine distances `1.0 - dot(query, v_i)` in `[0, 2]` from `query` to all `n`
+/// Compute cosine distances `0.5 * (1.0 - dot(query, v_i))` in `[0, 1]` from `query` to all `n`
 /// contiguous padded unit vectors in `vecs` (row-major `n x stride`) via `pool`.
 fn compute_cosine_distances(
     pool: &mut WorkerPool,
@@ -158,10 +158,10 @@ fn build_shortlist(
 /// Estimate the bimodal valley threshold between the intra-genome distance peak
 /// and the inter-genome background distribution.
 fn find_valley_threshold(dists: &[f32], bin_width: f32, max_radius: f32) -> ValleyEstimate {
-    let n_bins = ((max_radius / bin_width).ceil() as usize + 6).min(120).max(16);
+    let n_bins = ((max_radius / bin_width).ceil() as usize + 6).min(256).max(16);
     let max_bin = ((max_radius / bin_width).floor() as usize).min(n_bins - 1);
-    let mut hist = [0u32; 120];
-    let mut shist = [0.0f32; 120];
+    let mut hist = [0u32; 256];
+    let mut shist = [0.0f32; 256];
 
     let inv_bw = 1.0 / bin_width;
     for &d in dists {
@@ -209,10 +209,10 @@ fn find_valley_threshold(dists: &[f32], bin_width: f32, max_radius: f32) -> Vall
     for b in (peak_idx + 1)..=max_bin {
         if hist[b] == 0 {
             consecutive_zeros += 1;
-            if consecutive_zeros >= 4
-                || (consecutive_zeros >= 3 && peak_val >= 6.0 && b >= peak_idx + 4)
+            if consecutive_zeros >= 6
+                || (consecutive_zeros >= 4 && peak_val >= 12.0 && b >= peak_idx + 6)
             {
-                let cut_bin = b.saturating_sub(consecutive_zeros - 1);
+                let cut_bin = b.saturating_sub(consecutive_zeros / 2);
                 return ValleyEstimate {
                     threshold: ((cut_bin as f32) + 0.5) * bin_width,
                     valley_ratio: 0.0,
@@ -827,5 +827,5 @@ fn pair_cos_dist(embeddings: &[f32], dim: usize, a: usize, b: usize) -> f32 {
     for j in 0..dim {
         dot += va[j] * vb[j];
     }
-    (1.0 - dot).clamp(0.0, 2.0)
+    (0.5 * (1.0 - dot)).clamp(0.0, 1.0)
 }
