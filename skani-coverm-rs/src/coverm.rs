@@ -889,6 +889,7 @@ fn finalize_entities(
     hists: &[DepthHistogram],
     lengths: &[u64],
     read_counts: &[u64],
+    primary_read_counts: &[u64],
     total_primary_reads: u64,
     cfg: &CovermConfig,
     is_genome_mode: bool,
@@ -897,6 +898,7 @@ fn finalize_entities(
     let mut entities = Vec::with_capacity(n);
     let mut passing = vec![false; n];
     let mut passing_reads = 0u64;
+    let mut passing_primary_reads = 0u64;
     let mut passing_mean_sum = 0.0f64;
 
     for i in 0..n {
@@ -919,6 +921,7 @@ fn finalize_entities(
         let cnt = read_counts[i];
         if pass {
             passing_reads += cnt;
+            passing_primary_reads += primary_read_counts[i];
             passing_mean_sum += mean;
         }
         let reads_per_base = if pass && len > 0 {
@@ -966,9 +969,12 @@ fn finalize_entities(
         }
     }
 
+    // Compare primary passing reads against total primary reads so secondary/supplementary
+    // alignments cannot inflate mapped_pct or suppress unmapped_pct.
     let unmapped_pct = if total_primary_reads > 0 {
-        let mapped_pct =
-            (100.0 * (passing_reads as f64) / (total_primary_reads as f64)).clamp(0.0, 100.0);
+        let mapped_pct = (100.0 * (passing_primary_reads as f64)
+            / (total_primary_reads as f64))
+            .clamp(0.0, 100.0);
         if passing_mean_sum > 0.0 {
             for i in 0..n {
                 if passing[i] {
@@ -986,7 +992,7 @@ fn finalize_entities(
         0.0
     };
 
-    (entities, unmapped_pct, passing_reads)
+    (entities, unmapped_pct, passing_primary_reads)
 }
 
 /// Parses a SAM CIGAR string and returns `(aligned_cols, aligned_query, eq_len, x_len, indels, query_total)`.
@@ -1111,6 +1117,7 @@ pub fn profile_alignment_file(
 
     let mut hists: Vec<DepthHistogram> = vec![DepthHistogram::default(); n_entities];
     let mut read_counts: Vec<u64> = vec![0u64; n_entities];
+    let mut primary_read_counts: Vec<u64> = vec![0u64; n_entities];
     let mut total_primary_reads = 0u64;
 
     let mut skip_flag_mask: u16 = 0x4 | 0x200 | 0x400;
@@ -1214,6 +1221,9 @@ pub fn profile_alignment_file(
         }
 
         read_counts[ent_id] += 1;
+        if (flag & (0x100 | 0x800)) == 0 {
+            primary_read_counts[ent_id] += 1;
+        }
         let clen = header.contigs[cid].1;
         if clen == 0 {
             continue;
@@ -1306,6 +1316,7 @@ pub fn profile_alignment_file(
         &hists,
         &entity_lengths,
         &read_counts,
+        &primary_read_counts,
         total_primary_reads,
         cfg,
         bins.is_some(),
@@ -1346,6 +1357,7 @@ fn profile_sam_file(
     let mut extra_zero_lens: Vec<(usize, usize)> = Vec::new();
     let mut hists: Vec<DepthHistogram> = Vec::new();
     let mut read_counts: Vec<u64> = Vec::new();
+    let mut primary_read_counts: Vec<u64> = Vec::new();
     let mut diffs: HashMap<usize, Vec<i32>> = HashMap::new();
     let mut visited: Vec<bool> = Vec::new();
     let mut total_primary_reads = 0u64;
@@ -1387,6 +1399,7 @@ fn profile_sam_file(
             let (en, cte, el, ezl) = build_entity_mapping(&contigs, bins);
             hists = vec![DepthHistogram::default(); en.len()];
             read_counts = vec![0u64; en.len()];
+            primary_read_counts = vec![0u64; en.len()];
             visited = vec![false; contigs.len()];
             entity_names = en;
             contig_to_entity = cte;
@@ -1473,6 +1486,9 @@ fn profile_sam_file(
         }
 
         read_counts[ent_id] += 1;
+        if (flag & (0x100 | 0x800)) == 0 {
+            primary_read_counts[ent_id] += 1;
+        }
         visited[cid] = true;
         let clen = contigs[cid].1;
         let diff = diffs.entry(cid).or_insert_with(|| vec![0i32; clen + 1]);
@@ -1483,6 +1499,7 @@ fn profile_sam_file(
         let (en, cte, el, ezl) = build_entity_mapping(&contigs, bins);
         hists = vec![DepthHistogram::default(); en.len()];
         read_counts = vec![0u64; en.len()];
+        primary_read_counts = vec![0u64; en.len()];
         visited = vec![false; contigs.len()];
         entity_names = en;
         contig_to_entity = cte;
@@ -1510,6 +1527,7 @@ fn profile_sam_file(
         &hists,
         &entity_lengths,
         &read_counts,
+        &primary_read_counts,
         total_primary_reads,
         cfg,
         bins.is_some(),
@@ -1570,6 +1588,50 @@ fn build_entity_mapping(
     }
 }
 
+/// Unifies entity names across multiple BAM/SAM profiles in first-seen order and
+/// reindexes each sample's metrics vector so differing `@SQ` order or contig subsets
+/// align by name without swapping rows or panicking.
+fn reconcile_multi_bam_entities(
+    items: Vec<(Vec<String>, SampleProfile)>,
+) -> (Vec<String>, Vec<SampleProfile>) {
+    if items.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut entity_names: Vec<String> = Vec::new();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    for (names, _) in &items {
+        for name in names {
+            if !name_to_idx.contains_key(name) {
+                let idx = entity_names.len();
+                name_to_idx.insert(name.clone(), idx);
+                entity_names.push(name.clone());
+            }
+        }
+    }
+
+    if items.iter().all(|(names, _)| names == &entity_names) {
+        let profiles = items.into_iter().map(|(_, p)| p).collect();
+        return (entity_names, profiles);
+    }
+
+    let n_entities = entity_names.len();
+    let mut profiles = Vec::with_capacity(items.len());
+    for (names, mut prof) in items {
+        let mut reindexed = vec![EntityMetrics::default(); n_entities];
+        for (old_idx, name) in names.into_iter().enumerate() {
+            if let Some(&new_idx) = name_to_idx.get(&name) {
+                if old_idx < prof.entities.len() {
+                    reindexed[new_idx] = prof.entities[old_idx].clone();
+                }
+            }
+        }
+        prof.entities = reindexed;
+        profiles.push(prof);
+    }
+    (entity_names, profiles)
+}
+
 /// Profiles multiple BAM/SAM files in parallel, preserving deterministic sample & entity ordering.
 pub fn profile_multi_bam(
     bam_paths: &[PathBuf],
@@ -1585,17 +1647,13 @@ pub fn profile_multi_bam(
 
     let threads = cfg.threads.max(1);
     if bam_paths.len() == 1 || threads == 1 {
-        let mut entity_names = Vec::new();
-        let mut profiles = Vec::with_capacity(bam_paths.len());
+        let mut items = Vec::with_capacity(bam_paths.len());
         let bgzf_t = if bam_paths.len() == 1 { threads } else { 1 };
         for p in bam_paths {
             let (names, prof) = profile_alignment_file(p, bins, cfg, bgzf_t)?;
-            if entity_names.is_empty() {
-                entity_names = names;
-            }
-            profiles.push(prof);
+            items.push((names, prof));
         }
-        return Ok((entity_names, profiles));
+        return Ok(reconcile_multi_bam_entities(items));
     }
 
     let bam_workers = threads.min(bam_paths.len());
@@ -1632,9 +1690,9 @@ pub fn profile_multi_bam(
 
     let mut items = results?;
     items.sort_unstable_by_key(|(i, _, _)| *i);
-    let entity_names = items.first().map(|(_, n, _)| n.clone()).unwrap_or_default();
-    let profiles = items.into_iter().map(|(_, _, p)| p).collect();
-    Ok((entity_names, profiles))
+    let ordered: Vec<(Vec<String>, SampleProfile)> =
+        items.into_iter().map(|(_, n, p)| (n, p)).collect();
+    Ok(reconcile_multi_bam_entities(ordered))
 }
 
 /// Formats CoverM-compatible multi-sample abundance TSV (`Genome` or `Contig` first column).

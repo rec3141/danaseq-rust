@@ -875,3 +875,295 @@ fn phylip_lower_triangle_distance_matrix() {
     let dist: f64 = cols[1].parse().unwrap();
     assert!((dist - 2.0).abs() < 0.5, "expected ~2.0 distance, got {}", dist);
 }
+
+#[test]
+fn coverm_contig_cli_default_min_covered_fraction_is_zero() {
+    let dir = unique_tmp_dir("contig_default_mcf");
+    // 2000 bp contig with one 100 bp read => 5% covered (< 10% genome default, >= 0% contig default).
+    let records = vec![SyntheticBamRecord {
+        ref_id: 0,
+        pos: 0,
+        mapq: 60,
+        flag: 0,
+        qname: "r1",
+        cigar_ops: vec![(0, 100)],
+        seq_len: 100,
+        nm: Some(0),
+    }];
+    let bam_path = dir.join("sparse.bam");
+    fs::write(&bam_path, build_synthetic_bam(&[("c1", 2000)], &records, true)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+    let out = std::process::Command::new(bin)
+        .args(["coverm-contig", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-contig");
+    assert!(
+        out.status.success(),
+        "coverm-contig failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected output:\n{stdout}");
+    let cols: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(cols[0], "c1");
+    let mean: f64 = cols[1].parse().unwrap();
+    assert!(
+        (mean - 0.05).abs() < 1e-6,
+        "expected non-zero mean 0.05 under coverm-contig default min_covered_fraction=0.0, got {mean}"
+    );
+
+    // Explicit --min-covered-fraction 10 zeroes the 5%-covered contig.
+    let out_gated = std::process::Command::new(bin)
+        .args(["coverm-contig", "--min-covered-fraction", "10", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-contig --min-covered-fraction 10");
+    assert!(out_gated.status.success());
+    let stdout_gated = String::from_utf8(out_gated.stdout).unwrap();
+    let cols_gated: Vec<&str> = stdout_gated.lines().nth(1).unwrap().split('\t').collect();
+    let mean_gated: f64 = cols_gated[1].parse().unwrap();
+    assert_eq!(mean_gated, 0.0);
+
+    // coverm-genome default still gates at 10% covered fraction.
+    let bins_tsv = dir.join("bins.tsv");
+    fs::write(&bins_tsv, "c1\tg1\n").unwrap();
+    let out_genome = std::process::Command::new(bin)
+        .args(["coverm-genome", "--bins"])
+        .arg(&bins_tsv)
+        .args(["-m", "mean", "-b"])
+        .arg(&bam_path)
+        .output()
+        .expect("run coverm-genome");
+    assert!(out_genome.status.success());
+    let stdout_genome = String::from_utf8(out_genome.stdout).unwrap();
+    let cols_genome: Vec<&str> = stdout_genome.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(cols_genome[0], "g1");
+    let mean_genome: f64 = cols_genome[1].parse().unwrap();
+    assert_eq!(mean_genome, 0.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_supplementary_and_secondary_do_not_corrupt_unmapped_pct() {
+    let dir = unique_tmp_dir("supp_sec_unmapped");
+    // 2 primary reads total: 1 mapped primary (+ 2 supplementary 0x800 + 1 secondary 0x100) and 1 unmapped (0x4).
+    // True mapped_pct = 50%, true unmapped_pct = 50%.
+    let records = vec![
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "r1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 100,
+            mapq: 60,
+            flag: 0x800,
+            qname: "r1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 200,
+            mapq: 60,
+            flag: 0x800,
+            qname: "r1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 300,
+            mapq: 60,
+            flag: 0x100,
+            qname: "r1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: -1,
+            pos: -1,
+            mapq: 0,
+            flag: 0x4,
+            qname: "r2_unmapped",
+            cigar_ops: vec![],
+            seq_len: 100,
+            nm: None,
+        },
+    ];
+    let bam_path = dir.join("supp_sec.bam");
+    fs::write(&bam_path, build_synthetic_bam(&[("c1", 500)], &records, true)).unwrap();
+
+    let seq100 = "A".repeat(100);
+    let qual100 = "I".repeat(100);
+    let sam_path = dir.join("supp_sec.sam");
+    let sam_txt = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:500\n\
+         r1\t0\tc1\t1\t60\t100M\t*\t0\t0\t{s}\t{q}\tNM:i:0\n\
+         r1\t2048\tc1\t101\t60\t100M\t*\t0\t0\t{s}\t{q}\tNM:i:0\n\
+         r1\t2048\tc1\t201\t60\t100M\t*\t0\t0\t{s}\t{q}\tNM:i:0\n\
+         r1\t256\tc1\t301\t60\t100M\t*\t0\t0\t{s}\t{q}\tNM:i:0\n\
+         r2_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\t{s}\t{q}\n",
+        s = seq100,
+        q = qual100
+    );
+    fs::write(&sam_path, sam_txt).unwrap();
+
+    let bins = vec![GenomeBin {
+        name: "g1".to_string(),
+        contigs: vec![("c1".to_string(), 500)],
+    }];
+    let cfg = CovermConfig {
+        methods: vec![CovermMethod::RelativeAbundance, CovermMethod::Count],
+        min_covered_fraction: 0.10,
+        include_secondary: true,
+        exclude_supplementary: false,
+        ..Default::default()
+    };
+
+    for path in [&bam_path, &sam_path] {
+        let (_, profs) = profile_multi_bam(&[path.clone()], Some(&bins), &cfg).unwrap();
+        let p = &profs[0];
+        assert_eq!(p.total_primary_reads, 2);
+        assert_eq!(p.mapped_passing_reads, 1);
+        assert_eq!(p.entities[0].count, 4, "all 4 passing alignments counted in Read Count");
+        assert!(
+            (p.unmapped_pct - 50.0).abs() < 1e-9,
+            "expected unmapped_pct=50.0 for {:?}, got {}",
+            path,
+            p.unmapped_pct
+        );
+        assert!(
+            (p.entities[0].relative_abundance - 50.0).abs() < 1e-9,
+            "expected g1 relative_abundance=50.0 for {:?}, got {}",
+            path,
+            p.entities[0].relative_abundance
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_multi_bam_unifies_permuted_and_differing_sq_headers() {
+    let dir = unique_tmp_dir("multi_bam_sq");
+
+    // BAM 1: @SQ order [c1 (200), c2 (400)]. c1 gets 100 bp read (mean 0.5), c2 gets 100 bp read (mean 0.25).
+    let recs1 = vec![
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "s1_c1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 1,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "s1_c2",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+    ];
+    let bam1 = dir.join("s1.bam");
+    fs::write(&bam1, build_synthetic_bam(&[("c1", 200), ("c2", 400)], &recs1, true)).unwrap();
+
+    // BAM 2: @SQ order [c2 (400), c3 (500)] — c1 absent, c2 at index 0, new c3 at index 1.
+    // c2 gets three 100 bp reads (mean 0.75), c3 gets one 100 bp read (mean 0.20).
+    let recs2 = vec![
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "s2_c2_1",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 100,
+            mapq: 60,
+            flag: 0,
+            qname: "s2_c2_2",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 200,
+            mapq: 60,
+            flag: 0,
+            qname: "s2_c2_3",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 1,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "s2_c3",
+            cigar_ops: vec![(0, 100)],
+            seq_len: 100,
+            nm: Some(0),
+        },
+    ];
+    let bam2 = dir.join("s2.bam");
+    fs::write(&bam2, build_synthetic_bam(&[("c2", 400), ("c3", 500)], &recs2, true)).unwrap();
+
+    for threads in [1usize, 2] {
+        let cfg = CovermConfig {
+            methods: vec![CovermMethod::Mean, CovermMethod::Count],
+            min_covered_fraction: 0.0,
+            threads,
+            ..Default::default()
+        };
+        let (names, profs) = profile_multi_bam(&[bam1.clone(), bam2.clone()], None, &cfg).unwrap();
+        assert_eq!(names, vec!["c1", "c2", "c3"]);
+        assert_eq!(profs[0].entities.len(), 3);
+        assert_eq!(profs[1].entities.len(), 3);
+
+        // Sample 1: c1=0.50, c2=0.25, c3=0.00 (absent)
+        assert!((profs[0].entities[0].mean - 0.50).abs() < 1e-9);
+        assert!((profs[0].entities[1].mean - 0.25).abs() < 1e-9);
+        assert_eq!(profs[0].entities[2].mean, 0.0);
+        assert_eq!(profs[0].entities[2].count, 0);
+
+        // Sample 2: c1=0.00 (absent), c2=0.75, c3=0.20
+        assert_eq!(profs[1].entities[0].mean, 0.0);
+        assert_eq!(profs[1].entities[0].count, 0);
+        assert!((profs[1].entities[1].mean - 0.75).abs() < 1e-9);
+        assert!((profs[1].entities[2].mean - 0.20).abs() < 1e-9);
+
+        // Formatting TSV must not panic with index-out-of-bounds and must emit all 3 contig rows.
+        let mut tsv = Vec::new();
+        format_coverm_tsv(&mut tsv, &names, &profs, &cfg.methods, false).unwrap();
+        let tsv_s = String::from_utf8(tsv).unwrap();
+        assert_eq!(tsv_s.lines().count(), 4, "header + 3 contigs:\n{tsv_s}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

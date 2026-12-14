@@ -86,6 +86,15 @@ fn resolve_hmm_db(explicit: Option<&Path>) -> Result<PathBuf, String> {
     )
 }
 
+fn reset_stage_dir(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)
+            .map_err(|e| format!("failed to clean stage directory {}: {}", dir.display(), e))?;
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {}", dir.display(), e))
+}
+
 fn count_binned_contigs(tsv: &Path) -> usize {
     read_contig2bin(tsv).map(|m| m.len()).unwrap_or(0)
 }
@@ -128,10 +137,24 @@ fn format_star_json(sm: Option<&StarMetrics>) -> String {
     )
 }
 
+#[derive(Default)]
+struct TraceState {
+    stages: Vec<StageRecord>,
+    depths_used: Option<PathBuf>,
+    hmm_db_used: Option<PathBuf>,
+    active_binner_names: Vec<String>,
+    binette_stars: Option<StarMetrics>,
+    magscot_stars: Option<StarMetrics>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_trace_json(
     trace_path: &Path,
     cfg: &MagRunConfig,
-    depths_used: &Path,
+    status: &str,
+    failed_stage: Option<&str>,
+    error: Option<&str>,
+    depths_used: Option<&Path>,
     hmm_used: Option<&Path>,
     total_wall_sec: f64,
     stages: &[StageRecord],
@@ -151,6 +174,12 @@ fn write_trace_json(
         "  \"version\": {},\n",
         escape_str(env!("CARGO_PKG_VERSION"))
     ));
+    out.push_str(&format!("  \"status\": {},\n", escape_str(status)));
+    out.push_str(&format!(
+        "  \"failed_stage\": {},\n",
+        format_opt_str(failed_stage)
+    ));
+    out.push_str(&format!("  \"error\": {},\n", format_opt_str(error)));
     out.push_str(&format!("  \"threads\": {},\n", cfg.threads));
     out.push_str(&format!("  \"seed\": {},\n", cfg.seed));
     out.push_str(&format!("  \"filter_euk\": {},\n", cfg.filter_euk));
@@ -166,9 +195,10 @@ fn write_trace_json(
         "  \"fasta\": {},\n",
         escape_str(&cfg.fasta.display().to_string())
     ));
+    let depths_str = depths_used.map(|p| p.display().to_string());
     out.push_str(&format!(
         "  \"depths\": {},\n",
-        escape_str(&depths_used.display().to_string())
+        format_opt_str(depths_str.as_deref())
     ));
     out.push_str(&format!(
         "  \"hmm_db\": {},\n",
@@ -238,6 +268,9 @@ fn write_trace_json(
 }
 
 /// Runs the 8-stage 100% pure-Rust MAG pipeline end-to-end.
+/// Removes any stale `pipeline_trace.json` at start, cleans each stage directory
+/// before executing that stage, and always writes `pipeline_trace.json` on both
+/// success (`"status": "ok"`) and failure (`"status": "failed"`).
 pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
     let t_total = Instant::now();
     fs::create_dir_all(&cfg.outdir)
@@ -246,6 +279,83 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
     fs::create_dir_all(&logs_dir)
         .map_err(|e| format!("failed to create {}: {}", logs_dir.display(), e))?;
 
+    let trace_path = cfg.outdir.join("pipeline_trace.json");
+    if trace_path.exists() {
+        fs::remove_file(&trace_path)
+            .map_err(|e| format!("failed to remove stale {}: {}", trace_path.display(), e))?;
+    }
+
+    let mut state = TraceState {
+        depths_used: cfg.depths.clone(),
+        ..TraceState::default()
+    };
+
+    let run_res = run_mag_pipeline_stages(cfg, &logs_dir, &mut state);
+    let total_wall_sec = t_total.elapsed().as_secs_f64();
+
+    match run_res {
+        Ok(()) => {
+            write_trace_json(
+                &trace_path,
+                cfg,
+                "ok",
+                None,
+                None,
+                state.depths_used.as_deref(),
+                state.hmm_db_used.as_deref(),
+                total_wall_sec,
+                &state.stages,
+                state.binette_stars.as_ref(),
+                state.magscot_stars.as_ref(),
+                &state.active_binner_names,
+            )?;
+
+            let peak_rss_mb = state
+                .stages
+                .iter()
+                .map(|s| s.peak_rss_mb)
+                .fold(0.0f64, f64::max);
+            eprintln!(
+                "[danaseq-rs] DONE in {:.2}s wall | peak stage RSS {:.1} MiB | trace: {}",
+                total_wall_sec,
+                peak_rss_mb,
+                trace_path.display()
+            );
+            Ok(())
+        }
+        Err(err) => {
+            let failed_stage = state
+                .stages
+                .iter()
+                .rev()
+                .find(|s| s.exit_code != 0)
+                .map(|s| s.name.as_str());
+            if let Err(trace_err) = write_trace_json(
+                &trace_path,
+                cfg,
+                "failed",
+                failed_stage,
+                Some(&err),
+                state.depths_used.as_deref(),
+                state.hmm_db_used.as_deref(),
+                total_wall_sec,
+                &state.stages,
+                state.binette_stars.as_ref(),
+                state.magscot_stars.as_ref(),
+                &state.active_binner_names,
+            ) {
+                eprintln!("[danaseq-rs] warning: {}", trace_err);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_mag_pipeline_stages(
+    cfg: &MagRunConfig,
+    logs_dir: &Path,
+    state: &mut TraceState,
+) -> Result<(), String> {
     let bins = discover_binaries(&cfg.root);
     let eukscreen_bin = require_bin(&bins, "eukscreen-rs")?;
     let orfcall_bin = require_bin(&bins, "orfcall-rs")?;
@@ -272,7 +382,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
     let bgc_bin = require_bin(&bins, "bgc-defense-rs")?;
     let viz_bin = require_bin(&bins, "vizprep-rs")?;
 
-    let mut stages: Vec<StageRecord> = Vec::new();
+    let stages = &mut state.stages;
     let t_str = cfg.threads.to_string();
     let seed_str = cfg.seed.to_string();
 
@@ -281,10 +391,9 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         d.clone()
     } else if !cfg.bams.is_empty() {
         let covdepth_bin = require_bin(&bins, "covdepth-rs")?;
-        let d_out = cfg.outdir.join("00_depths/depths.txt");
-        if let Some(p) = d_out.parent() {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
+        let s0_dir = cfg.outdir.join("00_depths");
+        reset_stage_dir(&s0_dir)?;
+        let d_out = s0_dir.join("depths.txt");
         let mut args = vec![
             "-o".to_string(),
             d_out.display().to_string(),
@@ -301,7 +410,8 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &args,
             &logs_dir.join("00_covdepth.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
+        state.depths_used = Some(d_out.clone());
         d_out
     } else {
         return Err("either --depths <depths.txt> or --bams <bam...> must be provided".to_string());
@@ -309,8 +419,8 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
 
     // Stage 1: Eukaryotic & organelle contig triage (eukscreen-rs).
     let s1_dir = cfg.outdir.join("01_eukscreen");
+    reset_stage_dir(&s1_dir)?;
     let s1_split = s1_dir.join("split");
-    fs::create_dir_all(&s1_dir).map_err(|e| e.to_string())?;
     let tiara_tsv = s1_dir.join("tiara_out.tsv");
     let s1_args = vec![
         "-i".to_string(),
@@ -333,18 +443,20 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &s1_args,
         &logs_dir.join("01_eukscreen.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
-    // Select downstream prokaryotic assembly (either eukscreen-filtered prok.fa or full assembly).
-    let active_fasta = if cfg.filter_euk && s1_split.join("prok.fa").is_file() {
-        s1_split.join("prok.fa")
+    // Select downstream prokaryotic assembly only when this run's Stage 1 produced prok.fa.
+    let prok_fa = s1_split.join("prok.fa");
+    let eukscreen_produced_prok = prok_fa.is_file();
+    let active_fasta = if cfg.filter_euk && eukscreen_produced_prok {
+        prok_fa
     } else {
         cfg.fasta.clone()
     };
 
     // Stage 2: Prokaryotic gene calling on >=1kb contigs (orfcall-rs).
     let s2_dir = cfg.outdir.join("02_orfcall");
-    fs::create_dir_all(&s2_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s2_dir)?;
     let contigs_1kb = s2_dir.join("contigs_1kb.fa");
     let t_filt = Instant::now();
     let (kept_n, kept_bp, tot_n, _tot_bp) =
@@ -362,7 +474,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
                 kept_n, tot_n, kept_bp, cfg.min_contig_len
             )),
         );
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
         contigs_1kb
     };
 
@@ -388,24 +500,37 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &s2_args,
         &logs_dir.join("02_orfcall.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // Stage 3: CheckM1 207-marker Profile HMM search (hmmscan-rs) + markers.json export.
     let s3_dir = cfg.outdir.join("03_hmmscan");
-    fs::create_dir_all(&s3_dir).map_err(|e| e.to_string())?;
+    // Read precomputed markers before cleaning s3_dir in case the user pointed inside s3_dir.
+    let pre_markers_bytes = if let Some(ref pre_markers) = cfg.precomputed_markers {
+        Some(fs::read(pre_markers).map_err(|e| {
+            format!(
+                "failed to read precomputed markers {}: {}",
+                pre_markers.display(),
+                e
+            )
+        })?)
+    } else {
+        None
+    };
+    reset_stage_dir(&s3_dir)?;
     let marker_sets_path = s3_dir.join("marker_sets.json");
     write_embedded_marker_sets(&marker_sets_path)?;
 
     let markers_tbl = s3_dir.join("markers.tbl");
     let markers_json = s3_dir.join("markers.json");
-    let hmm_db_used: Option<PathBuf>;
+    let hmmscan_produced_tbl: bool;
 
-    if let Some(ref pre_markers) = cfg.precomputed_markers {
-        hmm_db_used = None;
-        fs::copy(pre_markers, &markers_json).map_err(|e| {
+    if let Some(bytes) = pre_markers_bytes {
+        state.hmm_db_used = None;
+        hmmscan_produced_tbl = false;
+        fs::write(&markers_json, bytes).map_err(|e| {
             format!(
-                "failed to copy precomputed markers {}: {}",
-                pre_markers.display(),
+                "failed to write precomputed markers to {}: {}",
+                markers_json.display(),
                 e
             )
         })?;
@@ -431,8 +556,9 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &s3_args,
             &logs_dir.join("03_hmmscan.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
-        hmm_db_used = Some(hmm_db);
+        record_stage_or_fail(stages, rec, true)?;
+        state.hmm_db_used = Some(hmm_db);
+        hmmscan_produced_tbl = markers_tbl.is_file();
 
         let t_conv = Instant::now();
         let conv_stats = tblout_to_markers_json(&markers_tbl, &markers_json, 1e-5)?;
@@ -448,13 +574,13 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
                 conv_stats.total_marker_entries
             )),
         );
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
     }
 
     // Stage 4: Pure-Rust multi-binner suite (`--fast4`: metabat + semibin + comebin + maxbin --markers;
     // default: metabat + semibin + comebin + vamb).
     let s4_dir = cfg.outdir.join("04_binners");
-    fs::create_dir_all(&s4_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s4_dir)?;
 
     let mut binner_outputs: Vec<(String, PathBuf)> = Vec::new();
 
@@ -479,7 +605,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &metabat_args,
         &logs_dir.join("04a_metabat_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
     if count_binned_contigs(&metabat_tsv) > 0 {
         binner_outputs.push(("metabat_rs".to_string(), metabat_tsv));
     }
@@ -507,7 +633,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &semibin_args,
         &logs_dir.join("04b_semibin_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
     if count_binned_contigs(&semibin_tsv) > 0 {
         binner_outputs.push(("semibin_rs".to_string(), semibin_tsv));
     }
@@ -535,7 +661,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &comebin_args,
         &logs_dir.join("04c_comebin_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
     if count_binned_contigs(&comebin_tsv) > 0 {
         binner_outputs.push(("comebin_rs".to_string(), comebin_tsv));
     }
@@ -564,7 +690,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &maxbin_args,
             &logs_dir.join("04d_maxbin_rs.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
         if count_binned_contigs(&maxbin_tsv) > 0 {
             binner_outputs.push(("maxbin_rs".to_string(), maxbin_tsv));
         }
@@ -591,7 +717,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &vamb_args,
             &logs_dir.join("04d_vamb_rs.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
         if count_binned_contigs(&vamb_tsv) > 0 {
             binner_outputs.push(("vamb_rs".to_string(), vamb_tsv));
         }
@@ -600,11 +726,11 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
     if binner_outputs.is_empty() {
         return Err("all pure-Rust binners produced zero binned contigs".to_string());
     }
-    let active_binner_names: Vec<String> = binner_outputs.iter().map(|(n, _)| n.clone()).collect();
+    state.active_binner_names = binner_outputs.iter().map(|(n, _)| n.clone()).collect();
 
     // Stage 5: Pre-ensemble chimera peeling (nclb-peel-rs --mode full) on each binner.
     let s5_dir = cfg.outdir.join("05_peel");
-    fs::create_dir_all(&s5_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s5_dir)?;
     let mut peeled_outputs: Vec<(String, PathBuf)> = Vec::new();
 
     for (bname, btsv) in &binner_outputs {
@@ -640,7 +766,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &peel_args,
             &logs_dir.join(format!("{}.log", stage_name)),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
         if count_binned_contigs(&peeled_tsv) > 0 {
             peeled_outputs.push((bname.clone(), peeled_tsv));
         }
@@ -652,7 +778,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
 
     // Stage 6: Consensus synthesis (binette-rs AND magscot-rs).
     let s6_dir = cfg.outdir.join("06_consensus");
-    fs::create_dir_all(&s6_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s6_dir)?;
 
     // 6a. binette-rs
     let binette_tsv = s6_dir.join("binette_rs.tsv");
@@ -681,7 +807,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &binette_args,
         &logs_dir.join("06a_binette_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // 6b. magscot-rs consensus
     let magscot_tsv = s6_dir.join("magscot_rs.tsv");
@@ -716,7 +842,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &magscot_args,
         &logs_dir.join("06b_magscot_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // 6c. Extract per-bin FASTA files for binette_rs and magscot_rs.
     let t_ext = Instant::now();
@@ -735,14 +861,15 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             n_bin_b, n_ctg_b, bp_b, n_bin_m, n_ctg_m, bp_m
         )),
     );
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // Stage 7: Fast QC + MIMAG rRNA/tRNA (checkm-rs --mimag + rrna-sort-rs scan).
     let s7_dir = cfg.outdir.join("07_qc");
-    fs::create_dir_all(&s7_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s7_dir)?;
     let checkm_out_dir = s7_dir.join("checkm_rs");
     let checkm_report = checkm_out_dir.join("quality_report.tsv");
     let mimag_gff = s7_dir.join("mimag_rna.gff3");
+    let mut checkm_produced_report = false;
 
     if n_bin_b > 0 {
         let s7a_args = vec![
@@ -767,7 +894,8 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &s7a_args,
             &logs_dir.join("07a_checkm_rs.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
+        checkm_produced_report = checkm_report.is_file();
 
         let s7b_args = vec![
             "scan".to_string(),
@@ -790,12 +918,12 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
             &s7b_args,
             &logs_dir.join("07b_rrna_sort_rs.log"),
         )?;
-        record_stage_or_fail(&mut stages, rec, true)?;
+        record_stage_or_fail(stages, rec, true)?;
     }
 
     // Stage 8: MGE + BGC/Defense + Viz JSON (mge-scan-rs, bgc-defense-rs, vizprep-rs).
     let s8_dir = cfg.outdir.join("08_downstream");
-    fs::create_dir_all(&s8_dir).map_err(|e| e.to_string())?;
+    reset_stage_dir(&s8_dir)?;
 
     // 8a. mge-scan-rs classify
     let mge_args = vec![
@@ -820,7 +948,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &mge_args,
         &logs_dir.join("08a_mge_scan_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // 8b. bgc-defense-rs
     let mut bgc_args = vec![
@@ -833,7 +961,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         "--threads".to_string(),
         t_str.clone(),
     ];
-    if markers_tbl.is_file() {
+    if hmmscan_produced_tbl {
         bgc_args.push("--hmm".to_string());
         bgc_args.push(markers_tbl.display().to_string());
     }
@@ -844,7 +972,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &bgc_args,
         &logs_dir.join("08b_bgc_defense_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // 8c. vizprep-rs mag-viz
     let viz_out_dir = s8_dir.join("viz");
@@ -867,7 +995,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         "-t".to_string(),
         t_str.clone(),
     ];
-    if checkm_report.is_file() {
+    if checkm_produced_report {
         viz_args.push("--checkm2".to_string());
         viz_args.push(checkm_report.display().to_string());
     }
@@ -878,40 +1006,16 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         &viz_args,
         &logs_dir.join("08c_vizprep_rs.log"),
     )?;
-    record_stage_or_fail(&mut stages, rec, true)?;
+    record_stage_or_fail(stages, rec, true)?;
 
     // Compute unbinned star-metrics over the original >=1kb assembly + depths.txt.
-    let binette_stars =
+    state.binette_stars =
         compute_star_metrics(&cfg.fasta, Some(&depths_path), &binette_tsv, cfg.min_contig_len as u64)
             .ok();
-    let magscot_stars =
+    state.magscot_stars =
         compute_star_metrics(&cfg.fasta, Some(&depths_path), &magscot_tsv, cfg.min_contig_len as u64)
             .ok();
 
-    let total_wall_sec = t_total.elapsed().as_secs_f64();
-    let trace_path = cfg.outdir.join("pipeline_trace.json");
-    write_trace_json(
-        &trace_path,
-        cfg,
-        &depths_path,
-        hmm_db_used.as_deref(),
-        total_wall_sec,
-        &stages,
-        binette_stars.as_ref(),
-        magscot_stars.as_ref(),
-        &active_binner_names,
-    )?;
-
-    let peak_rss_mb = stages
-        .iter()
-        .map(|s| s.peak_rss_mb)
-        .fold(0.0f64, f64::max);
-    eprintln!(
-        "[danaseq-rs] DONE in {:.2}s wall | peak stage RSS {:.1} MiB | trace: {}",
-        total_wall_sec,
-        peak_rss_mb,
-        trace_path.display()
-    );
     Ok(())
 }
 
@@ -942,8 +1046,21 @@ mod tests {
             seed: 42,
         };
         let trace = |cfg: &MagRunConfig| {
-            write_trace_json(&path, cfg, Path::new("depths.tsv"), None, 0.0, &[], None, None, &[])
-                .unwrap();
+            write_trace_json(
+                &path,
+                cfg,
+                "ok",
+                None,
+                None,
+                Some(Path::new("depths.tsv")),
+                None,
+                0.0,
+                &[],
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
             fs::read_to_string(&path).unwrap()
         };
         let default = trace(&cfg);

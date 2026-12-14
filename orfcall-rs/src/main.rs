@@ -6,11 +6,11 @@ use std::io::{self, BufWriter, Write};
 use std::process;
 use std::time::Instant;
 
-use orfcall_rs::dp::{call_all_auto, call_all_fixed, CallConfig};
+use orfcall_rs::dp::{call_all_auto, call_all_auto_fast, call_all_fixed, CallConfig};
 use orfcall_rs::fasta::read_fasta;
 use orfcall_rs::genetic_code::{CodeMode, GeneticCode};
 use orfcall_rs::output::{write_faa, write_fna, write_gff3, VERSION};
-use orfcall_rs::prodigal_meta::call_all_prodigal_meta;
+use orfcall_rs::prodigal_meta::{call_all_prodigal_meta, call_all_prodigal_meta_table};
 use orfcall_rs::zlib::open_maybe_gz;
 
 struct Cli {
@@ -191,8 +191,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         (CodeMode::Fixed(GeneticCode::Code11), false) => {
             call_all_prodigal_meta(&contigs, &cli.cfg)
         }
+        (CodeMode::Fixed(GeneticCode::Code4), false) => {
+            call_all_prodigal_meta_table(&contigs, 4, &cli.cfg)
+        }
         (CodeMode::Fixed(code), _) => call_all_fixed(&contigs, code, &cli.cfg),
-        (CodeMode::Auto, _) => call_all_auto(&contigs, &cli.cfg),
+        (CodeMode::Auto, false) => call_all_auto(&contigs, &cli.cfg),
+        (CodeMode::Auto, true) => call_all_auto_fast(&contigs, &cli.cfg),
     };
 
     if let Some(ref faa_path) = cli.out_faa {

@@ -871,7 +871,23 @@ fn run_parallel_with_model(
 /// Evaluates codes `11`, `4`, `15`, and `111` on each contig (using analytical models first
 /// so code selection is unbiased by standard-code EM) and selects the best code per contig,
 /// falling back to the assembly consensus code for short contigs (`< 2500 bp`).
+/// Contigs assigned Code 11 or Code 4 are called with Prodigal 2.6.3 metagenomic models
+/// (`call_all_prodigal_meta` / translation table 4); recoded contigs (15, 111) use the EM engine.
 pub fn call_all_auto(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> {
+    call_all_auto_impl(contigs, cfg, true)
+}
+
+/// Run gene calling with `--auto-code --fast` across all contigs in parallel,
+/// using the fast EM engine for every selected genetic code.
+pub fn call_all_auto_fast(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> {
+    call_all_auto_impl(contigs, cfg, false)
+}
+
+fn call_all_auto_impl(
+    contigs: &[Contig],
+    cfg: &CallConfig,
+    use_prodigal_meta: bool,
+) -> Vec<ContigResult> {
     let n = contigs.len();
     if n == 0 {
         return Vec::new();
@@ -953,7 +969,42 @@ pub fn call_all_auto(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> 
         chosen_codes.push(code);
     }
 
-    // Train EM models per active genetic code on the subset of contigs assigned to that code.
+    let mut results: Vec<Option<ContigResult>> = (0..n).map(|_| None).collect();
+
+    if use_prodigal_meta {
+        let c11_indices: Vec<usize> = chosen_codes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cc)| if cc == GeneticCode::Code11 { Some(i) } else { None })
+            .collect();
+        if !c11_indices.is_empty() {
+            let subset: Vec<Contig> = c11_indices.iter().map(|&i| contigs[i].clone()).collect();
+            let sub_res = crate::prodigal_meta::call_all_prodigal_meta(&subset, cfg);
+            for (orig_i, res) in c11_indices.into_iter().zip(sub_res) {
+                results[orig_i] = Some(res);
+            }
+        }
+
+        let c4_indices: Vec<usize> = chosen_codes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cc)| if cc == GeneticCode::Code4 { Some(i) } else { None })
+            .collect();
+        if !c4_indices.is_empty() {
+            let subset: Vec<Contig> = c4_indices.iter().map(|&i| contigs[i].clone()).collect();
+            let sub_res = crate::prodigal_meta::call_all_prodigal_meta_table(&subset, 4, cfg);
+            for (orig_i, res) in c4_indices.into_iter().zip(sub_res) {
+                results[orig_i] = Some(res);
+            }
+        }
+    }
+
+    let em_indices: Vec<usize> = (0..n).filter(|&i| results[i].is_none()).collect();
+    if em_indices.is_empty() {
+        return results.into_iter().map(|r| r.unwrap()).collect();
+    }
+
+    // Train EM models per remaining active genetic code on the subset of contigs assigned to it.
     let codes_used: [GeneticCode; 4] = [
         GeneticCode::Code11,
         GeneticCode::Code4,
@@ -962,10 +1013,15 @@ pub fn call_all_auto(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> 
     ];
     let mut trained_models: Vec<Option<ScoringModel>> = vec![None; 4];
     for (ci, &code) in codes_used.iter().enumerate() {
-        let subset: Vec<Contig> = contigs
+        let subset: Vec<Contig> = em_indices
             .iter()
-            .zip(chosen_codes.iter())
-            .filter_map(|(c, &cc)| if cc == code { Some(c.clone()) } else { None })
+            .filter_map(|&i| {
+                if chosen_codes[i] == code {
+                    Some(contigs[i].clone())
+                } else {
+                    None
+                }
+            })
             .collect();
         if !subset.is_empty() {
             let m = if cfg.use_em {
@@ -977,23 +1033,25 @@ pub fn call_all_auto(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> 
         }
     }
 
-    // Final parallel calling pass using each contig's selected code & EM-refined model.
+    // Final parallel calling pass for contigs using the EM engine.
+    let em_threads = cfg.threads.max(1).min(em_indices.len());
     let next_idx2 = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<ContigResult>> = (0..n).map(|_| None).collect();
 
     let final_batches: Vec<Vec<(usize, ContigResult)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for _ in 0..n_threads {
+        let mut handles = Vec::with_capacity(em_threads);
+        for _ in 0..em_threads {
             let next_ref = &next_idx2;
+            let em_ref = &em_indices;
             let codes_ref = &chosen_codes;
             let models_ref = &trained_models;
             handles.push(scope.spawn(move || {
                 let mut local = Vec::new();
                 loop {
-                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= em_ref.len() {
                         break;
                     }
+                    let i = em_ref[pos];
                     let mi = match codes_ref[i] {
                         GeneticCode::Code11 => 0,
                         GeneticCode::Code4 => 1,

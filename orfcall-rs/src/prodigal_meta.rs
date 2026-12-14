@@ -1796,18 +1796,27 @@ fn materialize_genes(
     out
 }
 
-/// Call genes on a single contig using Prodigal 2.6.3 `-p meta` across all 50 models.
-fn call_contig_prodigal_meta(
+/// Call genes on a single contig using Prodigal 2.6.3 `-p meta` models.
+/// When `trans_table_filter` is `None`, evaluates all 50 models matching the Prodigal GC window.
+/// When `trans_table_filter` is `Some(tt)`, evaluates only models for translation table `tt`,
+/// falling back to all models of table `tt` if none lie within the default GC window.
+fn call_contig_prodigal_meta_filtered(
     contig: &Contig,
     models: &[ProdigalModel],
+    trans_table_filter: Option<i32>,
     cfg: &CallConfig,
     sc: &mut ContigScratch,
 ) -> ContigResult {
+    let fallback_code = if trans_table_filter == Some(4) {
+        GeneticCode::Code4
+    } else {
+        GeneticCode::Code11
+    };
     let slen = contig.seq.len();
     if slen < 3 {
         return ContigResult {
             contig_index: contig.index,
-            code: GeneticCode::Code11,
+            code: fallback_code,
             uses_sd: true,
             dp_score: 0.0,
             genes: Vec::new(),
@@ -1820,13 +1829,25 @@ fn call_contig_prodigal_meta(
     let low = (0.88495 * gc - 0.0102337).min(0.65);
     let high = (0.86596 * gc + 0.1131991).max(0.35);
 
+    let enforce_gc_window = match trans_table_filter {
+        None => true,
+        Some(tt) => models
+            .iter()
+            .any(|m| m.trans_table == tt && m.gc >= low && m.gc <= high),
+    };
+
     let mut max_score = -100.0f64;
     let mut best_model_idx: Option<usize> = None;
     let mut best_genes: Vec<PredictedGene> = Vec::new();
     let mut built_tt: i32 = -1;
 
     for (i, model) in models.iter().enumerate() {
-        if model.gc < low || model.gc > high {
+        if let Some(tt) = trans_table_filter {
+            if model.trans_table != tt {
+                continue;
+            }
+        }
+        if enforce_gc_window && (model.gc < low || model.gc > high) {
             continue;
         }
         if model.trans_table != built_tt {
@@ -1864,7 +1885,7 @@ fn call_contig_prodigal_meta(
             };
             (c, m.uses_sd)
         }
-        None => (GeneticCode::Code11, true),
+        None => (fallback_code, true),
     };
 
     ContigResult {
@@ -1880,9 +1901,11 @@ fn call_contig_prodigal_meta(
     }
 }
 
-/// Call genes across all contigs in parallel using Prodigal 2.6.3 `-p meta`,
-/// preserving exact input contig order.
-pub fn call_all_prodigal_meta(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> {
+fn call_all_prodigal_meta_inner(
+    contigs: &[Contig],
+    trans_table_filter: Option<i32>,
+    cfg: &CallConfig,
+) -> Vec<ContigResult> {
     let models = prodigal_meta_models();
     let n = contigs.len();
     if n == 0 {
@@ -1894,7 +1917,7 @@ pub fn call_all_prodigal_meta(contigs: &[Contig], cfg: &CallConfig) -> Vec<Conti
         let mut sc = ContigScratch::new();
         return contigs
             .iter()
-            .map(|c| call_contig_prodigal_meta(c, models, cfg, &mut sc))
+            .map(|c| call_contig_prodigal_meta_filtered(c, models, trans_table_filter, cfg, &mut sc))
             .collect();
     }
 
@@ -1911,7 +1934,13 @@ pub fn call_all_prodigal_meta(contigs: &[Contig], cfg: &CallConfig) -> Vec<Conti
                     if idx >= n {
                         break;
                     }
-                    let res = call_contig_prodigal_meta(&contigs[idx], models, cfg, &mut sc);
+                    let res = call_contig_prodigal_meta_filtered(
+                        &contigs[idx],
+                        models,
+                        trans_table_filter,
+                        cfg,
+                        &mut sc,
+                    );
                     local.push((idx, res));
                 }
                 local
@@ -1927,4 +1956,20 @@ pub fn call_all_prodigal_meta(contigs: &[Contig], cfg: &CallConfig) -> Vec<Conti
         }
     }
     slots.into_iter().map(|o| o.unwrap()).collect()
+}
+
+/// Call genes across all contigs in parallel using Prodigal 2.6.3 `-p meta`,
+/// preserving exact input contig order.
+pub fn call_all_prodigal_meta(contigs: &[Contig], cfg: &CallConfig) -> Vec<ContigResult> {
+    call_all_prodigal_meta_inner(contigs, None, cfg)
+}
+
+/// Call genes across all contigs in parallel using Prodigal 2.6.3 `-p meta` models
+/// restricted to a specific translation table (`4` or `11`), preserving exact input contig order.
+pub fn call_all_prodigal_meta_table(
+    contigs: &[Contig],
+    trans_table: i32,
+    cfg: &CallConfig,
+) -> Vec<ContigResult> {
+    call_all_prodigal_meta_inner(contigs, Some(trans_table), cfg)
 }

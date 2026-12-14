@@ -10,7 +10,7 @@ use orfcall_rs::fasta::{encode_base, read_fasta, Contig};
 use orfcall_rs::genetic_code::{GeneticCode, StartType};
 use orfcall_rs::model::{score_rbs, ScoringModel};
 use orfcall_rs::output::{format_prodigal_header, write_faa, write_fna, write_gff3};
-use orfcall_rs::prodigal_meta::call_all_prodigal_meta;
+use orfcall_rs::prodigal_meta::{call_all_prodigal_meta, call_all_prodigal_meta_table};
 use orfcall_rs::prodigal_models::{prodigal_meta_models, NUM_META};
 use orfcall_rs::zlib::GzReader;
 
@@ -637,4 +637,136 @@ fn test_prodigal_meta_exact_parity_with_system_prodigal() {
     let cand_genes = parse_faa(&rust_faa_s);
     assert!(!ref_genes.is_empty());
     assert_eq!(ref_genes, cand_genes, "exact coordinate and AA parity mismatch");
+}
+
+#[test]
+fn test_auto_code_matches_default_prodigal_meta_on_code11() {
+    let s1 = synth_genome(8101, GeneticCode::Code11, 8);
+    let s2_fwd = synth_genome(8102, GeneticCode::Code11, 6);
+    let s2_rev: String = s2_fwd
+        .chars()
+        .rev()
+        .map(|c| match c {
+            'A' => 'T',
+            'T' => 'A',
+            'C' => 'G',
+            'G' => 'C',
+            _ => 'N',
+        })
+        .collect();
+    let fasta_text = format!(">bact1\n{}\n>bact2\n{}\n", s1, s2_rev);
+    let contigs = read_fasta(Cursor::new(fasta_text.as_bytes())).unwrap();
+
+    let cfg = CallConfig {
+        threads: 2,
+        ..CallConfig::default()
+    };
+
+    let default_res = call_all_prodigal_meta(&contigs, &cfg);
+    let auto_res = call_all_auto(&contigs, &cfg);
+
+    let mut default_faa = Vec::new();
+    let mut auto_faa = Vec::new();
+    write_faa(&mut default_faa, &contigs, &default_res).unwrap();
+    write_faa(&mut auto_faa, &contigs, &auto_res).unwrap();
+    assert!(!default_faa.is_empty());
+    assert_eq!(
+        String::from_utf8(auto_faa).unwrap(),
+        String::from_utf8(default_faa).unwrap(),
+        "--auto-code on Code-11 contigs must match default Prodigal-meta protein output identically"
+    );
+
+    let mut default_gff = Vec::new();
+    let mut auto_gff = Vec::new();
+    write_gff3(&mut default_gff, &contigs, &default_res).unwrap();
+    write_gff3(&mut auto_gff, &contigs, &auto_res).unwrap();
+    assert_eq!(
+        String::from_utf8(auto_gff).unwrap(),
+        String::from_utf8(default_gff).unwrap(),
+        "--auto-code on Code-11 contigs must match default Prodigal-meta GFF3 output identically"
+    );
+
+    // Also verify CLI parity between default (-g 11) and --auto-code.
+    let pid = std::process::id();
+    let tmp_fa = std::env::temp_dir().join(format!("orfcall_auto_parity_{}.fa", pid));
+    let tmp_def = std::env::temp_dir().join(format!("orfcall_auto_parity_def_{}.faa", pid));
+    let tmp_auto = std::env::temp_dir().join(format!("orfcall_auto_parity_auto_{}.faa", pid));
+    std::fs::write(&tmp_fa, &fasta_text).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_orfcall-rs");
+    let st_def = std::process::Command::new(bin)
+        .args(["-q", "-t", "2", "-i"])
+        .arg(&tmp_fa)
+        .arg("-a")
+        .arg(&tmp_def)
+        .status()
+        .expect("run orfcall-rs default");
+    assert!(st_def.success());
+
+    let st_auto = std::process::Command::new(bin)
+        .args(["-q", "-t", "2", "--auto-code", "-i"])
+        .arg(&tmp_fa)
+        .arg("-a")
+        .arg(&tmp_auto)
+        .status()
+        .expect("run orfcall-rs --auto-code");
+    assert!(st_auto.success());
+
+    assert_eq!(
+        std::fs::read_to_string(&tmp_auto).unwrap(),
+        std::fs::read_to_string(&tmp_def).unwrap(),
+        "CLI --auto-code must produce identical output to default -g 11 on Code-11 contigs"
+    );
+
+    let _ = std::fs::remove_file(&tmp_fa);
+    let _ = std::fs::remove_file(&tmp_def);
+    let _ = std::fs::remove_file(&tmp_auto);
+}
+
+#[test]
+fn test_code4_prodigal_meta_low_gc_density() {
+    // Low-GC (~21% GC) Code-4 genome with internal TGA (Trp) codons.
+    let mut rng = Rng(4242);
+    let low_gc_codons: &[&str] = &[
+        "AAA", "AAT", "ATA", "ATT", "TAT", "TTT", "TTA", "TTG", "GAA", "GAT", "GTA", "GTT", "CAA",
+        "CAT", "CTA", "CTT", "AGA", "AGT", "ACA", "ACT", "TCT", "TCA", "CCT", "GGA", "ATG",
+    ];
+    let mut dna = String::new();
+    for g in 0..10 {
+        for _ in 0..45 {
+            dna.push([b'A', b'T', b'A', b'T', b'T', b'G'][rng.usize(6)] as char);
+        }
+        dna.push_str("AGGAGGTATAATG");
+        for i in 1..220 {
+            if i % 15 == 5 {
+                dna.push_str("TGA");
+            } else {
+                dna.push_str(low_gc_codons[rng.usize(low_gc_codons.len())]);
+            }
+        }
+        dna.push_str(if g % 2 == 0 { "TAA" } else { "TAG" });
+    }
+    dna.push_str(&"ATATTTATAA".repeat(5));
+
+    let contig = make_contig(1, "low_gc_c4", &dna);
+    assert!(contig.gc_fraction() < 0.28, "gc={}", contig.gc_fraction());
+
+    let cfg = CallConfig {
+        threads: 1,
+        ..CallConfig::default()
+    };
+    let res = call_all_prodigal_meta_table(&[contig.clone()], 4, &cfg);
+    assert_eq!(res[0].code, GeneticCode::Code4);
+    assert!(
+        res[0].genes.len() >= 9,
+        "expected >= 9 code-4 genes on low-GC contig, got {}",
+        res[0].genes.len()
+    );
+    let coding_bp: usize = res[0].genes.iter().map(|g| g.end - g.start).sum();
+    let density = coding_bp as f64 / contig.len() as f64;
+    assert!(
+        density >= 0.80,
+        "expected >= 80% coding density with Prodigal-meta table 4, got {:.1}%",
+        density * 100.0
+    );
 }

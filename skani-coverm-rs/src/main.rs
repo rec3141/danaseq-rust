@@ -683,6 +683,7 @@ fn run_ani_cluster(args: &[String]) -> Result<(), String> {
 fn run_coverm(args: &[String], is_genome_mode: bool) -> Result<(), String> {
     let mut cfg = CovermConfig::default();
     let mut methods_set = false;
+    let mut min_cov_set = false;
     let mut bam_paths: Vec<PathBuf> = Vec::new();
     let mut bins_dir: Option<PathBuf> = None;
     let mut bin_ext: Option<String> = None;
@@ -792,6 +793,7 @@ fn run_coverm(args: &[String], is_genome_mode: bool) -> Result<(), String> {
                     .get(i)
                     .ok_or("--min-covered-fraction requires a value")?;
                 cfg.min_covered_fraction = parse_frac_or_pct(s, "--min-covered-fraction")?;
+                min_cov_set = true;
             }
             "--trim-min" => {
                 i += 1;
@@ -848,6 +850,9 @@ fn run_coverm(args: &[String], is_genome_mode: bool) -> Result<(), String> {
 
     if !methods_set && !is_genome_mode {
         cfg.methods = vec![CovermMethod::Mean];
+    }
+    if !min_cov_set && !is_genome_mode {
+        cfg.min_covered_fraction = 0.0;
     }
 
     if bam_paths.is_empty() {
