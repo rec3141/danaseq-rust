@@ -49,6 +49,11 @@ impl GraphParams {
             seed,
         }
     }
+
+    pub fn with_min_cv(mut self, min_cv: f32) -> Self {
+        self.min_cv = min_cv.max(0.0);
+        self
+    }
 }
 
 /// Abundance exponent alpha(M) in w = s_tnf^(1 - alpha) * s_abd^alpha.

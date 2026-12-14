@@ -630,4 +630,54 @@ mod tests {
         assert_eq!(g1.neighbors, g4.neighbors);
         assert_eq!(a1, a4);
     }
+
+    #[test]
+    fn test_zero_depth_contigs_never_binned_together() {
+        let (mut ds, _) = build_synthetic_dataset();
+        let n_orig = ds.len();
+        // Append 10 zero-coverage contigs with identical genome-1 TNF composition.
+        let mut rng = Rng::new(99999);
+        let tnf_map = CanonicalTnfMap::new();
+        let probs = [0.35, 0.15, 0.15, 0.35];
+        let mut raw_vars = vec![0.0f32; ds.depths.len()];
+        for k in 0..10 {
+            let len = 12_000;
+            let seq = make_synthetic_contig(&mut rng, len, probs);
+            let f = tnf_map.compute_freqs(&seq);
+            let h = freqs_to_hellinger(&f);
+            ds.names.push(format!("zero_c{:02}", k));
+            ds.lengths.push(len);
+            ds.tnf_freqs.push(f);
+            ds.tnf_hellinger.push(h);
+            ds.len_var.push(tnf_len_var_term(len));
+            ds.depths.extend_from_slice(&[0.0f32, 0.0f32]);
+            raw_vars.extend_from_slice(&[0.0f32, 0.0f32]);
+        }
+        let (ev, es, les) = Dataset::build_depth_stats(&ds.depths, &raw_vars, false);
+        ds.has_var = false;
+        ds.eff_vars = ev;
+        ds.eff_stds = es;
+        ds.log_eff_stds = les;
+
+        // Even without filter_min_cv, zero-depth contigs must not form edges or bins.
+        let core_all: Vec<usize> = (0..ds.len()).filter(|&i| ds.lengths[i] >= 2500).collect();
+        let core_len_all: Vec<usize> = core_all.iter().map(|&i| ds.lengths[i]).collect();
+        let params = GraphParams::from_cli(60.0, 200, ds.n_samples, 2, 42).with_min_cv(1.0);
+        let graph = build_core_graph(&ds, &core_all, &params);
+        let (comp, _) = run_weighted_lpa(&graph, &core_len_all, 42, 100);
+        let (assign, _) = polish_and_recruit(&ds, &core_all, &comp, &params, 50_000, true);
+        for i in n_orig..ds.len() {
+            assert!(
+                assign[i].is_none(),
+                "zero-depth contig {} was binned into {:?}",
+                ds.names[i],
+                assign[i]
+            );
+        }
+
+        // With default minCV=1.0 / minCVSum=1.0 filtering, all 10 zero-depth contigs are dropped.
+        let (filtered, dropped) = ds.filter_min_cv(1.0, 1.0);
+        assert_eq!(dropped, 10);
+        assert_eq!(filtered.len(), n_orig);
+    }
 }

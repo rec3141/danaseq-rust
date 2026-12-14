@@ -240,6 +240,10 @@ fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32) {
     }
 }
 
+/// Fixed number of deterministic backward-pass gradient tiles per mini-batch,
+/// guaranteeing bit-for-bit identical weights across all `--threads` counts.
+const GRAD_TILES: usize = 16;
+
 impl ContrastiveEncoder {
     pub fn new(in_dim: usize, seed: u64) -> Self {
         let mut rng = Rng::from_seed(seed);
@@ -314,6 +318,7 @@ impl ContrastiveEncoder {
 
     /// Evaluates InfoNCE (NT-Xent) loss and accumulates analytical gradients for one mini-batch
     /// of `2B` paired views (`(2b, 2b+1)` are positive views of the same contig).
+    #[cfg(test)]
     fn batch_infonce_grad(
         &self,
         xs: &[&[f32]],
@@ -322,131 +327,239 @@ impl ContrastiveEncoder {
         markers: &MarkerIndex,
         grads: &mut Grads,
     ) -> f32 {
+        let mut tile_grads: Vec<Grads> = (0..GRAD_TILES.min(xs.len().max(1)))
+            .map(|_| Grads::zeros(self.in_dim))
+            .collect();
+        self.batch_infonce_grad_tiled(xs, contig_ids, tau, markers, 1, &mut tile_grads, grads)
+    }
+
+    /// Evaluates InfoNCE (NT-Xent) loss and analytical gradients for one mini-batch using a fixed
+    /// number of deterministic tiles (`GRAD_TILES`) reduced in fixed index order so results are
+    /// bit-for-bit identical across any thread count.
+    #[allow(clippy::too_many_arguments)]
+    fn batch_infonce_grad_tiled(
+        &self,
+        xs: &[&[f32]],
+        contig_ids: &[usize],
+        tau: f32,
+        markers: &MarkerIndex,
+        threads: usize,
+        tile_grads: &mut [Grads],
+        grads: &mut Grads,
+    ) -> f32 {
         let m = xs.len();
         debug_assert!(m >= 2 && m % 2 == 0);
         let inv_tau = 1.0 / tau;
         let inv_m = 1.0 / (m as f32);
         let use_markers = !markers.is_empty();
+        let n_threads = threads.max(1);
 
+        // 1. Forward pass over all 2B views (independent per view).
         let mut caches: Vec<SampleCache> = (0..m).map(|_| SampleCache::default()).collect();
-        for p in 0..m {
-            self.forward_one(xs[p], &mut caches[p]);
+        if n_threads == 1 || m < 16 {
+            for p in 0..m {
+                self.forward_one(xs[p], &mut caches[p]);
+            }
+        } else {
+            let nw = n_threads.min(m);
+            let chunk = (m + nw - 1) / nw;
+            thread::scope(|sc| {
+                let mut rem = caches.as_mut_slice();
+                for t in 0..nw {
+                    let start = t * chunk;
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + chunk).min(m);
+                    let (sl, rest) = rem.split_at_mut(end - start);
+                    rem = rest;
+                    sc.spawn(move || {
+                        for (li, p) in (start..end).enumerate() {
+                            self.forward_one(xs[p], &mut sl[li]);
+                        }
+                    });
+                }
+            });
         }
 
-        // Pairwise scaled cosine similarity matrix S[p, q] and softmax probabilities P[p, q].
-        let mut sim = vec![f32::NEG_INFINITY; m * m];
-        for p in 0..m {
+        // 2. Pairwise scaled cosine similarity softmax rows and per-view InfoNCE loss.
+        let mut g_s = vec![0.0f32; m * m];
+        let mut row_losses = vec![0.0f64; m];
+        let eval_softmax_row = |p: usize, g_row: &mut [f32]| -> f64 {
             let zp = &caches[p].z;
             let cp = contig_ids[p];
-            for q in (p + 1)..m {
-                let zq = &caches[q].z;
-                let mut cos = dot_slice(zp, zq);
+            let mut max_s = f32::NEG_INFINITY;
+            for q in 0..m {
+                if q == p {
+                    g_row[q] = 0.0;
+                    continue;
+                }
+                let mut cos = dot_slice(zp, &caches[q].z);
                 if use_markers && (p ^ 1) != q && markers.has_conflict(cp, contig_ids[q]) {
                     cos += MARKER_MARGIN;
                 }
                 let s = cos * inv_tau;
-                sim[p * m + q] = s;
-                sim[q * m + p] = s;
-            }
-        }
-
-        let mut g_s = vec![0.0f32; m * m];
-        let mut loss_sum = 0.0f64;
-
-        for p in 0..m {
-            let row = &sim[p * m..(p + 1) * m];
-            let mut max_s = f32::NEG_INFINITY;
-            for q in 0..m {
-                if q != p && row[q] > max_s {
-                    max_s = row[q];
+                g_row[q] = s;
+                if s > max_s {
+                    max_s = s;
                 }
             }
+            let pos = p ^ 1;
+            let pos_s = g_row[pos] as f64;
             let mut sum_exp = 0.0f64;
             for q in 0..m {
                 if q != p {
-                    let e = ((row[q] - max_s) as f64).exp();
-                    g_s[p * m + q] = e as f32;
+                    let e = ((g_row[q] - max_s) as f64).exp();
+                    g_row[q] = e as f32;
                     sum_exp += e;
                 }
             }
             let log_denom = (max_s as f64) + sum_exp.ln();
-            let pos = p ^ 1;
-            loss_sum += -(row[pos] as f64) + log_denom;
-
-            let inv_denom = (sum_exp.recip()) as f32;
+            let inv_denom = sum_exp.recip() as f32;
             let scale = inv_m * inv_tau;
             for q in 0..m {
                 if q != p {
-                    let prob = g_s[p * m + q] * inv_denom;
+                    let prob = g_row[q] * inv_denom;
                     let target = if q == pos { 1.0 } else { 0.0 };
-                    g_s[p * m + q] = (prob - target) * scale;
+                    g_row[q] = (prob - target) * scale;
                 }
             }
-        }
+            -pos_s + log_denom
+        };
 
-        // Backpropagate dL/dZ through L2-norm, Linear2, LeakyReLU, LayerNorm, Linear1.
+        if n_threads == 1 || m < 16 {
+            for p in 0..m {
+                row_losses[p] = eval_softmax_row(p, &mut g_s[p * m..(p + 1) * m]);
+            }
+        } else {
+            let nw = n_threads.min(m);
+            let chunk = (m + nw - 1) / nw;
+            thread::scope(|sc| {
+                let mut g_rem = g_s.as_mut_slice();
+                let mut l_rem = row_losses.as_mut_slice();
+                for t in 0..nw {
+                    let start = t * chunk;
+                    if start >= m {
+                        break;
+                    }
+                    let end = (start + chunk).min(m);
+                    let cnt = end - start;
+                    let (g_sl, g_rest) = g_rem.split_at_mut(cnt * m);
+                    g_rem = g_rest;
+                    let (l_sl, l_rest) = l_rem.split_at_mut(cnt);
+                    l_rem = l_rest;
+                    let eval_row = &eval_softmax_row;
+                    sc.spawn(move || {
+                        for (li, p) in (start..end).enumerate() {
+                            l_sl[li] = eval_row(p, &mut g_sl[li * m..(li + 1) * m]);
+                        }
+                    });
+                }
+            });
+        }
+        let loss_sum: f64 = row_losses.iter().sum();
+
+        // 3. Backpropagate dL/dZ over fixed deterministic sample tiles, then reduce tiles in index order.
         let d = self.in_dim;
         let inv_h = 1.0 / (HIDDEN_DIM as f32);
-        let mut g_z = [0.0f32; EMB_DIM];
-        let mut g_y = [0.0f32; EMB_DIM];
-        let mut g_a = [0.0f32; HIDDEN_DIM];
-        let mut dxhat = [0.0f32; HIDDEN_DIM];
+        let n_tiles = GRAD_TILES.min(m).min(tile_grads.len()).max(1);
+        let eval_tile = |tile_idx: usize, g: &mut Grads| {
+            g.clear();
+            let t_start = (tile_idx * m) / n_tiles;
+            let t_end = ((tile_idx + 1) * m) / n_tiles;
+            let mut g_z = [0.0f32; EMB_DIM];
+            let mut g_y = [0.0f32; EMB_DIM];
+            let mut g_a = [0.0f32; HIDDEN_DIM];
+            let mut dxhat = [0.0f32; HIDDEN_DIM];
 
-        for p in 0..m {
-            g_z.fill(0.0);
-            for q in 0..m {
-                if q != p {
-                    let coeff = g_s[p * m + q] + g_s[q * m + p];
-                    axpy_slice(&mut g_z, &caches[q].z, coeff);
+            for p in t_start..t_end {
+                g_z.fill(0.0);
+                for q in 0..m {
+                    if q != p {
+                        let coeff = g_s[p * m + q] + g_s[q * m + p];
+                        axpy_slice(&mut g_z, &caches[q].z, coeff);
+                    }
+                }
+
+                let cache = &caches[p];
+                let dot_gz_z = dot_slice(&g_z, &cache.z);
+                let inv_norm = cache.norm.recip();
+                for e in 0..EMB_DIM {
+                    g_y[e] = (g_z[e] - dot_gz_z * cache.z[e]) * inv_norm;
+                }
+
+                // Linear2 backward.
+                g_a.fill(0.0);
+                for e in 0..EMB_DIM {
+                    let gy = g_y[e];
+                    g.b2[e] += gy;
+                    let w2_row = &self.w2[e * HIDDEN_DIM..(e + 1) * HIDDEN_DIM];
+                    let gw2_row = &mut g.w2[e * HIDDEN_DIM..(e + 1) * HIDDEN_DIM];
+                    axpy_slice(gw2_row, &cache.act, gy);
+                    axpy_slice(&mut g_a, w2_row, gy);
+                }
+
+                // LeakyReLU + LayerNorm backward.
+                let mut sum_dxhat = 0.0f32;
+                let mut sum_dxhat_uhat = 0.0f32;
+                for h in 0..HIDDEN_DIM {
+                    let g_ln = if cache.ln_out[h] >= 0.0 {
+                        g_a[h]
+                    } else {
+                        LEAKY_ALPHA * g_a[h]
+                    };
+                    g.gamma[h] += g_ln * cache.u_hat[h];
+                    g.beta[h] += g_ln;
+                    let dx = g_ln * self.gamma[h];
+                    dxhat[h] = dx;
+                    sum_dxhat += dx;
+                    sum_dxhat_uhat += dx * cache.u_hat[h];
+                }
+
+                let factor = cache.inv_std * inv_h;
+                let x = xs[p];
+                for h in 0..HIDDEN_DIM {
+                    let g_u = factor
+                        * ((HIDDEN_DIM as f32) * dxhat[h]
+                            - sum_dxhat
+                            - cache.u_hat[h] * sum_dxhat_uhat);
+                    g.b1[h] += g_u;
+                    let gw1_row = &mut g.w1[h * d..(h + 1) * d];
+                    axpy_slice(gw1_row, x, g_u);
                 }
             }
+        };
 
-            let cache = &caches[p];
-            let dot_gz_z = dot_slice(&g_z, &cache.z);
-            let inv_norm = cache.norm.recip();
-            for e in 0..EMB_DIM {
-                g_y[e] = (g_z[e] - dot_gz_z * cache.z[e]) * inv_norm;
+        if n_threads == 1 || n_tiles == 1 {
+            for k in 0..n_tiles {
+                eval_tile(k, &mut tile_grads[k]);
             }
+        } else {
+            let nw = n_threads.min(n_tiles);
+            let t_chunk = (n_tiles + nw - 1) / nw;
+            thread::scope(|sc| {
+                let mut rem = &mut tile_grads[..n_tiles];
+                for w in 0..nw {
+                    let start = w * t_chunk;
+                    if start >= n_tiles {
+                        break;
+                    }
+                    let end = (start + t_chunk).min(n_tiles);
+                    let (sl, rest) = rem.split_at_mut(end - start);
+                    rem = rest;
+                    let eval_t = &eval_tile;
+                    sc.spawn(move || {
+                        for (li, tile_idx) in (start..end).enumerate() {
+                            eval_t(tile_idx, &mut sl[li]);
+                        }
+                    });
+                }
+            });
+        }
 
-            // Linear2 backward.
-            g_a.fill(0.0);
-            for e in 0..EMB_DIM {
-                let gy = g_y[e];
-                grads.b2[e] += gy;
-                let w2_row = &self.w2[e * HIDDEN_DIM..(e + 1) * HIDDEN_DIM];
-                let gw2_row = &mut grads.w2[e * HIDDEN_DIM..(e + 1) * HIDDEN_DIM];
-                axpy_slice(gw2_row, &cache.act, gy);
-                axpy_slice(&mut g_a, w2_row, gy);
-            }
-
-            // LeakyReLU + LayerNorm backward.
-            let mut sum_dxhat = 0.0f32;
-            let mut sum_dxhat_uhat = 0.0f32;
-            for h in 0..HIDDEN_DIM {
-                let g_ln = if cache.ln_out[h] >= 0.0 {
-                    g_a[h]
-                } else {
-                    LEAKY_ALPHA * g_a[h]
-                };
-                grads.gamma[h] += g_ln * cache.u_hat[h];
-                grads.beta[h] += g_ln;
-                let dx = g_ln * self.gamma[h];
-                dxhat[h] = dx;
-                sum_dxhat += dx;
-                sum_dxhat_uhat += dx * cache.u_hat[h];
-            }
-
-            let factor = cache.inv_std * inv_h;
-            let x = xs[p];
-            for h in 0..HIDDEN_DIM {
-                let g_u = factor
-                    * ((HIDDEN_DIM as f32) * dxhat[h]
-                        - sum_dxhat
-                        - cache.u_hat[h] * sum_dxhat_uhat);
-                grads.b1[h] += g_u;
-                let gw1_row = &mut grads.w1[h * d..(h + 1) * d];
-                axpy_slice(gw1_row, x, g_u);
-            }
+        grads.clear();
+        for g in &tile_grads[..n_tiles] {
+            grads.add_assign(g);
         }
 
         (loss_sum * (inv_m as f64)) as f32
@@ -521,13 +634,15 @@ pub fn train_contrastive_encoder(
     let mut rng = Rng::from_seed(cfg.seed ^ 0xa076_1d64_78bd_642f);
 
     let total_batches_per_epoch = (n_train / bs).max(1);
-    let steps_per_epoch = (total_batches_per_epoch + n_threads - 1) / n_threads;
+    let steps_per_epoch = total_batches_per_epoch;
     let total_steps = (cfg.epochs * steps_per_epoch).max(1);
     let mut global_step = 0usize;
     let mut final_loss = 0.0f32;
 
     let mut agg_grads = Grads::zeros(d);
-    let mut thread_grads: Vec<Grads> = (0..n_threads).map(|_| Grads::zeros(d)).collect();
+    let mut tile_grads: Vec<Grads> = (0..GRAD_TILES).map(|_| Grads::zeros(d)).collect();
+    let mut xs: Vec<&[f32]> = Vec::with_capacity(bs * 2);
+    let mut cids: Vec<usize> = Vec::with_capacity(bs * 2);
 
     for _epoch in 0..cfg.epochs {
         rng.shuffle(&mut order);
@@ -546,59 +661,34 @@ pub fn train_contrastive_encoder(
         let mut epoch_loss_sum = 0.0f64;
         let mut epoch_batches = 0usize;
 
-        let mut batch_idx = 0usize;
-        while batch_idx < total_batches_per_epoch {
-            let active = (total_batches_per_epoch - batch_idx).min(n_threads);
-            let mut losses = vec![0.0f32; active];
-
-            thread::scope(|sc| {
-                let model_ref = &model;
-                let ds_ref = ds;
-                let order_ref = &order;
-                let vp_ref = &view_pairs;
-                let markers_ref = markers;
-                let tau = cfg.temperature;
-
-                let mut g_rem = thread_grads.as_mut_slice();
-                let mut l_rem = losses.as_mut_slice();
-
-                for t in 0..active {
-                    let b_start = (batch_idx + t) * bs;
-                    let b_end = (b_start + bs).min(n_train);
-                    let (g_sl, g_rest) = g_rem.split_at_mut(1);
-                    g_rem = g_rest;
-                    let (l_sl, l_rest) = l_rem.split_at_mut(1);
-                    l_rem = l_rest;
-
-                    sc.spawn(move || {
-                        let g = &mut g_sl[0];
-                        g.clear();
-                        let cur_b = b_end - b_start;
-                        let mut xs: Vec<&[f32]> = Vec::with_capacity(cur_b * 2);
-                        let mut cids: Vec<usize> = Vec::with_capacity(cur_b * 2);
-                        for slot in b_start..b_end {
-                            let ti = order_ref[slot];
-                            let (v1, v2) = vp_ref[slot];
-                            let cid = ds_ref.train_indices[ti];
-                            let off1 = (ti * n_views + v1) * d;
-                            let off2 = (ti * n_views + v2) * d;
-                            xs.push(&ds_ref.views[off1..off1 + d]);
-                            xs.push(&ds_ref.views[off2..off2 + d]);
-                            cids.push(cid);
-                            cids.push(cid);
-                        }
-                        l_sl[0] = model_ref.batch_infonce_grad(&xs, &cids, tau, markers_ref, g);
-                    });
-                }
-            });
-
-            agg_grads.clear();
-            for t in 0..active {
-                agg_grads.add_assign(&thread_grads[t]);
-                epoch_loss_sum += losses[t] as f64;
+        for batch_idx in 0..total_batches_per_epoch {
+            let b_start = batch_idx * bs;
+            let b_end = (b_start + bs).min(n_train);
+            xs.clear();
+            cids.clear();
+            for slot in b_start..b_end {
+                let ti = order[slot];
+                let (v1, v2) = view_pairs[slot];
+                let cid = ds.train_indices[ti];
+                let off1 = (ti * n_views + v1) * d;
+                let off2 = (ti * n_views + v2) * d;
+                xs.push(&ds.views[off1..off1 + d]);
+                xs.push(&ds.views[off2..off2 + d]);
+                cids.push(cid);
+                cids.push(cid);
             }
-            epoch_batches += active;
-            agg_grads.scale(1.0 / (active as f32));
+
+            let loss = model.batch_infonce_grad_tiled(
+                &xs,
+                &cids,
+                cfg.temperature,
+                markers,
+                n_threads,
+                &mut tile_grads,
+                &mut agg_grads,
+            );
+            epoch_loss_sum += loss as f64;
+            epoch_batches += 1;
 
             // Global gradient norm clipping for stability.
             let gnorm = agg_grads.l2_norm();
@@ -613,7 +703,6 @@ pub fn train_contrastive_encoder(
             adam.update(&mut model, &agg_grads, lr, cfg.weight_decay);
 
             global_step += 1;
-            batch_idx += active;
         }
 
         final_loss = (epoch_loss_sum / (epoch_batches.max(1) as f64)) as f32;

@@ -5,6 +5,10 @@ use std::thread;
 use crate::io::{ContigIndex, InputBin, SummaryRow};
 use crate::markers::{BinScore, ContigMarkers, MarkerModel};
 
+/// Floating-point tolerance for `min_score` and `max_contamination` threshold comparisons
+/// so exact fractional boundaries (e.g., 29/58 = 0.4999999999999998 in IEEE-754) are not dropped.
+const SCORE_EPS: f64 = 1e-9;
+
 /// Configuration for the MAGScoT consensus bin refinement engine.
 #[derive(Debug, Clone)]
 pub struct ConsensusConfig {
@@ -301,7 +305,7 @@ pub fn run_consensus(
                 .filter(|&idx| {
                     let c = &candidates[idx];
                     (c.score.unique_markers as usize) >= min_markers_eff
-                        && c.score.contamination <= cfg.max_contamination.max(0.5)
+                        && c.score.contamination <= cfg.max_contamination.max(0.5) + SCORE_EPS
                 })
                 .collect();
 
@@ -375,7 +379,9 @@ pub fn run_consensus(
 
     // 4. Filter candidates whose upper bound (completeness * w_c) or size can never pass.
     for c in &mut candidates {
-        if c.total_bp < cfg.min_size_bp || (cfg.weight_c * c.score.completeness) < cfg.min_score {
+        if c.total_bp < cfg.min_size_bp
+            || (cfg.weight_c * c.score.completeness) < cfg.min_score - SCORE_EPS
+        {
             c.excluded = true;
         }
     }
@@ -387,8 +393,8 @@ pub fn run_consensus(
     let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(candidates.len());
     for (idx, c) in candidates.iter().enumerate() {
         if !c.excluded
-            && c.score.score >= cfg.min_score
-            && c.score.contamination <= cfg.max_contamination
+            && c.score.score >= cfg.min_score - SCORE_EPS
+            && c.score.contamination <= cfg.max_contamination + SCORE_EPS
         {
             heap.push(HeapEntry::from_candidate(idx, c));
         }
@@ -413,10 +419,10 @@ pub fn run_consensus(
         if candidates[cand_id].excluded || candidates[cand_id].version != top.version {
             continue;
         }
-        if candidates[cand_id].score.score < cfg.min_score {
+        if candidates[cand_id].score.score < cfg.min_score - SCORE_EPS {
             break;
         }
-        if candidates[cand_id].score.contamination > cfg.max_contamination
+        if candidates[cand_id].score.contamination > cfg.max_contamination + SCORE_EPS
             || candidates[cand_id].total_bp < cfg.min_size_bp
         {
             continue;
@@ -448,8 +454,8 @@ pub fn run_consensus(
 
         if chosen_contigs.is_empty()
             || final_bp < cfg.min_size_bp
-            || final_score.score < cfg.min_score
-            || final_score.contamination > cfg.max_contamination
+            || final_score.score < cfg.min_score - SCORE_EPS
+            || final_score.contamination > cfg.max_contamination + SCORE_EPS
         {
             continue;
         }
@@ -551,14 +557,16 @@ pub fn run_consensus(
             );
             stats.rescored_events += 1;
 
-            if (cfg.weight_c * c.score.completeness) < cfg.min_score {
+            if (cfg.weight_c * c.score.completeness) < cfg.min_score - SCORE_EPS {
                 c.excluded = true;
                 c.contigs.clear();
                 continue;
             }
 
             c.version = c.version.wrapping_add(1);
-            if c.score.score >= cfg.min_score && c.score.contamination <= cfg.max_contamination {
+            if c.score.score >= cfg.min_score - SCORE_EPS
+                && c.score.contamination <= cfg.max_contamination + SCORE_EPS
+            {
                 heap.push(HeapEntry::from_candidate(oc, c));
             }
         }
@@ -737,7 +745,8 @@ fn eval_merge_seeds(
                     if !seed.is_merged
                         && other_idx < seed_idx
                         && (candidates[other_idx].score.unique_markers as usize) >= min_markers_eff
-                        && candidates[other_idx].score.contamination <= cfg.max_contamination.max(0.5)
+                        && candidates[other_idx].score.contamination
+                            <= cfg.max_contamination.max(0.5) + SCORE_EPS
                     {
                         continue;
                     }
@@ -780,7 +789,7 @@ fn eval_merge_seeds(
 
             let best_parent = seed.score.score.max(other.score.score);
             if union_score.score > best_parent + 1e-9
-                && union_score.contamination <= cfg.max_contamination
+                && union_score.contamination <= cfg.max_contamination + SCORE_EPS
             {
                 results.push((seed_idx, other_idx, union_score));
             }
@@ -986,5 +995,60 @@ mod tests {
         // Bin 1 kept contig 4 because Bin 0 released it!
         assert_eq!(out.summary[1].n_contigs, 3);
         assert!((out.summary[1].completeness_pct - 75.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_exact_50pct_58_marker_sets_not_dropped() {
+        // Production CheckM1 Bacteria model has 58 collocated sets; summing 1.0/58.0 29 times
+        // evaluates to 0.4999999999999998 in IEEE-754 f64 and must still pass min_score = 0.5.
+        let mut sets = std::collections::BTreeMap::new();
+        let bacteria_sets: Vec<Vec<String>> = (0..58)
+            .map(|i| vec![format!("B{:03}", i)])
+            .collect();
+        sets.insert("Bacteria".to_string(), bacteria_sets);
+        let model = MarkerModel::from_marker_sets(&sets);
+
+        // Two bins: bin_exact has 29/58 markers (50.0%), bin_below has 28/58 markers (48.28%).
+        let contigs = make_contigs(57, 10_000);
+        let mut per_contig = Vec::with_capacity(57);
+        for i in 0..29 {
+            per_contig.push(vec![model.lookup_marker(&format!("B{:03}", i)).unwrap()]);
+        }
+        for i in 0..28 {
+            per_contig.push(vec![model.lookup_marker(&format!("B{:03}", i)).unwrap()]);
+        }
+        let cm = ContigMarkers::from_per_contig(57, per_contig);
+
+        let inputs = vec![
+            InputBin {
+                binner_idx: 0,
+                name: "b0:exact50".to_string(),
+                contigs: (0..29u32).collect(),
+                total_bp: 290_000,
+            },
+            InputBin {
+                binner_idx: 0,
+                name: "b0:below50".to_string(),
+                contigs: (29..57u32).collect(),
+                total_bp: 280_000,
+            },
+        ];
+        let cfg = ConsensusConfig {
+            weight_c: 1.0,
+            weight_x: 0.5,
+            min_score: 0.5,
+            max_contamination: 0.1,
+            min_size_bp: 0,
+            min_markers: 1,
+            min_sharing: 0.5,
+            max_iterations: 0,
+            refine: false,
+            prefix: "magscot_rs".to_string(),
+            threads: 1,
+        };
+        let out = run_consensus(inputs, 1, &contigs, &model, &cm, &cfg);
+        assert_eq!(out.summary.len(), 1, "exact 29/58 bin must be kept and 28/58 dropped");
+        assert_eq!(out.summary[0].source_label, "b0:exact50");
+        assert!((out.summary[0].completeness_pct - 50.0).abs() < 1e-9);
     }
 }

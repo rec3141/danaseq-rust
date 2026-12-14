@@ -68,6 +68,61 @@ impl Dataset {
         let m = self.n_samples;
         &self.log_eff_stds[i * m..(i + 1) * m]
     }
+
+    /// Drops contigs whose sum of per-sample coverages meeting `min_cv` is below `min_cv_sum`.
+    /// Returns the filtered dataset and the number of dropped contigs.
+    pub fn filter_min_cv(self, min_cv: f32, min_cv_sum: f32) -> (Self, usize) {
+        if self.n_samples == 0 || min_cv_sum <= 0.0 {
+            return (self, 0);
+        }
+        let n = self.len();
+        let m = self.n_samples;
+        let mut names = Vec::with_capacity(n);
+        let mut lengths = Vec::with_capacity(n);
+        let mut tnf_freqs = Vec::with_capacity(n);
+        let mut tnf_hellinger = Vec::with_capacity(n);
+        let mut len_var = Vec::with_capacity(n);
+        let mut depths = Vec::with_capacity(self.depths.len());
+        let mut eff_vars = Vec::with_capacity(self.eff_vars.len());
+        let mut eff_stds = Vec::with_capacity(self.eff_stds.len());
+        let mut log_eff_stds = Vec::with_capacity(self.log_eff_stds.len());
+        let mut dropped = 0usize;
+
+        for i in 0..n {
+            let row = &self.depths[i * m..(i + 1) * m];
+            let cv_sum: f32 = row.iter().copied().filter(|&d| d >= min_cv).sum();
+            if cv_sum < min_cv_sum {
+                dropped += 1;
+                continue;
+            }
+            names.push(self.names[i].clone());
+            lengths.push(self.lengths[i]);
+            tnf_freqs.push(self.tnf_freqs[i]);
+            tnf_hellinger.push(self.tnf_hellinger[i]);
+            len_var.push(self.len_var[i]);
+            depths.extend_from_slice(row);
+            eff_vars.extend_from_slice(&self.eff_vars[i * m..(i + 1) * m]);
+            eff_stds.extend_from_slice(&self.eff_stds[i * m..(i + 1) * m]);
+            log_eff_stds.extend_from_slice(&self.log_eff_stds[i * m..(i + 1) * m]);
+        }
+
+        (
+            Self {
+                names,
+                lengths,
+                tnf_freqs,
+                tnf_hellinger,
+                len_var,
+                n_samples: m,
+                has_var: self.has_var,
+                depths,
+                eff_vars,
+                eff_stds,
+                log_eff_stds,
+            },
+            dropped,
+        )
+    }
 }
 
 struct DepthTable {
@@ -241,6 +296,7 @@ pub fn load_fasta_and_depths(
     let mut cur_name = String::new();
     let mut cur_seq: Vec<u8> = Vec::with_capacity(1 << 16);
     let mut line = String::new();
+    let mut missing_depths = 0usize;
 
     let mut flush = |name: &str, seq: &[u8]| {
         if name.is_empty() || seq.len() < min_contig_len {
@@ -261,6 +317,7 @@ pub fn load_fasta_and_depths(
                     vars.extend_from_slice(vs);
                 }
             } else {
+                missing_depths += 1;
                 depths.resize(depths.len() + n_samples, 0.0);
                 if has_var {
                     vars.resize(vars.len() + n_samples, 0.0);
@@ -290,6 +347,18 @@ pub fn load_fasta_and_depths(
         }
     }
     flush(&cur_name, &cur_seq);
+
+    if let Some(dp) = depths_path {
+        if missing_depths > 0 {
+            eprintln!(
+                "[metabat-rs] WARNING: {}/{} contigs (>={} bp) are missing from depth file {}; defaulting missing coverages to 0.0",
+                missing_depths,
+                names.len(),
+                min_contig_len,
+                dp.display()
+            );
+        }
+    }
 
     let (eff_vars, eff_stds, log_eff_stds) = Dataset::build_depth_stats(&depths, &vars, has_var);
     Ok(Dataset {

@@ -24,6 +24,8 @@ struct Config {
     core_min_len: usize,
     min_cls_size: usize,
     min_s: f64,
+    min_cv: f32,
+    min_cv_sum: f32,
     max_edges: usize,
     threads: usize,
     seed: u64,
@@ -47,6 +49,8 @@ fn print_usage() {
          \t--core-min-len <INT>        Core graph minimum contig length in bp (default: 2500)\n\
          \t-s, --min-cls-size <INT>    Minimum total bin size in bp (default: 200000)\n\
          \t--min-s <FLOAT>             Minimum edge score in 1..99 (default: 60)\n\
+         \t-x, --minCV <FLOAT>         Minimum per-sample mean coverage (default: 1.0)\n\
+         \t--minCVSum <FLOAT>          Minimum sum of coverages >= minCV across samples (default: 1.0)\n\
          \t--max-edges <INT>           Maximum edges per node in core graph (default: 200)\n\
          \t-t, --threads <INT>         Worker threads (default: 4)\n\
          \t--seed <INT>                Deterministic RNG seed (default: 42)\n\
@@ -73,6 +77,8 @@ fn parse_args() -> Result<Config, String> {
         core_min_len: 2500,
         min_cls_size: 200_000,
         min_s: 60.0,
+        min_cv: 1.0,
+        min_cv_sum: 1.0,
         max_edges: 200,
         threads: 4,
         seed: 42,
@@ -118,6 +124,22 @@ fn parse_args() -> Result<Config, String> {
                 cfg.min_s = next_val(&mut i)?
                     .parse()
                     .map_err(|_| "Invalid float for --min-s".to_string())?;
+            }
+            "-x" | "--minCV" | "--min-cv" => {
+                cfg.min_cv = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid float for -x / --minCV".to_string())?;
+                if !cfg.min_cv.is_finite() || cfg.min_cv < 0.0 {
+                    return Err("-x / --minCV must be a non-negative finite number".to_string());
+                }
+            }
+            "--minCVSum" | "--min-cv-sum" => {
+                cfg.min_cv_sum = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid float for --minCVSum".to_string())?;
+                if !cfg.min_cv_sum.is_finite() || cfg.min_cv_sum < 0.0 {
+                    return Err("--minCVSum must be a non-negative finite number".to_string());
+                }
             }
             "--max-edges" | "--maxEdges" => {
                 cfg.max_edges = next_val(&mut i)?
@@ -168,6 +190,13 @@ fn run(cfg: Config) -> Result<(), String> {
             cfg.min_contig_len,
         )?
     };
+    let (ds, n_dropped_cv) = ds.filter_min_cv(cfg.min_cv, cfg.min_cv_sum);
+    if n_dropped_cv > 0 {
+        eprintln!(
+            "[metabat-rs] Filtered {} contigs below minCV={:.2} / minCVSum={:.2}",
+            n_dropped_cv, cfg.min_cv, cfg.min_cv_sum
+        );
+    }
     let n_total = ds.len();
     let total_bp: usize = ds.lengths.iter().sum();
 
@@ -202,7 +231,8 @@ fn run(cfg: Config) -> Result<(), String> {
         ds.n_samples,
         cfg.threads,
         cfg.seed,
-    );
+    )
+    .with_min_cv(cfg.min_cv);
     let graph = build_core_graph(&ds, &core_ids, &params);
     eprintln!(
         "[metabat-rs] Stage 2 k-NN graph: {} nodes, {} undirected edges (min_s={:.0}, max_edges={}) ({:.2}s)",

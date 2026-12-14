@@ -50,6 +50,72 @@ impl Dataset {
         let s = self.n_samples;
         &self.log_depths[i * s..(i + 1) * s]
     }
+
+    #[inline]
+    pub fn total_depth(&self, i: usize) -> f32 {
+        let s = self.n_samples;
+        if s == 0 {
+            return 0.0;
+        }
+        self.depths[i * s..(i + 1) * s].iter().copied().sum()
+    }
+
+    /// Drops contigs whose total coverage across samples is below `min_depth`.
+    /// When `n_samples == 0` or `min_depth <= 0.0`, returns `(self, 0)` unchanged.
+    pub fn filter_min_depth(self, min_depth: f32) -> (Self, usize) {
+        if self.n_samples == 0 || min_depth <= 0.0 {
+            return (self, 0);
+        }
+        let n = self.len();
+        let s = self.n_samples;
+        let mut names = Vec::with_capacity(n);
+        let mut name_to_idx = HashMap::with_capacity(n);
+        let mut lengths = Vec::with_capacity(n);
+        let mut gc = Vec::with_capacity(n);
+        let mut tnf = Vec::with_capacity(n);
+        let mut tnf_models = Vec::with_capacity(n);
+        let mut depths = Vec::with_capacity(self.depths.len());
+        let mut log_depths = Vec::with_capacity(self.log_depths.len());
+        let mut mean_depth = Vec::with_capacity(n);
+        let mut dropped = 0usize;
+
+        for i in 0..n {
+            let row = &self.depths[i * s..(i + 1) * s];
+            let sum_d: f32 = row.iter().copied().sum();
+            if sum_d < min_depth {
+                dropped += 1;
+                continue;
+            }
+            let new_idx = names.len();
+            let name = self.names[i].clone();
+            name_to_idx.insert(name.clone(), new_idx);
+            names.push(name);
+            lengths.push(self.lengths[i]);
+            gc.push(self.gc[i]);
+            tnf.push(self.tnf[i]);
+            tnf_models.push(self.tnf_models[i]);
+            depths.extend_from_slice(row);
+            log_depths.extend_from_slice(&self.log_depths[i * s..(i + 1) * s]);
+            mean_depth.push(self.mean_depth[i]);
+        }
+
+        (
+            Self {
+                names,
+                name_to_idx,
+                lengths,
+                gc,
+                tnf,
+                tnf_models,
+                n_samples: s,
+                depths,
+                log_depths,
+                mean_depth,
+                metric: self.metric,
+            },
+            dropped,
+        )
+    }
 }
 
 struct SingleDepthTable {
@@ -248,6 +314,7 @@ pub fn load_fasta_and_abunds(
     let mut cur_name = String::new();
     let mut cur_seq: Vec<u8> = Vec::with_capacity(1 << 16);
     let mut line = Vec::with_capacity(4096);
+    let mut missing_per_table = vec![0usize; tables.len()];
 
     let mut flush = |name: &str, seq: &[u8]| {
         if name.is_empty() || seq.len() < min_contig_len {
@@ -265,7 +332,7 @@ pub fn load_fasta_and_abunds(
 
         if total_samples > 0 {
             let mut sum_d = 0.0f64;
-            for tbl in &tables {
+            for (ti, tbl) in tables.iter().enumerate() {
                 if let Some(vals) = tbl.rows.get(name) {
                     for &v in vals {
                         depths.push(v);
@@ -273,6 +340,7 @@ pub fn load_fasta_and_abunds(
                         sum_d += v as f64;
                     }
                 } else {
+                    missing_per_table[ti] += 1;
                     for _ in 0..tbl.n_samples {
                         depths.push(0.0);
                         log_depths.push(0.0);
@@ -313,6 +381,28 @@ pub fn load_fasta_and_abunds(
         }
     }
     flush(&cur_name, &cur_seq);
+
+    let n_loaded = names.len();
+    if n_loaded > 0 && !tables.is_empty() {
+        for (ti, &miss) in missing_per_table.iter().enumerate() {
+            if miss == n_loaded {
+                return Err(format!(
+                    "Abundance file {} matched 0 of {} contigs (>={} bp); check contig IDs",
+                    abund_paths[ti].display(),
+                    n_loaded,
+                    min_contig_len
+                ));
+            } else if miss > 0 {
+                eprintln!(
+                    "[maxbin-rs] WARNING: {}/{} contigs (>={} bp) are missing from abundance file {}; treating missing coverages as 0.0",
+                    miss,
+                    n_loaded,
+                    min_contig_len,
+                    abund_paths[ti].display()
+                );
+            }
+        }
+    }
 
     Ok(Dataset {
         names,

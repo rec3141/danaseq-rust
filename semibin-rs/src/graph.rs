@@ -484,8 +484,8 @@ pub fn build_knn_graph(
         });
     } else {
         let ivf = SphericalIvf::build(emb, n, seed, n_threads);
-        let base_probe = 22usize.min(ivf.n_cells);
-        let max_probe = 40usize.min(ivf.n_cells);
+        let base_probe = (22usize + k / 20).min(ivf.n_cells);
+        let max_probe = (40usize + k / 10).min(ivf.n_cells);
 
         thread::scope(|sc| {
             let mut rem = directed.as_mut_slice();

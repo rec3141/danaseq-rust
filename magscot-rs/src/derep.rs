@@ -31,7 +31,10 @@ pub struct QualityRecord {
     pub contamination: f64,
 }
 
-/// FracMinHash sketch and assembly statistics for one bin FASTA.
+/// Non-overlapping genomic window size (bp) for windowed FracMinHash aligned-fraction estimation.
+pub const AF_WINDOW_BP: u64 = 10_000;
+
+/// FracMinHash sketch, 10 kb window index, and assembly statistics for one bin FASTA.
 #[derive(Debug, Clone)]
 pub struct GenomeSketch {
     pub name: String,
@@ -41,6 +44,14 @@ pub struct GenomeSketch {
     pub n50: u64,
     /// Sorted, deduplicated canonical k-mer hashes `<= u64::MAX / scale`.
     pub hashes: Vec<u64>,
+    /// Length in bp of each 10 kb genome window.
+    pub window_bp: Vec<u32>,
+    /// Number of distinct sketch hashes occurring in each window.
+    pub window_hash_counts: Vec<u32>,
+    /// CSR offsets parallel to `hashes` (length `hashes.len() + 1`) indexing into `hash_wins`.
+    pub hash_win_offsets: Vec<u32>,
+    /// Window indices (`0..window_bp.len()`) containing each hash in `hashes`.
+    pub hash_wins: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,9 +120,10 @@ pub fn sketch_fasta_reader<R: BufRead>(
     };
     let rc_shift = 2 * (k - 1);
 
-    let mut hashes: Vec<u64> = Vec::new();
+    let mut raw_pairs: Vec<(u64, u32)> = Vec::new();
     let mut contig_lengths: Vec<u64> = Vec::new();
     let mut cur_len: u64 = 0;
+    let mut cum_bp: u64 = 0;
     let mut in_seq = false;
 
     let mut fwd: u64 = 0;
@@ -145,7 +157,9 @@ pub fn sketch_fasta_reader<R: BufRead>(
             if matches!(b, b'\n' | b'\r' | b' ' | b'\t') {
                 continue;
             }
+            let win_id = (cum_bp / AF_WINDOW_BP) as u32;
             cur_len += 1;
+            cum_bp += 1;
             if let Some(code) = encode_base(b) {
                 fwd = ((fwd << 2) | code) & mask;
                 rev = (rev >> 2) | ((3 - code) << rc_shift);
@@ -154,7 +168,7 @@ pub fn sketch_fasta_reader<R: BufRead>(
                     let canon = fwd.min(rev);
                     let h = splitmix64(canon);
                     if h <= max_hash {
-                        hashes.push(h);
+                        raw_pairs.push((h, win_id));
                     }
                 }
             } else {
@@ -168,12 +182,45 @@ pub fn sketch_fasta_reader<R: BufRead>(
         contig_lengths.push(cur_len);
     }
 
-    hashes.sort_unstable();
-    hashes.dedup();
-
     let total_bp: u64 = contig_lengths.iter().sum();
     let n_contigs = contig_lengths.len();
     let n50 = compute_n50(&mut contig_lengths, total_bp);
+
+    let n_windows = if total_bp == 0 {
+        0
+    } else {
+        ((total_bp - 1) / AF_WINDOW_BP + 1) as usize
+    };
+    let mut window_bp = Vec::with_capacity(n_windows);
+    for w in 0..n_windows {
+        let start = (w as u64) * AF_WINDOW_BP;
+        let end = ((w as u64 + 1) * AF_WINDOW_BP).min(total_bp);
+        window_bp.push((end - start) as u32);
+    }
+
+    raw_pairs.sort_unstable();
+    raw_pairs.dedup();
+
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut hash_win_offsets: Vec<u32> = Vec::new();
+    let mut hash_wins: Vec<u32> = Vec::with_capacity(raw_pairs.len());
+    let mut window_hash_counts = vec![0u32; n_windows];
+
+    let mut idx = 0usize;
+    while idx < raw_pairs.len() {
+        let h = raw_pairs[idx].0;
+        hashes.push(h);
+        hash_win_offsets.push(hash_wins.len() as u32);
+        while idx < raw_pairs.len() && raw_pairs[idx].0 == h {
+            let w = raw_pairs[idx].1;
+            hash_wins.push(w);
+            if (w as usize) < n_windows {
+                window_hash_counts[w as usize] += 1;
+            }
+            idx += 1;
+        }
+    }
+    hash_win_offsets.push(hash_wins.len() as u32);
 
     Ok(GenomeSketch {
         name,
@@ -182,6 +229,10 @@ pub fn sketch_fasta_reader<R: BufRead>(
         n_contigs,
         n50,
         hashes,
+        window_bp,
+        window_hash_counts,
+        hash_win_offsets,
+        hash_wins,
     })
 }
 
@@ -353,26 +404,111 @@ pub struct PairwiseAni {
     pub af_b_pct: f64,
 }
 
+/// Estimates pairwise ANI and aligned fraction (`af_a_pct`, `af_b_pct`) via windowed
+/// FracMinHash matching over non-overlapping `AF_WINDOW_BP` (10 kb) genome windows.
+///
+/// Aligned fraction for each genome is the bp-weighted fraction of sketched 10 kb windows
+/// that share at least one FracMinHash k-mer with the partner genome. ANI is estimated from
+/// containment over the aligned windows (`shared / aligned_hashes`).
 pub fn estimate_pairwise_ani(
-    shared: usize,
-    size_a: usize,
-    size_b: usize,
+    a: &GenomeSketch,
+    b: &GenomeSketch,
     kmer_size: usize,
 ) -> PairwiseAni {
-    if shared == 0 || size_a == 0 || size_b == 0 {
+    if a.hashes.is_empty() || b.hashes.is_empty() || a.window_bp.is_empty() || b.window_bp.is_empty()
+    {
         return PairwiseAni {
             ani_pct: 0.0,
             af_a_pct: 0.0,
             af_b_pct: 0.0,
         };
     }
-    let s = shared as f64;
-    let c_a = (s / size_a as f64).min(1.0);
-    let c_b = (s / size_b as f64).min(1.0);
+
+    let mut hit_a = vec![false; a.window_bp.len()];
+    let mut hit_b = vec![false; b.window_bp.len()];
+    let mut shared: usize = 0;
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.hashes.len() && j < b.hashes.len() {
+        match a.hashes[i].cmp(&b.hashes[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                shared += 1;
+                let a0 = a.hash_win_offsets[i] as usize;
+                let a1 = a.hash_win_offsets[i + 1] as usize;
+                for &w in &a.hash_wins[a0..a1] {
+                    hit_a[w as usize] = true;
+                }
+                let b0 = b.hash_win_offsets[j] as usize;
+                let b1 = b.hash_win_offsets[j + 1] as usize;
+                for &w in &b.hash_wins[b0..b1] {
+                    hit_b[w as usize] = true;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+
+    if shared == 0 {
+        return PairwiseAni {
+            ani_pct: 0.0,
+            af_a_pct: 0.0,
+            af_b_pct: 0.0,
+        };
+    }
+
+    let mut matched_bp_a: u64 = 0;
+    let mut sketched_bp_a: u64 = 0;
+    let mut aligned_hashes_a: usize = 0;
+    for w in 0..a.window_bp.len() {
+        let wc = a.window_hash_counts[w] as usize;
+        if wc == 0 {
+            continue;
+        }
+        let wbp = a.window_bp[w] as u64;
+        sketched_bp_a += wbp;
+        if hit_a[w] {
+            matched_bp_a += wbp;
+            aligned_hashes_a += wc;
+        }
+    }
+
+    let mut matched_bp_b: u64 = 0;
+    let mut sketched_bp_b: u64 = 0;
+    let mut aligned_hashes_b: usize = 0;
+    for w in 0..b.window_bp.len() {
+        let wc = b.window_hash_counts[w] as usize;
+        if wc == 0 {
+            continue;
+        }
+        let wbp = b.window_bp[w] as u64;
+        sketched_bp_b += wbp;
+        if hit_b[w] {
+            matched_bp_b += wbp;
+            aligned_hashes_b += wc;
+        }
+    }
+
+    let af_a_pct = if sketched_bp_a > 0 {
+        (100.0 * matched_bp_a as f64 / sketched_bp_a as f64).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let af_b_pct = if sketched_bp_b > 0 {
+        (100.0 * matched_bp_b as f64 / sketched_bp_b as f64).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let denom_a = aligned_hashes_a.min(a.hashes.len()).max(shared) as f64;
+    let denom_b = aligned_hashes_b.min(b.hashes.len()).max(shared) as f64;
+    let c_a = (shared as f64 / denom_a).min(1.0);
+    let c_b = (shared as f64 / denom_b).min(1.0);
     let c_max = c_a.max(c_b);
     let ani_pct = (100.0 * c_max.powf(1.0 / kmer_size as f64)).clamp(0.0, 100.0);
-    let af_a_pct = (100.0 * (c_a / c_max)).clamp(0.0, 100.0);
-    let af_b_pct = (100.0 * (c_b / c_max)).clamp(0.0, 100.0);
+
     PairwiseAni {
         ani_pct,
         af_a_pct,
@@ -536,9 +672,9 @@ pub fn dereplicate_genomes(
             }
         }
 
-        // Accumulate pairwise shared hash counts for all pairs `(i, j)` with `i < j`.
-        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-        let mut counts = vec![0u32; n];
+        // Evaluate windowed ANI and aligned fraction for all candidate pairs `(i, j)` sharing >= 1 hash.
+        let mut adj: Vec<Vec<(usize, PairwiseAni)>> = vec![Vec::new(); n];
+        let mut seen = vec![false; n];
         let mut touched: Vec<usize> = Vec::new();
 
         for i in 0..n {
@@ -550,66 +686,63 @@ pub fn dereplicate_genomes(
                         if j <= i {
                             continue;
                         }
-                        if counts[j] == 0 {
+                        if !seen[j] {
+                            seen[j] = true;
                             touched.push(j);
                         }
-                        counts[j] += 1;
                     }
                 }
             }
             for &j in &touched {
-                let shared = counts[j] as usize;
-                counts[j] = 0;
+                seen[j] = false;
                 stats.candidate_pairs_evaluated += 1;
                 let pair = estimate_pairwise_ani(
-                    shared,
-                    qualified[i].sketch.hashes.len(),
-                    qualified[j].sketch.hashes.len(),
+                    &qualified[i].sketch,
+                    &qualified[j].sketch,
                     cfg.kmer_size,
                 );
                 if pair.ani_pct >= cfg.ani_threshold
                     && pair.af_a_pct.max(pair.af_b_pct) >= cfg.min_af_pct
                 {
-                    adj[i].push((j, shared));
-                    adj[j].push((i, shared));
+                    adj[i].push((j, pair));
+                    let rev_pair = PairwiseAni {
+                        ani_pct: pair.ani_pct,
+                        af_a_pct: pair.af_b_pct,
+                        af_b_pct: pair.af_a_pct,
+                    };
+                    adj[j].push((i, rev_pair));
                 }
             }
         }
 
         // Assign representatives according to selected clustering mode.
         let mut rep_of: Vec<usize> = vec![usize::MAX; n];
-        let mut rep_shared: Vec<usize> = vec![0; n];
+        let mut rep_pair: Vec<Option<PairwiseAni>> = vec![None; n];
 
         match cfg.mode {
             ClusterMode::Greedy => {
                 let mut is_rep = vec![false; n];
                 for i in 0..n {
-                    let mut best_rep: Option<(usize, f64, usize)> = None;
-                    for &(other, shared) in &adj[i] {
+                    let mut best_rep: Option<(usize, PairwiseAni)> = None;
+                    for &(other, pair) in &adj[i] {
                         if other < i && is_rep[other] {
-                            let pair = estimate_pairwise_ani(
-                                shared,
-                                qualified[other].sketch.hashes.len(),
-                                qualified[i].sketch.hashes.len(),
-                                cfg.kmer_size,
-                            );
                             // Prefer highest ANI representative; tie-break by higher-quality rep (lower index).
                             let replace = match best_rep {
                                 None => true,
-                                Some((cur_r, cur_ani, _)) => {
-                                    pair.ani_pct > cur_ani + 1e-6
-                                        || ((pair.ani_pct - cur_ani).abs() <= 1e-6
+                                Some((cur_r, cur_pair)) => {
+                                    pair.ani_pct > cur_pair.ani_pct + 1e-6
+                                        || ((pair.ani_pct - cur_pair.ani_pct).abs() <= 1e-6
                                             && other < cur_r)
                                 }
                             };
                             if replace {
-                                best_rep = Some((other, pair.ani_pct, shared));
+                                best_rep = Some((other, pair));
                             }
                         }
                     }
-                    if let Some((r, _, shared)) = best_rep {
+                    if let Some((r, pair)) = best_rep {
                         rep_of[i] = r;
-                        rep_shared[i] = shared;
+                        rep_pair[i] = Some(pair);
                     } else {
                         is_rep[i] = true;
                         rep_of[i] = i;
@@ -644,10 +777,14 @@ pub fn dereplicate_genomes(
                     let r = comp_min[&root];
                     rep_of[i] = r;
                     if r != i {
-                        rep_shared[i] = sorted_intersection_len(
-                            &qualified[i].sketch.hashes,
-                            &qualified[r].sketch.hashes,
+                        let p = estimate_pairwise_ani(
+                            &qualified[i].sketch,
+                            &qualified[r].sketch,
+                            cfg.kmer_size,
                         );
+                        if p.ani_pct > 0.0 {
+                            rep_pair[i] = Some(p);
+                        }
                     }
                 }
             }
@@ -671,17 +808,9 @@ pub fn dereplicate_genomes(
                 });
             } else {
                 stats.members += 1;
-                let shared = rep_shared[i];
-                let (ani, af_g, af_r) = if shared > 0 {
-                    let p = estimate_pairwise_ani(
-                        shared,
-                        g.sketch.hashes.len(),
-                        qualified[r].sketch.hashes.len(),
-                        cfg.kmer_size,
-                    );
-                    (Some(p.ani_pct), Some(p.af_a_pct), Some(p.af_b_pct))
-                } else {
-                    (None, None, None)
+                let (ani, af_g, af_r) = match rep_pair[i] {
+                    Some(p) => (Some(p.ani_pct), Some(p.af_a_pct), Some(p.af_b_pct)),
+                    None => (None, None, None),
                 };
                 rows.push(ClusterRow {
                     genome: g.sketch.name.clone(),
@@ -722,22 +851,6 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
             parent[ra] = rb;
         }
     }
-}
-
-fn sorted_intersection_len(a: &[u64], b: &[u64]) -> usize {
-    let (mut i, mut j, mut count) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                count += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    count
 }
 
 /// Writes `derep_clusters.tsv` in `danaSeq` 8-column schema and optionally copies representative FASTAs.
@@ -890,13 +1003,13 @@ mod tests {
         .unwrap();
 
         // Check ANI estimate on the 97.5% ANI pair.
-        let shared = sorted_intersection_len(&sk1.hashes, &sk1_strain.hashes);
-        let p = estimate_pairwise_ani(shared, sk1.hashes.len(), sk1_strain.hashes.len(), 31);
+        let p = estimate_pairwise_ani(&sk1, &sk1_strain, 31);
         assert!(
             (p.ani_pct - 97.5).abs() < 0.8,
             "expected ~97.5% ANI, got {:.2}%",
             p.ani_pct
         );
+        assert!(p.af_a_pct > 95.0 && p.af_b_pct > 95.0);
 
         let mut qmap = HashMap::new();
         qmap.insert(
@@ -968,5 +1081,102 @@ mod tests {
         let c = parks2020_score(96.0, 3.0, 10);
         assert!(a > b);
         assert!(a > c);
+    }
+
+    #[test]
+    fn test_partial_25pct_overlap_reports_real_af_and_blocked_by_min_af() {
+        // Two 1 Mb genomes sharing only a 250 kb block (25% true AF, 100% ANI on shared block).
+        let shared_250k = synthetic_dna(1001, 250_000);
+        let uniq_a_750k = synthetic_dna(2002, 750_000);
+        let uniq_b_750k = synthetic_dna(3003, 750_000);
+
+        let mut seq_a = Vec::with_capacity(1_000_000);
+        seq_a.extend_from_slice(&shared_250k);
+        seq_a.extend_from_slice(&uniq_a_750k);
+
+        let mut seq_b = Vec::with_capacity(1_000_000);
+        seq_b.extend_from_slice(&shared_250k);
+        seq_b.extend_from_slice(&uniq_b_750k);
+
+        let sk_a = sketch_fasta_reader(
+            "gen_a".to_string(),
+            PathBuf::from("gen_a.fa"),
+            Cursor::new(to_fasta("c1", &seq_a)),
+            31,
+            1000,
+        )
+        .unwrap();
+        let sk_b = sketch_fasta_reader(
+            "gen_b".to_string(),
+            PathBuf::from("gen_b.fa"),
+            Cursor::new(to_fasta("c1", &seq_b)),
+            31,
+            1000,
+        )
+        .unwrap();
+
+        let pair = estimate_pairwise_ani(&sk_a, &sk_b, 31);
+        assert!(
+            (pair.af_a_pct - 25.0).abs() < 3.0 && (pair.af_b_pct - 25.0).abs() < 3.0,
+            "expected ~25% AF for both genomes, got af_a={:.2}%, af_b={:.2}%",
+            pair.af_a_pct,
+            pair.af_b_pct
+        );
+
+        let mut qmap = HashMap::new();
+        qmap.insert(
+            "gen_a".to_string(),
+            QualityRecord {
+                completeness: 95.0,
+                contamination: 1.0,
+            },
+        );
+        qmap.insert(
+            "gen_b".to_string(),
+            QualityRecord {
+                completeness: 90.0,
+                contamination: 1.0,
+            },
+        );
+
+        // At --min-af 50, the 25%-overlap pair must NOT cluster in either Greedy or SingleLinkage mode.
+        let cfg_50 = DerepConfig {
+            ani_threshold: 95.0,
+            min_af_pct: 50.0,
+            min_completeness: 50.0,
+            max_contamination: 10.0,
+            min_size_bp: 100_000,
+            kmer_size: 31,
+            mode: ClusterMode::Greedy,
+        };
+        let out_greedy = dereplicate_genomes(vec![sk_a.clone(), sk_b.clone()], &qmap, &cfg_50);
+        assert_eq!(out_greedy.stats.representatives, 2);
+        assert_eq!(out_greedy.stats.members, 0);
+
+        let cfg_50_sl = DerepConfig {
+            mode: ClusterMode::SingleLinkage,
+            ..cfg_50.clone()
+        };
+        let out_sl = dereplicate_genomes(vec![sk_a.clone(), sk_b.clone()], &qmap, &cfg_50_sl);
+        assert_eq!(out_sl.stats.representatives, 2);
+        assert_eq!(out_sl.stats.members, 0);
+
+        // At --min-af 15, they cluster and report genuine ~25% AF values in output rows.
+        let cfg_15 = DerepConfig {
+            min_af_pct: 15.0,
+            ..cfg_50
+        };
+        let out_15 = dereplicate_genomes(vec![sk_a, sk_b], &qmap, &cfg_15);
+        assert_eq!(out_15.stats.representatives, 1);
+        assert_eq!(out_15.stats.members, 1);
+        let member = out_15.rows.iter().find(|r| r.genome == "gen_b").unwrap();
+        let af_g = member.af_genome.unwrap();
+        let af_r = member.af_representative.unwrap();
+        assert!(
+            (af_g - 25.0).abs() < 3.0 && (af_r - 25.0).abs() < 3.0,
+            "expected reported AF ~25%, got af_genome={:.2}%, af_rep={:.2}%",
+            af_g,
+            af_r
+        );
     }
 }

@@ -94,6 +94,9 @@ pub struct FeatureDataset {
     pub depth_sum: Vec<f32>,
     /// Per-contig log2(depth + eps) [N * S] (eps=0.25 for 1-sample, 0.5 for multi-sample).
     pub log_depth: Vec<f32>,
+    /// Number of contigs missing from the supplied depth table (0 when no depth table is supplied).
+    #[allow(dead_code)]
+    pub missing_depths: usize,
     /// Must-link split pairs: left & right encoder input vectors, plus parent contig index.
     pub ml_left: Vec<f32>,
     pub ml_right: Vec<f32>,
@@ -101,12 +104,13 @@ pub struct FeatureDataset {
 }
 
 /// Computes canonical TNF, depth features, and must-link split pairs in parallel across `threads`.
+/// Errors if a non-empty depth table matches zero contigs; warns on partial missing rows.
 pub fn build_features_from_contigs(
     contigs: &[Contig],
     depths: &DepthTable,
     ml_min_len: usize,
     threads: usize,
-) -> FeatureDataset {
+) -> Result<FeatureDataset, String> {
     let n = contigs.len();
     let lut = KmerLut::new();
     let mut raw_tnf = vec![0.0f32; n * TNF_DIM];
@@ -142,12 +146,29 @@ pub fn build_features_from_contigs(
     let has_var = depths.has_var;
     let mut depth_mean = vec![0.0f32; n * n_samples];
     let mut depth_var = vec![0.0f32; n * n_samples];
-    for (i, c) in contigs.iter().enumerate() {
-        if let Some((means, vars)) = depths.map.get(&c.name) {
-            for s in 0..n_samples {
-                depth_mean[i * n_samples + s] = means[s];
-                depth_var[i * n_samples + s] = vars[s];
+    let mut missing_depths = 0usize;
+    if n_samples > 0 {
+        for (i, c) in contigs.iter().enumerate() {
+            if let Some((means, vars)) = depths.map.get(&c.name) {
+                for s in 0..n_samples {
+                    depth_mean[i * n_samples + s] = means[s];
+                    depth_var[i * n_samples + s] = vars[s];
+                }
+            } else {
+                missing_depths += 1;
             }
+        }
+        if n > 0 && missing_depths == n {
+            return Err(format!(
+                "Depth table matched 0 of {} contigs; check contig IDs between FASTA and --depths",
+                n
+            ));
+        }
+        if missing_depths > 0 {
+            eprintln!(
+                "[semibin-rs] WARNING: {}/{} contigs are missing from depth table; treating missing coverages as 0.0",
+                missing_depths, n
+            );
         }
     }
 
@@ -241,7 +262,7 @@ pub fn build_features_from_contigs(
 
     let (depth_l2, depth_sum) = compute_depth_norms(&depth_mean, n, n_samples);
 
-    FeatureDataset {
+    Ok(FeatureDataset {
         n_contigs: n,
         feat_dim,
         depth_start: TNF_DIM,
@@ -255,10 +276,11 @@ pub fn build_features_from_contigs(
         depth_l2,
         depth_sum,
         log_depth,
+        missing_depths,
         ml_left,
         ml_right,
         ml_parent,
-    }
+    })
 }
 
 /// Builds a FeatureDataset from precomputed raw CLR-TNF and depths (no sequence splitting available;
@@ -334,6 +356,7 @@ pub fn build_features_from_precomputed(
         depth_l2,
         depth_sum,
         log_depth,
+        missing_depths: 0,
         ml_left,
         ml_right,
         ml_parent,

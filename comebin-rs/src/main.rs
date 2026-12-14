@@ -285,7 +285,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         epochs,
         batch_size: args.batch_size,
         temperature: args.temperature,
-        lr: 3e-3,
+        lr: 1.5e-3,
         weight_decay: 1e-4,
         seed: args.seed,
         threads: args.threads,
@@ -500,21 +500,21 @@ mod tests {
             map: dmap,
         };
 
-        let run_once = || -> Vec<Option<usize>> {
-            let ds = build_from_fasta(&contigs, Some(&depths), 4, 42, 2);
+        let run_once = |threads: usize| -> (Vec<f32>, Vec<Option<usize>>) {
+            let ds = build_from_fasta(&contigs, Some(&depths), 4, 42, threads);
             let midx = MarkerIndex::from_map(&ds.names, &mmap);
             let cfg = TrainConfig {
                 epochs: 12,
                 batch_size: 16,
                 temperature: 0.22,
-                lr: 3e-3,
+                lr: 1.5e-3,
                 weight_decay: 1e-4,
                 seed: 42,
-                threads: 2,
+                threads,
             };
             let (enc, _) = train_contrastive_encoder(&ds, &midx, &cfg);
-            let emb = enc.encode_all(&ds, 2);
-            let (g, _) = build_knn_graph(&ds, &emb, 12, &midx, 42, 2);
+            let emb = enc.encode_all(&ds, threads);
+            let (g, _) = build_knn_graph(&ds, &emb, 12, &midx, 42, threads);
             let cl = cluster_with_resolution_selection(
                 &g,
                 &ds.lengths,
@@ -523,14 +523,18 @@ mod tests {
                 &[1.0, 2.5, 5.0],
                 30_000,
                 42,
-                2,
+                threads,
             );
-            cl.assignments
+            (emb, cl.assignments)
         };
 
-        let a1 = run_once();
-        let a2 = run_once();
-        assert_eq!(a1, a2, "Pipeline must be bit-for-bit deterministic");
+        let (e1, a1) = run_once(1);
+        let (e2, a2) = run_once(2);
+        let (e4, a4) = run_once(4);
+        assert_eq!(e1, e2, "Embeddings must be bit-for-bit identical between -t 1 and -t 2");
+        assert_eq!(e1, e4, "Embeddings must be bit-for-bit identical between -t 1 and -t 4");
+        assert_eq!(a1, a2, "Assignments must be bit-for-bit identical between -t 1 and -t 2");
+        assert_eq!(a1, a4, "Assignments must be bit-for-bit identical between -t 1 and -t 4");
 
         // Verify all 3 synthetic genomes are cleanly recovered with >=95% purity.
         let mut bin_counts: HashMap<usize, [usize; 3]> = HashMap::new();
@@ -555,6 +559,87 @@ mod tests {
         }
         let purity = (correct as f64) / (total.max(1) as f64);
         assert!(purity >= 0.95, "Expected purity >= 0.95, got {:.3}", purity);
+    }
+
+    #[test]
+    fn unsupervised_resolution_selection_recovers_genomes_without_markers() {
+        let mut rng = Rng::from_seed(3031);
+        let specs = [
+            (0.32f32, [40.0f32, 2.0, 5.0]),
+            (0.55f32, [3.0f32, 55.0, 8.0]),
+            (0.70f32, [4.0f32, 4.0, 60.0]),
+        ];
+
+        // Three separable ~500 kb genomes without markers, tested across default resolution grid.
+        let mut contigs = Vec::new();
+        let mut truth = Vec::new();
+        let mut dmap: HashMap<String, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        for (g_idx, &(gc, base_d)) in specs.iter().enumerate() {
+            for c in 0..25 {
+                let name = format!("ug{}_c{}", g_idx, c);
+                let seq = synth_genome_seq(gc, 20_000, &mut rng);
+                let mut d_vec = Vec::with_capacity(3);
+                let mut v_vec = Vec::with_capacity(3);
+                for &bd in &base_d {
+                    let jitter = bd * (1.0 + 0.08 * rng.next_normal_f32());
+                    d_vec.push(jitter.max(0.1));
+                    v_vec.push(bd * 1.5);
+                }
+                dmap.insert(name.clone(), (d_vec, v_vec));
+                contigs.push(Contig { name, seq });
+                truth.push(g_idx);
+            }
+        }
+        let depths = DepthTable {
+            n_samples: 3,
+            has_var: true,
+            map: dmap,
+        };
+        let ds = build_from_fasta(&contigs, Some(&depths), 4, 42, 2);
+        let empty_markers = MarkerIndex::empty(ds.n_contigs);
+        let cfg = TrainConfig {
+            epochs: 8,
+            batch_size: 128,
+            temperature: 0.22,
+            lr: 1.5e-3,
+            weight_decay: 1e-4,
+            seed: 42,
+            threads: 2,
+        };
+        let (enc, _) = train_contrastive_encoder(&ds, &empty_markers, &cfg);
+        let emb = enc.encode_all(&ds, 2);
+        let (g, _) = build_knn_graph(&ds, &emb, 30, &empty_markers, 42, 2);
+        let cl = cluster_with_resolution_selection(
+            &g,
+            &ds.lengths,
+            &emb,
+            &empty_markers,
+            &[1.0, 2.5, 5.0, 10.0, 20.0, 40.0],
+            200_000,
+            42,
+            2,
+        );
+        assert_eq!(cl.n_bins, 3, "expected 3 non-empty bins without markers, got {:?}", cl.resolution_scores);
+        let best_score = cl
+            .resolution_scores
+            .iter()
+            .map(|x| x.2)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(best_score > 0.0, "clean 0.5 Mb genomes should score positive, got {}", best_score);
+        let mut bin_counts: HashMap<usize, [usize; 3]> = HashMap::new();
+        for (i, b_opt) in cl.assignments.iter().enumerate() {
+            if let Some(b) = b_opt {
+                bin_counts.entry(*b).or_insert([0; 3])[truth[i]] += 1;
+            }
+        }
+        let mut correct = 0usize;
+        let mut total = 0usize;
+        for counts in bin_counts.values() {
+            correct += *counts.iter().max().unwrap();
+            total += counts.iter().sum::<usize>();
+        }
+        assert!(total >= 70, "expected most contigs binned, got {}", total);
+        assert!((correct as f64) / (total as f64) >= 0.95);
     }
 
     #[test]

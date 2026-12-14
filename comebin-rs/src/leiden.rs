@@ -487,17 +487,21 @@ fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> 
         (8_000_000.0 / (bp as f64)).powf(1.25)
     };
     let mb = (bp as f64) / 1_000_000.0;
-    mb * (cohesion.powi(3) - 0.35).max(0.0) * size_penalty - 0.45
+    mb * (cohesion.powi(2) - 0.10).max(0.0) * size_penalty - 0.05
 }
 
 /// Evaluates a candidate bin list either via single-copy marker quality (when markers are present)
 /// or via unsupervised embedding cohesion + biological size prior.
+/// Returns `f64::NEG_INFINITY` for an empty bin list so empty partitions never beat non-empty ones.
 fn score_bins(
     bins: &[Vec<usize>],
     lengths: &[usize],
     emb: &[f32],
     markers: &MarkerIndex,
 ) -> f64 {
+    if bins.is_empty() {
+        return f64::NEG_INFINITY;
+    }
     if !markers.is_empty() {
         let mut scratch = vec![0u16; markers.n_unique_markers];
         let mut total = 0.0f64;
@@ -593,7 +597,7 @@ pub fn cluster_with_resolution_selection(
     let mut best_score = f64::NEG_INFINITY;
     for (ri, (bins_r, _, sc)) in candidates.iter().enumerate() {
         resolution_scores.push((resolutions[ri], bins_r.len(), *sc));
-        if *sc > best_score + 1e-9 {
+        if *sc > best_score + 1e-9 || (sc.is_finite() && !best_score.is_finite()) {
             best_score = *sc;
             best_idx = ri;
         }
@@ -1017,5 +1021,42 @@ mod tests {
             assert_eq!(comm_cpm[i], comm_cpm[0]);
             assert_eq!(comm_cpm[i + 6], comm_cpm[6]);
         }
+    }
+
+    #[test]
+    fn score_bins_empty_is_neg_infinity_and_clean_half_mb_is_positive() {
+        let n = 10;
+        let lengths = vec![50_000usize; n]; // 500 kb total
+        let mut emb = vec![0.0f32; n * EMB_DIM];
+        for i in 0..n {
+            emb[i * EMB_DIM] = 0.9;
+            emb[i * EMB_DIM + 1] = (1.0f32 - 0.81).sqrt();
+        }
+        let empty_markers = MarkerIndex::empty(n);
+
+        // Empty partition must score NEG_INFINITY so it never beats a non-empty partition.
+        assert_eq!(
+            score_bins(&[], &lengths, &emb, &empty_markers),
+            f64::NEG_INFINITY
+        );
+
+        // A clean 0.5 Mb genome with high cohesion must score strictly positive.
+        let clean_bin = vec![(0..n).collect::<Vec<usize>>()];
+        let clean_score = score_bins(&clean_bin, &lengths, &emb, &empty_markers);
+        assert!(
+            clean_score > 0.0,
+            "expected positive unsupervised score for clean 0.5 Mb bin, got {}",
+            clean_score
+        );
+
+        // Splitting a clean homogeneous bin into two halves must score lower than keeping it whole.
+        let split_bins = vec![(0..5).collect::<Vec<usize>>(), (5..10).collect::<Vec<usize>>()];
+        let split_score = score_bins(&split_bins, &lengths, &emb, &empty_markers);
+        assert!(
+            clean_score > split_score,
+            "expected unsplit ({}) > over-split ({})",
+            clean_score,
+            split_score
+        );
     }
 }

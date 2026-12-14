@@ -24,6 +24,7 @@ pub struct EmConfig {
     pub max_iterations: usize,
     pub prob_threshold: f64,
     pub min_bin_bp: usize,
+    pub min_depth: f32,
     pub threads: usize,
     pub seed: u64,
     pub split_dup_threshold: f64,
@@ -218,17 +219,26 @@ pub fn run_em(
         };
     }
 
+    let eligible: Vec<bool> = (0..n)
+        .map(|i| {
+            dataset.n_samples == 0
+                || cfg.min_depth <= 0.0
+                || dataset.total_depth(i) >= cfg.min_depth
+        })
+        .collect();
+
     // 1. Seed initialization (marker-guided when markers are provided, else deterministic density-peak + k-means++).
     let (marker_k_est, seeds) = match markers {
         Some(mk) if mk.n_markers > 0 => {
             let (k_med, s) = select_marker_seeds(dataset, mk);
+            let s: Vec<usize> = s.into_iter().filter(|&i| eligible[i]).collect();
             if s.is_empty() {
-                (Some(k_med), select_unseeded_peaks(dataset, cfg))
+                (Some(k_med), select_unseeded_peaks(dataset, cfg, &eligible))
             } else {
                 (Some(k_med), s)
             }
         }
-        _ => (None, select_unseeded_peaks(dataset, cfg)),
+        _ => (None, select_unseeded_peaks(dataset, cfg, &eligible)),
     };
 
     if seeds.is_empty() {
@@ -264,6 +274,7 @@ pub fn run_em(
         iterations_run = iter + 1;
         let posteriors = e_step_parallel(
             dataset,
+            &eligible,
             &tnf_block8,
             &bins,
             &prev_best,
@@ -318,6 +329,7 @@ pub fn run_em(
             for _ in 0..5 {
                 let posteriors = e_step_parallel(
                     dataset,
+                    &eligible,
                     &tnf_block8,
                     &bins,
                     &prev_best,
@@ -340,6 +352,7 @@ pub fn run_em(
     // 3. Initial posterior probability gating.
     let final_post = e_step_parallel(
         dataset,
+        &eligible,
         &tnf_block8,
         &bins,
         &prev_best,
@@ -393,6 +406,7 @@ pub fn run_em(
                 for _ in 0..4 {
                     let post = e_step_parallel(
                         dataset,
+                        &eligible,
                         &tnf_block8,
                         &split_bins,
                         &polish_prev,
@@ -411,6 +425,7 @@ pub fn run_em(
                 }
                 let post = e_step_parallel(
                     dataset,
+                    &eligible,
                     &tnf_block8,
                     &split_bins,
                     &polish_prev,
@@ -522,6 +537,7 @@ impl FlatBinTables {
 /// bit-for-bit determinism across any thread count.
 fn e_step_parallel(
     dataset: &Dataset,
+    eligible: &[bool],
     tnf_block8: &[[f32; 8]],
     bins: &[BinModel],
     prev_best: &[Option<usize>],
@@ -550,6 +566,7 @@ fn e_step_parallel(
     if n_threads == 1 {
         return eval_e_chunk(
             dataset,
+            eligible,
             tnf_block8,
             &flat,
             prev_best,
@@ -574,6 +591,7 @@ fn e_step_parallel(
             handles.push(scope.spawn(move || {
                 eval_e_chunk(
                     dataset,
+                    eligible,
                     tnf_block8,
                     flat_ref,
                     prev_best,
@@ -600,6 +618,7 @@ fn e_step_parallel(
 #[allow(clippy::too_many_arguments)]
 fn eval_e_chunk(
     dataset: &Dataset,
+    eligible: &[bool],
     tnf_block8: &[[f32; 8]],
     flat: &FlatBinTables,
     prev_best: &[Option<usize>],
@@ -616,6 +635,14 @@ fn eval_e_chunk(
     let mut cand: Vec<(u32, f64)> = Vec::with_capacity(16);
 
     for i in start..end {
+        if !eligible[i] {
+            out.push(ContigPosterior {
+                best_bin: None,
+                best_prob: 0.0,
+                entries: Vec::new(),
+            });
+            continue;
+        }
         let tm = dataset.tnf_models[i];
         let max_tnf_ll = tm.max_ll();
         let bg_ll = log_pi_bg + tm.bg_ll + abund_bg_ll[i];
@@ -1058,23 +1085,30 @@ fn merge_similar_bins(
 }
 
 /// Standalone zero-DB deterministic density-peak + k-means++ seed initialization over TNF+depth.
-fn select_unseeded_peaks(dataset: &Dataset, cfg: &EmConfig) -> Vec<usize> {
+fn select_unseeded_peaks(dataset: &Dataset, cfg: &EmConfig, eligible: &[bool]) -> Vec<usize> {
     let n = dataset.len();
-    if n == 0 {
+    let eligible_indices: Vec<usize> = (0..n).filter(|&i| eligible[i]).collect();
+    if eligible_indices.is_empty() {
         return Vec::new();
     }
-    if n <= 2 {
-        return (0..n).collect();
+    if eligible_indices.len() <= 2 {
+        return eligible_indices;
     }
 
-    let total_bp: usize = dataset.lengths.iter().sum();
-    let long_cut = if dataset.lengths.iter().filter(|&&l| l >= 2500).count() >= 20 {
+    let total_bp: usize = eligible_indices.iter().map(|&i| dataset.lengths[i]).sum();
+    let long_cut = if eligible_indices
+        .iter()
+        .filter(|&&i| dataset.lengths[i] >= 2500)
+        .count()
+        >= 20
+    {
         2500
     } else {
         0
     };
 
-    let mut elig: Vec<usize> = (0..n)
+    let mut elig: Vec<usize> = eligible_indices
+        .into_iter()
         .filter(|&i| dataset.lengths[i] >= long_cut)
         .collect();
     elig.sort_by(|&a, &b| {
@@ -1147,7 +1181,7 @@ fn select_unseeded_peaks(dataset: &Dataset, cfg: &EmConfig) -> Vec<usize> {
 
     // Pass 3: Local Voronoi bp-support filter on large assemblies to drop isolated outlier seeds.
     if total_bp >= 500_000 && seeds.len() > 4 {
-        let support_bp = compute_seed_support_bp(dataset, &seeds, cfg.threads);
+        let support_bp = compute_seed_support_bp(dataset, eligible, &seeds, cfg.threads);
         let min_support = 25_000usize;
         let filtered: Vec<usize> = seeds
             .iter()
@@ -1176,7 +1210,12 @@ fn combined_seed_dist_sq(dataset: &Dataset, a: usize, b: usize) -> f64 {
     tn * tn + ab * ab
 }
 
-fn compute_seed_support_bp(dataset: &Dataset, seeds: &[usize], threads: usize) -> Vec<usize> {
+fn compute_seed_support_bp(
+    dataset: &Dataset,
+    eligible: &[bool],
+    seeds: &[usize],
+    threads: usize,
+) -> Vec<usize> {
     let n = dataset.len();
     let k = seeds.len();
     let n_threads = threads.max(1).min(n.max(1));
@@ -1185,6 +1224,9 @@ fn compute_seed_support_bp(dataset: &Dataset, seeds: &[usize], threads: usize) -
     let eval_chunk = |start: usize, end: usize| -> Vec<usize> {
         let mut local = vec![0usize; k];
         for i in start..end {
+            if !eligible[i] {
+                continue;
+            }
             let mut best_k = 0usize;
             let mut best_d = f64::INFINITY;
             let lc = dataset.log_depth_row(i);

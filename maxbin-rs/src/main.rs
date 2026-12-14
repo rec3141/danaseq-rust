@@ -37,6 +37,7 @@ struct Config {
     threads: usize,
     markerset: usize,
     min_bin_bp: usize,
+    min_depth: f32,
     tnf_metric: TnfMetric,
     seed: u64,
 }
@@ -66,6 +67,7 @@ fn print_usage() {
          \t--hmm-db <PATH>                 Optional HMM database path (used with --hmm-bin)\n\
          \t--orf-bin <PATH>                Optional external orfcall-rs executable (used with --hmm-bin)\n\
          \t--min-bin-bp <INT>              Minimum total bin size in bp (default: 0)\n\
+         \t--min-depth <FLOAT>             Minimum total depth across samples when abundance is supplied (default: 1e-6)\n\
          \t--tnf-metric <euclidean|clr>    TNF distance metric (default: euclidean)\n\
          \t--seed <INT>                    Deterministic RNG seed (default: 42)\n\
          \t-h, --help                      Print this help\n\
@@ -99,6 +101,7 @@ fn parse_args() -> Result<Config, String> {
         threads: 4,
         markerset: 107,
         min_bin_bp: 0,
+        min_depth: 1e-6,
         tnf_metric: TnfMetric::Euclidean,
         seed: 42,
     };
@@ -201,6 +204,14 @@ fn parse_args() -> Result<Config, String> {
                     .parse()
                     .map_err(|_| "Invalid integer for --min-bin-bp".to_string())?;
             }
+            "--min-depth" => {
+                cfg.min_depth = next_val(&mut i)?
+                    .parse()
+                    .map_err(|_| "Invalid float for --min-depth".to_string())?;
+                if !cfg.min_depth.is_finite() || cfg.min_depth < 0.0 {
+                    return Err("--min-depth must be a non-negative finite number".to_string());
+                }
+            }
             "--tnf-metric" => {
                 cfg.tnf_metric = TnfMetric::from_str(&next_val(&mut i)?)?;
             }
@@ -260,6 +271,13 @@ fn run(cfg: Config) -> Result<(), String> {
         let abund_paths = collect_abund_paths(&cfg.abund_files, cfg.abund_list.as_deref())?;
         load_fasta_and_abunds(fasta_path, &abund_paths, cfg.min_contig_length, cfg.tnf_metric)?
     };
+    let (dataset, dropped_low_depth) = dataset.filter_min_depth(cfg.min_depth);
+    if dropped_low_depth > 0 {
+        eprintln!(
+            "[maxbin-rs] Excluded {} zero/low-depth contigs (total depth < {:.2e})",
+            dropped_low_depth, cfg.min_depth
+        );
+    }
     eprintln!(
         "[maxbin-rs] Loaded {} contigs (>={}bp), {} depth sample(s), metric={:?} ({:.2}s)",
         dataset.len(),
@@ -332,6 +350,7 @@ fn run(cfg: Config) -> Result<(), String> {
         max_iterations: cfg.max_iteration,
         prob_threshold: cfg.prob_threshold,
         min_bin_bp: cfg.min_bin_bp,
+        min_depth: cfg.min_depth,
         threads: cfg.threads,
         seed: cfg.seed,
         split_dup_threshold: 0.25,
@@ -547,6 +566,7 @@ mod tests {
             max_iterations: 50,
             prob_threshold: 0.9,
             min_bin_bp: 0,
+            min_depth: 1e-6,
             threads: 2,
             seed: 42,
             split_dup_threshold: 0.25,
@@ -572,6 +592,7 @@ mod tests {
             max_iterations: 50,
             prob_threshold: 0.9,
             min_bin_bp: 0,
+            min_depth: 1e-6,
             threads: 2,
             seed: 42,
             split_dup_threshold: 0.25,
@@ -610,6 +631,7 @@ mod tests {
             max_iterations: 50,
             prob_threshold: 0.9,
             min_bin_bp: 0,
+            min_depth: 1e-6,
             threads: 2,
             seed: 42,
             split_dup_threshold: 0.25,
@@ -655,6 +677,7 @@ mod tests {
             max_iterations: 50,
             prob_threshold: 0.9,
             min_bin_bp: 0,
+            min_depth: 1e-6,
             threads: 1,
             seed: 42,
             split_dup_threshold: 0.25,
@@ -792,6 +815,7 @@ mod tests {
             threads: 2,
             markerset: 107,
             min_bin_bp: 0,
+            min_depth: 1e-6,
             tnf_metric: TnfMetric::Euclidean,
             seed: 42,
         };
@@ -831,6 +855,129 @@ mod tests {
             let parts: Vec<&str> = line.split('\t').collect();
             assert_eq!(parts.len(), 2);
             assert!(parts[1].starts_with("maxbin_"));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_missing_and_zero_depth_contigs_excluded_and_zero_match_errors() {
+        let tmp = env::temp_dir().join(format!("maxbin_rs_missing_depth_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = Rng64::new(909);
+        let mut fasta_txt = String::new();
+        let mut partial_abund = String::from("contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\ts2.bam\ts2.bam-var\n");
+        let mut mismatch_abund = String::from("contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\n");
+
+        let specs = [
+            ([0.36, 0.14, 0.14, 0.36], b"ATAT".as_slice(), 30.0f32, 2.0f32),
+            ([0.14, 0.36, 0.36, 0.14], b"GCGC".as_slice(), 2.0f32, 45.0f32),
+        ];
+        for (g, (probs, motif, d1, d2)) in specs.iter().enumerate() {
+            for c in 0..8 {
+                let seq = synth_contig(&mut rng, 4000, *probs, motif);
+                let name = format!("ctg_{}_{}", g, c);
+                fasta_txt.push_str(&format!(">{}\n{}\n", name, std::str::from_utf8(&seq).unwrap()));
+                if c < 6 {
+                    // Covered contigs.
+                    partial_abund.push_str(&format!(
+                        "{}\t4000\t{:.2}\t{:.2}\t1.0\t{:.2}\t1.0\n",
+                        name,
+                        d1 + d2,
+                        d1,
+                        d2
+                    ));
+                } else if c == 6 {
+                    // Explicitly zero-coverage contig.
+                    partial_abund.push_str(&format!("{}\t4000\t0.0\t0.0\t0.0\t0.0\t0.0\n", name));
+                }
+                // c == 7 is intentionally omitted from partial_abund.
+                mismatch_abund.push_str(&format!("wrong_id_{}_{}\t4000\t10.0\t10.0\t1.0\n", g, c));
+            }
+        }
+
+        let fa_path = tmp.join("asm.fa");
+        let partial_path = tmp.join("partial.jgi.txt");
+        let mismatch_path = tmp.join("mismatch.jgi.txt");
+        fs::write(&fa_path, &fasta_txt).unwrap();
+        fs::write(&partial_path, &partial_abund).unwrap();
+        fs::write(&mismatch_path, &mismatch_abund).unwrap();
+
+        // 0% contig-ID overlap must return an error.
+        let err = load_fasta_and_abunds(&fa_path, &[mismatch_path], 1000, TnfMetric::Euclidean)
+            .err()
+            .expect("expected error on 0% contig-ID match");
+        assert!(err.contains("matched 0"), "unexpected error: {}", err);
+
+        // Partial missing rows + explicit zero-depth rows must not spawn duplicate zero-only bins.
+        let out_prefix = tmp.join("out_partial");
+        let cfg = Config {
+            fasta: Some(fa_path),
+            abund_files: vec![partial_path],
+            abund_list: None,
+            features: None,
+            markers_path: None,
+            hmm_bin: None,
+            hmm_db: None,
+            orf_bin: None,
+            out_prefix: out_prefix.clone(),
+            out_bins_dir: None,
+            bin_prefix: "maxbin".to_string(),
+            write_fasta: false,
+            min_contig_length: 1000,
+            max_iteration: 50,
+            prob_threshold: 0.9,
+            threads: 2,
+            markerset: 107,
+            min_bin_bp: 0,
+            min_depth: 1e-6,
+            tnf_metric: TnfMetric::Euclidean,
+            seed: 42,
+        };
+        run(cfg).expect("partial missing depth run failed");
+
+        let tsv_txt = fs::read_to_string(tmp.join("out_partial.tsv")).unwrap();
+        let mut bins = HashSet::new();
+        let mut binned_names = HashSet::new();
+        for line in tsv_txt.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            assert_eq!(parts.len(), 2);
+            binned_names.insert(parts[0].to_string());
+            bins.insert(parts[1].to_string());
+        }
+        assert_eq!(bins.len(), 2, "expected exactly 2 bins, got {:?}", bins);
+        for g in 0..2 {
+            assert!(!binned_names.contains(&format!("ctg_{}_6", g)));
+            assert!(!binned_names.contains(&format!("ctg_{}_7", g)));
+        }
+
+        // Direct run_em call with zero-coverage contigs must also leave them unbinned.
+        let genomes = [
+            ([0.36, 0.14, 0.14, 0.36], b"ATAT".as_slice(), vec![25.0, 2.0], 8),
+            ([0.14, 0.36, 0.36, 0.14], b"GCGC".as_slice(), vec![2.0, 35.0], 8),
+            ([0.36, 0.14, 0.14, 0.36], b"ATAT".as_slice(), vec![0.0, 0.0], 8),
+        ];
+        let (ds, _) = build_synthetic_dataset(&genomes, 910, TnfMetric::Euclidean);
+        let em_cfg = EmConfig {
+            max_iterations: 50,
+            prob_threshold: 0.9,
+            min_bin_bp: 0,
+            min_depth: 1e-6,
+            threads: 2,
+            seed: 42,
+            split_dup_threshold: 0.25,
+        };
+        let res = run_em(&ds, None, &em_cfg);
+        assert_eq!(res.n_bins, 2);
+        for i in 16..24 {
+            assert!(
+                res.assignments[i].is_none(),
+                "zero-depth contig {} was binned into {:?}",
+                ds.names[i],
+                res.assignments[i]
+            );
         }
 
         let _ = fs::remove_dir_all(&tmp);

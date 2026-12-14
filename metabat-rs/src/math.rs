@@ -187,8 +187,7 @@ pub fn abundance_similarity_precomp(
         let a = mu1[0];
         let b = mu2[0];
         if a < min_cv && b < min_cv {
-            let diff = ((1.0 + a as f64).ln() - (1.0 + b as f64).ln()).abs();
-            return (-diff).exp();
+            return 0.0;
         }
         return normal_overlap_precomp(
             a as f64,
@@ -237,10 +236,7 @@ pub fn abundance_similarity_precomp(
     }
 
     if active == 0 {
-        let s1_tot: f64 = mu1.iter().map(|&x| x as f64).sum();
-        let s2_tot: f64 = mu2.iter().map(|&x| x as f64).sum();
-        let diff = ((1.0 + s1_tot).ln() - (1.0 + s2_tot).ln()).abs();
-        return (-diff).exp();
+        return 0.0;
     }
 
     (log_sum / active as f64).exp().clamp(0.0, 1.0)
@@ -368,6 +364,44 @@ mod tests {
         let sim_diff = abundance_similarity_precomp(&m1, &v1, &s1, &ls1, &m3, &v3, &s3, &ls3, 1.0, 0.3);
         assert!(sim_same > 0.85, "expected high similarity, got {}", sim_same);
         assert!(sim_diff < 0.05, "expected low similarity, got {}", sim_diff);
+    }
+
+    #[test]
+    fn test_abundance_similarity_zero_or_below_min_cv_returns_zero() {
+        let make_stats = |mu: &[f32]| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let v: Vec<f32> = mu.iter().map(|&m| effective_depth_var(m, 0.0, false) as f32).collect();
+            let s: Vec<f32> = v.iter().map(|&x| x.sqrt()).collect();
+            let ls: Vec<f32> = s.iter().map(|&x| x.ln()).collect();
+            (v, s, ls)
+        };
+
+        // Single-sample: both zero or both below min_cv must return 0.0.
+        let z1 = [0.0f32];
+        let low1 = [0.4f32];
+        let (vz1, sz1, lsz1) = make_stats(&z1);
+        let (vl1, sl1, lsl1) = make_stats(&low1);
+        assert_eq!(
+            abundance_similarity_precomp(&z1, &vz1, &sz1, &lsz1, &z1, &vz1, &sz1, &lsz1, 1.0, 0.3),
+            0.0
+        );
+        assert_eq!(
+            abundance_similarity_precomp(&low1, &vl1, &sl1, &lsl1, &low1, &vl1, &sl1, &lsl1, 1.0, 0.3),
+            0.0
+        );
+
+        // Multi-sample: active == 0 (all samples below min_cv) must return 0.0.
+        let z4 = [0.0f32, 0.0, 0.0, 0.0];
+        let low4 = [0.2f32, 0.5, 0.0, 0.9];
+        let (vz4, sz4, lsz4) = make_stats(&z4);
+        let (vl4, sl4, lsl4) = make_stats(&low4);
+        assert_eq!(
+            abundance_similarity_precomp(&z4, &vz4, &sz4, &lsz4, &z4, &vz4, &sz4, &lsz4, 1.0, 0.3),
+            0.0
+        );
+        assert_eq!(
+            abundance_similarity_precomp(&low4, &vl4, &sl4, &lsl4, &low4, &vl4, &sl4, &lsl4, 1.0, 0.3),
+            0.0
+        );
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn print_usage() {
          \t--threads <INT>         Worker threads (default: 8)\n\
          \t--seed <INT>            Deterministic RNG seed (default: 42)\n\
          \t--epochs <INT>          Contrastive MLP training epochs (default: 15)\n\
-         \t--knn <INT>             kNN neighborhood size (default: 25)\n\
+         \t--knn <INT>             kNN neighborhood size (default: 200)\n\
          \t--objective <STR>       Leiden objective: map, cpm, or modularity (default: map)\n\
          \t--resolution <FLOAT>    Clustering resolution parameter gamma (default: 1.0)\n\
          \t--restarts <INT>        Parallel Leiden restarts (default: 6)\n\
@@ -69,13 +69,22 @@ fn print_usage() {
     );
 }
 
+const DEFAULT_KNN: usize = 200;
+
 fn parse_args() -> Result<Config, String> {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 {
         print_usage();
         process::exit(1);
     }
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        process::exit(0);
+    }
+    parse_args_from(&args)
+}
 
+fn parse_args_from(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config {
         fasta: None,
         depths: None,
@@ -91,7 +100,7 @@ fn parse_args() -> Result<Config, String> {
         threads: 8,
         seed: 42,
         epochs: 15,
-        knn: 25,
+        knn: DEFAULT_KNN,
         objective: ClusterObjective::MapEquation,
         resolution: 1.0,
         restarts: 6,
@@ -213,7 +222,7 @@ fn run(cfg: &Config) -> Result<(), String> {
         };
         let names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
         let lengths: Vec<usize> = contigs.iter().map(|c| c.seq.len()).collect();
-        let ds = build_features_from_contigs(&contigs, &depths, cfg.ml_min_len, cfg.threads);
+        let ds = build_features_from_contigs(&contigs, &depths, cfg.ml_min_len, cfg.threads)?;
         (Some(contigs), names, lengths, ds)
     };
 
@@ -440,7 +449,7 @@ mod tests {
             map: depth_map,
         };
 
-        let ds = build_features_from_contigs(&contigs, &depths, 4000, 4);
+        let ds = build_features_from_contigs(&contigs, &depths, 4000, 4).unwrap();
         assert_eq!(ds.n_contigs, 60);
         assert_eq!(ds.ml_parent.len(), 60);
 
@@ -473,5 +482,99 @@ mod tests {
             assert_eq!(labels[i], lbl_a, "spA contig {} misassigned", i);
             assert_eq!(labels[30 + i], lbl_b, "spB contig {} misassigned", i);
         }
+    }
+
+    #[test]
+    fn default_knn_is_200_and_avoids_oversplitting_fragmented_genomes() {
+        let args: Vec<String> = ["semibin-rs", "--fasta", "in.fa", "--out", "out.tsv"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cfg = parse_args_from(&args).expect("parse_args_from failed");
+        assert_eq!(cfg.knn, 200);
+
+        // Two fragmented genomes (120 contigs each, 6 kb/contig) must each stay intact under default knn=200.
+        let mut rng = Rng::from_seed(888);
+        let mut contigs = Vec::new();
+        let mut depth_map = HashMap::new();
+        for i in 0..120 {
+            let name = format!("gA_{}", i);
+            let seq = make_genome_seq(&mut rng, 6000, 0.35);
+            contigs.push(Contig { name: name.clone(), seq });
+            let d = 12.0 + (rng.next_f32() - 0.5) * 2.0;
+            depth_map.insert(name, (vec![d], vec![16.0]));
+        }
+        for i in 0..120 {
+            let name = format!("gB_{}", i);
+            let seq = make_genome_seq(&mut rng, 6000, 0.65);
+            contigs.push(Contig { name: name.clone(), seq });
+            let d = 32.0 + (rng.next_f32() - 0.5) * 3.0;
+            depth_map.insert(name, (vec![d], vec![40.0]));
+        }
+        let depths = DepthTable {
+            n_samples: 1,
+            has_var: true,
+            map: depth_map,
+        };
+        let ds = build_features_from_contigs(&contigs, &depths, 4000, 2).unwrap();
+        let mut model = ContrastiveMlp::new(ds.feat_dim, 42);
+        model.train(&ds, &[], 10, 42, 2);
+        let emb = model.embed_all(&ds.x, ds.n_contigs, 2);
+        let empty_bits = MarkerBitset::empty(ds.n_contigs);
+        let edges = build_knn_graph(&ds, &emb, cfg.knn, &empty_bits, 42, 2);
+        let (labels, _) = cluster_leiden(
+            ds.n_contigs,
+            &edges,
+            ClusterObjective::MapEquation,
+            1.0,
+            4,
+            42,
+            2,
+        );
+        let lbl_a = labels[0];
+        let lbl_b = labels[120];
+        assert_ne!(lbl_a, lbl_b);
+        for i in 0..120 {
+            assert_eq!(labels[i], lbl_a, "gA contig {} split", i);
+            assert_eq!(labels[120 + i], lbl_b, "gB contig {} split", i);
+        }
+    }
+
+    #[test]
+    fn missing_depth_rows_warn_and_zero_match_errors() {
+        let mut rng = Rng::from_seed(999);
+        let contigs: Vec<Contig> = (0..6)
+            .map(|i| Contig {
+                name: format!("ctg_{}", i),
+                seq: make_genome_seq(&mut rng, 4000, 0.45),
+            })
+            .collect();
+
+        // 0% match must return Err.
+        let mut mismatch_map = HashMap::new();
+        mismatch_map.insert("other_0".to_string(), (vec![10.0], vec![12.0]));
+        let mismatch_depths = DepthTable {
+            n_samples: 1,
+            has_var: true,
+            map: mismatch_map,
+        };
+        let err = build_features_from_contigs(&contigs, &mismatch_depths, 4000, 2)
+            .err()
+            .expect("expected error on 0% depth overlap");
+        assert!(err.contains("matched 0"), "unexpected error: {}", err);
+
+        // Partial match succeeds with missing_depths tracked and warning emitted.
+        let mut partial_map = HashMap::new();
+        for i in 0..4 {
+            partial_map.insert(format!("ctg_{}", i), (vec![15.0], vec![20.0]));
+        }
+        let partial_depths = DepthTable {
+            n_samples: 1,
+            has_var: true,
+            map: partial_map,
+        };
+        let ds = build_features_from_contigs(&contigs, &partial_depths, 4000, 2)
+            .expect("partial depth overlap should succeed");
+        assert_eq!(ds.missing_depths, 2);
     }
 }
