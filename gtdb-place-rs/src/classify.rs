@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::db::GtdbDatabase;
 use crate::domain::score_domain_markers;
 use crate::io::{read_fasta, FastaRecord};
-use crate::orf::call_orfs;
+use crate::orf::{call_orfs, detect_translation_table};
 use crate::sketch::{
     estimate_aai, estimate_ani_af, sketch_dna_query, sketch_proteins, AniEstimate, QueryDnaSketch,
 };
@@ -38,6 +38,9 @@ impl SummaryFormat {
     }
 }
 
+/// Warning appended whenever `red_value` is estimated from marker AAI rather than a phylogenetic tree.
+pub const RED_AAI_WARNING: &str = "RED estimated from marker AAI (not phylogenetic tree)";
+
 /// Configuration parameters for `classify`.
 #[derive(Debug, Clone)]
 pub struct ClassifyConfig {
@@ -47,6 +50,8 @@ pub struct ClassifyConfig {
     pub min_orf_aa: usize,
     pub thresholds: RankThresholds,
     pub format: SummaryFormat,
+    /// When true, populate `pplacer_taxonomy` with the assigned taxonomy even though pplacer is not executed.
+    pub compat_pplacer_col: bool,
 }
 
 impl Default for ClassifyConfig {
@@ -58,6 +63,7 @@ impl Default for ClassifyConfig {
             min_orf_aa: 80,
             thresholds: RankThresholds::default(),
             format: SummaryFormat::V24,
+            compat_pplacer_col: false,
         }
     }
 }
@@ -252,14 +258,16 @@ pub fn classify_genome(
 ) -> PlacementResult {
     let dna_query = sketch_dna_query(contigs, db.dna_k as usize, db.dna_scale);
 
-    // Obtain protein sequences from supplied `.faa` or built-in 6-frame ORF caller.
-    let (prot_seqs, coding_density): (Vec<Vec<u8>>, f64) = if let Some(recs) = proteins_opt {
-        let seqs: Vec<Vec<u8>> = recs.iter().map(|r| r.seq.clone()).collect();
-        (seqs, 0.85)
-    } else {
-        let called = call_orfs(contigs, cfg.min_orf_aa);
-        (called.proteins, called.coding_density)
-    };
+    // Obtain protein sequences from supplied `.faa` or built-in 6-frame ORF caller (table 11 / 4).
+    let (prot_seqs, coding_density, chosen_ttable): (Vec<Vec<u8>>, f64, u8) =
+        if let Some(recs) = proteins_opt {
+            let seqs: Vec<Vec<u8>> = recs.iter().map(|r| r.seq.clone()).collect();
+            let tt = detect_translation_table(contigs, cfg.min_orf_aa);
+            (seqs, 0.85, tt)
+        } else {
+            let called = call_orfs(contigs, cfg.min_orf_aa);
+            (called.proteins, called.coding_density, called.translation_table)
+        };
 
     let marker_score = score_domain_markers(&prot_seqs);
     let prot_sketch = sketch_proteins(&prot_seqs, db.aa_scale);
@@ -324,8 +332,13 @@ pub fn classify_genome(
         };
 
         let trans_table = match r.domain {
-            Domain::Bacteria | Domain::Archaea => "11".to_string(),
+            Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
             _ => "N/A".to_string(),
+        };
+        let pplacer_tax = if cfg.compat_pplacer_col {
+            r.taxonomy.to_gtdb_string()
+        } else {
+            "N/A".to_string()
         };
 
         return PlacementResult {
@@ -342,7 +355,7 @@ pub fn classify_genome(
             closest_placement_taxonomy: r.taxonomy.to_gtdb_string(),
             closest_placement_ani: format!("{:.2}", win_est.ani),
             closest_placement_af: format!("{:.3}", win_est.af),
-            pplacer_taxonomy: r.taxonomy.to_gtdb_string(),
+            pplacer_taxonomy: pplacer_tax,
             classification_method: "taxonomic classification defined by topology and ANI"
                 .to_string(),
             note: "topological placement and ANI have congruent species assignments".to_string(),
@@ -489,14 +502,22 @@ pub fn classify_genome(
             )
         };
         let trans_table = match winning_domain {
-            Domain::Bacteria | Domain::Archaea => "11".to_string(),
+            Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
             _ => "N/A".to_string(),
+        };
+        if winning_domain != Domain::Unknown {
+            warnings.push(RED_AAI_WARNING.to_string());
+        }
+        let pplacer_tax = if cfg.compat_pplacer_col {
+            lineage.clone()
+        } else {
+            "N/A".to_string()
         };
 
         return PlacementResult {
             user_genome: genome_id.to_string(),
             domain: winning_domain,
-            classification: lineage.clone(),
+            classification: lineage,
             closest_genome_reference: cg_ref,
             closest_genome_reference_radius: cg_rad,
             closest_genome_taxonomy: cg_tax,
@@ -507,7 +528,7 @@ pub fn classify_genome(
             closest_placement_taxonomy: cp_tax,
             closest_placement_ani: cp_ani,
             closest_placement_af: cp_af,
-            pplacer_taxonomy: lineage,
+            pplacer_taxonomy: pplacer_tax,
             classification_method: method,
             note,
             other_related_references: "N/A".to_string(),
@@ -641,14 +662,20 @@ pub fn classify_genome(
         crate::taxonomy::RANK_PREFIXES[assigned_rank]
     );
     let trans_table = match winning_domain {
-        Domain::Bacteria | Domain::Archaea => "11".to_string(),
+        Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
         _ => "N/A".to_string(),
+    };
+    warnings.push(RED_AAI_WARNING.to_string());
+    let pplacer_tax = if cfg.compat_pplacer_col {
+        classification.clone()
+    } else {
+        "N/A".to_string()
     };
 
     PlacementResult {
         user_genome: genome_id.to_string(),
         domain: winning_domain,
-        classification: classification.clone(),
+        classification,
         closest_genome_reference: cg_ref,
         closest_genome_reference_radius: cg_rad,
         closest_genome_taxonomy: cg_tax,
@@ -659,7 +686,7 @@ pub fn classify_genome(
         closest_placement_taxonomy: best_ref.taxonomy.to_gtdb_string(),
         closest_placement_ani: cp_ani,
         closest_placement_af: cp_af,
-        pplacer_taxonomy: classification,
+        pplacer_taxonomy: pplacer_tax,
         classification_method: "marker_aai_placement".to_string(),
         note,
         other_related_references: other_str,

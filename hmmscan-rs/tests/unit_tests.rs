@@ -8,7 +8,10 @@ use hmmscan_rs::dp::{
 };
 use hmmscan_rs::fasta::ProteinDb;
 use hmmscan_rs::hmm::{parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG};
-use hmmscan_rs::search::{format_evalue, run_search, write_tblout, CutoffMode, SearchConfig};
+use hmmscan_rs::search::{
+    format_evalue, run_search, try_run_search, validate_cutoffs, write_tblout, CutoffMode,
+    SearchConfig,
+};
 
 /// Builds a compact, well-formed synthetic 10-state HMMER3/f profile whose consensus is `ACDEFGHIKL`.
 fn synthetic_hmm_text(name: &str, acc: &str, ga: f64, tc: f64, nc: f64) -> String {
@@ -882,5 +885,148 @@ fn parity_against_system_hmmsearch_when_available() {
         );
     }
 }
+
+#[test]
+fn validate_cutoffs_rejects_missing_ga_tc_nc_instead_of_evalue_fallback() {
+    let with_cutoffs = synthetic_hmm_text("WithCuts", "PF00001.1", 20.0, 25.0, 15.0);
+    let without_ga: String = with_cutoffs
+        .lines()
+        .filter(|l| !l.starts_with("GA "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let without_tc: String = with_cutoffs
+        .lines()
+        .filter(|l| !l.starts_with("TC "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let without_nc: String = with_cutoffs
+        .lines()
+        .filter(|l| !l.starts_with("NC "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    let db = ProteinDb::from_reader(Cursor::new(b">p1\nMMMMACDEFGHIKLMMMM\n".as_slice())).unwrap();
+
+    for (mode, txt, expected_label) in [
+        (CutoffMode::CutGa, without_ga, "GA"),
+        (CutoffMode::CutTc, without_tc, "TC"),
+        (CutoffMode::CutNc, without_nc, "NC"),
+    ] {
+        let combined = format!("{}{}", with_cutoffs, txt.replace("WithCuts", "NoCutModel"));
+        let models = parse_hmm_reader(Cursor::new(combined.as_bytes())).unwrap();
+        let profiles: Vec<Profile> = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| Profile::from_model(m, i))
+            .collect();
+        let cfg = SearchConfig {
+            cutoff: mode,
+            ..Default::default()
+        };
+        let err = validate_cutoffs(&profiles, &cfg).unwrap_err();
+        assert!(
+            err.contains(expected_label) && err.contains("NoCutModel"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(try_run_search(&profiles, &db, &cfg).is_err());
+
+        // E-value and Score cutoffs do not require model GA/TC/NC headers.
+        let cfg_e = SearchConfig {
+            cutoff: CutoffMode::Evalue(1e-3),
+            ..Default::default()
+        };
+        assert!(validate_cutoffs(&profiles, &cfg_e).is_ok());
+        let cfg_t = SearchConfig {
+            cutoff: CutoffMode::Score(15.0),
+            ..Default::default()
+        };
+        assert!(validate_cutoffs(&profiles, &cfg_t).is_ok());
+    }
+}
+
+#[test]
+fn cli_rejects_conflicting_cutoff_flags_and_missing_model_cutoffs() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("hmmscan_cli_cutoffs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let hmm_full = synthetic_hmm_text("ModelFull", "PF00001.1", 20.0, 25.0, 15.0);
+    let hmm_no_ga: String = hmm_full
+        .replace("ModelFull", "ModelNoGa")
+        .lines()
+        .filter(|l| !l.starts_with("GA "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let hmm_path = dir.join("models.hmm");
+    let faa_path = dir.join("prots.faa");
+    std::fs::write(&hmm_path, format!("{}{}", hmm_full, hmm_no_ga)).unwrap();
+    std::fs::write(&faa_path, ">p1\nMMMMACDEFGHIKLMMMM\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_hmmscan-rs");
+
+    // Conflicting cutoff combinations must exit non-zero.
+    let conflicts: &[&[&str]] = &[
+        &["--cut_ga", "-E", "1e-5"],
+        &["--cut_ga", "--cut_tc"],
+        &["--cut_tc", "--cut_nc"],
+        &["-E", "1e-5", "-T", "25"],
+        &["-T", "25", "--cut_nc"],
+    ];
+    for flags in conflicts {
+        let mut cmd = Command::new(bin);
+        cmd.arg("search").args(*flags).arg(&hmm_path).arg(&faa_path);
+        let out = cmd.output().expect("run hmmscan-rs");
+        assert!(
+            !out.status.success(),
+            "expected failure for conflicting flags {:?}",
+            flags
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("conflicting cutoff options"),
+            "missing conflict message for {:?}: {}",
+            flags,
+            stderr
+        );
+    }
+
+    // Requesting --cut_ga on a database containing a model without GA must exit non-zero.
+    let out_missing = Command::new(bin)
+        .args(["search", "--cut_ga"])
+        .arg(&hmm_path)
+        .arg(&faa_path)
+        .output()
+        .expect("run hmmscan-rs --cut_ga");
+    assert!(!out_missing.status.success());
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("GA bit thresholds unavailable on model ModelNoGa"),
+        "unexpected stderr: {}",
+        stderr_missing
+    );
+
+    // Valid --cut_tc (present on both models) succeeds.
+    let out_ok = Command::new(bin)
+        .args(["search", "--cut_tc"])
+        .arg(&hmm_path)
+        .arg(&faa_path)
+        .output()
+        .expect("run hmmscan-rs --cut_tc");
+    assert!(
+        out_ok.status.success(),
+        "expected --cut_tc to succeed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 

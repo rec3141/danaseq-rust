@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use crate::classify::{ClassifyConfig, PlacementResult};
+use crate::classify::{ClassifyConfig, PlacementResult, RED_AAI_WARNING};
 use crate::db::GtdbRefEntry;
 use crate::domain::score_domain_markers;
 use crate::io::{read_fasta, read_metadata_red, read_radii_tsv, read_taxonomy_tsv, FastaRecord};
-use crate::orf::call_orfs;
+use crate::orf::{call_orfs, detect_translation_table};
 use crate::sketch::{mix64, sketch_proteins_compact, sketch_ungapped_msa_into, AniEstimate};
 use crate::taxonomy::{Domain, RankThresholds, TaxLineage, RANK_PREFIXES};
 
@@ -1526,9 +1526,15 @@ pub fn classify_genome_r232(
             other_refs.join("; ")
         };
 
+        let chosen_ttable = detect_translation_table(contigs, cfg.min_orf_aa.min(60));
         let trans_table = match r.domain {
-            Domain::Bacteria | Domain::Archaea => "11".to_string(),
+            Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
             _ => "N/A".to_string(),
+        };
+        let pplacer_tax = if cfg.compat_pplacer_col {
+            r.taxonomy.to_gtdb_string()
+        } else {
+            "N/A".to_string()
         };
 
         return PlacementResult {
@@ -1545,7 +1551,7 @@ pub fn classify_genome_r232(
             closest_placement_taxonomy: "N/A".to_string(),
             closest_placement_ani: "N/A".to_string(),
             closest_placement_af: "N/A".to_string(),
-            pplacer_taxonomy: "N/A".to_string(),
+            pplacer_taxonomy: pplacer_tax,
             classification_method: "ani_screen".to_string(),
             note: "classification based on ANI only".to_string(),
             other_related_references: other_str,
@@ -1571,12 +1577,14 @@ pub fn classify_genome_r232(
     // Stage 2: Novel-species marker-protein AAI + RED clade placement (bac120 & ar53).
     // Use min_orf_aa <= 60 to recover short universal ribosomal proteins cleanly.
     let eff_min_orf = cfg.min_orf_aa.min(60);
-    let (prot_seqs, coding_density): (Vec<Vec<u8>>, f64) = if let Some(recs) = proteins_opt {
-        (recs.iter().map(|r| r.seq.clone()).collect(), 0.85)
-    } else {
-        let called = call_orfs(contigs, eff_min_orf);
-        (called.proteins, called.coding_density)
-    };
+    let (prot_seqs, coding_density, chosen_ttable): (Vec<Vec<u8>>, f64, u8) =
+        if let Some(recs) = proteins_opt {
+            let tt = detect_translation_table(contigs, eff_min_orf);
+            (recs.iter().map(|r| r.seq.clone()).collect(), 0.85, tt)
+        } else {
+            let called = call_orfs(contigs, eff_min_orf);
+            (called.proteins, called.coding_density, called.translation_table)
+        };
 
     if coding_density < 0.45 && proteins_opt.is_none() {
         warnings.push(format!("Low prokaryotic coding density ({:.2})", coding_density));
@@ -1660,13 +1668,21 @@ pub fn classify_genome_r232(
         };
         let lineage = winning_domain.empty_lineage_string();
         let trans_table = match winning_domain {
-            Domain::Bacteria | Domain::Archaea => "11".to_string(),
+            Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
             _ => "N/A".to_string(),
+        };
+        if winning_domain != Domain::Unknown {
+            warnings.push(RED_AAI_WARNING.to_string());
+        }
+        let pplacer_tax = if cfg.compat_pplacer_col {
+            lineage.clone()
+        } else {
+            "N/A".to_string()
         };
         return PlacementResult {
             user_genome: genome_id.to_string(),
             domain: winning_domain,
-            classification: lineage.clone(),
+            classification: lineage,
             closest_genome_reference: "N/A".to_string(),
             closest_genome_reference_radius: "N/A".to_string(),
             closest_genome_taxonomy: "N/A".to_string(),
@@ -1677,7 +1693,7 @@ pub fn classify_genome_r232(
             closest_placement_taxonomy: cp_tax,
             closest_placement_ani: cp_ani,
             closest_placement_af: cp_af,
-            pplacer_taxonomy: lineage,
+            pplacer_taxonomy: pplacer_tax,
             classification_method: if winning_domain == Domain::Unknown {
                 "N/A".to_string()
             } else {
@@ -1837,14 +1853,20 @@ pub fn classify_genome_r232(
         RANK_PREFIXES[assigned_rank]
     );
     let trans_table = match winning_domain {
-        Domain::Bacteria | Domain::Archaea => "11".to_string(),
+        Domain::Bacteria | Domain::Archaea => chosen_ttable.to_string(),
         _ => "N/A".to_string(),
+    };
+    warnings.push(RED_AAI_WARNING.to_string());
+    let pplacer_tax = if cfg.compat_pplacer_col {
+        classification.clone()
+    } else {
+        "N/A".to_string()
     };
 
     PlacementResult {
         user_genome: genome_id.to_string(),
         domain: winning_domain,
-        classification: classification.clone(),
+        classification,
         closest_genome_reference: "N/A".to_string(),
         closest_genome_reference_radius: "N/A".to_string(),
         closest_genome_taxonomy: "N/A".to_string(),
@@ -1855,7 +1877,7 @@ pub fn classify_genome_r232(
         closest_placement_taxonomy: cp_ref_entry.taxonomy.to_gtdb_string(),
         closest_placement_ani: cp_ani,
         closest_placement_af: cp_af,
-        pplacer_taxonomy: classification,
+        pplacer_taxonomy: pplacer_tax,
         classification_method: method,
         note,
         other_related_references: other_str,

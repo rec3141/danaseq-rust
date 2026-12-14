@@ -5,11 +5,12 @@ use std::path::PathBuf;
 
 use gtdb_place_rs::classify::{
     classify_genome, ClassifyConfig, SummaryFormat, GTDBTK_COMPACT_HEADER, GTDBTK_V24_HEADER,
+    RED_AAI_WARNING,
 };
 use gtdb_place_rs::db::{GtdbDatabase, SketchedRef};
 use gtdb_place_rs::domain::{score_domain_markers, AR53_MOTIFS, BAC120_MOTIFS};
 use gtdb_place_rs::io::{read_fasta, FastaRecord};
-use gtdb_place_rs::orf::call_orfs;
+use gtdb_place_rs::orf::{call_orfs, call_orfs_with_table};
 use gtdb_place_rs::sketch::{sketch_dna_ref, sketch_proteins};
 use gtdb_place_rs::taxonomy::{Domain, TaxLineage};
 
@@ -906,6 +907,408 @@ fn test_r232_cli_threads_1_vs_2_determinism() {
     assert_eq!(tsv1, tsv2, "threads=1 and threads=2 outputs must be byte-identical");
     assert!(tsv1.contains("s__Psychrobacter namhaensis"));
     assert!(tsv1.contains("s__MGIIb-O1 sp002498525"));
+
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// Generates mutations clustered at 3rd codon positions within variable 300-bp windows
+/// (20% conserved / 80% variable), matching prokaryotic codon-3 and rate-heterogeneity clustering
+/// while achieving overall base substitution rate `sub_rate`.
+fn mutate_dna_codon3_clustered(seq: &[u8], sub_rate: f64, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = seq.to_vec();
+    let window_bp = 300usize;
+    let var_frac = 0.80f64;
+    // All substitutions occur on 1 of every 3 bases (codon position 3) in the 80% variable windows.
+    let p_codon3 = (sub_rate * 3.0 / var_frac).min(1.0);
+    for (w_idx, chunk) in out.chunks_mut(window_bp).enumerate() {
+        // 1 in 5 windows (20%) is conserved; 4 in 5 windows (80%) mutate at 3rd codon positions.
+        if w_idx % 5 == 0 {
+            continue;
+        }
+        let mut pos = 2usize;
+        while pos < chunk.len() {
+            if rng.next_f64() < p_codon3 {
+                let cur = match chunk[pos] {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                let delta = 1 + ((rng.next_u64() >> 58) as usize % 3);
+                chunk[pos] = BASES[(cur + delta) & 3];
+            }
+            pos += 3;
+        }
+    }
+    out
+}
+
+fn exact_identity_pct(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let same = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+    100.0 * (same as f64) / (a.len() as f64)
+}
+
+#[test]
+fn test_translation_table_4_selection_and_reporting() {
+    use gtdb_place_rs::r232::classify_genome_r232;
+
+    // Build a dense table-4 coding genome: 20 ORFs of 180 aa each where every 30th codon is TGA
+    // (tryptophan W in table 4, premature stop in table 11).
+    let mut rng = Rng::new(2026);
+    let sense_codons: [&[u8; 3]; 16] = [
+        b"GCT", b"GCC", b"TTC", b"GGA", b"GGC", b"ATC", b"AAG", b"CTG",
+        b"AAC", b"CCG", b"CAG", b"CGC", b"TCC", b"ACC", b"GTG", b"TAC",
+    ];
+    let mut t4_seq = Vec::new();
+    let mut t11_seq = Vec::new();
+    let barrier = b"TAAGTAAGTAAGTTACTTACTTAC";
+    for _ in 0..20 {
+        t4_seq.extend_from_slice(barrier);
+        t11_seq.extend_from_slice(barrier);
+        t4_seq.extend_from_slice(b"ATG");
+        t11_seq.extend_from_slice(b"ATG");
+        for codon_i in 1..180 {
+            let c = sense_codons[(rng.next_u64() >> 56) as usize % sense_codons.len()];
+            t11_seq.extend_from_slice(c);
+            if codon_i % 30 == 0 {
+                t4_seq.extend_from_slice(b"TGA");
+            } else {
+                t4_seq.extend_from_slice(c);
+            }
+        }
+        t4_seq.extend_from_slice(b"TAA");
+        t11_seq.extend_from_slice(b"TAA");
+    }
+    t4_seq.extend_from_slice(barrier);
+    t11_seq.extend_from_slice(barrier);
+
+    let t4_recs = vec![FastaRecord {
+        id: "myco_c1".to_string(),
+        seq: t4_seq.clone(),
+    }];
+    let t11_recs = vec![FastaRecord {
+        id: "bac_c1".to_string(),
+        seq: t11_seq.clone(),
+    }];
+
+    // Direct ORF caller verification: table 11 fragments the TGA-rich ORFs, table 4 recovers them with W.
+    let p11 = call_orfs_with_table(&t4_recs, 60, 11);
+    let p4 = call_orfs_with_table(&t4_recs, 60, 4);
+    assert_eq!(p11.translation_table, 11);
+    assert_eq!(p4.translation_table, 4);
+    assert!(
+        p4.coding_density - p11.coding_density > 0.05 && p4.coding_density > 0.7,
+        "expected cd4 ({:.3}) > 0.7 and cd4 - cd11 ({:.3}) > 0.05",
+        p4.coding_density,
+        p4.coding_density - p11.coding_density
+    );
+    assert_eq!(p4.proteins.len(), 20);
+    assert!(p4.proteins.iter().all(|p| p.contains(&b'W')));
+
+    let auto_t4 = call_orfs(&t4_recs, 60);
+    assert_eq!(auto_t4.translation_table, 4);
+    assert_eq!(auto_t4.proteins.len(), 20);
+
+    let auto_t11 = call_orfs(&t11_recs, 60);
+    assert_eq!(auto_t11.translation_table, 11);
+    assert_eq!(auto_t11.proteins.len(), 20);
+
+    // End-to-end v1 and v2 classification must emit translation_table "4" for table-4 genomes
+    // and "11" for table-11 genomes (never hardcoded "11").
+    let tax_myco = "d__Bacteria;p__Bacillota;c__Bacilli;o__Mycoplasmatales;f__Mycoplasmataceae;g__Mycoplasma;s__Mycoplasma genitalium";
+    let ref_prots: Vec<FastaRecord> = auto_t4
+        .proteins
+        .iter()
+        .enumerate()
+        .map(|(i, s)| FastaRecord {
+            id: format!("p_{}", i),
+            seq: s.clone(),
+        })
+        .collect();
+
+    // v1 DB Stage-2 placement (mutated DNA so Tier 1 does not match; built-in ORF caller runs).
+    let v1_db = GtdbDatabase::build(
+        31,
+        100,
+        5,
+        vec![build_ref("ref_myco", tax_myco, random_dna(200_000, 2101), &ref_prots, 100, 5)],
+    );
+    let res_v1_t4 = classify_genome(&v1_db, "mag_myco", &t4_recs, None, &ClassifyConfig::default());
+    assert_eq!(res_v1_t4.domain, Domain::Bacteria);
+    assert_eq!(res_v1_t4.translation_table, "4");
+
+    let res_v1_t11 = classify_genome(&v1_db, "mag_bac11", &t11_recs, None, &ClassifyConfig::default());
+    assert_eq!(res_v1_t11.translation_table, "11");
+
+    // v2 r232 DB Stage-2 placement (built-in ORF caller translates TGA->W and emits "4").
+    let r232_db = make_synthetic_r232_db(
+        &[("RS_GCF_MYCO.1", tax_myco, 95.0, random_dna(250_000, 2102), ref_prots)],
+        &[],
+        1,
+        2,
+        2,
+    );
+    let res_r232_t4 = classify_genome_r232(&r232_db, "mag_myco_r232", &t4_recs, None, &ClassifyConfig::default());
+    assert_eq!(res_r232_t4.domain, Domain::Bacteria);
+    assert_eq!(res_r232_t4.translation_table, "4");
+    assert!(
+        res_r232_t4.classification.contains("g__Mycoplasma"),
+        "table-4 ORF translation should recover marker AAI placement, got {}",
+        res_r232_t4.classification
+    );
+}
+
+#[test]
+fn test_r232_stage1_ani_boundary_codon3_clustered_and_uniform() {
+    use gtdb_place_rs::r232::classify_genome_r232;
+
+    let dna_ref = random_dna(2_500_000, 2401);
+    let prots_ref = random_proteins(120, 280, 2402);
+    let tax_ref = "d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Escherichia;s__Escherichia coli";
+
+    let db = make_synthetic_r232_db(
+        &[("RS_GCF_BOUNDARY.1", tax_ref, 95.0, dna_ref.clone(), prots_ref.clone())],
+        &[],
+        1,
+        10,
+        5,
+    );
+    let cfg = ClassifyConfig::default();
+    let targets = [94.0f64, 94.8, 95.3, 96.0];
+
+    // 1) 3rd-codon-clustered rate-heterogeneous mutations: closely matches K_EFF_DNA21 = 18.2
+    //    across the 95.0% species radius boundary.
+    let mut prev_ani_c3 = 0.0f64;
+    for (idx, &target_ani) in targets.iter().enumerate() {
+        let sub_rate = (100.0 - target_ani) / 100.0;
+        let mutated = mutate_dna_codon3_clustered(&dna_ref, sub_rate, 2500 + idx as u64);
+        let emp_id = exact_identity_pct(&dna_ref, &mutated);
+        assert!(
+            (emp_id - target_ani).abs() <= 0.25,
+            "codon3 empirical identity {:.2}% drifted from target {:.2}%",
+            emp_id,
+            target_ani
+        );
+
+        let q_dna = vec![FastaRecord {
+            id: format!("q_c3_{}", idx),
+            seq: mutated,
+        }];
+        let q_prots = mutate_proteins(&prots_ref, 0.12, 2600 + idx as u64);
+        let res = classify_genome_r232(&db, "mag_c3", &q_dna, Some(&q_prots), &cfg);
+        let est_ani = res.best_ani.expect("expected ANI estimate for codon3 query");
+        assert!(
+            est_ani > prev_ani_c3,
+            "codon3 ANI not monotonic: {:.2} <= {:.2} at target {:.1}%",
+            est_ani,
+            prev_ani_c3,
+            target_ani
+        );
+        prev_ani_c3 = est_ani;
+        assert!(
+            (est_ani - target_ani).abs() <= 0.8,
+            "codon3 estimated ANI {:.2}% too far from true {:.1}%",
+            est_ani,
+            target_ani
+        );
+
+        if target_ani < 95.0 {
+            assert_ne!(
+                res.classification_method, "ani_screen",
+                "codon3 {:.1}% should abstain from 95.0% species radius (est={:.2}%)",
+                target_ani, est_ani
+            );
+            assert!(res.classification.ends_with(";g__Escherichia;s__"));
+        } else {
+            assert_eq!(
+                res.classification_method, "ani_screen",
+                "codon3 {:.1}% should pass 95.0% species radius (est={:.2}%)",
+                target_ani, est_ani
+            );
+            assert_eq!(res.classification, tax_ref);
+        }
+    }
+
+    // 2) Uniform i.i.d. mutations: under K_EFF_DNA21 = 18.2, expected estimate is 100 * a^(21/18.2)
+    //    (~0.7 points below true ANI), pinning the exact k-mer survival model behavior.
+    let mut prev_ani_uni = 0.0f64;
+    for (idx, &target_ani) in targets.iter().enumerate() {
+        let sub_rate = (100.0 - target_ani) / 100.0;
+        let mutated = mutate_dna(&dna_ref, sub_rate, 2700 + idx as u64);
+        let emp_id = exact_identity_pct(&dna_ref, &mutated);
+        assert!(
+            (emp_id - target_ani).abs() <= 0.20,
+            "uniform empirical identity {:.2}% drifted from target {:.2}%",
+            emp_id,
+            target_ani
+        );
+
+        let q_dna = vec![FastaRecord {
+            id: format!("q_uni_{}", idx),
+            seq: mutated,
+        }];
+        let q_prots = mutate_proteins(&prots_ref, 0.12, 2800 + idx as u64);
+        let res = classify_genome_r232(&db, "mag_uni", &q_dna, Some(&q_prots), &cfg);
+        let est_ani = res.best_ani.expect("expected ANI estimate for uniform query");
+        assert!(
+            est_ani > prev_ani_uni,
+            "uniform ANI not monotonic: {:.2} <= {:.2} at target {:.1}%",
+            est_ani,
+            prev_ani_uni,
+            target_ani
+        );
+        prev_ani_uni = est_ani;
+
+        let expected_est = 100.0 * (emp_id / 100.0).powf(21.0 / 18.2);
+        assert!(
+            (est_ani - expected_est).abs() <= 0.6,
+            "uniform estimated ANI {:.2}% diverged from analytical {:.2}% at true {:.1}%",
+            est_ani,
+            expected_est,
+            target_ani
+        );
+
+        if target_ani <= 95.3 {
+            // 95.3% uniform maps to ~94.6% under K_EFF_DNA21=18.2, abstaining from ani_screen.
+            assert_ne!(
+                res.classification_method, "ani_screen",
+                "uniform {:.1}% expected to abstain (est={:.2}%)",
+                target_ani, est_ani
+            );
+        } else {
+            // 96.0% uniform maps to ~95.4%, passing 95.0% radius.
+            assert_eq!(
+                res.classification_method, "ani_screen",
+                "uniform {:.1}% expected to pass ani_screen (est={:.2}%)",
+                target_ani, est_ani
+            );
+            assert_eq!(res.classification, tax_ref);
+        }
+    }
+}
+
+#[test]
+fn test_pplacer_taxonomy_na_by_default_compat_opt_in_and_red_warning() {
+    use gtdb_place_rs::r232::classify_genome_r232;
+
+    let dna_ref = random_dna(600_000, 3101);
+    let prots_ref = random_proteins(120, 280, 3102);
+    let tax_ref = "d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Klebsiella;s__Klebsiella pneumoniae";
+
+    // v1 DB checks (Tier 1 & Tier 2)
+    let v1_db = GtdbDatabase::build(
+        31,
+        100,
+        5,
+        vec![build_ref("ref_kp", tax_ref, dna_ref.clone(), &prots_ref, 100, 5)],
+    );
+    let q_t1 = vec![FastaRecord {
+        id: "q_t1".to_string(),
+        seq: mutate_dna(&dna_ref, 0.02, 3103),
+    }];
+    let q_t2_dna = vec![FastaRecord {
+        id: "q_t2".to_string(),
+        seq: random_dna(400_000, 3104),
+    }];
+    let q_t2_prots = mutate_proteins(&prots_ref, 0.20, 3105);
+
+    let default_cfg = ClassifyConfig::default();
+    let mut compat_cfg = ClassifyConfig::default();
+    compat_cfg.compat_pplacer_col = true;
+
+    let v1_t1 = classify_genome(&v1_db, "m1", &q_t1, Some(&prots_ref), &default_cfg);
+    assert_eq!(v1_t1.pplacer_taxonomy, "N/A");
+    assert_eq!(v1_t1.red_value, "N/A");
+    assert!(!v1_t1.warnings.contains(RED_AAI_WARNING));
+
+    let v1_t2 = classify_genome(&v1_db, "m2", &q_t2_dna, Some(&q_t2_prots), &default_cfg);
+    assert_eq!(v1_t2.pplacer_taxonomy, "N/A");
+    assert_ne!(v1_t2.red_value, "N/A");
+    assert!(v1_t2.warnings.contains(RED_AAI_WARNING));
+
+    let v1_t2_compat = classify_genome(&v1_db, "m2", &q_t2_dna, Some(&q_t2_prots), &compat_cfg);
+    assert_eq!(v1_t2_compat.pplacer_taxonomy, v1_t2_compat.classification);
+    assert!(v1_t2_compat.warnings.contains(RED_AAI_WARNING));
+
+    // v2 r232 DB checks (Stage 1 & Stage 2)
+    let r232_db = make_synthetic_r232_db(
+        &[("RS_GCF_KP.1", tax_ref, 95.0, dna_ref.clone(), prots_ref.clone())],
+        &[],
+        1,
+        10,
+        5,
+    );
+
+    let v2_s1 = classify_genome_r232(&r232_db, "m3", &q_t1, Some(&prots_ref), &default_cfg);
+    assert_eq!(v2_s1.classification_method, "ani_screen");
+    assert_eq!(v2_s1.pplacer_taxonomy, "N/A");
+    assert_eq!(v2_s1.red_value, "N/A");
+    assert!(!v2_s1.warnings.contains(RED_AAI_WARNING));
+
+    let v2_s2 = classify_genome_r232(&r232_db, "m4", &q_t2_dna, Some(&q_t2_prots), &default_cfg);
+    assert_eq!(v2_s2.pplacer_taxonomy, "N/A");
+    assert_ne!(v2_s2.red_value, "N/A");
+    assert!(v2_s2.warnings.contains(RED_AAI_WARNING));
+
+    let v2_s2_compat = classify_genome_r232(&r232_db, "m4", &q_t2_dna, Some(&q_t2_prots), &compat_cfg);
+    assert_eq!(v2_s2_compat.pplacer_taxonomy, v2_s2_compat.classification);
+    assert!(v2_s2_compat.warnings.contains(RED_AAI_WARNING));
+
+    // CLI end-to-end check for default vs --compat-pplacer-col.
+    let base_dir = std::env::temp_dir().join(format!("gtdb_place_compat_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base_dir);
+    let q_dir = base_dir.join("queries");
+    let p_dir = base_dir.join("prots");
+    let out_def = base_dir.join("out_def");
+    let out_cmp = base_dir.join("out_cmp");
+    fs::create_dir_all(&q_dir).unwrap();
+    fs::create_dir_all(&p_dir).unwrap();
+
+    let db_path = base_dir.join("mini.gtdb232");
+    r232_db.save(&db_path).unwrap();
+    fs::write(
+        q_dir.join("novel_bin.fa"),
+        format!(">c1\n{}\n", String::from_utf8(q_t2_dna[0].seq.clone()).unwrap()),
+    )
+    .unwrap();
+    let mut faa = String::new();
+    for p in &q_t2_prots {
+        faa.push_str(&format!(">{}\n{}\n", p.id, String::from_utf8(p.seq.clone()).unwrap()));
+    }
+    fs::write(p_dir.join("novel_bin.faa"), faa).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_gtdb-place-rs");
+    for (extra, out_d) in [(&[][..], &out_def), (&["--compat-pplacer-col"][..], &out_cmp)] {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args([
+            "classify",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--genome-dir",
+            q_dir.to_str().unwrap(),
+            "--proteins-dir",
+            p_dir.to_str().unwrap(),
+            "--out-dir",
+            out_d.to_str().unwrap(),
+            "--threads",
+            "1",
+        ]);
+        cmd.args(extra);
+        let status = cmd.status().expect("run gtdb-place-rs classify");
+        assert!(status.success());
+    }
+
+    let def_tsv = fs::read_to_string(out_def.join("gtdbtk_taxonomy.tsv")).unwrap();
+    let def_cols: Vec<&str> = def_tsv.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(def_cols[12], "N/A");
+    assert!(def_cols[19].contains(RED_AAI_WARNING));
+
+    let cmp_tsv = fs::read_to_string(out_cmp.join("gtdbtk_taxonomy.tsv")).unwrap();
+    let cmp_cols: Vec<&str> = cmp_tsv.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(cmp_cols[12], cmp_cols[1]);
+    assert!(cmp_cols[19].contains(RED_AAI_WARNING));
 
     let _ = fs::remove_dir_all(&base_dir);
 }

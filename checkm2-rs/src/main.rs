@@ -43,7 +43,7 @@ fn print_predict_help() {
     println!("  --models-dir <DIR>                   Directory containing CheckM2 .gbm / .keras / scaler.sav");
     println!("  --data-dir <DIR>                     Directory containing CheckM2 feature JSONs and reference .npz");
     println!("  --database_path <FILE>               DIAMOND (.dmnd) or protalign-rs (.pdbidx) KO database");
-    println!("  --gene-caller <auto|orfcall-rs|prodigal>  ORF caller for nucleotide bins [default: auto]");
+    println!("  --gene-caller <auto|prodigal|orfcall-rs>  ORF caller for nucleotide bins [default: auto (prefers prodigal, falls back to orfcall-rs)]");
     println!("  -t, --threads <N>                    Number of worker threads [default: 1]");
     println!("  --general                            Force General (LightGBM) completeness model");
     println!("  --specific                           Force Specific (1D CNN) completeness model");
@@ -58,6 +58,12 @@ fn print_predict_help() {
     println!("  --dbg_cos                            Include Cosine_Similarity column in output");
     println!("  --quiet, --debug                     Control diagnostic output");
     println!("  -h, --help                           Print help");
+    println!();
+    println!("NOTES:");
+    println!("  - `--gene-caller auto` prefers `prodigal` on PATH for CheckM2 1.1.0 feature parity and falls back to `orfcall-rs`.");
+    println!("  - Passing a `.pdbidx` database routes KO search to `protalign-rs`, an approximate DIAMOND alternative");
+    println!("    whose spaced-seed hit set and KO counts can deviate slightly from CheckM2+DIAMOND.");
+    println!("    For strict CheckM2 parity use a `.dmnd` database with `diamond`, or build `.pdbidx` with `--sensitive`.");
 }
 
 fn parse_predict_args(args: &[String]) -> Result<PredictConfig, String> {
@@ -301,7 +307,10 @@ mod tests {
     };
     use crate::json::parse_json;
     use crate::lgbm::{LgbmModel, Objective};
-    use crate::pipeline::{evaluate_euk_guard, format_quality_report, PredictionRow};
+    use crate::pipeline::{
+        evaluate_euk_guard, format_quality_report, pdbidx_notice, resolve_gene_caller_with,
+        PredictionRow,
+    };
     use crate::specific::{cosine_decider, divergence_note};
     use std::collections::HashMap;
     use std::io::Write;
@@ -702,5 +711,60 @@ end of trees
             .map(String::from)
             .collect();
         assert!(parse_predict_args(&bad).is_err());
+
+        // Explicit --gene-caller orfcall-rs must parse cleanly.
+        let explicit_orf: Vec<String> = vec!["-i", "a", "-o", "b", "--gene-caller", "orfcall-rs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            parse_predict_args(&explicit_orf).unwrap().gene_caller,
+            GeneCaller::OrfcallRs
+        );
+    }
+
+    #[test]
+    fn test_gene_caller_auto_prefers_prodigal_and_falls_back() {
+        let both = |name: &str, _: &[&str]| match name {
+            "prodigal" => Some(PathBuf::from("/usr/bin/prodigal")),
+            "orfcall-rs" => Some(PathBuf::from("/usr/local/bin/orfcall-rs")),
+            _ => None,
+        };
+        let only_orfcall = |name: &str, _: &[&str]| match name {
+            "orfcall-rs" => Some(PathBuf::from("/usr/local/bin/orfcall-rs")),
+            _ => None,
+        };
+        let neither = |_name: &str, _: &[&str]| None;
+
+        // Auto prefers prodigal when both are available.
+        let (caller, bin) = resolve_gene_caller_with(GeneCaller::Auto, both).unwrap();
+        assert_eq!(caller, GeneCaller::Prodigal);
+        assert_eq!(bin, PathBuf::from("/usr/bin/prodigal"));
+
+        // Auto falls back to orfcall-rs when prodigal is absent.
+        let (caller, bin) = resolve_gene_caller_with(GeneCaller::Auto, only_orfcall).unwrap();
+        assert_eq!(caller, GeneCaller::OrfcallRs);
+        assert_eq!(bin, PathBuf::from("/usr/local/bin/orfcall-rs"));
+
+        // Explicit orfcall-rs still selects orfcall-rs even when prodigal is present.
+        let (caller, bin) = resolve_gene_caller_with(GeneCaller::OrfcallRs, both).unwrap();
+        assert_eq!(caller, GeneCaller::OrfcallRs);
+        assert_eq!(bin, PathBuf::from("/usr/local/bin/orfcall-rs"));
+
+        // Missing requested or auto binaries return errors.
+        assert!(resolve_gene_caller_with(GeneCaller::Auto, neither).is_err());
+        assert!(resolve_gene_caller_with(GeneCaller::Prodigal, only_orfcall).is_err());
+    }
+
+    #[test]
+    fn test_pdbidx_notice_emitted_only_for_pdbidx_databases() {
+        let msg = pdbidx_notice(std::path::Path::new("uniref100.KO.1.pdbidx"))
+            .expect("expected notice for .pdbidx");
+        assert!(msg.contains("protalign-rs"));
+        assert!(msg.contains("approximate DIAMOND alternative"));
+        assert!(msg.contains("KO counts may deviate slightly"));
+
+        assert!(pdbidx_notice(std::path::Path::new("DB.PDBIDX")).is_some());
+        assert!(pdbidx_notice(std::path::Path::new("uniref100.KO.1.dmnd")).is_none());
     }
 }

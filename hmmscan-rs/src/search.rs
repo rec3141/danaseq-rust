@@ -79,22 +79,57 @@ pub struct SearchResult {
     pub stats: SearchStats,
 }
 
+/// Validates that every profile defines the requested GA/TC/NC bit-score cutoff.
+pub fn validate_cutoffs(profiles: &[Profile], cfg: &SearchConfig) -> Result<(), String> {
+    let (label, missing): (&str, Option<&str>) = match cfg.cutoff {
+        CutoffMode::Evalue(_) | CutoffMode::Score(_) => return Ok(()),
+        CutoffMode::CutGa => (
+            "GA",
+            profiles
+                .iter()
+                .find(|p| p.ga.is_none())
+                .map(|p| p.name.as_str()),
+        ),
+        CutoffMode::CutTc => (
+            "TC",
+            profiles
+                .iter()
+                .find(|p| p.tc.is_none())
+                .map(|p| p.name.as_str()),
+        ),
+        CutoffMode::CutNc => (
+            "NC",
+            profiles
+                .iter()
+                .find(|p| p.nc.is_none())
+                .map(|p| p.name.as_str()),
+        ),
+    };
+    if let Some(name) = missing {
+        return Err(format!("{} bit thresholds unavailable on model {}", label, name));
+    }
+    Ok(())
+}
+
 /// Resolves per-model `(seq_score_thresh, dom_score_thresh, max_evalue)` from `SearchConfig`.
-fn resolve_cutoffs(prof: &Profile, cfg: &SearchConfig) -> (Option<f64>, Option<f64>, Option<f64>) {
+fn resolve_cutoffs(
+    prof: &Profile,
+    cfg: &SearchConfig,
+) -> Result<(Option<f64>, Option<f64>, Option<f64>), String> {
     match cfg.cutoff {
-        CutoffMode::Evalue(e) => (None, cfg.dom_score_thresh, Some(e)),
-        CutoffMode::Score(t) => (Some(t), cfg.dom_score_thresh, None),
+        CutoffMode::Evalue(e) => Ok((None, cfg.dom_score_thresh, Some(e))),
+        CutoffMode::Score(t) => Ok((Some(t), cfg.dom_score_thresh, None)),
         CutoffMode::CutGa => match prof.ga {
-            Some(c) => (Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None),
-            None => (None, cfg.dom_score_thresh, Some(10.0)),
+            Some(c) => Ok((Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None)),
+            None => Err(format!("GA bit thresholds unavailable on model {}", prof.name)),
         },
         CutoffMode::CutTc => match prof.tc {
-            Some(c) => (Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None),
-            None => (None, cfg.dom_score_thresh, Some(10.0)),
+            Some(c) => Ok((Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None)),
+            None => Err(format!("TC bit thresholds unavailable on model {}", prof.name)),
         },
         CutoffMode::CutNc => match prof.nc {
-            Some(c) => (Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None),
-            None => (None, cfg.dom_score_thresh, Some(10.0)),
+            Some(c) => Ok((Some(c.seq), Some(cfg.dom_score_thresh.unwrap_or(c.dom)), None)),
+            None => Err(format!("NC bit thresholds unavailable on model {}", prof.name)),
         },
     }
 }
@@ -201,8 +236,21 @@ fn eval_pair(
     }
 }
 
+/// Validates cutoffs and runs the parallel HMMER3 search across all `profiles` and target proteins.
+pub fn try_run_search(
+    profiles: &[Profile],
+    db: &ProteinDb,
+    cfg: &SearchConfig,
+) -> Result<SearchResult, String> {
+    validate_cutoffs(profiles, cfg)?;
+    Ok(run_search(profiles, db, cfg))
+}
+
 /// Runs the parallel HMMER3 search across all `profiles` and target proteins in `db`.
+///
+/// Call `validate_cutoffs` (or `try_run_search`) first to handle missing GA/TC/NC thresholds as an error.
 pub fn run_search(profiles: &[Profile], db: &ProteinDb, cfg: &SearchConfig) -> SearchResult {
+    validate_cutoffs(profiles, cfg).unwrap_or_else(|e| panic!("{}", e));
     let t0 = Instant::now();
     let n_models = profiles.len();
     let n_proteins = db.len();
@@ -249,7 +297,7 @@ pub fn run_search(profiles: &[Profile], db: &ProteinDb, cfg: &SearchConfig) -> S
                         let prof = &profiles[m_idx];
                         let msv_t = gumbel_inv_pvalue(cfg.f1, prof.stats_msv) as f32;
                         let vit_t = gumbel_inv_pvalue(cfg.f2, prof.stats_vit);
-                        let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg);
+                        let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg).unwrap();
 
                         let mut model_hits = Vec::new();
                         for t_idx in 0..n_proteins {
@@ -284,7 +332,7 @@ pub fn run_search(profiles: &[Profile], db: &ProteinDb, cfg: &SearchConfig) -> S
         for (m_idx, prof) in profiles.iter().enumerate() {
             let msv_t = gumbel_inv_pvalue(cfg.f1, prof.stats_msv) as f32;
             let vit_t = gumbel_inv_pvalue(cfg.f2, prof.stats_vit);
-            let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg);
+            let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg).unwrap();
             let next_chunk = AtomicUsize::new(0);
 
             let thread_outputs: Vec<(Vec<SearchHit>, [u64; 4])> = std::thread::scope(|s| {
@@ -330,7 +378,7 @@ pub fn run_search(profiles: &[Profile], db: &ProteinDb, cfg: &SearchConfig) -> S
         for (m_idx, prof) in profiles.iter().enumerate() {
             let msv_t = gumbel_inv_pvalue(cfg.f1, prof.stats_msv) as f32;
             let vit_t = gumbel_inv_pvalue(cfg.f2, prof.stats_vit);
-            let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg);
+            let (seq_cut, dom_cut, max_e) = resolve_cutoffs(prof, cfg).unwrap();
             for t_idx in 0..n_proteins {
                 if let Some(hit) = eval_pair(
                     prof, db, t_idx, cfg, msv_t, vit_t, seq_cut, dom_cut, max_e,

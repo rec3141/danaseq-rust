@@ -1,4 +1,4 @@
-//! Fast 6-frame prokaryotic ORF caller (translation table 11) and amino-acid alphabet encoders.
+//! Fast 6-frame prokaryotic ORF caller (translation tables 11 and 4) and amino-acid alphabet encoders.
 
 use crate::io::FastaRecord;
 
@@ -87,11 +87,24 @@ const CODON_TABLE_11: [u8; 64] = [
     b'*', b'Y', b'*', b'Y', b'S', b'S', b'S', b'S', b'*', b'C', b'W', b'C', b'L', b'F', b'L', b'F',
 ];
 
+/// Mycoplasma/Spiroplasma/CPR genetic code (NCBI translation table 4): identical to table 11
+/// except `UGA` (`TGA`) translates to tryptophan (`W`) instead of stop (`*`).
+const CODON_TABLE_4: [u8; 64] = [
+    // AAA, AAC, AAG, AAT, ACA, ACC, ACG, ACT, AGA, AGC, AGG, AGT, ATA, ATC, ATG, ATT
+    b'K', b'N', b'K', b'N', b'T', b'T', b'T', b'T', b'R', b'S', b'R', b'S', b'I', b'I', b'M', b'I',
+    // CAA, CAC, CAG, CAT, CCA, CCC, CCG, CCT, CGA, CGC, CGG, CGT, CTA, CTC, CTG, CTT
+    b'Q', b'H', b'Q', b'H', b'P', b'P', b'P', b'P', b'R', b'R', b'R', b'R', b'L', b'L', b'L', b'L',
+    // GAA, GAC, GAG, GAT, GCA, GCC, GCG, GCT, GGA, GGC, GGG, GGT, GTA, GTC, GTG, GTT
+    b'E', b'D', b'E', b'D', b'A', b'A', b'A', b'A', b'G', b'G', b'G', b'G', b'V', b'V', b'V', b'V',
+    // TAA, TAC, TAG, TAT, TCA, TCC, TCG, TCT, TGA, TGC, TGG, TGT, TTA, TTC, TTG, TTT
+    b'*', b'Y', b'*', b'Y', b'S', b'S', b'S', b'S', b'W', b'C', b'W', b'C', b'L', b'F', b'L', b'F',
+];
+
 #[inline]
-fn translate_codon(b0: u8, b1: u8, b2: u8) -> u8 {
+fn translate_codon(b0: u8, b1: u8, b2: u8, table: &[u8; 64]) -> u8 {
     match (base_to_2bit(b0), base_to_2bit(b1), base_to_2bit(b2)) {
         (Some(c0), Some(c1), Some(c2)) => {
-            CODON_TABLE_11[((c0 as usize) << 4) | ((c1 as usize) << 2) | (c2 as usize)]
+            table[((c0 as usize) << 4) | ((c1 as usize) << 2) | (c2 as usize)]
         }
         _ => b'X',
     }
@@ -132,11 +145,67 @@ pub struct CalledProteome {
     pub proteins: Vec<Vec<u8>>,
     pub total_aa: u64,
     pub coding_density: f64,
+    /// Selected NCBI genetic code (`11` or `4`).
+    pub translation_table: u8,
 }
 
-/// Calls prokaryotic ORFs across all 6 reading frames with overlap pruning to suppress
-/// antisense shadow ORFs. Keeps ORFs with length >= `min_aa` amino acids (default 80).
+/// Calls prokaryotic ORFs using both NCBI translation table 11 and table 4,
+/// selecting table 4 when `cd4 - cd11 > 0.05 && cd4 > 0.7` (matching GTDB-Tk / CheckM2).
 pub fn call_orfs(contigs: &[FastaRecord], min_aa: usize) -> CalledProteome {
+    let p11 = call_orfs_with_table(contigs, min_aa, 11);
+    let p4 = call_orfs_with_table(contigs, min_aa, 4);
+    if (p4.coding_density - p11.coding_density > 0.05) && p4.coding_density > 0.7 {
+        p4
+    } else {
+        p11
+    }
+}
+
+/// Detects the preferred prokaryotic translation table (`4` or `11`) from up to 200 kb of contigs.
+pub fn detect_translation_table(contigs: &[FastaRecord], min_aa: usize) -> u8 {
+    const MAX_SAMPLE_BP: usize = 199_998;
+    let mut sample: Vec<FastaRecord> = Vec::new();
+    let mut acc_bp = 0usize;
+    for c in contigs {
+        if acc_bp >= MAX_SAMPLE_BP {
+            break;
+        }
+        let rem = MAX_SAMPLE_BP - acc_bp;
+        if c.seq.len() <= rem {
+            acc_bp += c.seq.len();
+            sample.push(FastaRecord {
+                id: c.id.clone(),
+                seq: c.seq.clone(),
+            });
+        } else {
+            let take = (rem / 3) * 3;
+            if take >= min_aa * 3 {
+                sample.push(FastaRecord {
+                    id: c.id.clone(),
+                    seq: c.seq[..take].to_vec(),
+                });
+            }
+            break;
+        }
+    }
+    if sample.is_empty() {
+        return 11;
+    }
+    call_orfs(&sample, min_aa).translation_table
+}
+
+/// Calls prokaryotic ORFs across all 6 reading frames for a specific translation table (`11` or `4`)
+/// with overlap pruning to suppress antisense shadow ORFs. Keeps ORFs with length >= `min_aa`.
+pub fn call_orfs_with_table(
+    contigs: &[FastaRecord],
+    min_aa: usize,
+    translation_table: u8,
+) -> CalledProteome {
+    let (codon_table, eff_table) = if translation_table == 4 {
+        (&CODON_TABLE_4, 4u8)
+    } else {
+        (&CODON_TABLE_11, 11u8)
+    };
     let mut proteins: Vec<Vec<u8>> = Vec::new();
     let mut total_aa: u64 = 0;
     let mut total_bp: u64 = 0;
@@ -155,7 +224,7 @@ pub fn call_orfs(contigs: &[FastaRecord], min_aa: usize) -> CalledProteome {
         let mut cands: Vec<CandidateOrf> = Vec::new();
 
         // Forward strand (frames 0, 1, 2)
-        extract_strand_orfs(seq, len, false, min_aa, &mut cands);
+        extract_strand_orfs(seq, len, false, min_aa, codon_table, &mut cands);
 
         // Reverse complement strand (frames 0, 1, 2)
         rc_buf.clear();
@@ -163,7 +232,7 @@ pub fn call_orfs(contigs: &[FastaRecord], min_aa: usize) -> CalledProteome {
         for &b in seq.iter().rev() {
             rc_buf.push(complement(b));
         }
-        extract_strand_orfs(&rc_buf, len, true, min_aa, &mut cands);
+        extract_strand_orfs(&rc_buf, len, true, min_aa, codon_table, &mut cands);
 
         // Sort longest-first and suppress antisense/frame shadow ORFs that overlap >75%
         // with an already accepted longer ORF.
@@ -192,10 +261,27 @@ pub fn call_orfs(contigs: &[FastaRecord], min_aa: usize) -> CalledProteome {
             }
             if max_ov * 4 <= span * 3 {
                 kept_intervals.push((cand.start_bp, cand.end_bp));
-                covered_bp += span as u64;
                 total_aa += cand.aa.len() as u64;
                 proteins.push(cand.aa);
             }
+        }
+
+        if !kept_intervals.is_empty() {
+            kept_intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+            let mut cur_s = kept_intervals[0].0;
+            let mut cur_e = kept_intervals[0].1;
+            for &(s, e) in &kept_intervals[1..] {
+                if s <= cur_e {
+                    if e > cur_e {
+                        cur_e = e;
+                    }
+                } else {
+                    covered_bp += (cur_e - cur_s) as u64;
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            covered_bp += (cur_e - cur_s) as u64;
         }
     }
 
@@ -209,6 +295,7 @@ pub fn call_orfs(contigs: &[FastaRecord], min_aa: usize) -> CalledProteome {
         proteins,
         total_aa,
         coding_density,
+        translation_table: eff_table,
     }
 }
 
@@ -217,6 +304,7 @@ fn extract_strand_orfs(
     contig_len: usize,
     is_rev: bool,
     min_aa: usize,
+    codon_table: &[u8; 64],
     out: &mut Vec<CandidateOrf>,
 ) {
     let n = strand.len();
@@ -231,7 +319,7 @@ fn extract_strand_orfs(
             let b0 = strand[pos];
             let b1 = strand[pos + 1];
             let b2 = strand[pos + 2];
-            let aa = translate_codon(b0, b1, b2);
+            let aa = translate_codon(b0, b1, b2, codon_table);
             if aa == b'*' {
                 flush_orf(
                     region_start,

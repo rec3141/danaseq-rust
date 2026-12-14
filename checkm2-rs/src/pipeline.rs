@@ -40,6 +40,16 @@ pub enum GeneCaller {
     Prodigal,
 }
 
+impl GeneCaller {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GeneCaller::Auto => "auto",
+            GeneCaller::OrfcallRs => "orfcall-rs",
+            GeneCaller::Prodigal => "prodigal",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PredictConfig {
     pub inputs: Vec<PathBuf>,
@@ -346,30 +356,44 @@ fn find_executable(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn resolve_gene_caller(pref: GeneCaller) -> Result<(GeneCaller, PathBuf), String> {
+/// Resolves the ORF caller binary using a custom executable lookup function.
+///
+/// In `GeneCaller::Auto` mode, prefers `prodigal` for CheckM2 1.1.0 feature parity
+/// and falls back to `orfcall-rs` when `prodigal` is not available.
+pub fn resolve_gene_caller_with<F>(
+    pref: GeneCaller,
+    find: F,
+) -> Result<(GeneCaller, PathBuf), String>
+where
+    F: Fn(&str, &[&str]) -> Option<PathBuf>,
+{
     let extra_rust: [&str; 0] = [];
     let extra_std = ["/usr/local/bin", "/usr/bin"];
     match pref {
         GeneCaller::OrfcallRs => {
-            let bin = find_executable("orfcall-rs", &extra_rust)
+            let bin = find("orfcall-rs", &extra_rust)
                 .ok_or_else(|| "Requested --gene-caller orfcall-rs but binary not found".to_string())?;
             Ok((GeneCaller::OrfcallRs, bin))
         }
         GeneCaller::Prodigal => {
-            let bin = find_executable("prodigal", &extra_std)
+            let bin = find("prodigal", &extra_std)
                 .ok_or_else(|| "Requested --gene-caller prodigal but binary not found".to_string())?;
             Ok((GeneCaller::Prodigal, bin))
         }
         GeneCaller::Auto => {
-            if let Some(bin) = find_executable("orfcall-rs", &extra_rust) {
-                Ok((GeneCaller::OrfcallRs, bin))
-            } else if let Some(bin) = find_executable("prodigal", &extra_std) {
+            if let Some(bin) = find("prodigal", &extra_std) {
                 Ok((GeneCaller::Prodigal, bin))
+            } else if let Some(bin) = find("orfcall-rs", &extra_rust) {
+                Ok((GeneCaller::OrfcallRs, bin))
             } else {
-                Err("Neither orfcall-rs nor prodigal found in PATH".to_string())
+                Err("Neither prodigal nor orfcall-rs found in PATH".to_string())
             }
         }
     }
+}
+
+fn resolve_gene_caller(pref: GeneCaller) -> Result<(GeneCaller, PathBuf), String> {
+    resolve_gene_caller_with(pref, find_executable)
 }
 
 fn run_single_bin_gene_call(
@@ -534,21 +558,41 @@ fn run_single_bin_gene_call(
     })
 }
 
+/// Returns an informational notice when a `.pdbidx` database routes alignment to `protalign-rs`.
+pub fn pdbidx_notice(db_path: &Path) -> Option<String> {
+    let is_pdbidx = db_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdbidx"))
+        .unwrap_or(false);
+    if is_pdbidx {
+        Some(format!(
+            "[checkm2-rs] Notice: using protalign-rs (.pdbidx) approximate DIAMOND alternative ({}); KO counts may deviate slightly from CheckM2+DIAMOND.",
+            db_path.display()
+        ))
+    } else {
+        None
+    }
+}
+
 fn run_diamond_alignment(
     faa_entries: &[(String, PathBuf)],
     diamond_dir: &Path,
     db_path: &Path,
     threads: usize,
     lowmem: bool,
+    quiet: bool,
 ) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(diamond_dir)
         .map_err(|e| format!("Failed to create '{}': {}", diamond_dir.display(), e))?;
 
-    let is_pdbidx = db_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("pdbidx"))
-        .unwrap_or(false);
+    let pdbidx_msg = pdbidx_notice(db_path);
+    let is_pdbidx = pdbidx_msg.is_some();
+    if let Some(msg) = pdbidx_msg {
+        if !quiet {
+            eprintln!("{}", msg);
+        }
+    }
 
     let aligner_bin = if is_pdbidx {
         find_executable("protalign-rs", &[])
@@ -926,6 +970,13 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
         fs::create_dir_all(&protein_dir)
             .map_err(|e| format!("Failed to create '{}': {}", protein_dir.display(), e))?;
         let (caller, caller_bin) = resolve_gene_caller(cfg.gene_caller)?;
+        if !cfg.quiet {
+            eprintln!(
+                "[checkm2-rs] Using gene caller: {} ({})",
+                caller.as_str(),
+                caller_bin.display()
+            );
+        }
         has_genome_cols = true;
 
         let next_idx = AtomicUsize::new(0);
@@ -1002,7 +1053,7 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
         found
     } else {
         let db_path = resolve_database_path(cfg.database_path.as_deref(), &assets.models_dir)?;
-        run_diamond_alignment(&faa_entries, &diamond_dir, &db_path, threads, cfg.lowmem)?
+        run_diamond_alignment(&faa_entries, &diamond_dir, &db_path, threads, cfg.lowmem, cfg.quiet)?
     };
 
     let diamond_refs: Vec<&Path> = diamond_files.iter().map(|p| p.as_path()).collect();

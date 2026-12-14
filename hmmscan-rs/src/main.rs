@@ -8,7 +8,9 @@ use std::process;
 
 use hmmscan_rs::fasta::ProteinDb;
 use hmmscan_rs::hmm::{parse_hmm_file, Profile};
-use hmmscan_rs::search::{run_search, write_summary_json, write_tblout, CutoffMode, SearchConfig};
+use hmmscan_rs::search::{
+    run_search, validate_cutoffs, write_summary_json, write_tblout, CutoffMode, SearchConfig,
+};
 
 fn print_usage() {
     eprintln!(
@@ -44,6 +46,24 @@ fn main() {
     }
 }
 
+fn set_cutoff_flag(
+    cutoff_flag: &mut Option<&'static str>,
+    target: &mut CutoffMode,
+    flag: &'static str,
+    mode: CutoffMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(prev) = *cutoff_flag {
+        return Err(format!(
+            "conflicting cutoff options '{}' and '{}' (choose only one of --cut_ga, --cut_tc, --cut_nc, -E, -T)",
+            prev, flag
+        )
+        .into());
+    }
+    *cutoff_flag = Some(flag);
+    *target = mode;
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.is_empty() {
@@ -65,6 +85,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut cfg = SearchConfig::default();
+    let mut cutoff_flag: Option<&'static str> = None;
     let mut tblout_path: Option<PathBuf> = None;
     let mut json_path: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -90,18 +111,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let v = raw_args.get(idx).ok_or("--json requires a file path")?;
                 json_path = Some(PathBuf::from(v));
             }
-            "--cut_ga" => cfg.cutoff = CutoffMode::CutGa,
-            "--cut_tc" => cfg.cutoff = CutoffMode::CutTc,
-            "--cut_nc" => cfg.cutoff = CutoffMode::CutNc,
+            "--cut_ga" => set_cutoff_flag(&mut cutoff_flag, &mut cfg.cutoff, "--cut_ga", CutoffMode::CutGa)?,
+            "--cut_tc" => set_cutoff_flag(&mut cutoff_flag, &mut cfg.cutoff, "--cut_tc", CutoffMode::CutTc)?,
+            "--cut_nc" => set_cutoff_flag(&mut cutoff_flag, &mut cfg.cutoff, "--cut_nc", CutoffMode::CutNc)?,
             "-E" | "--evalue" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("-E requires a float value")?;
-                cfg.cutoff = CutoffMode::Evalue(v.parse::<f64>()?);
+                set_cutoff_flag(
+                    &mut cutoff_flag,
+                    &mut cfg.cutoff,
+                    "-E",
+                    CutoffMode::Evalue(v.parse::<f64>()?),
+                )?;
             }
             "-T" | "--score" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("-T requires a float value")?;
-                cfg.cutoff = CutoffMode::Score(v.parse::<f64>()?);
+                set_cutoff_flag(
+                    &mut cutoff_flag,
+                    &mut cfg.cutoff,
+                    "-T",
+                    CutoffMode::Score(v.parse::<f64>()?),
+                )?;
             }
             "--domT" => {
                 idx += 1;
@@ -161,6 +192,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     };
 
+    validate_cutoffs(&profiles, &cfg)?;
     let db = ProteinDb::from_path(&faa_path)?;
     let result = run_search(&profiles, &db, &cfg);
 

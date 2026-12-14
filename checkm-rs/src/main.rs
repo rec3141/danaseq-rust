@@ -362,7 +362,7 @@ pub fn assign_mimag_tier(
     if *domain == DomainCall::LikelyEukarya {
         return "Eukarya";
     }
-    if completeness >= 90.0 && contamination < 5.0 {
+    if completeness > 90.0 && contamination < 5.0 {
         if !require_rna || (has_16s && has_23s && has_5s && unique_trna_aa >= 18) {
             return "HQ";
         }
@@ -744,7 +744,15 @@ OPTIONS:
   --threads, -t <N>           Worker threads (default: 2)
   --max-evalue <F64>          Max E-value for HMMER/DIAMOND hits (disables per-model cutoffs; default: 1e-5)
   --min-score <F64>           Min bit-score for HMMER/DIAMOND hits (disables per-model cutoffs; default: 30.0)
-  --no-model-cutoffs          Disable CheckM1 per-model GA/TC/NC cutoffs for --hmm-tblout"
+  --no-model-cutoffs          Disable CheckM1 per-model GA/TC/NC cutoffs for --hmm-tblout
+
+NOTES:
+  - MIMAG High-Quality (HQ) requires completeness > 90% and contamination < 5%
+    (plus 16S, 23S, 5S rRNAs and >= 18 unique tRNA amino acids when --mimag is set).
+  - Strain heterogeneity (`Strain_Het` in Additional_Notes) is estimated using a
+    marker bitscore (<= 5% relative difference) and contig GC (<= 0.03) proxy (or
+    DIAMOND pident >= 90% when --diamond-tsv is provided), rather than CheckM1's
+    >= 90% pairwise amino-acid identity (AAI) over aligned marker proteins."
     );
 }
 
@@ -769,7 +777,20 @@ mod tests {
             assign_mimag_tier(&DomainCall::Archaea, 92.0, 2.0, true, true, true, true, 15),
             "MQ"
         );
-        // Marker-only mode (require_rna=false): C>=90, X<5 -> HQ.
+        // MIMAG HQ requires completeness > 90.0 (not >= 90.0): exact 90.0 -> MQ.
+        assert_eq!(
+            assign_mimag_tier(&DomainCall::Bacteria, 90.0, 1.5, true, true, true, true, 20),
+            "MQ"
+        );
+        assert_eq!(
+            assign_mimag_tier(&DomainCall::Bacteria, 90.0, 1.5, false, false, false, false, 0),
+            "MQ"
+        );
+        assert_eq!(
+            assign_mimag_tier(&DomainCall::Bacteria, 90.01, 1.5, true, true, true, true, 20),
+            "HQ"
+        );
+        // Marker-only mode (require_rna=false): C>90, X<5 -> HQ.
         assert_eq!(
             assign_mimag_tier(&DomainCall::Bacteria, 92.0, 2.0, false, false, false, false, 0),
             "HQ"

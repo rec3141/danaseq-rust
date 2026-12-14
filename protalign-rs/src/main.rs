@@ -42,7 +42,11 @@ fn print_usage() {
          \x20 --marferret-rollup <FILE>       Write MarFERReT per-contig rollup TSV directly\n\
          \x20 --marferret-proteins <FILE>     Write MarFERReT per-protein annotated TSV directly\n\
          \x20 --taxonomy <FILE>               MarFERReT taxonomies.tab[.gz] for rollup\n\
-         \x20 --pfam <FILE>                   MarFERReT best_pfam_annotations.csv[.gz] for rollup",
+         \x20 --pfam <FILE>                   MarFERReT best_pfam_annotations.csv[.gz] for rollup\n\n\
+         NOTES:\n\
+         \x20 protalign-rs (.pdbidx) is an approximate DIAMOND alternative using fixed\n\
+         \x20 Murphy-11 spaced seeds. Its hit sets and resulting KO counts can deviate\n\
+         \x20 slightly from CheckM2+DIAMOND; use `makedb --sensitive` for higher recall.",
         env!("CARGO_PKG_VERSION")
     );
 }

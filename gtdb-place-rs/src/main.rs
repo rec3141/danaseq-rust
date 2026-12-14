@@ -67,11 +67,23 @@ CLASSIFY OPTIONS (auto-detects .gtdb v1 and .gtdb232 v2):
   --af-threshold <FLT>   Minimum AF (0..1) for Stage-1 species assignment (default: 0.50)
   --top-k <INT>          Top-k neighbors for Stage-2 AAI clade LCA (default: 5; min 8 on v2)
   --min-orf-aa <INT>     Minimum ORF length in aa for built-in ORF caller (default: 80)
+  --compat-pplacer-col   Populate pplacer_taxonomy with assigned taxonomy (default: N/A)
   --json <FILE>          Optional JSON summary output path
   --threads <INT>        Worker threads (default: 2)
 
 INSPECT OPTIONS:
-  --db <FILE>            Inspect a binary .gtdb or .gtdb232 reference database"
+  --db <FILE>            Inspect a binary .gtdb or .gtdb232 reference database
+
+NOTES:
+  - Stage-1 ANI screening estimates ANI from 21-mer survival (K_EFF_DNA21 = 18.2 on
+    subsampled skani markers) rather than base-level alignment; expect ~0.5-1% lineage-
+    dependent variance around the 95% species boundary relative to alignment-based skani.
+  - Stage-2 novel-species placement uses k-mer marker AAI, top-k clade LCA, and piecewise-
+    linear RED interpolation rather than pplacer phylogenetic tree placement. By default,
+    pplacer_taxonomy is set to \"N/A\" (opt in with --compat-pplacer-col) and warnings
+    includes \"RED estimated from marker AAI (not phylogenetic tree)\".
+  - Built-in ORF calling tests NCBI translation tables 11 and 4 and selects table 4 when
+    cd4 - cd11 > 0.05 and cd4 > 0.7."
     );
 }
 
@@ -445,6 +457,9 @@ fn cmd_classify(args: &[String]) -> Result<(), String> {
                 cfg.min_orf_aa = next_arg(args, &mut i, "--min-orf-aa")?
                     .parse()
                     .map_err(|_| "invalid --min-orf-aa".to_string())?;
+            }
+            "--compat-pplacer-col" | "--compat_pplacer_col" => {
+                cfg.compat_pplacer_col = true;
             }
             "--genus-aai" => {
                 cfg.thresholds.genus_aai = next_arg(args, &mut i, "--genus-aai")?
