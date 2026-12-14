@@ -12,7 +12,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::align::{banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch};
-use crate::blosum::{bitscore, evalue, KA_K, KA_LAMBDA};
+use crate::blosum::{bitscore, evalue, evalue_spouge, KA_K, KA_LAMBDA};
+use crate::complexity::{cbs_adjust_score, mask_low_complexity};
 use crate::fasta::ProteinRecord;
 use crate::index::{PdbIndexMeta, ShapeTable};
 use crate::seeds::reduce_seq;
@@ -100,6 +101,10 @@ pub struct SearchOptions {
     pub min_qcov: f64,
     pub min_scov: f64,
     pub min_length: usize,
+    /// Enable SEG + short-period low-complexity query masking (matches DIAMOND `--masking 1`).
+    pub masking: bool,
+    /// Enable composition-based statistics score rescaling (matches DIAMOND `--comp-based-stats 1`).
+    pub comp_based_stats: bool,
     pub threads: usize,
 }
 
@@ -112,6 +117,8 @@ impl Default for SearchOptions {
             min_qcov: 0.0,
             min_scov: 0.0,
             min_length: 0,
+            masking: true,
+            comp_based_stats: true,
             threads: 2,
         }
     }
@@ -192,11 +199,22 @@ pub fn search_queries(
         min_raw_score_for_evalue(250, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
     let stage1_min_ungapped = (typical_min_raw * 34 / 100).clamp(24, 38);
 
-    // Precompute reduced Murphy-11 sequences once for all queries.
+    // Precompute low-complexity masked query views (when enabled) and Murphy-11 reduced sequences.
+    let query_masked: Vec<Vec<u8>> = if opts.masking {
+        queries.iter().map(|q| mask_low_complexity(&q.seq)).collect()
+    } else {
+        Vec::new()
+    };
+    let query_aln_seqs: Vec<&[u8]> = if opts.masking {
+        query_masked.iter().map(|v| v.as_slice()).collect()
+    } else {
+        queries.iter().map(|q| q.seq.as_slice()).collect()
+    };
+
     let mut query_reduced: Vec<Vec<u8>> = Vec::with_capacity(queries.len());
-    for q in queries {
-        let mut r = Vec::with_capacity(q.seq.len());
-        reduce_seq(&q.seq, &mut r);
+    for &seq in &query_aln_seqs {
+        let mut r = Vec::with_capacity(seq.len());
+        reduce_seq(seq, &mut r);
         query_reduced.push(r);
     }
 
@@ -220,7 +238,7 @@ pub fn search_queries(
                 let take = chunk_size.min(queries.len() - start_q);
                 let (slice, rest) = rem_cands.split_at_mut(take);
                 rem_cands = rest;
-                let q_slice = &queries[start_q..start_q + take];
+                let q_slice = &query_aln_seqs[start_q..start_q + take];
                 let qr_slice = &query_reduced[start_q..start_q + take];
                 let table_ref: &ShapeTable = &table;
                 s.spawn(move || {
@@ -251,6 +269,7 @@ pub fn search_queries(
         for _ in 0..threads {
             let next_ref = &next_idx;
             let cands_ref = &per_query_cands;
+            let aln_seqs_ref = &query_aln_seqs;
             handles.push(s.spawn(move || {
                 let mut scratch = AlignScratch::default();
                 let mut local = Vec::new();
@@ -267,6 +286,7 @@ pub fn search_queries(
                         let hits = align_query_candidates(
                             meta,
                             qi,
+                            aln_seqs_ref[qi],
                             &queries[qi].seq,
                             &cands_ref[qi],
                             opts,
@@ -302,7 +322,7 @@ fn seed_extend_worker(
     table: &ShapeTable,
     shape: crate::seeds::SpacedSeed,
     min_ungapped_score: i32,
-    queries: &[ProteinRecord],
+    query_seqs: &[&[u8]],
     query_reduced: &[Vec<u8>],
     out_cands: &mut [Vec<DiagCandidate>],
 ) {
@@ -310,8 +330,8 @@ fn seed_extend_worker(
     let mut diag_cache = vec![DiagCacheSlot::default(); DIAG_CACHE_SIZE];
     let mut stamp = 1u32;
 
-    for idx in 0..queries.len() {
-        let q_seq = &queries[idx].seq;
+    for idx in 0..query_seqs.len() {
+        let q_seq = query_seqs[idx];
         let q_red = &query_reduced[idx];
         if q_seq.len() < span {
             continue;
@@ -415,6 +435,7 @@ fn align_query_candidates(
     meta: &PdbIndexMeta,
     query_idx: usize,
     q_seq: &[u8],
+    q_raw_seq: &[u8],
     raw_cands: &[DiagCandidate],
     opts: &SearchOptions,
     scratch: &mut AlignScratch,
@@ -516,7 +537,8 @@ fn align_query_candidates(
             g.d_hi_core + screen_pad,
             scratch,
         );
-        if raw_score < min_raw {
+        // Exact per-subject Spouge FSC upper bound (CBS never inflates score above raw_score).
+        if raw_score <= 0 || evalue_spouge(raw_score, qlen, s_seq.len(), meta.total_residues) > opts.max_evalue {
             continue;
         }
         if hits.len() >= opts.max_target_seqs && raw_score < worst_kept_score {
@@ -534,7 +556,15 @@ fn align_query_candidates(
             Some(a) => a,
             None => continue,
         };
-        let ev = evalue(aln.score, qlen, meta.total_residues, meta.num_seqs as u64);
+        let final_score = if opts.comp_based_stats {
+            cbs_adjust_score(aln.score, q_raw_seq, s_seq)
+        } else {
+            aln.score
+        };
+        if final_score <= 0 {
+            continue;
+        }
+        let ev = evalue_spouge(final_score, qlen, s_seq.len(), meta.total_residues);
         if ev > opts.max_evalue {
             continue;
         }
@@ -552,8 +582,8 @@ fn align_query_candidates(
         hits.push(SearchHit {
             query_idx,
             subject_idx: g.seq_id,
-            raw_score: aln.score,
-            bitscore: bitscore(aln.score),
+            raw_score: final_score,
+            bitscore: bitscore(final_score),
             evalue: ev,
             pident: pid,
             aln_len: aln.aln_len,

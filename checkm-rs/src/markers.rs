@@ -440,6 +440,72 @@ pub struct MarkerHit {
     pub pident: f32,
 }
 
+/// Static Pfam accession -> clan ID mapping for the embedded CheckM1 207 marker set,
+/// sorted by Pfam accession for binary search (from CheckM1 `Pfam-A.hmm.dat`).
+static CHECKM1_PFAM_CLANS: &[(&str, &str)] = &[
+    ("PF00164", "CL0021"),
+    ("PF00181", "CL0021"),
+    ("PF00276", "CL0221"),
+    ("PF00333", "CL0196"),
+    ("PF00366", "CL0021"),
+    ("PF00398", "CL0063"),
+    ("PF00411", "CL0267"),
+    ("PF00416", "CL0303"),
+    ("PF00562", "CL0410"),
+    ("PF00679", "CL0437"),
+    ("PF00687", "CL0480"),
+    ("PF00749", "CL0039"),
+    ("PF00750", "CL0039"),
+    ("PF00752", "CL0280"),
+    ("PF00831", "CL0346"),
+    ("PF00861", "CL0267"),
+    ("PF00867", "CL0464"),
+    ("PF01121", "CL0023"),
+    ("PF01157", "CL0107"),
+    ("PF01193", "CL0509"),
+    ("PF01246", "CL0175"),
+    ("PF01269", "CL0063"),
+    ("PF01287", "CL0021"),
+    ("PF01351", "CL0219"),
+    ("PF01409", "CL0040"),
+    ("PF01667", "CL0167"),
+    ("PF01746", "CL0098"),
+    ("PF01780", "CL0167"),
+    ("PF01795", "CL0063"),
+    ("PF01864", "CL0234"),
+    ("PF01981", "CL0305"),
+    ("PF02005", "CL0063"),
+    ("PF02367", "CL0023"),
+    ("PF02912", "CL0298"),
+    ("PF03439", "CL0439"),
+    ("PF03719", "CL0329"),
+    ("PF03764", "CL0329"),
+    ("PF03874", "CL0426"),
+    ("PF03876", "CL0319"),
+    ("PF03947", "CL0107"),
+    ("PF04127", "CL0063"),
+    ("PF04919", "CL0198"),
+    ("PF05221", "CL0325"),
+    ("PF05746", "CL0258"),
+    ("PF06026", "CL0246"),
+    ("PF06071", "CL0072"),
+    ("PF06418", "CL0023"),
+    ("PF08459", "CL0189"),
+    ("PF09377", "CL0437"),
+    ("PF13184", "CL0007"),
+    ("PF13603", "CL0039"),
+    ("PF13656", "CL0509"),
+    ("PF13685", "CL0224"),
+];
+
+/// Looks up the Pfam clan ID for a normalized marker accession (e.g. `"PF00181" -> Some("CL0021")`).
+pub fn checkm1_pfam_clan(norm_acc: &str) -> Option<&'static str> {
+    CHECKM1_PFAM_CLANS
+        .binary_search_by_key(&norm_acc, |&(acc, _)| acc)
+        .ok()
+        .map(|idx| CHECKM1_PFAM_CLANS[idx].1)
+}
+
 /// Weighted domain marker model supporting CheckM1 collocated sets and flat profiles.
 #[derive(Debug, Clone)]
 pub struct MarkerModel {
@@ -450,6 +516,8 @@ pub struct MarkerModel {
     pub domain_weights: Vec<Vec<f64>>,
     /// Optional per-marker HMM bit-score cutoffs indexed by `marker_id`.
     pub marker_cutoffs: Vec<Option<ModelCutoffs>>,
+    /// Optional Pfam clan ID indexed by `marker_id`.
+    pub marker_clans: Vec<Option<&'static str>>,
     pub bacteria_idx: Option<usize>,
     pub archaea_idx: Option<usize>,
     pub model_label: String,
@@ -523,6 +591,10 @@ impl MarkerModel {
             .iter()
             .map(|m| checkm1_model_cutoffs(m))
             .collect();
+        let marker_clans: Vec<Option<&'static str>> = all_markers
+            .iter()
+            .map(|m| checkm1_pfam_clan(m))
+            .collect();
         let mut domain_names = Vec::with_capacity(sets_by_domain.len());
         let mut domain_weights = Vec::with_capacity(sets_by_domain.len());
         let mut bacteria_idx = None;
@@ -556,10 +628,16 @@ impl MarkerModel {
             domain_names,
             domain_weights,
             marker_cutoffs,
+            marker_clans,
             bacteria_idx,
             archaea_idx,
             model_label: label.to_string(),
         }
+    }
+
+    /// Returns the Pfam clan ID for `marker_id`, if it belongs to a known Pfam clan.
+    pub fn pfam_clan(&self, marker_id: u16) -> Option<&'static str> {
+        self.marker_clans.get(marker_id as usize).copied().flatten()
     }
 
     /// Resolves a raw marker accession (handling `.hmm`/`.HMM` and Pfam `.version` suffixes).

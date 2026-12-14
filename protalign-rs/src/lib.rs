@@ -1,5 +1,6 @@
 pub mod align;
 pub mod blosum;
+pub mod complexity;
 pub mod fasta;
 pub mod index;
 pub mod marferret;

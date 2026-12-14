@@ -288,24 +288,24 @@ pub fn classify_domain(
         .max(markers.completeness);
 
     if has_sequence && stats.total_bp >= 5_000 {
-        // Protect unambiguous high-completeness prokaryotes (e.g. pseudogene-rich endosymbionts)
-        // unless coding density and operon signal are overwhelmingly non-prokaryotic.
-        let not_complete_prok = !has_markers || max_prok_comp < 75.0;
+        // Require non-trivial gene density so random/blank DNA maps to Unknown (LQ),
+        // and never override bins with meaningful prokaryotic marker completeness (>= 15%).
+        let has_genes = stats.coding_density >= 0.05 && stats.total_coding_sequences >= 5;
+        let not_prok_markers = !has_markers || max_prok_comp < 15.0;
 
-        let low_cd_euk = stats.coding_density < 0.65
-            && (stats.operon_gap_frac < 0.20
-                || stats.mean_orf_bp < 900.0
-                || stats.n_adj_pairs < 20);
+        let low_cd_euk = has_genes
+            && stats.coding_density < 0.55
+            && stats.operon_gap_frac < 0.20
+            && stats.sd_ratio < 0.25;
 
-        let compact_yeast_euk = stats.coding_density < 0.78
+        let compact_yeast_euk = has_genes
+            && stats.coding_density < 0.78
             && stats.n_adj_pairs >= 50
             && stats.operon_gap_frac < 0.16
             && stats.same_strand_ratio < 0.60
             && stats.sd_ratio < 0.20;
 
-        let extreme_non_prok = stats.coding_density < 0.45 && stats.operon_gap_frac < 0.10;
-
-        if (not_complete_prok && (low_cd_euk || compact_yeast_euk)) || extreme_non_prok {
+        if not_prok_markers && (low_cd_euk || compact_yeast_euk) {
             let note = format!(
                 "Likely_Eukarya(cd={:.3},operon={:.3},sd={:.3},same_strand={:.3})",
                 stats.coding_density, stats.operon_gap_frac, stats.sd_ratio, stats.same_strand_ratio
@@ -559,13 +559,44 @@ mod tests {
             id: "euk_1".to_string(),
             seq: euk_seq,
         }]);
-        assert!(euk_stats.coding_density < 0.40);
-        let mut arc_false = MarkerScore::default();
-        arc_false.best_domain = "Archaea".to_string();
-        arc_false.completeness = 48.0;
-        arc_false.archaea_completeness = 48.0;
-        let (dom_e, note) = classify_domain(&euk_stats, &arc_false, true, true);
+        assert!(euk_stats.coding_density >= 0.05 && euk_stats.coding_density < 0.40);
+
+        // True eukaryotic bin with low prokaryotic marker completeness (< 15%) -> Likely_Eukarya.
+        let mut low_markers = MarkerScore::default();
+        low_markers.best_domain = "Archaea".to_string();
+        low_markers.completeness = 8.0;
+        low_markers.archaea_completeness = 8.0;
+        let (dom_e, note) = classify_domain(&euk_stats, &low_markers, true, true);
         assert_eq!(dom_e, DomainCall::LikelyEukarya);
         assert!(note.is_some());
+
+        // Low-completeness prokaryotic bin (>= 15% markers) must NOT be overridden as Likely_Eukarya.
+        let mut low_prok = MarkerScore::default();
+        low_prok.best_domain = "Bacteria".to_string();
+        low_prok.completeness = 22.0;
+        low_prok.bacteria_completeness = 22.0;
+        let (dom_lp, note_lp) = classify_domain(&euk_stats, &low_prok, true, true);
+        assert_eq!(dom_lp, DomainCall::Bacteria);
+        assert!(note_lp.is_none());
+
+        // Frameshifted bacterial genome (cd ~ 0.50, completeness 60%) stays Bacteria.
+        let mut frameshift_stats = euk_stats.clone();
+        frameshift_stats.coding_density = 0.50;
+        let mut fs_markers = MarkerScore::default();
+        fs_markers.best_domain = "Bacteria".to_string();
+        fs_markers.completeness = 60.0;
+        fs_markers.bacteria_completeness = 60.0;
+        let (dom_fs, _) = classify_domain(&frameshift_stats, &fs_markers, true, true);
+        assert_eq!(dom_fs, DomainCall::Bacteria);
+
+        // Shuffled / random DNA with near-zero coding density maps to Unknown, not Likely_Eukarya.
+        let mut blank_stats = AssemblyOrfStats::default();
+        blank_stats.total_bp = 500_000;
+        blank_stats.coding_density = 0.02;
+        blank_stats.total_coding_sequences = 2;
+        let empty_markers = MarkerScore::default();
+        let (dom_rand, note_rand) = classify_domain(&blank_stats, &empty_markers, true, false);
+        assert_eq!(dom_rand, DomainCall::Unknown);
+        assert!(note_rand.is_none());
     }
 }

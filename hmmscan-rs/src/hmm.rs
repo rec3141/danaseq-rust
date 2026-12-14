@@ -183,9 +183,9 @@ impl Profile {
                 em_ratio[a * stride + k] = ratio_m as f32;
                 em_lod[a * stride + k] = ratio_m.ln() as f32;
 
-                let ratio_i = (model.ins_emit[k][a] / AA_BG[a]).max(1e-30);
-                ei_ratio[a * stride + k] = ratio_i as f32;
-                ei_lod[a * stride + k] = ratio_i.ln() as f32;
+                // HMMER3 hardwires insert emissions to background f (odds ratio 1.0, log-odds 0.0).
+                ei_ratio[a * stride + k] = 1.0;
+                ei_lod[a * stride + k] = 0.0;
             }
             // Degenerate residue index 20 gets neutral log-odds 0.0 (odds ratio 1.0).
             em_lod[(DEGEN_IDX as usize) * stride + k] = 0.0;

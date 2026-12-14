@@ -372,23 +372,166 @@ pub fn load_markers_json(
     Ok(out)
 }
 
-/// Extracts the parent contig ID from a Prodigal protein ID (`contig_123` -> `contig`).
-pub fn protein_id_to_contig(prot_id: &str) -> &str {
+/// Splits a Prodigal / CheckM2 protein ID (`[binΩ]<contig>_<orf_num>`) into
+/// `(contig_id, Some(orf_num))`, or `(contig_id, None)` when no numeric ORF suffix is present.
+pub fn parse_protein_contig_and_orf(prot_id: &str) -> (&str, Option<u64>) {
     // Handle CheckM2 `binΩcontig_orf` prefix when present.
     let base = prot_id.rsplit('Ω').next().unwrap_or(prot_id);
     if let Some(idx) = base.rfind('_') {
         let suffix = &base[idx + 1..];
         if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return &base[..idx];
+            if let Ok(num) = suffix.parse::<u64>() {
+                return (&base[..idx], Some(num));
+            }
         }
     }
-    base
+    (base, None)
+}
+
+/// Extracts the parent contig ID from a Prodigal protein ID (`contig_123` -> `contig`).
+#[cfg(test)]
+pub fn protein_id_to_contig(prot_id: &str) -> &str {
+    parse_protein_contig_and_orf(prot_id).0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HmmerProtHit {
+    marker_id: u16,
+    bitscore: f32,
+    evalue: f64,
+    /// Alignment coordinates `(ali_from, ali_to)` on the protein when parsed from `--domtblout`.
+    ali_range: Option<(usize, usize)>,
+}
+
+/// Returns true when two hits on the same protein overlap in alignment coordinates,
+/// or when either hit lacks alignment coordinates (`--tblout` mode).
+#[inline]
+fn regions_overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool {
+    match (a, b) {
+        (Some((sa, ea)), Some((sb, eb))) => sa < eb && sb < ea,
+        _ => true,
+    }
+}
+
+/// Resolves Pfam clan overlaps per protein, keeping the highest-bitscore hit for each
+/// overlapping region within a Pfam clan (CheckM1 `pfam.filterHitsFromSameClan`).
+fn filter_pfam_clans_per_protein(
+    best_per_prot: HashMap<(String, u16), HmmerProtHit>,
+    model: &MarkerModel,
+) -> Vec<(String, u16, f32)> {
+    let mut by_prot: HashMap<String, Vec<HmmerProtHit>> = HashMap::new();
+    for ((prot_id, _), hit) in best_per_prot {
+        by_prot.entry(prot_id).or_default().push(hit);
+    }
+
+    let mut kept_all = Vec::new();
+    for (prot_id, mut hits) in by_prot {
+        if hits.len() == 1 {
+            let h = hits[0];
+            kept_all.push((prot_id, h.marker_id, h.bitscore));
+            continue;
+        }
+        // Highest bitscore wins; break ties by lower E-value, then marker_id.
+        hits.sort_by(|a, b| {
+            b.bitscore
+                .total_cmp(&a.bitscore)
+                .then_with(|| a.evalue.total_cmp(&b.evalue))
+                .then_with(|| a.marker_id.cmp(&b.marker_id))
+        });
+
+        let mut kept: Vec<(Option<&'static str>, HmmerProtHit)> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let clan = model.pfam_clan(hit.marker_id);
+            let shadowed = if let Some(cl) = clan {
+                kept.iter().any(|&(k_clan, k_hit)| {
+                    k_clan == Some(cl) && regions_overlap(hit.ali_range, k_hit.ali_range)
+                })
+            } else {
+                false
+            };
+            if !shadowed {
+                kept.push((clan, hit));
+            }
+        }
+
+        for (_, h) in kept {
+            kept_all.push((prot_id.clone(), h.marker_id, h.bitscore));
+        }
+    }
+    kept_all
+}
+
+/// Collapses contiguous adjacent split-ORF runs (`orf[k] == orf[k - 1] + 1`) hitting the same
+/// marker on the same contig into a single `MarkerHit` keeping the highest bitscore
+/// (CheckM1 `identifyAdjacentMarkerGenes`).
+fn merge_adjacent_orf_hits(
+    prot_hits: impl IntoIterator<Item = (String, u16, f32, f32)>,
+) -> HashMap<String, Vec<MarkerHit>> {
+    let mut by_contig_marker: HashMap<(String, u16), (Vec<(u64, f32, f32)>, Vec<(f32, f32)>)> =
+        HashMap::new();
+
+    for (prot_id, mid, bitscore, pident) in prot_hits {
+        let (contig, orf_opt) = parse_protein_contig_and_orf(&prot_id);
+        let entry = by_contig_marker
+            .entry((contig.to_owned(), mid))
+            .or_default();
+        if let Some(orf_num) = orf_opt {
+            entry.0.push((orf_num, bitscore, pident));
+        } else {
+            entry.1.push((bitscore, pident));
+        }
+    }
+
+    let mut out: HashMap<String, Vec<MarkerHit>> = HashMap::new();
+    for ((contig, mid), (mut numbered, unnumbered)) in by_contig_marker {
+        let dest = out.entry(contig).or_default();
+
+        if !numbered.is_empty() {
+            numbered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut prev_orf = numbered[0].0;
+            let mut best_sc = numbered[0].1;
+            let mut best_pid = numbered[0].2;
+
+            for &(orf, sc, pid) in &numbered[1..] {
+                if orf <= prev_orf.saturating_add(1) {
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_pid = pid;
+                    }
+                    prev_orf = orf;
+                } else {
+                    dest.push(MarkerHit {
+                        marker_id: mid,
+                        bitscore: best_sc,
+                        pident: best_pid,
+                    });
+                    prev_orf = orf;
+                    best_sc = sc;
+                    best_pid = pid;
+                }
+            }
+            dest.push(MarkerHit {
+                marker_id: mid,
+                bitscore: best_sc,
+                pident: best_pid,
+            });
+        }
+
+        for (bitscore, pident) in unnumbered {
+            dest.push(MarkerHit {
+                marker_id: mid,
+                bitscore,
+                pident,
+            });
+        }
+    }
+    out
 }
 
 /// Loads HMMER3 `--tblout` or `--domtblout` hits into `contig_id -> Vec<MarkerHit>`.
 /// Detects `--domtblout` vs `--tblout` per row, applies CheckM1 `vetHit` per-model cutoffs
-/// (or generic `max_evalue`/`min_score` when `use_model_cutoffs` is false), and retains the
-/// highest bit-score per `(protein_id, marker_id)`.
+/// (or generic `max_evalue`/`min_score` when `use_model_cutoffs` is false), resolves Pfam
+/// clan overlaps per protein, and merges adjacent split-ORF hits on the same contig.
 pub fn load_hmmer_tblout(
     path: &Path,
     model: &MarkerModel,
@@ -397,7 +540,7 @@ pub fn load_hmmer_tblout(
     use_model_cutoffs: bool,
 ) -> Result<HashMap<String, Vec<MarkerHit>>, String> {
     let mut reader = open_maybe_gz(path)?;
-    let mut best_per_prot: HashMap<(String, u16), f32> = HashMap::new();
+    let mut best_per_prot: HashMap<(String, u16), HmmerProtHit> = HashMap::new();
     let mut line = String::new();
 
     loop {
@@ -426,33 +569,42 @@ pub fn load_hmmer_tblout(
             && cols[9].parse::<usize>().is_ok()
             && cols[10].parse::<usize>().is_ok();
 
-        let (query_name, query_acc, evalue, full_score, dom_score, ali_cov) = if is_domtbl {
-            let (Ok(qlen), Ok(ev), Ok(sc), Ok(dsc), Ok(ali_from), Ok(ali_to)) = (
-                cols[5].parse::<usize>(),
-                cols[6].parse::<f64>(),
-                cols[7].parse::<f64>(),
-                cols[13].parse::<f64>(),
-                cols[17].parse::<usize>(),
-                cols[18].parse::<usize>(),
-            ) else {
-                continue;
-            };
-            let cov = if qlen > 0 {
-                Some((ali_to.saturating_sub(ali_from)) as f64 / (qlen as f64))
+        let (query_name, query_acc, evalue, full_score, dom_score, ali_cov, ali_range) =
+            if is_domtbl {
+                let (Ok(qlen), Ok(ev), Ok(sc), Ok(dsc), Ok(ali_from), Ok(ali_to)) = (
+                    cols[5].parse::<usize>(),
+                    cols[6].parse::<f64>(),
+                    cols[7].parse::<f64>(),
+                    cols[13].parse::<f64>(),
+                    cols[17].parse::<usize>(),
+                    cols[18].parse::<usize>(),
+                ) else {
+                    continue;
+                };
+                let cov = if qlen > 0 {
+                    Some((ali_to.saturating_sub(ali_from)) as f64 / (qlen as f64))
+                } else {
+                    None
+                };
+                (
+                    cols[3],
+                    cols[4],
+                    ev,
+                    sc,
+                    dsc,
+                    cov,
+                    Some((ali_from, ali_to)),
+                )
             } else {
-                None
+                let (Ok(ev), Ok(sc)) = (cols[4].parse::<f64>(), cols[5].parse::<f64>()) else {
+                    continue;
+                };
+                let dsc = cols
+                    .get(8)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(sc);
+                (cols[2], cols[3], ev, sc, dsc, None, None)
             };
-            (cols[3], cols[4], ev, sc, dsc, cov)
-        } else {
-            let (Ok(ev), Ok(sc)) = (cols[4].parse::<f64>(), cols[5].parse::<f64>()) else {
-                continue;
-            };
-            let dsc = cols
-                .get(8)
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(sc);
-            (cols[2], cols[3], ev, sc, dsc, None)
-        };
 
         // Resolve marker from either query accession or query name.
         let mid = match model
@@ -477,27 +629,28 @@ pub fn load_hmmer_tblout(
         }
 
         let key = (target_prot.to_owned(), mid);
-        let sc32 = full_score as f32;
+        let cand = HmmerProtHit {
+            marker_id: mid,
+            bitscore: full_score as f32,
+            evalue,
+            ali_range,
+        };
         best_per_prot
             .entry(key)
             .and_modify(|v| {
-                if sc32 > *v {
-                    *v = sc32;
+                if cand.bitscore > v.bitscore {
+                    *v = cand;
                 }
             })
-            .or_insert(sc32);
+            .or_insert(cand);
     }
 
-    let mut out: HashMap<String, Vec<MarkerHit>> = HashMap::new();
-    for ((prot_id, mid), bitscore) in best_per_prot {
-        let contig = protein_id_to_contig(&prot_id).to_owned();
-        out.entry(contig).or_default().push(MarkerHit {
-            marker_id: mid,
-            bitscore,
-            pident: 0.0,
-        });
-    }
-    Ok(out)
+    let clan_filtered = filter_pfam_clans_per_protein(best_per_prot, model);
+    Ok(merge_adjacent_orf_hits(
+        clan_filtered
+            .into_iter()
+            .map(|(prot_id, mid, sc)| (prot_id, mid, sc, 0.0)),
+    ))
 }
 
 /// Loads DIAMOND BLASTP outfmt 6 hits into `contig_id -> Vec<MarkerHit>`.
@@ -556,16 +709,11 @@ pub fn load_diamond_tsv(
         }
     }
 
-    let mut out: HashMap<String, Vec<MarkerHit>> = HashMap::new();
-    for ((prot_id, mid), (bitscore, pident)) in best_per_prot {
-        let contig = protein_id_to_contig(&prot_id).to_owned();
-        out.entry(contig).or_default().push(MarkerHit {
-            marker_id: mid,
-            bitscore,
-            pident,
-        });
-    }
-    Ok(out)
+    Ok(merge_adjacent_orf_hits(
+        best_per_prot
+            .into_iter()
+            .map(|((prot_id, mid), (bitscore, pident))| (prot_id, mid, bitscore, pident)),
+    ))
 }
 
 #[cfg(test)]
@@ -645,7 +793,7 @@ contig2_1            -             60 Ribosomal_L39        PF00832.15    43   2.
         // - contigC_1: PF00181 (GA = 27.1) seq=28.0 but dom=19.0 (< 27.1) -> REJECTED by vetHit
         let content = "\
 contigA_1  -  TIGR00967      TIGR00967   1.0e-90  300.0  0.0  1.1e-90  299.0  0.0  1.0  1  0  0  1  1  1  1  strong_tigr
-contigA_2  -  TIGR00967      TIGR00967   1.0e-20   80.0  0.0  1.2e-20   79.0  0.0  1.0  1  0  0  1  1  1  1  weak_paralog
+contigA_5  -  TIGR00967      TIGR00967   1.0e-20   80.0  0.0  1.2e-20   79.0  0.0  1.0  1  0  0  1  1  1  1  weak_paralog
 contigB_1  -  Ribosomal_L39  PF00832.15  1.0e-06   24.5  0.1  1.1e-06   24.2  0.1  1.0  1  0  0  1  1  1  1  real_pfam
 contigB_2  -  Ribosomal_L39  PF00832.15  1.0e-06   18.0  0.1  1.1e-06   17.8  0.1  1.0  1  0  0  1  1  1  1  below_ga
 contigC_1  -  Ribosomal_L2   PF00181.18  1.0e-07   28.0  0.2  2.0e-04   19.0  0.1  1.5  2  0  0  2  2  2  1  below_dom_ga
@@ -680,5 +828,132 @@ contigC_1  -  Ribosomal_L2   PF00181.18  1.0e-07   28.0  0.2  2.0e-04   19.0  0.
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_adjacent_split_orf_merging_prevents_false_contamination() {
+        let model = MarkerModel::embedded_checkm1();
+        let tmp = std::env::temp_dir().join(format!(
+            "checkm_rs_split_orf_{}.tblout",
+            std::process::id()
+        ));
+        // contigS has a marker split across 3 adjacent ORFs (10, 11, 12) -> must merge to 1 hit.
+        // contigD has two non-adjacent copies of the same marker (10 and 12) -> must stay 2 hits.
+        let content = "\
+contigS_10  -  TIGR00967  TIGR00967  1.0e-80  260.0  0.0  1.0e-80  259.0  0.0  1.0  1  0  0  1  1  1  1  frag_a
+contigS_11  -  TIGR00967  TIGR00967  1.0e-95  310.0  0.0  1.0e-95  309.0  0.0  1.0  1  0  0  1  1  1  1  frag_b
+contigS_12  -  TIGR00967  TIGR00967  1.0e-75  250.0  0.0  1.0e-75  249.0  0.0  1.0  1  0  0  1  1  1  1  frag_c
+contigD_10  -  TIGR00967  TIGR00967  1.0e-90  300.0  0.0  1.0e-90  299.0  0.0  1.0  1  0  0  1  1  1  1  copy_1
+contigD_12  -  TIGR00967  TIGR00967  1.0e-85  280.0  0.0  1.0e-85  279.0  0.0  1.0  1  0  0  1  1  1  1  copy_2
+";
+        fs::write(&tmp, content).unwrap();
+
+        let hits = load_hmmer_tblout(&tmp, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let split_hits = hits.get("contigS").expect("contigS present");
+        assert_eq!(split_hits.len(), 1, "3 adjacent split ORFs must collapse into 1 marker hit");
+        assert!((split_hits[0].bitscore - 310.0).abs() < 0.01, "merged hit keeps max bitscore");
+
+        let split_scored = model.score_hits(
+            &split_hits.iter().map(|&h| (h, 0.50f32)).collect::<Vec<_>>(),
+        );
+        assert_eq!(split_scored.contamination, 0.0, "merged split ORF must produce 0% contamination");
+
+        let dup_hits = hits.get("contigD").expect("contigD present");
+        assert_eq!(dup_hits.len(), 2, "non-adjacent ORFs (10, 12) must remain 2 distinct hits");
+        let dup_scored = model.score_hits(
+            &dup_hits.iter().map(|&h| (h, 0.50f32)).collect::<Vec<_>>(),
+        );
+        assert!(dup_scored.contamination > 0.0, "non-adjacent duplicate must count as contamination");
+    }
+
+    #[test]
+    fn test_pfam_clan_overlap_resolution_tblout_and_domtblout() {
+        let model = MarkerModel::embedded_checkm1();
+        let pf164 = model.lookup_marker("PF00164").unwrap();
+        let pf181 = model.lookup_marker("PF00181").unwrap();
+        let pf366 = model.lookup_marker("PF00366").unwrap();
+        assert_eq!(model.pfam_clan(pf164), Some("CL0021"));
+        assert_eq!(model.pfam_clan(pf181), Some("CL0021"));
+        assert_eq!(model.pfam_clan(pf366), Some("CL0021"));
+
+        // 1. --tblout: single protein hitting two CL0021 members keeps only the higher-bitscore hit.
+        let tmp_tbl = std::env::temp_dir().join(format!(
+            "checkm_rs_clan_{}.tblout",
+            std::process::id()
+        ));
+        let tbl_content = "\
+ctg1_1  -  Ribosom_S12_S23  PF00164.20  1.0e-40  140.0  0.1  1.1e-40  139.0  0.1  1.0  1  0  0  1  1  1  1  winner
+ctg1_1  -  Ribosomal_L2     PF00181.18  1.0e-12   55.0  0.1  1.2e-12   54.0  0.1  1.0  1  0  0  1  1  1  1  clan_mate
+ctg1_1  -  TIGR00967        TIGR00967   1.0e-90  300.0  0.0  1.0e-90  299.0  0.0  1.0  1  0  0  1  1  1  1  non_pfam
+";
+        fs::write(&tmp_tbl, tbl_content).unwrap();
+        let hits_tbl = load_hmmer_tblout(&tmp_tbl, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp_tbl);
+
+        let c1 = hits_tbl.get("ctg1").expect("ctg1 hits");
+        assert_eq!(c1.len(), 2, "weaker CL0021 clan-mate must be filtered while TIGR is kept");
+        assert!(c1.iter().any(|h| h.marker_id == pf164 && (h.bitscore - 140.0).abs() < 0.01));
+        assert!(!c1.iter().any(|h| h.marker_id == pf181));
+
+        // 2. --domtblout: overlapping CL0021 hits on ctg2_1 keep highest bitscore only,
+        //    while non-overlapping CL0021 hits on fusion protein ctg3_1 are both retained.
+        let tmp_dom = std::env::temp_dir().join(format!(
+            "checkm_rs_clan_{}.domtblout",
+            std::process::id()
+        ));
+        let dom_content = "\
+ctg2_1  -  250  Ribosom_S12_S23  PF00164.20  122  1.0e-40  140.0  0.1  1  1  1.0e-40  1.0e-40  139.0  0.1  1  120  10  130  10  130  0.98  overlap_winner
+ctg2_1  -  250  Ribosomal_L2     PF00181.18   77  1.0e-15   62.0  0.1  1  1  1.0e-15  1.0e-15   61.0  0.1  1   75  50  125  48  127  0.95  overlap_loser
+ctg3_1  -  400  Ribosom_S12_S23  PF00164.20  122  1.0e-40  140.0  0.1  1  1  1.0e-40  1.0e-40  139.0  0.1  1  120  10  130  10  130  0.98  fusion_domain1
+ctg3_1  -  400  Ribosomal_L2     PF00181.18   77  1.0e-18   72.0  0.1  1  1  1.0e-18  1.0e-18   71.0  0.1  1   75  220 295  218 298  0.97  fusion_domain2
+";
+        fs::write(&tmp_dom, dom_content).unwrap();
+        let hits_dom = load_hmmer_tblout(&tmp_dom, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp_dom);
+
+        let c2 = hits_dom.get("ctg2").expect("ctg2 hits");
+        assert_eq!(c2.len(), 1, "overlapping CL0021 region must keep only the winning PF00164");
+        assert_eq!(c2[0].marker_id, pf164);
+
+        let c3 = hits_dom.get("ctg3").expect("ctg3 hits");
+        assert_eq!(c3.len(), 2, "non-overlapping domains on a fusion protein must both be retained");
+        assert!(c3.iter().any(|h| h.marker_id == pf164));
+        assert!(c3.iter().any(|h| h.marker_id == pf181));
+    }
+
+    #[test]
+    fn test_load_diamond_tsv_parses_12_col_and_merges_adjacent_orfs() {
+        let model = MarkerModel::embedded_checkm1();
+        let tmp = std::env::temp_dir().join(format!(
+            "checkm_rs_dmnd_{}.tsv",
+            std::process::id()
+        ));
+        // Standard 12-column DIAMOND outfmt 6 TSV with:
+        // - contigX_3 and contigX_4 hitting PF00181 (adjacent split ORF -> merge to 1 hit, max bitscore)
+        // - contigX_9 hitting UniRef100~PF00181&TIGR00967 (non-adjacent PF00181 + multi-marker TIGR00967)
+        // - contigY_1 below min_score (rejected)
+        let content = "\
+contigX_3\tUniRef100_A~PF00181\t92.5\t75\t5\t0\t1\t75\t1\t75\t1.0e-30\t120.0
+contigX_4\tUniRef100_B~PF00181\t95.0\t76\t3\t0\t1\t76\t1\t76\t1.0e-40\t150.0
+contigX_9\tUniRef100_C~PF00181&TIGR00967\t88.0\t70\t8\t0\t1\t70\t1\t70\t1.0e-25\t110.0
+contigY_1\tUniRef100_D~PF00181\t50.0\t40\t20\t0\t1\t40\t1\t40\t1.0e-06\t25.0
+";
+        fs::write(&tmp, content).unwrap();
+        let hits = load_diamond_tsv(&tmp, &model, 1e-5, 30.0).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let pf181 = model.lookup_marker("PF00181").unwrap();
+        let tigr = model.lookup_marker("TIGR00967").unwrap();
+
+        let cx = hits.get("contigX").expect("contigX hits");
+        let pf181_hits: Vec<&MarkerHit> = cx.iter().filter(|h| h.marker_id == pf181).collect();
+        let tigr_hits: Vec<&MarkerHit> = cx.iter().filter(|h| h.marker_id == tigr).collect();
+        assert_eq!(pf181_hits.len(), 2, "ORFs 3+4 merge to 1, ORF 9 stays separate -> 2 hits");
+        assert!(pf181_hits.iter().any(|h| (h.bitscore - 150.0).abs() < 0.01 && (h.pident - 95.0).abs() < 0.01));
+        assert!(pf181_hits.iter().any(|h| (h.bitscore - 110.0).abs() < 0.01));
+        assert_eq!(tigr_hits.len(), 1);
+        assert!(!hits.contains_key("contigY"), "below min_score DIAMOND hit must be filtered");
     }
 }

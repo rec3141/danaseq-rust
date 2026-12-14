@@ -36,6 +36,8 @@ fn print_usage() {
          \x20 --query-cover <FLOAT>           Minimum query coverage % (default: 0)\n\
          \x20 --subject-cover <FLOAT>         Minimum subject coverage % (default: 0)\n\
          \x20 --min-length <N>                Minimum alignment length in aa (default: 0)\n\
+         \x20 --masking <0|1|none|seg|tantan> Low-complexity query masking (default: 1)\n\
+         \x20 --comp-based-stats <0|1>        Composition-based score adjustment (default: 1)\n\
          \x20 -t, --threads <N>               Number of worker threads (default: 2)\n\
          \x20 --marferret-rollup <FILE>       Write MarFERReT per-contig rollup TSV directly\n\
          \x20 --marferret-proteins <FILE>     Write MarFERReT per-protein annotated TSV directly\n\
@@ -206,6 +208,45 @@ fn run_blastp(args: &[String]) -> io::Result<()> {
                 opts.min_length = v.parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --min-length '{}'", v))
                 })?;
+            }
+            "--masking" => {
+                let v = next_arg(args, &mut i, "--masking")?;
+                opts.masking = match v.to_ascii_lowercase().as_str() {
+                    "0" | "none" | "false" | "off" => false,
+                    "1" | "seg" | "tantan" | "true" | "on" => true,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --masking '{}'", v),
+                        ));
+                    }
+                };
+            }
+            "--seg" => {
+                let v = next_arg(args, &mut i, "--seg")?;
+                opts.masking = match v.to_ascii_lowercase().as_str() {
+                    "no" | "0" | "false" => false,
+                    "yes" | "1" | "true" => true,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --seg '{}'", v),
+                        ));
+                    }
+                };
+            }
+            "--comp-based-stats" => {
+                let v = next_arg(args, &mut i, "--comp-based-stats")?;
+                opts.comp_based_stats = match v.to_ascii_lowercase().as_str() {
+                    "0" | "false" | "off" | "no" => false,
+                    "1" | "2" | "3" | "4" | "true" | "on" | "yes" => true,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --comp-based-stats '{}'", v),
+                        ));
+                    }
+                };
             }
             "--threads" | "-t" => {
                 let v = next_arg(args, &mut i, "--threads")?;

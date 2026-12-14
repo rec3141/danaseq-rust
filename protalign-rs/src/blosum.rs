@@ -12,6 +12,14 @@ pub const KA_K: f64 = 0.041;
 pub const KA_ALPHA: f64 = 1.9;
 pub const KA_BETA: f64 = -30.0;
 
+/// Spouge/Sheetlin/Park/Altschul Finite-Size Correction (FSC / ALP) parameters for
+/// BLOSUM62 with (11, 1) gap penalties (matching NCBI BLAST+ `blast_stat.c` & DIAMOND).
+pub const FSC_A_UNGAPPED: f64 = 0.7916;
+pub const FSC_ALPHA_UNGAPPED: f64 = 4.96466;
+pub const FSC_A: f64 = 1.90;
+pub const FSC_ALPHA: f64 = 42.6;
+pub const FSC_SIGMA: f64 = 43.6;
+
 /// Canonical 24-letter NCBI BLOSUM62 alphabet order:
 /// `A R N D C Q E G H I L K M F P S T W Y V B Z X *`
 pub const AA_CHARS: [u8; ALPHABET_SIZE] = *b"ARNDCQEGHILKMFPSTWYVBZX*";
@@ -151,17 +159,96 @@ pub fn length_adjustment(qlen: usize, db_residues: u64, db_seqs: u64) -> f64 {
     l
 }
 
-/// Computes the Karlin-Altschul E-value using BLAST edge-effect length adjustment.
+/// Complementary error function `erfc(x)` using the Press et al. Chebyshev approximation
+/// (fractional error `< 1.2e-7` across all real inputs, zero external dependencies).
+#[inline]
+fn erfc_approx(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = t
+        * (-z * z - 1.26551223
+            + t * (1.00002368
+                + t * (0.37409196
+                    + t * (0.09678418
+                        + t * (-0.18628806
+                            + t * (0.27886807
+                                + t * (-1.13520398
+                                    + t * (1.48851587
+                                        + t * (-0.82215223 + t * 0.17087277)))))))))
+            .exp();
+    if x >= 0.0 {
+        poly
+    } else {
+        2.0 - poly
+    }
+}
+
+/// Evaluates `(E[max(x - N(0, sd^2), 0)], Phi(x / sd))` stably across the entire real line,
+/// using the asymptotic Mills-ratio expansion for `z <= -5` to avoid cancellation.
+#[inline]
+fn normal_tail_expect(x: f64, sd: f64) -> (f64, f64) {
+    if sd <= 0.0 {
+        return if x > 0.0 { (x, 1.0) } else { (0.0, 0.0) };
+    }
+    let z = x / sd;
+    let inv_sqrt_2pi = 0.3989422804014327_f64;
+    let phi = (-0.5 * z * z).exp() * inv_sqrt_2pi;
+    if z > -5.0 {
+        let cdf = 0.5 * erfc_approx(-z * std::f64::consts::FRAC_1_SQRT_2);
+        let bar = (x * cdf + sd * phi).max(0.0);
+        (bar, cdf)
+    } else {
+        let iz = 1.0 / z;
+        let iz2 = iz * iz;
+        let cdf = (-phi * iz * (1.0 - iz2 + 3.0 * iz2 * iz2 - 15.0 * iz2 * iz2 * iz2)).max(0.0);
+        let bar = (sd * phi * iz2 * (1.0 - 3.0 * iz2 + 15.0 * iz2 * iz2 - 105.0 * iz2 * iz2 * iz2))
+            .max(0.0);
+        (bar, cdf)
+    }
+}
+
+/// Computes the Spouge/Sheetlin/Park/Altschul Finite-Size Correction E-value (`Blast_SpougeStoE`)
+/// for a gapped BLOSUM62 `(11, 1)` alignment of raw score `raw_score` between a query of length
+/// `qlen` and a subject of length `slen` in a database of `db_residues` total residues.
+#[inline]
+pub fn evalue_spouge(raw_score: i32, qlen: usize, slen: usize, db_residues: u64) -> f64 {
+    if qlen == 0 || slen == 0 || db_residues == 0 {
+        return f64::INFINITY;
+    }
+    let y = (raw_score as f64).max(0.0);
+    let m = qlen as f64;
+    let n = slen as f64;
+    let db = db_residues as f64;
+
+    let two_g = 2.0 * ((GAP_OPEN + GAP_EXTEND) as f64);
+    let b = two_g * (FSC_A_UNGAPPED - FSC_A);
+    let beta = two_g * (FSC_ALPHA_UNGAPPED - FSC_ALPHA);
+    let tau = two_g * (FSC_ALPHA_UNGAPPED - FSC_SIGMA);
+
+    let mu = (FSC_A * y + b).max(FSC_A_UNGAPPED * y);
+    let var = (FSC_ALPHA * y + beta).max(FSC_ALPHA_UNGAPPED * y);
+    let cov = (FSC_SIGMA * y + tau).max(FSC_ALPHA_UNGAPPED * y);
+
+    let sd = var.max(0.0).sqrt();
+    let (bar_m, pm) = normal_tail_expect(m - mu, sd);
+    let (bar_n, pn) = normal_tail_expect(n - mu, sd);
+    let area = (bar_m * bar_n + cov * pm * pn).max(0.0);
+
+    let scale = db / n;
+    let ev = scale * KA_K * area * (-KA_LAMBDA * y).exp();
+    if ev.is_nan() {
+        0.0
+    } else {
+        ev
+    }
+}
+
+/// Computes the Spouge FSC E-value using the database mean subject length when individual
+/// subject length is unavailable.
 #[inline]
 pub fn evalue(raw_score: i32, qlen: usize, db_residues: u64, db_seqs: u64) -> f64 {
-    let m = qlen as f64;
-    let n = db_residues as f64;
-    let d = db_seqs as f64;
-    let l = length_adjustment(qlen, db_residues, db_seqs);
-    let m_eff = (m - l).max(1.0);
-    let n_eff = (n - d * l).max(1.0);
-    let eff_space = m_eff * n_eff;
-    eff_space * KA_K * (-KA_LAMBDA * raw_score as f64).exp()
+    let avg_slen = (db_residues / db_seqs.max(1)).max(1) as usize;
+    evalue_spouge(raw_score, qlen, avg_slen, db_residues)
 }
 
 /// Encodes a protein ASCII byte slice into `0..24` BLOSUM62 indices.

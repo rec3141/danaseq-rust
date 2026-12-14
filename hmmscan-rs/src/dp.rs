@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 use crate::fasta::ALPH_SIZE;
 use crate::hmm::{Align16U8, Align32F32, Align32U8, EvdStats, Profile, NEG_INF};
 
-const LN2: f64 = std::f64::consts::LN_2;
 const INV_LN2: f64 = std::f64::consts::LOG2_E;
 const INV_LN2_F32: f32 = std::f64::consts::LOG2_E as f32;
 
@@ -783,50 +782,39 @@ unsafe fn msv_sse2(
     MsvOutcome::Score(msv_bits)
 }
 
-/// Fast HMMER3-style composition bias filter score in bits (`p7_bg_FilterScore` essence).
-/// Uses a 2-state HMM comparing background `f` against model average composition `COMPO`.
+/// HMMER3 2-state composition bias filter score in bits (`p7_bg_FilterScore`).
+/// State 0 emits background `f` (log-odds `0.0`, exit `p01 = 1/L`);
+/// State 1 emits model average composition `COMPO` (`compo_lod`, exit `p10 = 8/(M+8)`).
+/// Shared geometric length factors `p1 = L/(L+1)` and exit `1 - p1` cancel against Null1.
 pub fn bias_filter_bits(prof: &Profile, seq: &[u8]) -> f64 {
     let l = seq.len();
-    if l == 0 {
+    if l == 0 || prof.length == 0 {
         return 0.0;
     }
-    let lut = logsum_lut();
-    let lf = l as f64;
-    let t_loop = (lf / (lf + 3.0)).ln() as f32;
-    let t_move = (3.0 / (lf + 3.0)).ln() as f32;
-    let t_stay = (prof.length as f64 / (prof.length as f64 + 1.0)).ln() as f32;
-    let t_exit = (1.0 / (prof.length as f64 + 1.0)).ln() as f32;
-    let t_ej = (0.5_f64).ln() as f32;
+    let lf = (l as f64).max(2.0);
+    let mf = prof.length as f64;
+    let p01 = 1.0 / lf;
+    let p00 = 1.0 - p01;
+    let p10 = 8.0 / (mf + 8.0);
+    let p11 = 1.0 - p10;
 
-    let mut xn = 0.0_f32;
-    let mut xb = t_move;
-    let mut xm = NEG_INF;
-    let mut xj = NEG_INF;
-    let mut xc = NEG_INF;
+    let lp00 = p00.ln();
+    let lp01 = p01.ln();
+    let lp10 = p10.ln();
+    let lp11 = p11.ln();
 
+    // Start in background state 0 before residue 0 (equivalent to pi0 = 1 - 1/L, pi1 = 1/L).
+    let mut s0 = 0.0_f64;
+    let mut s1 = f64::NEG_INFINITY;
     for &a in seq {
-        let sc = prof.compo_lod[a as usize];
-        let m_cur = logsumexp_fast(xb, xm + t_stay, lut) + sc;
-        let xe = m_cur + t_exit;
-        let j_cur = logsumexp_fast(xj + t_loop, xe + t_ej, lut);
-        let c_cur = logsumexp_fast(xc + t_loop, xe + t_ej, lut);
-        let n_cur = xn + t_loop;
-        let b_cur = logsumexp_fast(n_cur + t_move, j_cur + t_move, lut);
-        xm = m_cur;
-        xj = j_cur;
-        xc = c_cur;
-        xn = n_cur;
-        xb = b_cur;
+        let sc = prof.compo_lod[a as usize] as f64;
+        let ns0 = logsumexp_exact(s0 + lp00, s1 + lp10);
+        let ns1 = logsumexp_exact(s0 + lp01, s1 + lp11) + sc;
+        s0 = ns0;
+        s1 = ns1;
     }
-    let tot = (xc + t_move) as f64;
-    let raw_bits = (tot - null1_nats(l)) * INV_LN2;
-    if raw_bits > 0.0 {
-        let omega = NULL2_OMEGA;
-        let corr = logsumexp_exact(0.0, omega.ln() + raw_bits * LN2) * INV_LN2;
-        corr.max(0.0)
-    } else {
-        0.0
-    }
+    let tot = logsumexp_exact(s0, s1);
+    (tot * INV_LN2).max(0.0)
 }
 
 /// Stage 2: Plan-7 Local Viterbi with AVX2 8-wide striped `f32` acceleration and exact scalar fallback.
@@ -1395,19 +1383,31 @@ pub fn forward_score_scalar(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) ->
     (tot_nats - null1_nats(l)) * INV_LN2
 }
 
-/// Unihit (`nj = 0`, single-domain) Forward score in bits on a subsequence `subseq`.
-fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f64 {
+/// Isolated-domain Forward score in bits on envelope subsequence `subseq` (length `Ld`)
+/// inside a target sequence of full length `full_len` (`L`).
+/// Matches HMMER3 `p7_domaindef.c`: evaluates a single domain (`E -> C` with `0.5`, no `J` loop)
+/// using the full-length `N/C` loop transitions `L/(L+3)` and `3/(L+3)`, adds
+/// `(L - Ld) * ln(L / (L + 3))` for flanking residues outside the envelope, and subtracts
+/// full-length `null1_nats(L)`.
+fn forward_envelope_bits(
+    prof: &Profile,
+    subseq: &[u8],
+    full_len: usize,
+    ws: &mut DpWorkspace,
+) -> f64 {
     let m = prof.length;
-    let l = subseq.len();
-    if l == 0 || m == 0 {
+    let ld = subseq.len();
+    if ld == 0 || m == 0 || full_len == 0 {
         return f64::NEG_INFINITY;
     }
     let stride = m + 1;
     let lut = logsum_lut();
 
-    let lf = l as f64;
-    let t_loop = (lf / (lf + 2.0)).ln() as f32;
-    let t_move = (2.0 / (lf + 2.0)).ln() as f32;
+    let lf = full_len as f64;
+    let t_loop_f64 = (lf / (lf + 3.0)).ln();
+    let t_loop = t_loop_f64 as f32;
+    let t_move = (3.0 / (lf + 3.0)).ln() as f32;
+    let t_ec = (0.5_f64).ln() as f32;
 
     ws.fwd_m_prev[..=m].fill(NEG_INF);
     ws.fwd_i_prev[..=m].fill(NEG_INF);
@@ -1455,7 +1455,7 @@ fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f
             }
         }
 
-        let c_cur = logsumexp_fast(x_c + t_loop, x_e, lut);
+        let c_cur = logsumexp_fast(x_c + t_loop, x_e + t_ec, lut);
         let n_cur = x_n + t_loop;
         let b_cur = n_cur + t_move;
 
@@ -1468,8 +1468,9 @@ fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f
         std::mem::swap(&mut ws.fwd_d_prev, &mut ws.fwd_d_cur);
     }
 
-    let tot_nats = (x_c + t_move) as f64;
-    (tot_nats - null1_nats(l)) * INV_LN2
+    let env_tot_nats = (x_c + t_move) as f64;
+    let flank_nats = (full_len.saturating_sub(ld) as f64) * t_loop_f64;
+    (env_tot_nats + flank_nats - null1_nats(full_len)) * INV_LN2
 }
 
 /// Stage 3b: Full Forward + Backward + Null2 composition bias + domain envelope post-processing.
@@ -1640,11 +1641,9 @@ pub fn evaluate_hit_full(
         b_c = b_c_cur;
     }
 
-    // Posterior aligned probabilities, expected domain count, and per-residue Null2 contributions.
+    // Posterior aligned probabilities and expected domain count.
     // Guarding `diff > -27.6` avoids calling `exp()` on negligible/subnormal cells (>99% of matrix).
     let mut exp_dom = 0.0_f64;
-    let mut null2_full = [0.0_f64; ALPH_SIZE + 1];
-    let mut z_emit_full = 0.0_f64;
 
     for i in 1..=l {
         let diff_e = (ws.fb_fe[i] as f64) + (ws.fb_be[i] as f64) - tot;
@@ -1652,103 +1651,80 @@ pub fn evaluate_hit_full(
             exp_dom += diff_e.exp();
         }
         let row = i * stride;
-        let mut pa = 0.0_f64;
+        let mut pm_sum = 0.0_f64;
+        let mut pi_sum = 0.0_f64;
         for k in 1..=m {
             let diff_m = (ws.fb_fm[row + k] as f64) + (ws.fb_bm[row + k] as f64) - tot;
             if diff_m > -27.6 {
-                let pm = diff_m.exp();
-                pa += pm;
-                for a in 0..ALPH_SIZE {
-                    null2_full[a] += pm * (prof.em_ratio[a * stride + k] as f64);
-                }
+                pm_sum += diff_m.exp();
             }
             if k < m {
                 let diff_i = (ws.fb_fi[row + k] as f64) + (ws.fb_bi[row + k] as f64) - tot;
                 if diff_i > -27.6 {
-                    let pi = diff_i.exp();
-                    pa += pi;
-                    for a in 0..ALPH_SIZE {
-                        null2_full[a] += pi * (prof.ei_ratio[a * stride + k] as f64);
-                    }
+                    pi_sum += diff_i.exp();
                 }
             }
         }
-        ws.p_align[i] = pa.clamp(0.0, 1.0) as f32;
-        z_emit_full += pa;
+        ws.p_align[i] = (pm_sum + pi_sum).clamp(0.0, 1.0) as f32;
     }
-
-    // Compute Null2 composition bias over the full alignment.
-    let compute_null2_bias = |start: usize, end: usize, null2_vec: &[f64; ALPH_SIZE + 1], z: f64, p_aln: &[f32]| -> f64 {
-        if !use_bias || z <= 1e-6 {
-            return 0.0;
-        }
-        let inv_z = 1.0 / z;
-        let mut ll = 0.0_f64;
-        for i in start..=end {
-            let a = seq[i - 1] as usize;
-            let pa = p_aln[i] as f64;
-            let ratio = if a < ALPH_SIZE { null2_vec[a] * inv_z } else { 1.0 };
-            let r = ((1.0 - pa) + pa * ratio).max(1e-30);
-            ll += r.ln();
-        }
-        let bias_nats = logsumexp_exact(0.0, NULL2_OMEGA.ln() + ll);
-        (bias_nats * INV_LN2).max(0.0)
-    };
-
-    let seq_bias = compute_null2_bias(1, l, &null2_full, z_emit_full, &ws.p_align);
-    let seq_score = raw_fwd_bits - seq_bias;
-    let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
 
     // Segment contiguous domain envelopes from posterior aligned probabilities `p_align[1..=l]`.
     let envelopes = segment_envelopes(&ws.p_align, &ws.p_j, l);
 
-    // Evaluate each domain envelope with unihit Forward + envelope Null2 bias.
+    // Evaluate each domain envelope with full-length-normalized Forward and envelope-local Null2.
     let n_env = envelopes.len() as u32;
     let mut best_dom_score = f64::NEG_INFINITY;
     let mut best_dom_bias = 0.0_f64;
     let mut best_dom_evalue = f64::INFINITY;
     let mut inc_count = 0u32;
+    let mut seq_null2_ll = 0.0_f64;
+    let omega_ln = NULL2_OMEGA.ln();
 
     for &(env_a, env_b) in &envelopes {
-        let env_raw = if envelopes.len() == 1 && env_a == 1 && env_b == l && exp_dom < 1.35 {
-            // Single full-length envelope: unihit Forward avoids redundant work only when identical.
-            forward_unihit_bits(prof, &seq[env_a - 1..env_b], ws)
-        } else {
-            forward_unihit_bits(prof, &seq[env_a - 1..env_b], ws)
-        };
+        let env_raw = forward_envelope_bits(prof, &seq[env_a - 1..env_b], l, ws);
 
-        let env_bias = if !use_bias {
-            0.0
-        } else if envelopes.len() == 1 {
-            seq_bias
+        // Envelope-local Null2 (`p7_GNull2_ByExpectation`): match-state posterior mixture
+        // inside `env_a..=env_b` with background weight (odds ratio 1.0) for non-match states.
+        let (env_ll, env_bias) = if !use_bias {
+            (0.0, 0.0)
         } else {
-            let mut n2 = [0.0_f64; ALPH_SIZE + 1];
-            let mut z_env = 0.0_f64;
+            let ld = (env_b - env_a + 1) as f64;
+            let mut n2 = [0.0_f64; ALPH_SIZE];
+            let mut z_match = 0.0_f64;
             for pos in env_a..=env_b {
                 let row = pos * stride;
                 for k in 1..=m {
                     let diff_m = (ws.fb_fm[row + k] as f64) + (ws.fb_bm[row + k] as f64) - tot;
                     if diff_m > -27.6 {
                         let pm = diff_m.exp();
-                        z_env += pm;
+                        z_match += pm;
                         for a in 0..ALPH_SIZE {
                             n2[a] += pm * (prof.em_ratio[a * stride + k] as f64);
                         }
                     }
-                    if k < m {
-                        let diff_i = (ws.fb_fi[row + k] as f64) + (ws.fb_bi[row + k] as f64) - tot;
-                        if diff_i > -27.6 {
-                            let pi = diff_i.exp();
-                            z_env += pi;
-                            for a in 0..ALPH_SIZE {
-                                n2[a] += pi * (prof.ei_ratio[a * stride + k] as f64);
-                            }
-                        }
-                    }
                 }
             }
-            compute_null2_bias(env_a, env_b, &n2, z_env, &ws.p_align)
+            if z_match <= 1e-6 {
+                (0.0, 0.0)
+            } else {
+                let xfactor = (ld - z_match).max(0.0);
+                let inv_denom = 1.0 / (z_match + xfactor);
+                let mut ll = 0.0_f64;
+                for pos in env_a..=env_b {
+                    let a = seq[pos - 1] as usize;
+                    let ratio = if a < ALPH_SIZE {
+                        ((n2[a] + xfactor) * inv_denom).max(1e-30)
+                    } else {
+                        1.0
+                    };
+                    ll += ratio.ln();
+                }
+                let bias_nats = logsumexp_exact(0.0, omega_ln + ll);
+                (ll, (bias_nats * INV_LN2).max(0.0))
+            }
         };
+
+        seq_null2_ll += env_ll;
 
         let d_score = env_raw - env_bias;
         let d_eval = (n_seqs as f64) * exp_pvalue(d_score, prof.stats_fwd);
@@ -1767,6 +1743,20 @@ pub fn evaluate_hit_full(
             best_dom_evalue = d_eval;
         }
     }
+
+    // Sequence-level Null2 bias aggregates envelope Null2 log-likelihoods with a single omega prior.
+    let mut seq_bias = if use_bias {
+        (logsumexp_exact(0.0, omega_ln + seq_null2_ll) * INV_LN2).max(0.0)
+    } else {
+        0.0
+    };
+    let mut seq_score = raw_fwd_bits - seq_bias;
+    // Full-sequence score is never below the best single-domain score (HMMER3 p7_domaindef.c).
+    if best_dom_score > seq_score {
+        seq_score = best_dom_score;
+        seq_bias = best_dom_bias;
+    }
+    let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
 
     HitEval {
         raw_fwd_bits,
@@ -1789,19 +1779,19 @@ pub fn evaluate_hit_full(
 
 /// Segments contiguous domain envelopes from 1-based posterior probabilities `p_align[1..=l]`
 /// and inter-domain J-state probabilities `p_j[1..=l]`.
-/// Residues with `p_j[i] >= 0.35` belong to inter-domain linkers and never open or extend
+/// Residues with `p_j[i] >= 0.50` belong to inter-domain linkers and never open or extend
 /// an envelope.
 pub fn segment_envelopes(p_align: &[f32], p_j: &[f32], l: usize) -> Vec<(usize, usize)> {
     let mut envelopes: Vec<(usize, usize)> = Vec::new();
     let mut i = 1usize;
     while i <= l {
-        if p_align[i] >= 0.10 && p_j[i] < 0.35 {
+        if p_align[i] >= 0.10 && p_j[i] < 0.50 {
             let start = i;
             let mut peak = p_align[i];
             let mut end = i;
             i += 1;
             while i <= l {
-                if p_align[i] >= 0.10 && p_j[i] < 0.35 {
+                if p_align[i] >= 0.10 && p_j[i] < 0.50 {
                     if p_align[i] > peak {
                         peak = p_align[i];
                     }

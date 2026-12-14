@@ -2,9 +2,9 @@ use std::io::Cursor;
 use std::path::Path;
 
 use hmmscan_rs::dp::{
-    evaluate_hit_full, exp_pvalue, forward_score_fast, forward_score_scalar, gumbel_inv_pvalue,
-    gumbel_pvalue, msv_score, msv_score_scalar, segment_envelopes, viterbi_score,
-    viterbi_score_scalar, DpWorkspace, MsvOutcome,
+    bias_filter_bits, evaluate_hit_full, exp_pvalue, forward_score_fast, forward_score_scalar,
+    gumbel_inv_pvalue, gumbel_pvalue, msv_score, msv_score_scalar, segment_envelopes,
+    viterbi_score, viterbi_score_scalar, DpWorkspace, MsvOutcome,
 };
 use hmmscan_rs::fasta::ProteinDb;
 use hmmscan_rs::hmm::{parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG};
@@ -537,4 +537,350 @@ fn segment_envelopes_skips_j_state_residues_without_single_residue_explosion() {
     let all_hi_j = vec![0.5_f32; l + 1];
     assert_eq!(segment_envelopes(&all_hi_align, &all_hi_j, l), vec![(1, l)]);
 }
+
+/// Builds a valid HMMER3/f 30-state K/R-enriched HMM with deliberately skewed insert emissions
+/// to verify zero insert log-odds (#15), 2-state bias filtering (#6), and hmmsearch parity (#23).
+fn synthetic_biased_hmm_text(name: &str, acc: &str, ga: f64, tc: f64) -> (String, String) {
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    let m = 30usize;
+    // Realistic K/R-enriched motif (~50% K/R + diverse conserved anchors) so it carries
+    // genuine compositional bias (~10-15 bits) while remaining a strong homolog above GA.
+    let cons_indices: [usize; 30] = [
+        8, 14, 0, 8, 9, 14, 2, 8, 5, 14,
+        17, 8, 12, 14, 15, 8, 3, 14, 7, 8,
+        16, 14, 4, 8, 11, 14, 19, 8, 13, 14,
+    ];
+    let consensus: String = cons_indices.iter().map(|&idx| AA[idx] as char).collect();
+
+    let mut compo = [0.0_f64; 20];
+    let mut rows = Vec::with_capacity(m);
+    for &fav in &cons_indices {
+        let mut probs = [0.0_f64; 20];
+        let mut sum = 0.0;
+        for a in 0..20 {
+            // Keep off-consensus emissions proportional to background so mismatched residues
+            // never outscore a true insert state.
+            probs[a] = if a == fav { 0.80 } else { 0.20 * AA_BG[a] };
+            sum += probs[a];
+        }
+        for a in 0..20 {
+            probs[a] /= sum;
+            compo[a] += probs[a] / (m as f64);
+        }
+        rows.push(probs);
+    }
+
+    // Deliberately skewed insert emissions (strongly favoring W = idx 18) to verify they are ignored.
+    let mut skewed_ins = [0.005_f64; 20];
+    skewed_ins[18] = 0.905;
+    let ins_sum: f64 = skewed_ins.iter().sum();
+    let skewed_ins_line: String = skewed_ins
+        .iter()
+        .map(|p| format!("{:.5}", -(p / ins_sum).ln()))
+        .collect::<Vec<_>>()
+        .join("  ");
+    let compo_line: String = compo
+        .iter()
+        .map(|p| format!("{:.5}", -p.ln()))
+        .collect::<Vec<_>>()
+        .join("  ");
+
+    let mut s = String::new();
+    s.push_str("HMMER3/f [3.4 | Aug 2023]\n");
+    s.push_str(&format!("NAME  {}\n", name));
+    s.push_str(&format!("ACC   {}\n", acc));
+    s.push_str("DESC  Synthetic K/R-biased motif for bias and insert-score tests\n");
+    s.push_str(&format!("LENG  {}\n", m));
+    s.push_str("ALPH  amino\n");
+    s.push_str("RF    no\n");
+    s.push_str("MM    no\n");
+    s.push_str("CONS  yes\n");
+    s.push_str("CS    no\n");
+    s.push_str("MAP   yes\n");
+    s.push_str(&format!("GA    {:.2} {:.2}\n", ga, ga));
+    s.push_str(&format!("TC    {:.2} {:.2}\n", tc, tc));
+    s.push_str(&format!("NC    {:.2} {:.2}\n", ga - 2.0, ga - 2.0));
+    s.push_str("STATS LOCAL MSV       -7.5000  0.71500\n");
+    s.push_str("STATS LOCAL VITERBI   -7.8000  0.71500\n");
+    s.push_str("STATS LOCAL FORWARD   -4.5000  0.71500\n");
+    s.push_str("HMM          A        C        D        E        F        G        H        I        K        L        M        N        P        Q        R        S        T        V        W        Y\n");
+    s.push_str("            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n");
+    s.push_str(&format!("  COMPO   {}\n", compo_line));
+    s.push_str(&format!("          {}\n", skewed_ins_line));
+    s.push_str("          0.01005  5.29832  5.29832  0.69315  0.69315  0.00000        *\n");
+
+    for (idx, probs) in rows.iter().enumerate() {
+        let k = idx + 1;
+        let cons_ch = AA[cons_indices[idx]] as char;
+        let em_str: Vec<String> = probs.iter().map(|p| format!("{:.5}", -p.ln())).collect();
+        s.push_str(&format!("     {:>2}   {}      {} {} - - -\n", k, em_str.join("  "), k, cons_ch));
+        s.push_str(&format!("          {}\n", skewed_ins_line));
+        if k < m {
+            s.push_str("          0.02020  4.60517  4.60517  0.69315  0.69315  0.51083  0.91629\n");
+        } else {
+            s.push_str("          0.00000        *        *  0.69315  0.69315  0.00000        *\n");
+        }
+    }
+    s.push_str("//\n");
+    (s, consensus)
+}
+
+#[test]
+fn insert_emissions_are_hardwired_to_zero_log_odds() {
+    let (hmm_txt, cons) = synthetic_biased_hmm_text("SkewIns", "SI0001", 25.0, 30.0);
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let prof = Profile::from_model(&models[0], 0);
+    let stride = prof.length + 1;
+
+    // Every insert log-odds entry must be 0.0 and odds ratio 1.0 (matching HMMER3 modelconfig.c).
+    for a in 0..=20 {
+        for k in 1..=prof.length {
+            assert_eq!(prof.ei_lod[a * stride + k], 0.0, "non-zero ei_lod at a={}, k={}", a, k);
+            assert_eq!(prof.ei_ratio[a * stride + k], 1.0, "non-unit ei_ratio at a={}, k={}", a, k);
+        }
+    }
+
+    // Inserting W vs C (neither occurs at the consensus boundary) must yield identical Viterbi
+    // and Forward scores even though the raw HMM file has heavily W-skewed insert emissions.
+    let seq_w = format!("{}WWW{}", &cons[..15], &cons[15..]);
+    let seq_c = format!("{}CCC{}", &cons[..15], &cons[15..]);
+    let faa = format!(">ins_w\n{}\n>ins_c\n{}\n", seq_w, seq_c);
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+    let mut ws = DpWorkspace::new(prof.length);
+
+    let vit_w = viterbi_score(&prof, db.seq(0), &mut ws);
+    let vit_c = viterbi_score(&prof, db.seq(1), &mut ws);
+    let fwd_w = forward_score_fast(&prof, db.seq(0), &mut ws);
+    let fwd_c = forward_score_fast(&prof, db.seq(1), &mut ws);
+    assert!(
+        (vit_w - vit_c).abs() < 1e-4,
+        "Viterbi must be invariant to inserted residue identity: W={} vs C={}",
+        vit_w,
+        vit_c
+    );
+    assert!(
+        (fwd_w - fwd_c).abs() < 1e-2,
+        "Forward must be invariant to inserted residue identity: W={} vs C={}",
+        fwd_w,
+        fwd_c
+    );
+}
+
+#[test]
+fn two_state_bias_filter_and_envelope_null2_preserve_ga_hits_and_domain_consistency() {
+    // 1. Neutral COMPO == AA_BG yields exactly 0.0 bias filter score.
+    let neutral_txt = synthetic_hmm_text("Neutral", "NEU001", 15.0, 20.0, 10.0);
+    let neutral_models = parse_hmm_reader(Cursor::new(neutral_txt.as_bytes())).unwrap();
+    let neutral_prof = Profile::from_model(&neutral_models[0], 0);
+    let neutral_db = ProteinDb::from_reader(Cursor::new(b">p\nACDEFGHIKLMNPQRSTVWY\n".as_slice())).unwrap();
+    assert!(
+        bias_filter_bits(&neutral_prof, neutral_db.seq(0)).abs() < 1e-9,
+        "neutral COMPO must yield 0.0 bias"
+    );
+
+    // 2. K/R-biased model: bias filter increases monotonically with biased runs,
+    //    and a true high-bias homolog passes --cut_ga under default bias filtering.
+    let (biased_txt, cons) = synthetic_biased_hmm_text("BiasedKR", "BKR001", 40.0, 50.0);
+    let models = parse_hmm_reader(Cursor::new(biased_txt.as_bytes())).unwrap();
+    let profiles = vec![Profile::from_model(&models[0], 0)];
+    let prof = &profiles[0];
+
+    let exact = cons.clone();
+    let flanked = format!("{}{}{}", "M".repeat(40), cons, "G".repeat(40));
+    let tandem = format!("{}{}{}{}{}", "A".repeat(15), cons, "G".repeat(25), cons, "S".repeat(15));
+    let poly_k_short = format!("{}{}{}", "A".repeat(20), "K".repeat(15), "A".repeat(20));
+    let poly_k_long = format!("{}{}{}", "A".repeat(20), "K".repeat(35), "A".repeat(20));
+    let decoy = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDD".to_string();
+
+    let faa = format!(
+        ">exact\n{}\n>flanked\n{}\n>tandem\n{}\n>poly_k_short\n{}\n>poly_k_long\n{}\n>decoy\n{}\n",
+        exact, flanked, tandem, poly_k_short, poly_k_long, decoy
+    );
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+
+    let b_short = bias_filter_bits(prof, db.seq(3));
+    let b_long = bias_filter_bits(prof, db.seq(4));
+    let b_decoy = bias_filter_bits(prof, db.seq(5));
+    assert!(b_long > b_short && b_short > 0.0, "bias must grow with K-run length: short={} long={}", b_short, b_long);
+    assert_eq!(b_decoy, 0.0, "anti-biased decoy must have 0.0 bias");
+
+    // Default search with --cut_ga and bias enabled must retain exact, flanked, and tandem,
+    // and reject pure biased homopolymers and decoys.
+    let cfg_ga = SearchConfig {
+        cutoff: CutoffMode::CutGa,
+        use_bias: true,
+        max_mode: false,
+        threads: 1,
+        ..Default::default()
+    };
+    let res = run_search(&profiles, &db, &cfg_ga);
+    let hit_ids: Vec<&str> = res.hits.iter().map(|h| db.id(h.target_idx)).collect();
+    assert!(hit_ids.contains(&"exact"), "GA search must keep exact biased homolog: {:?}", hit_ids);
+    assert!(hit_ids.contains(&"flanked"), "GA search must keep flanked biased homolog: {:?}", hit_ids);
+    assert!(hit_ids.contains(&"tandem"), "GA search must keep tandem biased homolog: {:?}", hit_ids);
+    assert!(!hit_ids.contains(&"poly_k_short"), "pure K-run must not pass GA: {:?}", hit_ids);
+    assert!(!hit_ids.contains(&"poly_k_long"), "pure K-run must not pass GA: {:?}", hit_ids);
+    assert!(!hit_ids.contains(&"decoy"), "decoy must not pass GA: {:?}", hit_ids);
+
+    // Check full-length null1 domain score consistency and envelope-local Null2 invariants:
+    // - dom_score <= seq_score + 0.05 on every hit
+    // - flanked has lower dom_score than exact (due to full-length L null1 normalization)
+    // - flanked has nearly identical bias to exact (envelope-local Null2 ignores flanks)
+    // - tandem has dom == 2, dom_score < seq_score, and seq_bias > dom_bias
+    let mut ws = DpWorkspace::new(prof.length);
+    let ev_exact = evaluate_hit_full(prof, db.seq(0), db.len(), true, Some(40.0), &mut ws);
+    let ev_flank = evaluate_hit_full(prof, db.seq(1), db.len(), true, Some(40.0), &mut ws);
+    let ev_tandem = evaluate_hit_full(prof, db.seq(2), db.len(), true, Some(40.0), &mut ws);
+
+    assert!(ev_exact.dom_score <= ev_exact.seq_score + 0.05);
+    assert!(ev_flank.dom_score <= ev_flank.seq_score + 0.05);
+    assert!(
+        ev_flank.dom_score < ev_exact.dom_score,
+        "flanked domain score ({:.2}) must be below exact ({:.2}) under full-length null1",
+        ev_flank.dom_score,
+        ev_exact.dom_score
+    );
+    assert!(
+        (ev_flank.dom_bias - ev_exact.dom_bias).abs() < 1.0,
+        "envelope-local Null2 bias must be stable across flanking noise: exact={:.2} flanked={:.2}",
+        ev_exact.dom_bias,
+        ev_flank.dom_bias
+    );
+    assert_eq!(ev_tandem.dom, 2, "tandem repeat must segment into 2 domains");
+    assert!(ev_tandem.dom_score < ev_tandem.seq_score);
+    assert!(
+        ev_tandem.seq_bias > ev_tandem.dom_bias + 1.0,
+        "tandem seq_bias ({:.2}) must exceed single-domain dom_bias ({:.2})",
+        ev_tandem.seq_bias,
+        ev_tandem.dom_bias
+    );
+}
+
+#[test]
+fn parity_against_system_hmmsearch_when_available() {
+    use std::process::Command;
+
+    if Command::new("hmmsearch").arg("-h").output().is_err() {
+        return;
+    }
+
+    let (hmm_txt, cons) = synthetic_biased_hmm_text("ParityKR", "PAR001", 35.0, 45.0);
+    let faa_txt = format!(
+        ">exact\n{}\n\
+         >flanked\n{}{}{}\n\
+         >gapped\n{}WWWWW{}\n\
+         >tandem\n{}{}{}{}{}\n\
+         >decoy\nPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP\n",
+        cons,
+        "M".repeat(40),
+        cons,
+        "G".repeat(40),
+        &cons[..15],
+        &cons[15..],
+        "A".repeat(15),
+        cons,
+        "G".repeat(25),
+        cons,
+        "S".repeat(15),
+    );
+
+    let dir = std::env::temp_dir().join(format!("hmmscan_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hmm_path = dir.join("model.hmm");
+    let faa_path = dir.join("prots.faa");
+    let tbl_path = dir.join("hmmsearch.tbl");
+    std::fs::write(&hmm_path, &hmm_txt).unwrap();
+    std::fs::write(&faa_path, &faa_txt).unwrap();
+
+    let output = Command::new("hmmsearch")
+        .args(["--cpu", "1", "--cut_ga", "--tblout"])
+        .arg(&tbl_path)
+        .arg(&hmm_path)
+        .arg(&faa_path)
+        .output()
+        .expect("run hmmsearch");
+    assert!(
+        output.status.success(),
+        "hmmsearch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut ref_hits: std::collections::HashMap<String, (f64, f64, f64, f64, u32)> =
+        std::collections::HashMap::new();
+    for line in std::fs::read_to_string(&tbl_path).unwrap().lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = line.split_whitespace().collect();
+        ref_hits.insert(
+            c[0].to_string(),
+            (
+                c[5].parse().unwrap(),
+                c[6].parse().unwrap(),
+                c[8].parse().unwrap(),
+                c[9].parse().unwrap(),
+                c[15].parse().unwrap(),
+            ),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let profiles = vec![Profile::from_model(&models[0], 0)];
+    let db = ProteinDb::from_reader(Cursor::new(faa_txt.as_bytes())).unwrap();
+    let cfg = SearchConfig {
+        cutoff: CutoffMode::CutGa,
+        threads: 1,
+        ..Default::default()
+    };
+    let res = run_search(&profiles, &db, &cfg);
+
+    assert_eq!(
+        res.hits.len(),
+        ref_hits.len(),
+        "hit count mismatch vs hmmsearch: rs={} ref={}",
+        res.hits.len(),
+        ref_hits.len()
+    );
+    for h in &res.hits {
+        let id = db.id(h.target_idx);
+        let &(ref_sc, ref_bias, ref_dsc, ref_dbias, ref_dom) =
+            ref_hits.get(id).expect("hit must exist in hmmsearch output");
+        assert!(
+            (h.eval.seq_score - ref_sc).abs() <= 3.0,
+            "{} seq_score rs={:.2} vs hmmsearch={:.2}",
+            id,
+            h.eval.seq_score,
+            ref_sc
+        );
+        assert!(
+            (h.eval.seq_bias - ref_bias).abs() <= 3.0,
+            "{} seq_bias rs={:.2} vs hmmsearch={:.2}",
+            id,
+            h.eval.seq_bias,
+            ref_bias
+        );
+        assert!(
+            (h.eval.dom_score - ref_dsc).abs() <= 3.0,
+            "{} dom_score rs={:.2} vs hmmsearch={:.2}",
+            id,
+            h.eval.dom_score,
+            ref_dsc
+        );
+        assert!(
+            (h.eval.dom_bias - ref_dbias).abs() <= 3.0,
+            "{} dom_bias rs={:.2} vs hmmsearch={:.2}",
+            id,
+            h.eval.dom_bias,
+            ref_dbias
+        );
+        assert_eq!(
+            h.eval.dom, ref_dom,
+            "{} dom count rs={} vs hmmsearch={}",
+            id, h.eval.dom, ref_dom
+        );
+    }
+}
+
 

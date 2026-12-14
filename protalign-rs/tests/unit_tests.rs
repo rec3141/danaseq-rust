@@ -7,8 +7,12 @@ use protalign_rs::align::{
     banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch,
 };
 use protalign_rs::blosum::{
-    bitscore, blosum62_score, encode_aa, encode_seq, evalue, ALPHABET_SIZE, BLOSUM62, GAP_EXTEND,
-    GAP_OPEN, KA_K, KA_LAMBDA,
+    bitscore, blosum62_score, encode_aa, encode_seq, evalue, evalue_spouge, ALPHABET_SIZE,
+    BLOSUM62, GAP_EXTEND, GAP_OPEN, KA_K, KA_LAMBDA,
+};
+use protalign_rs::complexity::{
+    cbs_adjust_score, compositional_ungapped_lambda, mask_low_complexity, BLOSUM62_BG,
+    BLOSUM62_UNGAPPED_LAMBDA, MASK_AA_IDX,
 };
 use protalign_rs::fasta::{read_fasta_file, ProteinRecord};
 use protalign_rs::index::{build_index, PdbIndexMeta};
@@ -549,6 +553,195 @@ fn test_default_outfmt6_is_standard_12_blast_diamond_columns() {
     assert_eq!(cols[9].parse::<usize>().unwrap(), seq.len());
     assert!(cols[10].parse::<f64>().unwrap() < 1e-5);
     assert!(cols[11].parse::<f64>().unwrap() > 100.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_spouge_fsc_evalue_matches_blastp_and_diamond_references() {
+    // Verified reference outputs from both NCBI BLAST+ 2.12 (`blastp -comp_based_stats 0 -seg no`)
+    // and DIAMOND 2.1 (`--masking 0 --comp-based-stats 0`) for BLOSUM62 (11, 1), db_residues = 1630.
+    let cases: &[(usize, usize, i32, u64, f64, f64)] = &[
+        (80, 80, 475, 1630, 3.82e-68, 0.02),
+        (150, 150, 878, 1630, 2.24e-127, 0.02),
+        (150, 150, 365, 1630, 3.13e-49, 0.02),
+        (150, 150, 274, 1630, 1.86e-35, 0.02),
+        (400, 400, 1175, 1630, 1.72e-164, 0.02),
+        (400, 400, 707, 1630, 9.00e-94, 0.02),
+        (80, 150, 35, 1630, 0.20, 0.05),
+        (80, 1000, 35, 1630, 0.23, 0.05),
+    ];
+
+    for &(qlen, slen, raw_score, db_res, expected_ev, rel_tol) in cases {
+        let got = evalue_spouge(raw_score, qlen, slen, db_res);
+        let rel_err = (got - expected_ev).abs() / expected_ev;
+        assert!(
+            rel_err <= rel_tol,
+            "Spouge FSC mismatch for (qlen={}, slen={}, S={}, db={}): got={:.3e}, ref={:.3e}, rel_err={:.4}",
+            qlen,
+            slen,
+            raw_score,
+            db_res,
+            got,
+            expected_ev,
+            rel_err
+        );
+    }
+
+    // Triage report reference score regime: 84.3 bits (raw=207) -> ~5.7e-26, 341 bits (raw=875) -> ~1.1e-126.
+    assert!((bitscore(207) - 84.3).abs() < 0.3);
+    assert!((bitscore(875) - 341.7).abs() < 0.8);
+    let ev_207 = evalue_spouge(207, 150, 150, 425);
+    let ev_875 = evalue_spouge(875, 179, 179, 314);
+    assert!(
+        (ev_207 - 5.68e-26).abs() / 5.68e-26 < 0.05,
+        "84.3-bit FSC E-value got={:.3e} expected ~5.68e-26",
+        ev_207
+    );
+    assert!(
+        (ev_875 - 1.12e-126).abs() / 1.12e-126 < 0.05,
+        "341-bit FSC E-value got={:.3e} expected ~1.12e-126",
+        ev_875
+    );
+
+    // Subject length dependence: at identical score and db_residues, shorter subject gets smaller E-value.
+    let ev_short_subj = evalue_spouge(150, 150, 150, 10_000);
+    let ev_long_subj = evalue_spouge(150, 150, 1000, 10_000);
+    assert!(
+        ev_short_subj < ev_long_subj,
+        "shorter subject ({:.3e}) must have tighter FSC E-value than longer subject ({:.3e})",
+        ev_short_subj,
+        ev_long_subj
+    );
+}
+
+#[test]
+fn test_seg_masking_and_cbs_reduce_low_complexity_and_biased_scores() {
+    // 1. SEG + short-period repeat masking leaves normal globular proteins untouched
+    //    while masking homopolymers and simple repeats to X (MASK_AA_IDX).
+    let globular = encode_seq(b"MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE");
+    let masked_glob = mask_low_complexity(&globular);
+    assert_eq!(masked_glob, globular, "high-complexity globular protein must remain unmasked");
+
+    let low_comp = encode_seq(b"MKVLAIGTGPVGRTVAQLARELGHQQQQQQQQQQQQQQQQQQQQGSGSGSGSGSGSGSGSGSGSVERDPKAFWYNQSTILVM");
+    let masked_lc = mask_low_complexity(&low_comp);
+    let n_masked = masked_lc.iter().filter(|&&b| b == MASK_AA_IDX).count();
+    assert!(
+        n_masked >= 35,
+        "poly-Q and GS-repeat stretches must be masked (masked {} residues)",
+        n_masked
+    );
+
+    let short_rep = encode_seq(b"VIGAGTVIGAGTVIGAGTVIGAGTVIGAGTVIGAGTVIGAGTVIGAGT");
+    let masked_rep = mask_low_complexity(&short_rep);
+    assert!(
+        masked_rep.iter().filter(|&&b| b == MASK_AA_IDX).count() >= 30,
+        "6-aa tandem repeat must be masked"
+    );
+
+    // 2. CBS ungapped lambda recovers canonical 0.3176 on standard background and drops on biased seqs.
+    let bg_sum: f64 = BLOSUM62_BG.iter().sum();
+    let mut bg_norm = [0.0_f64; 20];
+    for i in 0..20 {
+        bg_norm[i] = BLOSUM62_BG[i] / bg_sum;
+    }
+    let lam_std = compositional_ungapped_lambda(&bg_norm, &bg_norm);
+    assert!(
+        (lam_std - BLOSUM62_UNGAPPED_LAMBDA).abs() < 1e-6,
+        "standard BLOSUM62 ungapped lambda got {:.6}",
+        lam_std
+    );
+
+    let biased = encode_seq(
+        b"AGPAGPGGAPAGPPGAAGAGPAGPGGAPAGPPGAAGAGPAGPGGAPAGPPGAAGAGPAGPGGAPAGPPGAAGAGPAGPGGAPAGPPGAAG",
+    );
+    let adj_glob = cbs_adjust_score(300, &globular, &globular);
+    let adj_bias = cbs_adjust_score(300, &biased, &biased);
+    assert!(
+        adj_glob >= 260 && adj_glob <= 300,
+        "CBS must preserve normal globular score: {}",
+        adj_glob
+    );
+    assert!(
+        adj_bias < 180,
+        "CBS must strongly penalize compositionally biased self-hit: {}",
+        adj_bias
+    );
+
+    // 3. End-to-end search: repetitive 180-aa protein scores much lower under default masking + CBS
+    //    than with masking=false, comp_based_stats=false.
+    let dir = tmp_dir("mask_cbs");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+
+    let anchor = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE"; // 69 aa
+    let rep_tail = "QQQQQQQQQQQQQQQQQQQQGSGSGSGSGSGSGSGSGSGSAAAAAAGGGGGGGGGGGGGGEEEEEEEEEEPPPPPPPPPPSSSSSSSSSSQQQQQQQQQQQQQQQQQQQQ"; // 110 aa
+    let rep_prot = format!("{}{}", anchor, rep_tail); // 179 aa
+    let norm_prot = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+
+    fs::write(
+        &ref_faa,
+        format!(">rep_ref\n{}\n>norm_ref\n{}\n", rep_prot, norm_prot),
+    )
+    .unwrap();
+    let records = read_fasta_file(&ref_faa).unwrap();
+    build_index(&records, &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    let queries = vec![
+        ProteinRecord {
+            id: "q_rep".to_string(),
+            title: "q_rep".to_string(),
+            seq: encode_seq(rep_prot.as_bytes()),
+        },
+        ProteinRecord {
+            id: "q_norm".to_string(),
+            title: "q_norm".to_string(),
+            seq: encode_seq(norm_prot.as_bytes()),
+        },
+    ];
+
+    let opts_raw = SearchOptions {
+        max_target_seqs: 1,
+        max_evalue: 1e-5,
+        masking: false,
+        comp_based_stats: false,
+        threads: 1,
+        ..Default::default()
+    };
+    let opts_default = SearchOptions {
+        max_target_seqs: 1,
+        max_evalue: 1e-5,
+        threads: 1,
+        ..Default::default()
+    };
+    assert!(opts_default.masking && opts_default.comp_based_stats);
+
+    let hits_raw = search_queries(&meta, &idx_path, &queries, &opts_raw).unwrap();
+    let hits_def = search_queries(&meta, &idx_path, &queries, &opts_default).unwrap();
+
+    let raw_rep = hits_raw.iter().find(|h| h.query_idx == 0).expect("unmasked rep hit");
+    let def_rep = hits_def.iter().find(|h| h.query_idx == 0).expect("masked anchor hit");
+    assert!(
+        raw_rep.bitscore > 300.0,
+        "unmasked 179-aa repetitive self-hit should exceed 300 bits, got {:.1}",
+        raw_rep.bitscore
+    );
+    assert!(
+        def_rep.bitscore < raw_rep.bitscore * 0.60,
+        "default masking+CBS must slash repetitive hit bitscore: default={:.1} vs raw={:.1}",
+        def_rep.bitscore,
+        raw_rep.bitscore
+    );
+
+    let raw_norm = hits_raw.iter().find(|h| h.query_idx == 1).expect("unmasked norm hit");
+    let def_norm = hits_def.iter().find(|h| h.query_idx == 1).expect("default norm hit");
+    assert!(
+        def_norm.bitscore > raw_norm.bitscore * 0.85,
+        "default masking+CBS must preserve normal globular hit: default={:.1} vs raw={:.1}",
+        def_norm.bitscore,
+        raw_norm.bitscore
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
