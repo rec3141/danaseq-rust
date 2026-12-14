@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ use seqkit_rs::cmd_stats::{
     compute_file_stats, nx_from_sorted, quartiles_sorted, run_stats, StatsArgs,
 };
 use seqkit_rs::fastx::{FastxReader, Record};
-use seqkit_rs::io_util::{AutoReader, GzWriter};
+use seqkit_rs::io_util::{AutoReader, GzReader, GzWriter};
 use seqkit_rs::seq_ops::{hash128_bytes, hash128_canonical, reverse_complement_vec, sha256_hex};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -893,4 +893,46 @@ fn test_cli_binary_dispatch_and_stdin() {
     let res = child.wait_with_output().unwrap();
     assert!(res.status.success());
     assert_eq!(String::from_utf8_lossy(&res.stdout), ">x\nAACGTT\n");
+}
+
+#[test]
+fn test_truncated_gzip_returns_error() {
+    let dir = make_tmp_dir("trunc_gz");
+    let valid_gz = dir.join("valid.fa.gz");
+    {
+        let mut w = GzWriter::create(&valid_gz, 6).unwrap();
+        for i in 0..50 {
+            writeln!(w, ">contig_{i}\n{}", "ACGTACGTAC".repeat(40)).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    let bytes = fs::read(&valid_gz).unwrap();
+    let trunc_trailer = dir.join("trunc_trailer.fa.gz");
+    fs::write(&trunc_trailer, &bytes[..bytes.len() - 4]).unwrap();
+
+    let trunc_mid = dir.join("trunc_mid.fa.gz");
+    fs::write(&trunc_mid, &bytes[..(bytes.len() * 7 / 10)]).unwrap();
+
+    for path in [&trunc_trailer, &trunc_mid] {
+        let mut gr = GzReader::open(path).unwrap();
+        let mut buf = Vec::new();
+        let err = gr
+            .read_to_end(&mut buf)
+            .expect_err("truncated .gz must fail with UnexpectedEof");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        let bin = env!("CARGO_BIN_EXE_seqkit-rs");
+        let out = Command::new(bin)
+            .args(["stats", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "seqkit-rs stats must exit non-zero on truncated gzip {}",
+            path.display()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

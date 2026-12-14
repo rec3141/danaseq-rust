@@ -550,3 +550,137 @@ fn test_multithreaded_ordered_determinism_and_filters() {
     assert!(recs.len() > 3500 && recs.len() < 4200);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_bbduk_entropy_single_n_kept_all_n_dropped() {
+    let dir = temp_dir("entropy_n");
+    let in_fq = dir.join("in.fq");
+    let out_fq = dir.join("out.fq");
+
+    let mut content = String::new();
+    let qual = "I".repeat(150);
+    for i in 0..10u64 {
+        let mut s = pseudo_seq(2000 + i, 150).into_bytes();
+        s[75] = b'N';
+        let seq = String::from_utf8(s).unwrap();
+        content.push_str(&format!("@single_n_{i}\n{seq}\n+\n{qual}\n"));
+    }
+    content.push_str(&format!("@all_n\n{}\n+\n{qual}\n", "N".repeat(150)));
+    content.push_str(&format!("@homopolymer\n{}\n+\n{qual}\n", "A".repeat(150)));
+    fs::write(&in_fq, content).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", out_fq.display()),
+            "entropy=0.95",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let recs = read_fastq_records(&out_fq);
+    assert_eq!(recs.len(), 10, "all 10 single-N reads must pass while all-N/homopolymer drop");
+    assert!(recs.iter().all(|(h, _, _)| h.starts_with("@single_n_")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_truncated_gzip_qual_mismatch_and_unequal_pairs_fail() {
+    let dir = temp_dir("io_errors");
+
+    // 1) Create a valid .fq.gz using bbduk, then truncate 4 trailer bytes.
+    let plain_fq = dir.join("good.fq");
+    let valid_gz = dir.join("good.fq.gz");
+    let trunc_gz = dir.join("trunc.fq.gz");
+    let out_fq = dir.join("out.fq");
+    let mut content = String::new();
+    for i in 0..50u64 {
+        let s = pseudo_seq(3000 + i, 100);
+        content.push_str(&format!("@r{i}\n{s}\n+\n{}\n", "F".repeat(100)));
+    }
+    fs::write(&plain_fq, &content).unwrap();
+
+    let mk_gz = Command::new(bin_path())
+        .args([
+            &format!("in={}", plain_fq.display()),
+            &format!("out={}", valid_gz.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(mk_gz.status.success());
+
+    let gz_bytes = fs::read(&valid_gz).unwrap();
+    fs::write(&trunc_gz, &gz_bytes[..gz_bytes.len() - 4]).unwrap();
+
+    let trunc_run = Command::new(bin_path())
+        .args([
+            &format!("in={}", trunc_gz.display()),
+            &format!("out={}", out_fq.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !trunc_run.status.success(),
+        "truncated .fq.gz must fail instead of exiting 0"
+    );
+
+    // 2) FASTQ quality shorter than sequence must fail instead of padding with 'I'.
+    let bad_qual = dir.join("bad_qual.fq");
+    fs::write(
+        &bad_qual,
+        format!("@r0\n{}\n+\n{}\n", pseudo_seq(4000, 100), "F".repeat(50)),
+    )
+    .unwrap();
+    let qual_run = Command::new(bin_path())
+        .args([
+            &format!("in={}", bad_qual.display()),
+            &format!("out={}", out_fq.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !qual_run.status.success(),
+        "mismatched seq/qual length must fail"
+    );
+
+    // 3) Unequal R1/R2 counts must fail in both directions (R1 > R2 and R2 > R1).
+    let fq_short = dir.join("short.fq");
+    let fq_long = dir.join("long.fq");
+    let s = pseudo_seq(5000, 80);
+    let q = "I".repeat(80);
+    fs::write(&fq_short, format!("@p1\n{s}\n+\n{q}\n")).unwrap();
+    fs::write(
+        &fq_long,
+        format!("@p1\n{s}\n+\n{q}\n@p2\n{s}\n+\n{q}\n@p3\n{s}\n+\n{q}\n"),
+    )
+    .unwrap();
+
+    let r1_longer = Command::new(bin_path())
+        .args([
+            &format!("in1={}", fq_long.display()),
+            &format!("in2={}", fq_short.display()),
+            &format!("out={}", out_fq.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r1_longer.status.success(), "in1 > in2 must fail");
+
+    let r2_longer = Command::new(bin_path())
+        .args([
+            &format!("in1={}", fq_short.display()),
+            &format!("in2={}", fq_long.display()),
+            &format!("out={}", out_fq.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r2_longer.status.success(), "in2 > in1 must fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}

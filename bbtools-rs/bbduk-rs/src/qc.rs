@@ -185,13 +185,12 @@ impl EntropyScratch {
         let mask = cfg.mask;
         let contrib = &cfg.contrib;
 
-        // Track ring buffer of the last `wk` k-mer IDs (`u32::MAX` marks an N-containing k-mer).
+        // Track ring buffer of the last `wk` k-mer IDs.
         self.ring.clear();
-        self.ring.resize(wk, u32::MAX);
+        self.ring.resize(wk, 0);
         let mut ring_pos = 0usize;
 
         let mut kmer = 0usize;
-        let mut valid = 0usize;
         let mut cur_esum = 0.0f64;
         let mut sum_ent = 0.0f64;
         let mut windows = 0usize;
@@ -201,33 +200,22 @@ impl EntropyScratch {
 
         for (i, &b) in seq.iter().enumerate() {
             let c = BASE_TO_2BIT[b as usize];
-            let new_id = if c < 4 {
-                kmer = ((kmer << 2) | c as usize) & mask;
-                valid += 1;
-                if valid >= k {
-                    kmer as u32
-                } else {
-                    u32::MAX
-                }
-            } else {
-                kmer = 0;
-                valid = 0;
-                u32::MAX
-            };
+            // Map non-ACGT bases to 0 ('A'), matching BBTools EntropyTracker.
+            let code = if c < 4 { c as usize } else { 0 };
+            kmer = ((kmer << 2) | code) & mask;
 
             if i + 1 < k {
                 continue;
             }
 
+            let new_id = kmer as u32;
             let kmer_idx = i + 1 - k;
             if kmer_idx >= wk {
                 // Evict oldest k-mer from the sliding window.
                 let old_id = self.ring[ring_pos];
-                if old_id != u32::MAX {
-                    let cnt = self.counts[old_id as usize] as usize;
-                    cur_esum += contrib[cnt - 1] - contrib[cnt];
-                    self.counts[old_id as usize] = (cnt - 1) as u16;
-                }
+                let cnt = self.counts[old_id as usize] as usize;
+                cur_esum += contrib[cnt - 1] - contrib[cnt];
+                self.counts[old_id as usize] = (cnt - 1) as u16;
             }
 
             self.ring[ring_pos] = new_id;
@@ -236,14 +224,12 @@ impl EntropyScratch {
                 ring_pos = 0;
             }
 
-            if new_id != u32::MAX {
-                let cnt = self.counts[new_id as usize] as usize;
-                if cnt == 0 {
-                    touched.push(new_id);
-                }
-                cur_esum += contrib[cnt + 1] - contrib[cnt];
-                self.counts[new_id as usize] = (cnt + 1) as u16;
+            let cnt = self.counts[new_id as usize] as usize;
+            if cnt == 0 {
+                touched.push(new_id);
             }
+            cur_esum += contrib[cnt + 1] - contrib[cnt];
+            self.counts[new_id as usize] = (cnt + 1) as u16;
 
             if kmer_idx + 1 >= wk {
                 let e = (cur_esum * cfg.inv_max_entropy).clamp(0.0, 1.0);
@@ -267,49 +253,27 @@ impl EntropyScratch {
         let k = cfg.k;
         let mask = cfg.mask;
         let mut kmer = 0usize;
-        let mut valid = 0usize;
-        let mut total = 0usize;
         let mut touched = Vec::with_capacity(seq.len());
 
-        for &b in seq {
+        for (i, &b) in seq.iter().enumerate() {
             let c = BASE_TO_2BIT[b as usize];
-            if c < 4 {
-                kmer = ((kmer << 2) | c as usize) & mask;
-                valid += 1;
-                if valid >= k {
-                    if self.counts[kmer] == 0 {
-                        touched.push(kmer as u32);
-                    }
-                    self.counts[kmer] += 1;
-                    total += 1;
+            let code = if c < 4 { c as usize } else { 0 };
+            kmer = ((kmer << 2) | code) & mask;
+            if i + 1 >= k {
+                if self.counts[kmer] == 0 {
+                    touched.push(kmer as u32);
                 }
-            } else {
-                kmer = 0;
-                valid = 0;
+                self.counts[kmer] += 1;
             }
         }
 
-        if total <= 1 {
-            for id in touched {
-                self.counts[id as usize] = 0;
-            }
-            return 0.0;
-        }
-
-        let tf = total as f64;
-        let mut ent = 0.0f64;
+        let mut esum = 0.0f64;
         for &id in &touched {
-            let c = self.counts[id as usize] as f64;
-            let p = c / tf;
-            ent -= p * p.ln();
+            let c = self.counts[id as usize] as usize;
+            esum += cfg.contrib[c];
             self.counts[id as usize] = 0;
         }
-        let max_ent = (total.min(cfg.num_kmers) as f64).ln();
-        if max_ent > 0.0 {
-            (ent / max_ent).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
+        (esum * cfg.inv_max_entropy).clamp(0.0, 1.0)
     }
 }
 

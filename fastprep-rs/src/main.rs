@@ -803,6 +803,10 @@ fn spawn_pair_reader(
 
             loop {
                 let b1 = rx1.recv().ok();
+                if let Some(Err(e)) = b1 {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
                 let b2 = rx2.recv().ok();
                 match (b1, b2) {
                     (None, None) => break,
@@ -840,6 +844,8 @@ fn spawn_pair_reader(
                     }
                 }
             }
+            drop(rx1);
+            drop(rx2);
             let _ = t1.join();
             let _ = t2.join();
         });
@@ -1353,6 +1359,194 @@ mod tests {
         cfg.threads = 2;
         let res = run_pipeline(&cfg);
         assert!(res.is_err(), "unequal R1/R2 record counts must return an error");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unequal_large_pair_files_and_strict_headers_no_deadlock() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let dir = env::temp_dir().join(format!("fastprep_rs_nodeadlock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seq = "ACGT".repeat(15);
+        let qual = "F".repeat(60);
+
+        // 1) R1 has 100 records, R2 has 45,000 records (> 4 * BATCH_SIZE = 32,768).
+        let in1_short = dir.join("short_r1.fq");
+        let in2_long = dir.join("long_r2.fq");
+        {
+            let mut w1 = io::BufWriter::new(fs::File::create(&in1_short).unwrap());
+            for i in 0..100 {
+                writeln!(w1, "@r{i}/1\n{seq}\n+\n{qual}").unwrap();
+            }
+            let mut w2 = io::BufWriter::new(fs::File::create(&in2_long).unwrap());
+            for i in 0..45_000 {
+                writeln!(w2, "@r{i}/2\n{seq}\n+\n{qual}").unwrap();
+            }
+        }
+
+        let mut cfg1 = Config::default();
+        cfg1.in1 = Some(in1_short);
+        cfg1.in2 = Some(in2_long.clone());
+        cfg1.dedupe = false;
+        cfg1.threads = 2;
+        let (tx1, rx1) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx1.send(run_pipeline(&cfg1));
+        });
+        let res1 = rx1
+            .recv_timeout(Duration::from_secs(10))
+            .expect("unequal large R1/R2 deadlocked");
+        assert!(res1.is_err(), "unequal large R1/R2 must return Err");
+
+        // 2) Equal 45,000-record files with mismatched headers under --strict-headers.
+        let in1_mismatch = dir.join("mismatch_r1.fq");
+        {
+            let mut w1 = io::BufWriter::new(fs::File::create(&in1_mismatch).unwrap());
+            for i in 0..45_000 {
+                writeln!(w1, "@other{i}/1\n{seq}\n+\n{qual}").unwrap();
+            }
+        }
+        let mut cfg2 = Config::default();
+        cfg2.in1 = Some(in1_mismatch);
+        cfg2.in2 = Some(in2_long);
+        cfg2.strict_headers = true;
+        cfg2.dedupe = false;
+        cfg2.threads = 2;
+        let (tx2, rx2) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx2.send(run_pipeline(&cfg2));
+        });
+        let res2 = rx2
+            .recv_timeout(Duration::from_secs(10))
+            .expect("--strict-headers mismatch deadlocked");
+        assert!(res2.is_err(), "--strict-headers mismatch must return Err");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_polyg_polya_reads_not_dropped_as_artifacts() {
+        for base in ["A", "C", "G", "T"] {
+            let run31 = base.repeat(31);
+            assert!(
+                !BUILTIN_ARTIFACT_SEQS.iter().any(|s| s.contains(&run31)),
+                "BUILTIN_ARTIFACT_SEQS must not contain >=31 bp homopolymer {run31}"
+            );
+        }
+
+        let dir = env::temp_dir().join(format!("fastprep_rs_polyg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let in1 = dir.join("r1.fq");
+        let in2 = dir.join("r2.fq");
+        let out_inter = dir.join("out.fq");
+
+        let mut seed = 0x1122334455667788u64;
+        let r1a = prng_seq(&mut seed, 150);
+        let mut r2_polyg = prng_seq(&mut seed, 110);
+        r2_polyg.extend_from_slice(&vec![b'G'; 40]);
+
+        let r1b = prng_seq(&mut seed, 150);
+        let mut r2_polya = prng_seq(&mut seed, 110);
+        r2_polya.extend_from_slice(&vec![b'A'; 40]);
+        let qual = "F".repeat(150);
+
+        fs::write(
+            &in1,
+            format!(
+                "@p1/1\n{}\n+\n{qual}\n@p2/1\n{}\n+\n{qual}\n",
+                String::from_utf8_lossy(&r1a),
+                String::from_utf8_lossy(&r1b)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &in2,
+            format!(
+                "@p1/2\n{}\n+\n{qual}\n@p2/2\n{}\n+\n{qual}\n",
+                String::from_utf8_lossy(&r2_polyg),
+                String::from_utf8_lossy(&r2_polya)
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.in1 = Some(in1);
+        cfg.in2 = Some(in2);
+        cfg.out_interleaved = Some(out_inter);
+        cfg.dedupe = false;
+        cfg.adapters = RefSource::None;
+        cfg.min_entropy = 0.0;
+        cfg.qtrim = 0;
+        cfg.threads = 2;
+
+        let stats = run_pipeline(&cfg).unwrap();
+        assert_eq!(stats.raw_pairs, 2);
+        assert_eq!(stats.phix_artifact_pairs_removed, 0);
+        assert_eq!(stats.unmerged_pairs, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_truncated_gzip_trailer_returns_error() {
+        use std::io::Read;
+
+        let dir = env::temp_dir().join(format!("fastprep_rs_trunc_gz_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_r1 = dir.join("valid_r1.fq.gz");
+        let trunc_r1 = dir.join("trunc_r1.fq.gz");
+        let valid_r2 = dir.join("valid_r2.fq.gz");
+        let mut seed = 0xabcdef0123456789u64;
+        let qual = vec![b'F'; 100];
+        {
+            let mut w1 = AutoWriter::create(&valid_r1, 4).unwrap();
+            let mut w2 = AutoWriter::create(&valid_r2, 4).unwrap();
+            for i in 0..50 {
+                let s1 = prng_seq(&mut seed, 100);
+                let s2 = prng_seq(&mut seed, 100);
+                w1.write_all(format!("@r{i}/1\n").as_bytes()).unwrap();
+                w1.write_all(&s1).unwrap();
+                w1.write_all(b"\n+\n").unwrap();
+                w1.write_all(&qual).unwrap();
+                w1.write_all(b"\n").unwrap();
+
+                w2.write_all(format!("@r{i}/2\n").as_bytes()).unwrap();
+                w2.write_all(&s2).unwrap();
+                w2.write_all(b"\n+\n").unwrap();
+                w2.write_all(&qual).unwrap();
+                w2.write_all(b"\n").unwrap();
+            }
+            w1.finish().unwrap();
+            w2.finish().unwrap();
+        }
+
+        // Strip final 4 bytes of the gzip trailer (ISIZE).
+        let bytes = fs::read(&valid_r1).unwrap();
+        fs::write(&trunc_r1, &bytes[..bytes.len() - 4]).unwrap();
+
+        let mut gr = gzip::GzReader::open(&trunc_r1).unwrap();
+        let mut buf = Vec::new();
+        let err = gr
+            .read_to_end(&mut buf)
+            .expect_err("trailer-truncated gzip must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut cfg = Config::default();
+        cfg.in1 = Some(trunc_r1);
+        cfg.in2 = Some(valid_r2);
+        cfg.dedupe = false;
+        cfg.threads = 2;
+        let res = run_pipeline(&cfg);
+        assert!(res.is_err(), "pipeline must fail on trailer-truncated .fq.gz");
 
         let _ = fs::remove_dir_all(&dir);
     }

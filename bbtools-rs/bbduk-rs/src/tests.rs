@@ -2,12 +2,12 @@
 //! Mott quality trimming, O(1) Shannon entropy, overlap detection, gzip round-trip,
 //! and header coordinate parsing.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 
-use crate::cli::ParsedArgs;
+use crate::cli::{IoConfig, ParsedArgs};
 use crate::io::{
     gunzip_bytes, header_first_token_colons, headers_look_paired, parse_illumina_coord,
-    FastqRecord, GzipReader, GzipWriter, ReadUnit, RefSequence,
+    FastqReader, FastqRecord, GzipReader, GzipWriter, PairReader, ReadUnit, RefSequence,
 };
 use crate::kmer::{KmerIndex, KtrimMode, COMPLEMENT_BYTE};
 use crate::qc::{
@@ -294,4 +294,140 @@ fn test_clumpify_dedup_exact_1mm_and_optical() {
     let keep_seq = crate::clumpify::deduplicate_units(&units, false, 40.0, 1, 33);
     assert_eq!(keep_seq.iter().filter(|&&k| k).count(), 1);
     assert!(!keep_seq[0]);
+}
+
+#[test]
+fn test_entropy_single_n_all_n_and_short_seq() {
+    let cfg = EntropyConfig::new(5, 50);
+    let mut scratch = EntropyScratch::new(&cfg);
+
+    // Complex 150 bp read with 1 mid-read N behaves identically to replacing N with A
+    // and stays above the 0.95 cutoff.
+    let bases = [b'A', b'C', b'G', b'T'];
+    let mut state = 0x1234_5678_9abc_def1u64;
+    let mut seq = Vec::with_capacity(150);
+    for _ in 0..150 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seq.push(bases[((state >> 62) & 3) as usize]);
+    }
+    let mut with_n = seq.clone();
+    with_n[75] = b'N';
+    let mut with_a = seq.clone();
+    with_a[75] = b'A';
+
+    let e_n = scratch.average_entropy(&with_n, &cfg);
+    let e_a = scratch.average_entropy(&with_a, &cfg);
+    assert!((e_n - e_a).abs() < 1e-12, "N must map to A (got {e_n} vs {e_a})");
+    assert!(e_n > 0.95, "single mid-read N must keep entropy > 0.95, got {e_n}");
+
+    // All-N and homopolymer reads score 0.0.
+    let all_n = vec![b'N'; 150];
+    let all_a = vec![b'A'; 150];
+    let all_g = vec![b'G'; 150];
+    assert_eq!(scratch.average_entropy(&all_n, &cfg), 0.0);
+    assert_eq!(scratch.average_entropy(&all_a, &cfg), 0.0);
+    assert_eq!(scratch.average_entropy(&all_g, &cfg), 0.0);
+
+    // Short sequence (< window_bases) normalizes by cfg.inv_max_entropy (not ln(total)).
+    let short_seq = &seq[..30]; // 26 5-mers out of 46 window k-mers
+    let e_short = scratch.average_entropy(short_seq, &cfg);
+    let expected_upper = 26.0 / (cfg.window_kmers as f64) + 1e-9;
+    assert!(
+        e_short > 0.4 && e_short <= expected_upper,
+        "short_entropy must scale by inv_max_entropy (<= {expected_upper}), got {e_short}"
+    );
+}
+
+#[test]
+fn test_gzip_truncated_returns_error() {
+    let payload = b"@r1\nACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
+        .repeat(20);
+    let mut gz = Vec::new();
+    {
+        let mut w = GzipWriter::new(&mut gz, 6).unwrap();
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+    }
+
+    // Truncating trailer bytes, mid-stream, or header must return UnexpectedEof.
+    for cut in [gz.len() - 1, gz.len() - 4, gz.len() - 8, gz.len() / 2, 2] {
+        let mut r = GzipReader::new(&gz[..cut]).unwrap();
+        let mut out = Vec::new();
+        let err = r
+            .read_to_end(&mut out)
+            .expect_err(&format!("cut={cut} must fail"));
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof, "cut={cut}: {err}");
+    }
+
+    // Multi-member stream where the second member is truncated must also fail.
+    let mut multi_trunc = gz.clone();
+    multi_trunc.extend_from_slice(&gz[..gz.len() - 4]);
+    let mut r = GzipReader::new(multi_trunc.as_slice()).unwrap();
+    let mut out = Vec::new();
+    let err = r
+        .read_to_end(&mut out)
+        .expect_err("truncated second gzip member must fail");
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn test_fastq_seq_qual_length_mismatch_errors() {
+    let short_qual = b"@r1\nACGTACGT\n+\nFFFF\n";
+    let mut r = FastqReader::new(Box::new(&short_qual[..]));
+    let err = r.next_record().expect_err("short quality must return Err");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+    let long_qual = b"@r1\nACGT\n+\nFFFFFFFF\n";
+    let mut r2 = FastqReader::new(Box::new(&long_qual[..]));
+    let err2 = r2.next_record().expect_err("long quality must return Err");
+    assert_eq!(err2.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn test_pair_reader_unequal_r1_r2_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "bbduk_rs_pair_unequal_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let one = dir.join("one.fq");
+    let three = dir.join("three.fq");
+    let rec = "@r1\nACGTACGT\n+\nIIIIIIII\n";
+    std::fs::write(&one, rec).unwrap();
+    std::fs::write(&three, rec.repeat(3)).unwrap();
+
+    // R1 > R2
+    let cfg_r1_longer = IoConfig {
+        in1: Some(three.to_string_lossy().into_owned()),
+        in2: Some(one.to_string_lossy().into_owned()),
+        out1: None,
+        out2: None,
+        outm1: None,
+        outm2: None,
+        interleaved: None,
+        zip_level: 1,
+        max_reads: None,
+        qin: 33,
+    };
+    let mut pr1 = PairReader::open(&cfg_r1_longer, false).unwrap();
+    assert!(pr1.next_unit().unwrap().is_some());
+    let err1 = pr1.next_unit().expect_err("R1 > R2 must error");
+    assert_eq!(err1.kind(), ErrorKind::UnexpectedEof);
+
+    // R2 > R1
+    let cfg_r2_longer = IoConfig {
+        in1: Some(one.to_string_lossy().into_owned()),
+        in2: Some(three.to_string_lossy().into_owned()),
+        ..cfg_r1_longer
+    };
+    let mut pr2 = PairReader::open(&cfg_r2_longer, false).unwrap();
+    assert!(pr2.next_unit().unwrap().is_some());
+    let err2 = pr2.next_unit().expect_err("R2 > R1 must error");
+    assert_eq!(err2.kind(), ErrorKind::UnexpectedEof);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
