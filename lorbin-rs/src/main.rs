@@ -43,7 +43,13 @@ struct Config {
 
 fn print_usage() {
     eprintln!(
-        "lorbin-rs 0.1.0 — Zero-dependency pure-Rust long-read metagenomic binner\n\
+        "lorbin-rs 0.1.0 — Zero-dependency pure-Rust LorBin-inspired long-read metagenomic binner\n\
+         \n\
+         ALGORITHM NOTES:\n\
+           Implements a LorBin-inspired two-stage pipeline: (1) long-contig (>= 500 kb) chromosome\n\
+           seed extraction with protected recruitment, and (2) adaptive 4-mer/5-mer CLR + coverage\n\
+           iterative Leiden (CPM/RB) clustering with optional marker-guided splitting and cosine\n\
+           recruitment. Contigs with zero valid 4-mers or >50% ambiguous bases are left unbinned.\n\
          \n\
          USAGE:\n\
            lorbin-rs -fa <assembly.fa[.gz]> [-a <depths.txt|assembly_info.txt>] -o <lorbin_bins.tsv> [OPTIONS]\n\
@@ -241,10 +247,18 @@ fn run(cfg: Config) -> Result<(), String> {
             cfg.seed,
         );
         let n_circ = ds.is_circular.iter().filter(|&&c| c).count();
+        let n_invalid_kmer = ds.valid_kmer.iter().filter(|&&v| !v).count();
+        if n_invalid_kmer > 0 {
+            eprintln!(
+                "[lorbin-rs] skipped {} contig(s) with zero valid 4-mers or >50% ambiguous bases (left unbinned)",
+                n_invalid_kmer
+            );
+        }
         eprintln!(
-            "[lorbin-rs] extracted 4-mer+5-mer CLR for {} contigs (>= {} bp, {} circular, {} depth samples) in {:.2}s",
+            "[lorbin-rs] extracted 4-mer+5-mer CLR for {} contigs (>= {} bp, {} valid, {} circular, {} depth samples) in {:.2}s",
             ds.n_contigs,
             cfg.min_contig,
+            ds.n_contigs - n_invalid_kmer,
             n_circ,
             ds.n_samples,
             t0.elapsed().as_secs_f64()
@@ -712,5 +726,80 @@ mod tests {
         assert_eq!(b2[0].seq, seq2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_zero_kmer_and_high_n_contigs_left_unbinned() {
+        // 30 valid 50%-GC contigs (10 kb each = 300 kb) plus:
+        // - a 5 kb all-N contig (0 valid 4-mers; zero-CLR vector must not merge with 50%-GC contigs)
+        // - a 600 kb circular all-N contig (must also be skipped by Stage 1 seed extraction)
+        // - a 10 kb >50% ambiguous contig (60% N, 40% ACGT)
+        let mut contigs = Vec::new();
+        let mut depth_map: HashMap<String, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        for i in 0..30 {
+            let nm = format!("gc50_{:02}", i);
+            contigs.push(Contig {
+                name: nm.clone(),
+                seq: synth_dna(10_000, [0.25, 0.25, 0.25, 0.25], 11, 1000 + i as u64),
+            });
+            depth_map.insert(nm, (vec![30.0], vec![0.0]));
+        }
+
+        let idx_all_n_5k = contigs.len();
+        contigs.push(Contig {
+            name: "all_n_5k".to_string(),
+            seq: vec![b'N'; 5_000],
+        });
+        depth_map.insert("all_n_5k".to_string(), (vec![30.0], vec![0.0]));
+
+        let idx_all_n_circ = contigs.len();
+        contigs.push(Contig {
+            name: "all_n_circ_600k".to_string(),
+            seq: vec![b'N'; 600_000],
+        });
+        depth_map.insert("all_n_circ_600k".to_string(), (vec![30.0], vec![0.0]));
+
+        let idx_mostly_n = contigs.len();
+        let mut mostly_n = vec![b'N'; 6_000];
+        mostly_n.extend_from_slice(&synth_dna(4_000, [0.25, 0.25, 0.25, 0.25], 11, 2000));
+        contigs.push(Contig {
+            name: "mostly_n_10k".to_string(),
+            seq: mostly_n,
+        });
+        depth_map.insert("mostly_n_10k".to_string(), (vec![30.0], vec![0.0]));
+
+        let mut circular = HashSet::new();
+        circular.insert("all_n_circ_600k".to_string());
+        let dt = DepthTable {
+            n_samples: 1,
+            has_var: false,
+            map: depth_map,
+            circular,
+        };
+
+        let ds = build_from_fasta(&contigs, Some(&dt), &HashSet::new(), 2, 42);
+        assert!(ds.valid_kmer[0..30].iter().all(|&v| v));
+        assert!(!ds.valid_kmer[idx_all_n_5k]);
+        assert!(!ds.valid_kmer[idx_all_n_circ]);
+        assert!(!ds.valid_kmer[idx_mostly_n]);
+
+        let markers = MarkerIndex::empty(ds.n_contigs);
+        let s1 = extract_chromosome_seeds(&ds, &markers, true);
+        assert_eq!(s1.n_initial_seeds, 0, "all-N circular contig must not seed a bin");
+        let summary = run_stage2_and_finalize(&ds, &markers, s1, 200_000, 2, 42);
+
+        assert!(summary.n_bins >= 1, "valid 50%-GC contigs should form a bin");
+        assert!(
+            summary.assignments[idx_all_n_5k].is_none(),
+            "all-N 5 kb contig must remain unbinned"
+        );
+        assert!(
+            summary.assignments[idx_all_n_circ].is_none(),
+            "all-N 600 kb circular contig must remain unbinned"
+        );
+        assert!(
+            summary.assignments[idx_mostly_n].is_none(),
+            ">50% ambiguous contig must remain unbinned"
+        );
     }
 }

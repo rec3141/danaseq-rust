@@ -229,7 +229,7 @@ pub fn tnf_l2_dist(a: &[f32; TNF_DIM], b: &[f32; TNF_DIM]) -> f64 {
     ((s0 + s1 + s2 + s3) as f64).max(0.0).sqrt()
 }
 
-/// Precomputed length-specific MaxBin2 intra- vs inter-genome TNF distance Gaussian parameters.
+/// Precomputed length-specific intra- vs inter-genome TNF distance Gaussian parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct TnfLengthModel {
     pub mu_intra: f64,
@@ -241,14 +241,15 @@ pub struct TnfLengthModel {
 }
 
 impl TnfLengthModel {
-    /// Computes empirical MaxBin2 intra- and inter-genome TNF distance Gaussian parameters
+    /// Computes analytic length-adjusted intra- and inter-genome TNF distance Gaussian parameters
     /// for a contig of length `len` bp under `metric`.
     pub fn for_length(len: usize, metric: TnfMetric) -> Self {
         let l = (len as f64).max(500.0);
         let (mu_intra, sigma_intra, mu_inter, sigma_inter): (f64, f64, f64, f64) = match metric {
             TnfMetric::Euclidean => {
-                // Empirical MaxBin2 (Wu et al. 2014) intra/inter Euclidean distance curves
-                // combining biological genome dispersion with multinomial 1/L sampling variance.
+                // Analytic length-adjusted intra/inter Euclidean distance curves combining
+                // biological genome dispersion with multinomial 1/L sampling variance
+                // (MaxBin2-inspired analytic model, not Wu et al. 2014 empirical tables).
                 let mu_in = (0.0135 * 0.0135 + 0.99 / l).sqrt();
                 let sig_in = (0.0032 * 0.0032 + 0.025 / l).sqrt();
                 let mu_out = (0.0790 * 0.0790 + 0.99 / l).sqrt();

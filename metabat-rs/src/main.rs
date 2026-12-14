@@ -34,7 +34,12 @@ struct Config {
 
 fn print_usage() {
     eprintln!(
-        "metabat-rs 0.1.0 — Zero-dependency pure-Rust implementation of the MetaBAT2 algorithm\n\n\
+        "metabat-rs 0.1.0 — Zero-dependency pure-Rust MetaBAT2-inspired metagenomic binner\n\n\
+         ALGORITHM NOTES:\n\
+         \tUses unit-L2 Hellinger 4-mer TNF with analytic finite-length variance logistic,\n\
+         \tNormal/Poisson abundance overlap, and gated geometric-mean edge weights\n\
+         \tw = s_tnf^(1-alpha(M)) * s_abd^alpha(M). Core graph clusters contigs >= --core-min-len\n\
+         \t(2500 bp); contigs in [-m, --core-min-len) (default [1500, 2500)) enter recruitment only.\n\n\
          USAGE:\n\
          \tmetabat-rs -i assembly.fa -a jgi_depths.txt -o out_bins.tsv [OPTIONS]\n\
          \tmetabat-rs --features features.tsv -o out_bins.tsv [OPTIONS]\n\n\
@@ -45,7 +50,7 @@ fn print_usage() {
          \t-o, --out <PATH>            Output contig2bin TSV (required)\n\
          \t--bins-dir <DIR>            Optional directory for per-bin FASTA output (requires -i)\n\
          \t--bin-prefix <STR>          Bin ID prefix (default: metabat_rs)\n\
-         \t-m, --min-contig-len <INT>  Minimum contig length in bp (default: 1500)\n\
+         \t-m, --min-contig-len <INT>  Minimum contig length in bp, recruitment floor (default: 1500)\n\
          \t--core-min-len <INT>        Core graph minimum contig length in bp (default: 2500)\n\
          \t-s, --min-cls-size <INT>    Minimum total bin size in bp (default: 200000)\n\
          \t--min-s <FLOAT>             Minimum edge score in 1..99 (default: 60)\n\

@@ -44,7 +44,13 @@ struct Config {
 
 fn print_usage() {
     eprintln!(
-        "maxbin-rs 0.1.0 — Zero-dependency pure-Rust replacement for MaxBin2\n\n\
+        "maxbin-rs 0.1.0 — Zero-dependency pure-Rust MaxBin2-inspired metagenomic binner\n\n\
+         ALGORITHM NOTES:\n\
+         \tModels TNF with analytic length-adjusted one-sided Gaussian curves (Euclidean or CLR)\n\
+         \tand abundance with Negative Binomial (1-sample) or diagonal log1p-Gaussian (multi-sample)\n\
+         \tEM plus a background outlier class (0.05/K). Initializes from single-copy markers\n\
+         \t(107 bacterial or 40 universal canonical PFAM/TIGR/COG genes) or an unseeded density-peak\n\
+         \tfallback when --markers is omitted.\n\n\
          USAGE:\n\
          \tmaxbin-rs -contig assembly.fa[.gz] -abund depths.txt -out out/bin [OPTIONS]\n\
          \tmaxbin-rs --features features.tsv -out out/bin [OPTIONS]\n\n\
@@ -981,5 +987,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_universal_40_canonical_alias_deduplication() {
+        use crate::markers::UNIVERSAL_40_GROUPS;
+
+        // Verify all 40 canonical groups have strictly disjoint alias accessions.
+        assert_eq!(UNIVERSAL_40_GROUPS.len(), 40);
+        let mut all_aliases = HashSet::new();
+        for grp in &UNIVERSAL_40_GROUPS {
+            assert!(!grp.is_empty());
+            for &acc in *grp {
+                assert!(
+                    all_aliases.insert(acc),
+                    "Duplicate accession {} in UNIVERSAL_40_GROUPS",
+                    acc
+                );
+            }
+        }
+
+        // Build a synthetic dataset with 20 contigs from 1 genome carrying mixed-namespace
+        // PFAM + TIGR + COG aliases of 20 universal genes (including same-contig cross-namespace
+        // aliases and a cross-contig duplicate alias pair).
+        let genomes = [([0.35, 0.15, 0.15, 0.35], b"ATAT".as_slice(), vec![20.0, 5.0], 20)];
+        let (ds, _) = build_synthetic_dataset(&genomes, 4040, TnfMetric::Euclidean);
+
+        let mut raw_markers: HashMap<String, Vec<String>> = HashMap::new();
+        // Contigs 0..19 each carry all aliases (COG + PFAM + TIGR) of UNIVERSAL_40_GROUPS[i].
+        for i in 0..20 {
+            let aliases: Vec<String> = UNIVERSAL_40_GROUPS[i]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            raw_markers.insert(ds.names[i].clone(), aliases);
+        }
+        // Also add a non-universal marker that must be filtered out under markerset=40.
+        raw_markers
+            .get_mut(&ds.names[0])
+            .unwrap()
+            .push("PF99999".to_string());
+
+        let idx = MarkerIndex::build(&ds, &raw_markers, 40);
+        // Mixed PFAM+TIGR+COG aliases must collapse to exactly 20 canonical genes (not 50+).
+        assert_eq!(idx.n_markers, 20);
+        assert_eq!(idx.expected_set_size, 20);
+        // Same-contig cross-namespace aliases must not be misclassified as paralogs.
+        assert!(idx.is_single_copy.iter().all(|&sc| sc));
+
+        let all_ctgs: Vec<usize> = (0..20).collect();
+        let (uniq, dup) = idx.bin_marker_stats(&all_ctgs);
+        assert_eq!(uniq, 20);
+        assert_eq!(dup, 0);
+
+        // Now add TIGR00981 (alias of COG0048/PF00164, group 3) onto contig 19 as well:
+        // cross-contig aliases of the same universal gene must register as 1 duplicate (not 21 unique).
+        raw_markers
+            .get_mut(&ds.names[19])
+            .unwrap()
+            .push("TIGR00981".to_string());
+        let idx_dup = MarkerIndex::build(&ds, &raw_markers, 40);
+        assert_eq!(idx_dup.n_markers, 20);
+        let (uniq_d, dup_d) = idx_dup.bin_marker_stats(&all_ctgs);
+        assert_eq!(uniq_d, 20);
+        assert_eq!(dup_d, 1);
     }
 }

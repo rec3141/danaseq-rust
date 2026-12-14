@@ -1,13 +1,20 @@
 # metabat-rs
 
-Zero-dependency pure-Rust implementation of the core MetaBAT2 metagenomic binning algorithm (Kang et al. 2019, *PeerJ* 7:e7359).
+Zero-dependency pure-Rust MetaBAT2-inspired metagenomic binner (inspired by Kang et al. 2019, *PeerJ* 7:e7359).
 
 ## Algorithm
 
-1. **Canonical 136 RC-merged Tetranucleotide Frequencies (TNF)**: Streams FASTA sequences to count canonical 4-mers, transforms Laplace-smoothed frequencies to unit-L2 Hellinger vectors (`h_k = sqrt(f_k)`), and evaluates length-adjusted TNF same-genome probabilities (`s_tnf = 1 - p_tnf`) accounting analytically for finite-length multinomial sampling variance on short contigs (`1.5–5 kb`).
-2. **Multi-Sample Abundance Overlap (`s_abd = 1 - p_abd`)**: Parses JGI `depths.txt` (`mean` + `-var`) or variance-free depth tables, computes exact per-sample Normal/Poisson overlap area across active samples (with Poisson + 10% CV fallback when variance is missing or zero), and combines across active samples via geometric mean with early-exit bounds.
-3. **Sparse Adaptive k-NN Graph**: Projects Hellinger TNF (exact top-24 Jacobi PCA) and scaled log-abundance into a compact joint search space, constructs a deterministic parallel forest of manifold-aligned RP-Trees, scores leaf candidates with exact MetaBAT2 edge weights `w(i, j) = s_tnf^(1 - alpha) * s_abd^alpha`, refines neighborhoods via 2-round parallel NN-Descent, and builds a symmetric CSR graph capped at `--max-edges`.
-4. **Weighted Label Propagation & Iterative Recruitment**: Runs asynchronous randomized-order label propagation with length-weighted, degree-normalized votes on core contigs (`>= --core-min-len`, default `2500 bp`), enforces connected components, polishes low-affinity outliers, and performs two-pass high-precision iterative recruitment of smaller contigs (`[min_contig_len, core_min_len)`) and unbinned core fragments to core bin centroids before applying `--min-cls-size`.
+1. **Canonical 136 RC-merged Tetranucleotide Frequencies (TNF)**: Streams FASTA sequences to count canonical 4-mers, transforms Laplace-smoothed frequencies to unit-L2 Hellinger vectors (`h_k = sqrt(f_k)`), and evaluates length-adjusted TNF same-genome probabilities (`s_tnf = 1 - p_tnf`) via an analytic finite-length multinomial variance logistic (`sqrt(0.0144 + v_samp)`) on short contigs (`1.5–5 kb`).
+2. **Multi-Sample Abundance Overlap (`s_abd = 1 - p_abd`)**: Parses JGI `depths.txt` (`mean` + `-var`) or variance-free depth tables, filters low-coverage contigs via `-x/--minCV` and `--minCVSum` (default `1.0`), computes per-sample Normal/Poisson overlap area across active samples (with Poisson + 10% CV fallback when variance is missing or zero), and combines across active samples via geometric mean with early-exit bounds.
+3. **Sparse Adaptive k-NN Graph**: Projects Hellinger TNF (exact top-24 Jacobi PCA) and scaled log-abundance into a compact joint search space, constructs a deterministic parallel forest of manifold-aligned RP-Trees (or exact all-pairs for `<= 2000` core contigs), scores candidates with gated geometric-mean edge weights `w(i, j) = s_tnf^(1 - alpha(M)) * s_abd^alpha(M)` (`min_s_tnf`, `min_s_abd`, `--min-s`), refines neighborhoods via 2-round parallel NN-Descent, and builds a strictly symmetric CSR graph capped at `--max-edges`.
+4. **Weighted Label Propagation & Iterative Recruitment**: Runs asynchronous randomized-order label propagation with length-weighted, degree-normalized votes on core contigs (`>= --core-min-len`, default `2500 bp`), enforces connected components, polishes low-affinity outliers, and performs two-pass high-precision iterative recruitment of smaller contigs (`[min_contig_len, core_min_len)`, default `[1500, 2500)`) and unbinned core fragments to core bin centroids before applying `--min-cls-size`.
+
+## Differences from Upstream MetaBAT2
+
+`metabat-rs` is MetaBAT2-inspired rather than a drop-in clone of C++ MetaBAT2:
+- **TNF probability model:** Uses unit-L2 Hellinger TNF vectors and an analytic finite-length variance logistic (`sqrt(0.0144 + v_samp)`) instead of MetaBAT2's Euclidean TNF distance with empirical log-length polynomial logistic curves.
+- **Edge scoring & gates:** Combines TNF and abundance via `w = s_tnf^(1 - alpha(M)) * s_abd^alpha(M)` with sample-count-dependent `alpha(M)` (`0.40` single-sample, `min(0.60, 0.45 + 0.05 * ln(M))` multi-sample) and per-modality specificity gates (`min_s_tnf`, `min_s_abd`).
+- **Default `-m 1500`:** Loads contigs `>= 1500 bp` by default, using contigs `>= --core-min-len` (`2500 bp`, matching MetaBAT2's default `-m 2500`) for core graph clustering and recruiting `[1500, 2500)` contigs in the post-LPA recruitment pass (disabled with `--no-add`).
 
 ## Build & Test
 

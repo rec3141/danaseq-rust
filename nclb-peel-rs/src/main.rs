@@ -81,20 +81,27 @@ OPTIONS:
   --marker-sets <FILE>   CheckM1 collocated marker sets JSON (defaults to embedded Bacteria+Archaea sets)
   --taxonomy <FILE>      Optional contig taxonomy TSV (9-col NCLB or 2-col ';'-delimited)
   --bins <FILE>          Input contig-to-bin TSV / CAMI .binning
-  -o, --output <FILE>    Output refined contig-to-bin TSV
-  --bins-dir <DIR>       Optional directory to write per-bin FASTAs (requires --fasta)
+  -o, --output <FILE>    Output refined contig-to-bin TSV (preserves all remaining bins)
+  --bins-dir <DIR>       Optional directory for per-bin FASTAs >= --min-bin-bp only (requires --fasta)
   --report <FILE>        Optional JSON report output path
   --mode <peel|full>     peel = chimera peeling + stealth-tail; full = + host/euk clean, mega-rescue, MQ rescue [default: full]
   --threads <N>          Worker threads [default: 4]
   --seed <N>             RNG seed for KMeans++ fallback [default: 42]
   --min-len <BP>         Minimum contig length indexed [default: 1000]
-  --min-bin-bp <BP>      Minimum daughter/bin size in bp [default: 200000]
+  --min-bin-bp <BP>      Minimum daughter size and --bins-dir FASTA cutoff in bp [default: 200000]
   --min-contam <PCT>     Minimum contamination (%) to trigger peeling [default: 15.0]
   --max-rounds <N>       Maximum recursive peeling rounds [default: 6]
   --tblout-evalue <F>    Max E-value when parsing HMMER --tblout [default: 1e-5]
   --no-unseeded          Disable KMeans++ fallback (anchor Voronoi EM + mega only)
   --no-stealth           Disable stealth-tail outlier purification
-  -h, --help             Print this help message"
+  -h, --help             Print this help message
+
+PEELING THRESHOLDS & OUTPUT SEMANTICS:
+  - Peeling targets parent bins with total_bp >= max(--min-bin-bp, 400000) and contamination >= --min-contam.
+  - Accepted daughters require total_bp >= --min-bin-bp, CheckM1 completeness >= 50.0%, contamination <= 5.0%,
+    mean TNF cosine >= 0.93, and (when multi-sample) mean coverage correlation >= 0.80.
+  - `-o/--output` writes all remaining active bins; `--bins-dir` writes only bins >= --min-bin-bp.
+  - Pass-through contigs (< --min-len or unindexed) follow merged bins and are dropped if their bin is split or removed."
     );
 }
 
@@ -999,5 +1006,120 @@ mod tests {
         let st = purify_stealth_tail(&mut ws, 200_000);
         assert_eq!(st.bins_cleaned, 0);
         assert_eq!(ws.bin_to_contigs["clean_frag"].len(), 12);
+    }
+
+    #[test]
+    fn test_passthrough_contigs_never_retain_renamed_or_removed_bin_ids() {
+        let model = make_marker_model_10();
+        let tnf_a = make_tnf_pattern(601, 0, 68);
+
+        let mut names = Vec::new();
+        let mut name_to_id = HashMap::new();
+        let mut lengths = Vec::new();
+        let mut gc = Vec::new();
+        let mut tnf = Vec::new();
+        let mut depths = Vec::new();
+        let mut per_contig_m: Vec<Vec<u16>> = Vec::new();
+        let mut init_bins = Vec::new();
+
+        // Bin 0 ("chim2"): 2 indexed contigs that trigger single-mega peel -> chim2__s1 / chim2__s2.
+        name_to_id.insert("mega_1".to_string(), 0);
+        names.push("mega_1".to_string());
+        lengths.push(1_200_000);
+        gc.push(0.50);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(25.0);
+        per_contig_m.push((0..9).collect());
+        init_bins.push(("mega_1".to_string(), "chim2".to_string()));
+
+        name_to_id.insert("partner_2".to_string(), 1);
+        names.push("partner_2".to_string());
+        lengths.push(300_000);
+        gc.push(0.50);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(25.0);
+        per_contig_m.push(vec![0, 1, 2]);
+        init_bins.push(("partner_2".to_string(), "chim2".to_string()));
+
+        // Bin 1 ("bin_large") and Bin 2 ("bin_small"): merged via apply_merge.
+        name_to_id.insert("lg_1".to_string(), 2);
+        names.push("lg_1".to_string());
+        lengths.push(500_000);
+        gc.push(0.45);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(15.0);
+        per_contig_m.push(vec![3, 4]);
+        init_bins.push(("lg_1".to_string(), "bin_large".to_string()));
+
+        name_to_id.insert("sm_1".to_string(), 3);
+        names.push("sm_1".to_string());
+        lengths.push(200_000);
+        gc.push(0.45);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(15.0);
+        per_contig_m.push(vec![5]);
+        init_bins.push(("sm_1".to_string(), "bin_small".to_string()));
+
+        // Bin 3 ("bin_removed"): emptied via apply_remove.
+        name_to_id.insert("rm_1".to_string(), 4);
+        names.push("rm_1".to_string());
+        lengths.push(150_000);
+        gc.push(0.52);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(10.0);
+        per_contig_m.push(vec![]);
+        init_bins.push(("rm_1".to_string(), "bin_removed".to_string()));
+
+        // Bin 4 ("bin_untouched"): untouched live bin.
+        name_to_id.insert("ok_1".to_string(), 5);
+        names.push("ok_1".to_string());
+        lengths.push(400_000);
+        gc.push(0.55);
+        tnf.extend_from_slice(&tnf_a);
+        depths.push(20.0);
+        per_contig_m.push(vec![6, 7]);
+        init_bins.push(("ok_1".to_string(), "bin_untouched".to_string()));
+
+        // Unindexed pass-through contigs (< --min-len or absent from FASTA) in each bin.
+        init_bins.push(("short_split".to_string(), "chim2".to_string()));
+        init_bins.push(("short_merged".to_string(), "bin_small".to_string()));
+        init_bins.push(("short_removed".to_string(), "bin_removed".to_string()));
+        init_bins.push(("short_untouched".to_string(), "bin_untouched".to_string()));
+
+        let n = names.len();
+        let cm = ContigMarkers::from_per_contig(n, per_contig_m);
+        let loaded = LoadedFeatures {
+            names,
+            name_to_id,
+            lengths,
+            gc,
+            tnf,
+            depths,
+            n_samples: 1,
+        };
+        let mut ws = Workspace::new(loaded, cm, model, vec![None; n], init_bins, 1);
+
+        // 1. Peel splits "chim2" into "chim2__s1" and "chim2__s2".
+        let res = peel_contaminated_bins(&mut ws, 200_000, 15.0, 4, true, 1, 42);
+        assert_eq!(res.n_splits, 1);
+
+        // 2. Merge "bin_small" into "bin_large".
+        let merged = ws.apply_merge("bin_large", "bin_small");
+        assert_eq!(merged, Some(("bin_large".to_string(), "bin_small".to_string())));
+
+        // 3. Remove sole indexed contig from "bin_removed".
+        let mut rm_set = HashSet::new();
+        rm_set.insert(4u32);
+        ws.apply_remove("bin_removed", &rm_set);
+
+        let rows: HashMap<String, String> = ws.export_rows().into_iter().collect();
+        // Split and removed pass-through contigs must not appear under stale/phantom bin IDs.
+        assert!(!rows.contains_key("short_split"), "phantom split passthrough retained: {:?}", rows);
+        assert!(!rows.contains_key("short_removed"), "phantom removed passthrough retained: {:?}", rows);
+        assert!(rows.values().all(|b| b != "chim2" && b != "bin_small" && b != "bin_removed"));
+        // Merged pass-through contig must follow the target bin ID.
+        assert_eq!(rows.get("short_merged").map(String::as_str), Some("bin_large"));
+        // Untouched pass-through contig must remain in its active bin.
+        assert_eq!(rows.get("short_untouched").map(String::as_str), Some("bin_untouched"));
     }
 }

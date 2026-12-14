@@ -3,7 +3,7 @@ name = "metabat-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency pure-Rust metagenomic binner implementing MetaBAT2's length-adjusted TNF probability, Normal/Poisson abundance overlap, adaptive k-NN graph, weighted label propagation, and iterative small-contig recruitment."
+description = "Zero-dependency pure-Rust MetaBAT2-inspired metagenomic binner using Hellinger TNF probability, Normal/Poisson abundance overlap, adaptive k-NN graph, weighted label propagation, and iterative small-contig recruitment."
 
 [dependencies]
 

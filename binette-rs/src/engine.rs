@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::thread;
 
 use crate::io::{ContigIndex, InputBin};
 use crate::markers::{CheckmScore, ContigMarkers, MarkerModel};
@@ -835,16 +836,44 @@ pub fn run_binette(
 
     let mut pool = CandidatePool::new(&contigs.lengths, model, contig_markers, cfg);
 
-    // 1. Pre-score all input bins once and add them as baseline candidates.
-    let mut input_scores: Vec<CheckmScore> = Vec::with_capacity(n_bins);
+    // 1. Pre-score all input bins once (in parallel when threads > 1) and add them as baseline candidates.
+    let n_threads = cfg.threads.max(1);
+    let input_scores: Vec<CheckmScore> = if n_threads > 1 && n_bins > 1 {
+        let workers = n_threads.min(n_bins);
+        let chunk_sz = (n_bins + workers - 1) / workers;
+        let parts: Vec<Vec<CheckmScore>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in input_bins.chunks(chunk_sz) {
+                handles.push(s.spawn(move || {
+                    let mut counts = vec![0u16; model.num_markers];
+                    let mut touched = Vec::with_capacity(128);
+                    chunk
+                        .iter()
+                        .map(|b| model.score_contigs(&b.contigs, contig_markers, &mut counts, &mut touched))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut out = Vec::with_capacity(n_bins);
+        for p in parts {
+            out.extend(p);
+        }
+        out
+    } else {
+        input_bins
+            .iter()
+            .map(|b| {
+                model.score_contigs(
+                    &b.contigs,
+                    contig_markers,
+                    &mut pool.counts_scratch,
+                    &mut pool.touched_markers,
+                )
+            })
+            .collect()
+    };
     for b in input_bins {
-        let sc = model.score_contigs(
-            &b.contigs,
-            contig_markers,
-            &mut pool.counts_scratch,
-            &mut pool.touched_markers,
-        );
-        input_scores.push(sc);
         pool.consider(&b.contigs, CandidateKind::Input);
     }
 
@@ -1220,28 +1249,64 @@ pub fn run_binette(
     let mut n50_scratch = pool.n50_scratch;
     drop(pool.seen);
 
-    // 8. Compute cross-binner agreement support and run greedy CheckM1 Q5 dereplication.
+    // 8. Compute cross-binner agreement support (in parallel when threads > 1) and run greedy CheckM1 Q5 dereplication.
     let mut agree_scratch = AgreementScratch::new(n_bins, n_binners);
+    if n_threads > 1 && candidates.len() > 1 {
+        let workers = n_threads.min(candidates.len());
+        let chunk_sz = (candidates.len() + workers - 1) / workers;
+        let input_scores_ref = &input_scores;
+        let contig_input_idx_ref = &contig_input_idx;
+        let lengths_ref = &contigs.lengths;
+        thread::scope(|s| {
+            for chunk in candidates.chunks_mut(chunk_sz) {
+                s.spawn(move || {
+                    let mut local_scratch = AgreementScratch::new(n_bins, n_binners);
+                    for cand in chunk.iter_mut() {
+                        if cand.score.q5 >= cfg.min_q5 {
+                            let (maj_bps, agree_bps) = local_scratch.compute(
+                                &cand.contigs,
+                                cand.total_bp,
+                                lengths_ref,
+                                input_bins,
+                                input_scores_ref,
+                                contig_input_idx_ref,
+                                n_binners,
+                                cfg,
+                            );
+                            cand.maj_bps = maj_bps;
+                            cand.agree_bps = agree_bps;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for cand in candidates.iter_mut() {
+            if cand.score.q5 >= cfg.min_q5 {
+                let (maj_bps, agree_bps) = agree_scratch.compute(
+                    &cand.contigs,
+                    cand.total_bp,
+                    &contigs.lengths,
+                    input_bins,
+                    &input_scores,
+                    &contig_input_idx,
+                    n_binners,
+                    cfg,
+                );
+                cand.maj_bps = maj_bps;
+                cand.agree_bps = agree_bps;
+            }
+        }
+    }
+
     let mut contig_to_cands: Vec<Vec<u32>> = vec![Vec::new(); num_contigs];
     let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(candidates.len());
-    for (id, cand) in candidates.iter_mut().enumerate() {
+    for (id, cand) in candidates.iter().enumerate() {
         let id_u32 = id as u32;
         for &c in &cand.contigs {
             contig_to_cands[c as usize].push(id_u32);
         }
         if cand.score.q5 >= cfg.min_q5 {
-            let (maj_bps, agree_bps) = agree_scratch.compute(
-                &cand.contigs,
-                cand.total_bp,
-                &contigs.lengths,
-                input_bins,
-                &input_scores,
-                &contig_input_idx,
-                n_binners,
-                cfg,
-            );
-            cand.maj_bps = maj_bps;
-            cand.agree_bps = agree_bps;
             heap.push(HeapEntry::new(id_u32, cand, cfg.prefer_smaller_on_q5_tie));
         }
     }
@@ -1888,17 +1953,86 @@ mod tests {
 
         let mut cfg1 = BinetteConfig::default();
         cfg1.threads = 1;
-        let mut cfg2 = BinetteConfig::default();
-        cfg2.threads = 2;
+        let mut cfg4 = BinetteConfig::default();
+        cfg4.threads = 4;
 
         let (sel1, _) = run_binette(&contigs, &model, &cm, &[b1.clone(), b2.clone()], 2, &cfg1);
-        let (sel2, _) = run_binette(&contigs, &model, &cm, &[b1, b2], 2, &cfg2);
+        let (sel4, _) = run_binette(&contigs, &model, &cm, &[b1, b2], 2, &cfg4);
 
         assert_eq!(sel1.len(), 1);
-        assert_eq!(sel2.len(), 1);
-        assert_eq!(sel1[0].contigs, sel2[0].contigs);
+        assert_eq!(sel4.len(), 1);
+        assert_eq!(sel1[0].contigs, sel4[0].contigs);
         assert!((sel1[0].contamination - 0.0).abs() < 1e-6);
         assert_eq!(sel1[0].contigs, (0..20).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn test_multithread_parity_across_multiple_genomes_and_candidates() {
+        // Construct 4 distinct genomes x 3 binners = 12 overlapping input bins so both
+        // Stage 1 parallel input scoring and Stage 8 parallel candidate agreement scoring
+        // dispatch real work across multiple threads when threads = 4.
+        let model = make_test_model(20);
+        let n_genomes = 4usize;
+        let ctgs_per_genome = 20usize;
+        let total_ctgs = n_genomes * ctgs_per_genome;
+        let contigs = make_contigs(total_ctgs, 25_000);
+        let mut per_contig: Vec<Vec<u16>> = Vec::with_capacity(total_ctgs);
+        for _g in 0..n_genomes {
+            for m in 0..ctgs_per_genome {
+                per_contig.push(vec![model.marker_to_id[&format!("M{}", m)]]);
+            }
+        }
+        let cm = ContigMarkers::from_per_contig(total_ctgs, per_contig);
+
+        let mut input_bins = Vec::new();
+        for g in 0..n_genomes {
+            let base = (g * ctgs_per_genome) as u32;
+            let next_base = (((g + 1) % n_genomes) * ctgs_per_genome) as u32;
+            // Binner 0: clean 18-contig genome bin.
+            let c0: Vec<u32> = (base..base + 18).collect();
+            input_bins.push(InputBin {
+                binner_idx: 0,
+                total_bp: (c0.len() as u64) * 25_000,
+                contigs: c0,
+            });
+            // Binner 1: 18-contig shifted genome bin (union with binner 0 gives 20/20 markers).
+            let c1: Vec<u32> = (base + 2..base + 20).collect();
+            input_bins.push(InputBin {
+                binner_idx: 1,
+                total_bp: (c1.len() as u64) * 25_000,
+                contigs: c1,
+            });
+            // Binner 2: chimeric bin merging 16 contigs of genome g + 4 contigs of next genome.
+            let mut c2: Vec<u32> = (base..base + 16).collect();
+            c2.extend(next_base..next_base + 4);
+            c2.sort_unstable();
+            input_bins.push(InputBin {
+                binner_idx: 2,
+                total_bp: (c2.len() as u64) * 25_000,
+                contigs: c2,
+            });
+        }
+
+        let mut cfg1 = BinetteConfig::default();
+        cfg1.threads = 1;
+        let mut cfg4 = BinetteConfig::default();
+        cfg4.threads = 4;
+
+        let (sel1, stats1) = run_binette(&contigs, &model, &cm, &input_bins, 3, &cfg1);
+        let (sel4, stats4) = run_binette(&contigs, &model, &cm, &input_bins, 3, &cfg4);
+
+        assert_eq!(sel1.len(), 4);
+        assert!(stats1.n_candidates_retained > 4);
+        assert_eq!(stats1.n_candidates_generated, stats4.n_candidates_generated);
+        assert_eq!(stats1.n_candidates_retained, stats4.n_candidates_retained);
+        assert_eq!(sel1.len(), sel4.len());
+        for (a, b) in sel1.iter().zip(&sel4) {
+            assert_eq!(a.bin_id, b.bin_id);
+            assert_eq!(a.contigs, b.contigs);
+            assert_eq!(a.q5.to_bits(), b.q5.to_bits());
+            assert_eq!(a.maj_bp_frac.to_bits(), b.maj_bp_frac.to_bits());
+            assert_eq!(a.mean_agree_frac.to_bits(), b.mean_agree_frac.to_bits());
+        }
     }
 
     #[test]

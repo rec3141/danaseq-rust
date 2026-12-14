@@ -27,7 +27,12 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "binette-rs {}: Fast pure-Rust cross-binner set-operation bin synthesis + CheckM1 Q5 dereplication\n\
+        "binette-rs {}: Fast pure-Rust Binette-inspired cross-binner set-operation bin synthesis + CheckM1 Q5 dereplication\n\
+         \n\
+         ALGORITHM NOTES:\n\
+           Synthesizes cross-binner set-operation candidates (intersections, unions, differences,\n\
+           consensus, and bridge sets) and selects non-overlapping bins via greedy CheckM1\n\
+           Q5 = C - 5*X scoring (not CheckM2) with incremental contig subtraction and rescoring.\n\
          \n\
          USAGE:\n\
            binette-rs --contigs-meta <TSV|FASTA> --markers <JSON|TSV> --marker-sets <JSON> \\\n\

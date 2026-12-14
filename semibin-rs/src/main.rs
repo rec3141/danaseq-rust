@@ -42,7 +42,13 @@ struct Config {
 
 fn print_usage() {
     eprintln!(
-        "semibin-rs 0.2.0 — Pure-Rust self-supervised contrastive metagenomic binner\n\n\
+        "semibin-rs 0.2.0 — Pure-Rust SemiBin2-inspired self-supervised contrastive metagenomic binner\n\n\
+         ALGORITHM NOTES:\n\
+         \tContrastive MLP (136-TNF CLR + depth -> 128 -> 64) trained with must-link cosine attraction\n\
+         \t(1 - cos) and divergent/marker-conflict hinge repulsion, gated symmetric kNN graph (exact\n\
+         \t<=10k contigs, spherical k-means IVF above), and multi-level Leiden (MapEquation/CPM/Modularity).\n\
+         \tUses a fixed --min-len default (2000 bp) and +/-0.04 feature jitter for must-link pairs when\n\
+         \trun in --features mode without --fasta.\n\n\
          USAGE:\n\
          \tsemibin-rs --fasta contigs.fa --depths depths.txt --out out_contig2bin.tsv [OPTIONS]\n\
          \tsemibin-rs --features features.tsv --out out_contig2bin.tsv [OPTIONS]\n\n\
@@ -449,30 +455,52 @@ mod tests {
             map: depth_map,
         };
 
-        let ds = build_features_from_contigs(&contigs, &depths, 4000, 4).unwrap();
-        assert_eq!(ds.n_contigs, 60);
-        assert_eq!(ds.ml_parent.len(), 60);
+        let ds1 = build_features_from_contigs(&contigs, &depths, 4000, 1).unwrap();
+        let ds4 = build_features_from_contigs(&contigs, &depths, 4000, 4).unwrap();
+        assert_eq!(ds1.n_contigs, 60);
+        assert_eq!(ds1.ml_parent.len(), 60);
+        assert_eq!(ds1.x, ds4.x, "feature extraction must be bit-identical across thread counts");
 
-        let mut m1 = ContrastiveMlp::new(ds.feat_dim, 42);
-        m1.train(&ds, &[], 12, 42, 4);
-        let e1 = m1.embed_all(&ds.x, ds.n_contigs, 4);
+        let mut m1 = ContrastiveMlp::new(ds1.feat_dim, 42);
+        m1.train(&ds1, &[], 12, 42, 1);
+        let e1 = m1.embed_all(&ds1.x, ds1.n_contigs, 1);
 
-        let mut m2 = ContrastiveMlp::new(ds.feat_dim, 42);
-        m2.train(&ds, &[], 12, 42, 4);
-        let e2 = m2.embed_all(&ds.x, ds.n_contigs, 4);
-        assert_eq!(e1, e2, "training and inference must be deterministic");
+        let mut m4 = ContrastiveMlp::new(ds4.feat_dim, 42);
+        m4.train(&ds4, &[], 12, 42, 4);
+        let e4 = m4.embed_all(&ds4.x, ds4.n_contigs, 4);
+        assert_eq!(
+            e1, e4,
+            "training and inference must be bit-identical between threads=1 and threads=4"
+        );
 
-        let empty_bits = MarkerBitset::empty(ds.n_contigs);
-        let edges = build_knn_graph(&ds, &e1, 25, &empty_bits, 42, 4);
-        let (labels, _score) = cluster_leiden(
-            ds.n_contigs,
-            &edges,
+        let empty_bits = MarkerBitset::empty(ds1.n_contigs);
+        let edges1 = build_knn_graph(&ds1, &e1, 25, &empty_bits, 42, 1);
+        let edges4 = build_knn_graph(&ds4, &e4, 25, &empty_bits, 42, 4);
+        assert_eq!(edges1.len(), edges4.len());
+        for (a, b) in edges1.iter().zip(&edges4) {
+            assert_eq!((a.u, a.v, a.w.to_bits()), (b.u, b.v, b.w.to_bits()));
+        }
+
+        let (labels1, score1) = cluster_leiden(
+            ds1.n_contigs,
+            &edges1,
+            ClusterObjective::MapEquation,
+            1.0,
+            4,
+            42,
+            1,
+        );
+        let (labels, score4) = cluster_leiden(
+            ds4.n_contigs,
+            &edges4,
             ClusterObjective::MapEquation,
             1.0,
             4,
             42,
             4,
         );
+        assert_eq!(labels1, labels);
+        assert_eq!(score1.to_bits(), score4.to_bits());
 
         // Verify all Species A contigs share one bin and all Species B contigs share another.
         let lbl_a = labels[0];

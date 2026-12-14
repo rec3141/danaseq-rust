@@ -261,7 +261,9 @@ pub fn extract_chromosome_seeds(
         };
     }
 
-    let mut long_500k: Vec<usize> = (0..n).filter(|&i| ds.lengths[i] >= 500_000).collect();
+    let mut long_500k: Vec<usize> = (0..n)
+        .filter(|&i| ds.valid_kmer[i] && ds.lengths[i] >= 500_000)
+        .collect();
     if long_500k.is_empty() {
         return SeedStageResult {
             seed_bins: Vec::new(),
@@ -272,7 +274,9 @@ pub fn extract_chromosome_seeds(
     }
     long_500k.sort_by(|&a, &b| ds.lengths[b].cmp(&ds.lengths[a]).then_with(|| a.cmp(&b)));
 
-    let long_250k: Vec<usize> = (0..n).filter(|&i| ds.lengths[i] >= 250_000).collect();
+    let long_250k: Vec<usize> = (0..n)
+        .filter(|&i| ds.valid_kmer[i] && ds.lengths[i] >= 250_000)
+        .collect();
 
     let mut seed_bins: Vec<BinCentroid> = Vec::new();
     let mut assigned = vec![false; n];
@@ -351,7 +355,9 @@ pub fn extract_chromosome_seeds(
     }
 
     // Order remaining contigs by descending length so large companion contigs stabilize centroids first.
-    let mut candidates: Vec<usize> = (0..n).filter(|&i| !assigned[i]).collect();
+    let mut candidates: Vec<usize> = (0..n)
+        .filter(|&i| !assigned[i] && ds.valid_kmer[i])
+        .collect();
     candidates.sort_by(|&a, &b| ds.lengths[b].cmp(&ds.lengths[a]).then_with(|| a.cmp(&b)));
 
     let mut n_recruited = 0usize;

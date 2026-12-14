@@ -332,7 +332,8 @@ impl ContrastiveMlp {
         out
     }
 
-    /// Trains the encoder with self-supervised must-link InfoNCE and cannot-link margin loss.
+    /// Trains the encoder with self-supervised must-link cosine attraction (`1 - cos`)
+    /// and divergent/marker-conflict cannot-link cosine margin repulsion.
     pub fn train(
         &mut self,
         ds: &FeatureDataset,
@@ -372,13 +373,17 @@ impl ContrastiveMlp {
         let depth_dim = d_in.saturating_sub(ds.depth_start).max(1);
         let depth_jitter_std = 0.06f32 / (depth_dim as f32).sqrt();
 
-        let n_threads = threads.max(1).min(8);
+        // Partition backward gradient accumulation into a fixed number of slices
+        // independent of worker thread count so f32 reduction order is bit-identical
+        // across any `--threads` setting.
+        const GRAD_CHUNKS: usize = 8;
+        let n_threads = threads.max(1).min(GRAD_CHUNKS);
         let mut xb = vec![0.0f32; b_total * d_in];
         let mut batch_parents = vec![0usize; b_ml];
         let mut ib_pairs: Vec<(usize, usize)> = Vec::with_capacity(b_ml * b_ml / 2);
         let mut caches: Vec<RowCache> = (0..b_total).map(|_| RowCache::default()).collect();
         let mut d_outs: Vec<[f32; EMB_DIM]> = vec![[0.0f32; EMB_DIM]; b_total];
-        let mut thread_grads: Vec<Grads> = (0..n_threads).map(|_| Grads::zeros(d_in)).collect();
+        let mut chunk_grads: Vec<Grads> = (0..GRAD_CHUNKS).map(|_| Grads::zeros(d_in)).collect();
         let mut step = 0usize;
         let mut last_loss = 0.0f32;
 
@@ -527,41 +532,51 @@ impl ContrastiveMlp {
                 }
                 last_loss = ml_loss + ib_cl_loss + cl_loss;
 
-                // Backward pass across batch in parallel, reducing deterministically by thread index.
-                for tg in &mut thread_grads {
-                    tg.zero_out();
+                // Backward pass over fixed deterministic slices distributed across workers,
+                // then reduced in fixed slice index order 0..GRAD_CHUNKS.
+                for cg in &mut chunk_grads {
+                    cg.zero_out();
                 }
+                let grad_chunk = (cur_total + GRAD_CHUNKS - 1) / GRAD_CHUNKS;
+                let chunks_per_worker = (GRAD_CHUNKS + n_threads - 1) / n_threads;
                 thread::scope(|sc| {
-                    let mut rem_g = thread_grads.as_mut_slice();
+                    let mut rem_g = chunk_grads.as_mut_slice();
                     for t in 0..n_threads {
-                        let start = t * chunk;
-                        if start >= cur_total {
+                        let c_start = t * chunks_per_worker;
+                        if c_start >= GRAD_CHUNKS {
                             break;
                         }
-                        let end = (start + chunk).min(cur_total);
-                        let (tg, rest_g) = rem_g.split_at_mut(1);
+                        let c_end = (c_start + chunks_per_worker).min(GRAD_CHUNKS);
+                        let (worker_gs, rest_g) = rem_g.split_at_mut(c_end - c_start);
                         rem_g = rest_g;
-                        let g_slot = &mut tg[0];
-                        let xb_ref = &xb[start * d_in..end * d_in];
-                        let cache_ref = &caches[start..end];
-                        let dout_ref = &d_outs[start..end];
+                        let xb_all = &xb[..cur_total * d_in];
+                        let caches_all = &caches[..cur_total];
+                        let douts_all = &d_outs[..cur_total];
                         let model_ref = &*self;
                         sc.spawn(move || {
-                            for li in 0..(end - start) {
-                                model_ref.backward_row(
-                                    &xb_ref[li * d_in..(li + 1) * d_in],
-                                    &cache_ref[li],
-                                    &dout_ref[li],
-                                    g_slot,
-                                );
+                            for (offset, g_slot) in worker_gs.iter_mut().enumerate() {
+                                let c_idx = c_start + offset;
+                                let start = c_idx * grad_chunk;
+                                if start >= cur_total {
+                                    break;
+                                }
+                                let end = (start + grad_chunk).min(cur_total);
+                                for row_idx in start..end {
+                                    model_ref.backward_row(
+                                        &xb_all[row_idx * d_in..(row_idx + 1) * d_in],
+                                        &caches_all[row_idx],
+                                        &douts_all[row_idx],
+                                        g_slot,
+                                    );
+                                }
                             }
                         });
                     }
                 });
 
                 total_g.zero_out();
-                for tg in &thread_grads {
-                    total_g.add_assign(tg);
+                for cg in &chunk_grads {
+                    total_g.add_assign(cg);
                 }
 
                 // Cosine learning-rate schedule + AdamW update.

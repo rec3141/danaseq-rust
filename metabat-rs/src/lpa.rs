@@ -613,10 +613,13 @@ mod tests {
 
     #[test]
     fn test_thread_count_determinism() {
+        use crate::graph::build_core_graph_with_exact_limit;
+
         let (ds, _) = build_synthetic_dataset();
         let core_ids: Vec<usize> = (0..ds.len()).filter(|&i| ds.lengths[i] >= 2500).collect();
         let core_lengths: Vec<usize> = core_ids.iter().map(|&i| ds.lengths[i]).collect();
 
+        // 1. Exact all-pairs path (n <= 2000): threads=1 vs threads=4.
         let p1 = GraphParams::from_cli(60.0, 200, ds.n_samples, 1, 42);
         let g1 = build_core_graph(&ds, &core_ids, &p1);
         let (c1, _) = run_weighted_lpa(&g1, &core_lengths, 42, 100);
@@ -627,8 +630,68 @@ mod tests {
         let (c4, _) = run_weighted_lpa(&g4, &core_lengths, 42, 100);
         let (a4, _) = polish_and_recruit(&ds, &core_ids, &c4, &p4, 50_000, true);
 
+        assert_eq!(g1.offsets, g4.offsets);
         assert_eq!(g1.neighbors, g4.neighbors);
+        assert_eq!(
+            g1.weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            g4.weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(g1.n_undirected_edges, g4.n_undirected_edges);
         assert_eq!(a1, a4);
+
+        // 2. Approximate PCA + RP-Tree + NN-Descent path (n > exact_limit): threads=1 vs threads=4.
+        let ga1 = build_core_graph_with_exact_limit(&ds, &core_ids, &p1, 0);
+        let (ca1, _) = run_weighted_lpa(&ga1, &core_lengths, 42, 100);
+        let (aa1, _) = polish_and_recruit(&ds, &core_ids, &ca1, &p1, 50_000, true);
+
+        let ga4 = build_core_graph_with_exact_limit(&ds, &core_ids, &p4, 0);
+        let (ca4, _) = run_weighted_lpa(&ga4, &core_lengths, 42, 100);
+        let (aa4, _) = polish_and_recruit(&ds, &core_ids, &ca4, &p4, 50_000, true);
+
+        assert!(ga1.n_undirected_edges > 0);
+        assert_eq!(ga1.offsets, ga4.offsets);
+        assert_eq!(ga1.neighbors, ga4.neighbors);
+        assert_eq!(
+            ga1.weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            ga4.weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(ga1.n_undirected_edges, ga4.n_undirected_edges);
+        assert_eq!(aa1, aa4);
+    }
+
+    #[test]
+    fn test_csr_symmetry_and_exact_undirected_count_under_max_edges_truncation() {
+        let (ds, _) = build_synthetic_dataset();
+        let core_ids: Vec<usize> = (0..ds.len()).filter(|&i| ds.lengths[i] >= 2500).collect();
+
+        // Force aggressive max_edges truncation (4 < 9 within-genome neighbors) to verify
+        // mutual-retention symmetry and exact n_undirected_edges accounting.
+        let params = GraphParams::from_cli(60.0, 4, ds.n_samples, 2, 42);
+        let g = build_core_graph(&ds, &core_ids, &params);
+        assert_eq!(g.neighbors.len() % 2, 0);
+        assert_eq!(g.n_undirected_edges * 2, g.neighbors.len());
+
+        for u in 0..g.n_nodes {
+            let (nbrs_u, wts_u) = g.adj(u);
+            assert!(nbrs_u.len() <= 4, "node {} exceeded max_edges=4: {}", u, nbrs_u.len());
+            for (&v_u32, &w_uv) in nbrs_u.iter().zip(wts_u.iter()) {
+                let v = v_u32 as usize;
+                let (nbrs_v, wts_v) = g.adj(v);
+                let pos = nbrs_v
+                    .iter()
+                    .position(|&x| x == u as u32)
+                    .unwrap_or_else(|| panic!("asymmetric edge {} -> {} missing reverse", u, v));
+                assert_eq!(
+                    w_uv.to_bits(),
+                    wts_v[pos].to_bits(),
+                    "edge weight mismatch between ({}, {}) and ({}, {})",
+                    u,
+                    v,
+                    v,
+                    u
+                );
+            }
+        }
     }
 
     #[test]

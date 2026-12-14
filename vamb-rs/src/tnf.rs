@@ -1,13 +1,17 @@
-//! Canonical 4-mer tetranucleotide frequency (TNF) extraction and exact
-//! 136 -> 103 orthonormal VAMB subspace projection.
+//! Canonical 4-mer tetranucleotide frequency (TNF) extraction and
+//! 136 -> 103 orthonormal canonical-TNF subspace projection.
 //!
 //! Among the 136 reverse-complement-merged canonical 4-mers, 33 linear
 //! constraints hold on double-stranded DNA sequences:
 //! - 1 normalization constraint (sum of canonical frequencies equals 1)
 //! - 32 Eulerian 3-mer flow-balance constraints (one per canonical 3-mer pair)
 //!
-//! Projecting onto the 103-dimensional orthogonal complement removes the
-//! 33 structurally redundant dimensions without data-dependent fitting.
+//! Projecting onto the 103-dimensional orthogonal complement in unweighted R^136
+//! (`K K^T = I_103`) removes the 33 structurally redundant dimensions without
+//! data-dependent fitting. Upstream VAMB's `kernel.npz` uses the R^256 inner
+//! product (`K_136^T W K_136 = I_103`, `W = diag(1 if palindrome else 2)`); on
+//! valid DNA 4-mer profiles the two 103-dim projections form an invertible,
+//! lossless linear bijection (singular values in `[1/sqrt(2), 1]`).
 
 pub const N_CANON_4MERS: usize = 136;
 pub const N_TNF_KERNEL: usize = 103;
@@ -46,9 +50,10 @@ pub fn build_canon4_lut() -> [u8; 256] {
     lut
 }
 
-/// Construct the exact 136 x 103 orthonormal VAMB TNF kernel matrix (stored row-major
-/// as `[103][136]`, where each row is a unit basis vector in R^136 orthogonal to the
-/// 33 structural linear constraints).
+/// Construct a 136 x 103 orthonormal canonical-TNF kernel matrix (stored row-major
+/// as `[103][136]`, where each row is a unit basis vector in unweighted R^136
+/// orthogonal to the 33 structural linear constraints; lossless bijection with
+/// VAMB's `W = diag(1, 2)` R^256-orthonormal kernel on valid DNA 4-mer vectors).
 pub fn build_tnf_kernel_103() -> Vec<f32> {
     let lut4 = build_canon4_lut();
 
@@ -203,7 +208,7 @@ pub fn count_canon4_freqs(seq: &[u8], lut4: &[u8; 256], out: &mut [f32; N_CANON_
 /// `103 x 136` kernel and z-score each of the 103 output columns across contigs.
 ///
 /// If `input_is_clr` is true, reconstructs frequencies via `softmax(clr)` first so
-/// the exact 103-dim kernel projection applies cleanly to CLR-exported feature tables.
+/// the 103-dim kernel projection applies cleanly to CLR-exported feature tables.
 pub fn project_and_zscore_tnf(
     tnf_136: &[f32],
     n_contigs: usize,

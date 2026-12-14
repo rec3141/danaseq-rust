@@ -11,25 +11,71 @@ use crate::tnf::{centroid_merge_tnf_threshold, tnf_l2_dist, TNF_DIM};
 
 use std::collections::{HashMap, HashSet};
 
-/// Universal 40 prokaryotic single-copy marker accessions (PFAM / TIGR / COG aliases).
-const UNIVERSAL_40_MARKERS: &[&str] = &[
-    "PF00164", "PF00177", "PF00181", "PF00189", "PF00203", "PF00237", "PF00238", "PF00252",
-    "PF00276", "PF00281", "PF00297", "PF00312", "PF00318", "PF00327", "PF00333", "PF00338",
-    "PF00347", "PF00366", "PF00380", "PF00410", "PF00411", "PF00416", "PF00453", "PF00466",
-    "PF00572", "PF00573", "PF00673", "PF00687", "PF00831", "PF00861", "PF01000", "PF01193",
-    "PF01196", "PF01280", "PF01655", "PF01725", "PF03719", "PF03946", "PF03947", "PF04997",
-    "TIGR00001", "TIGR00002", "TIGR00009", "TIGR00012", "TIGR00029", "TIGR00030", "TIGR00059",
-    "TIGR00060", "TIGR00061", "TIGR00062", "TIGR00158", "TIGR00165", "TIGR00231", "TIGR00344",
-    "TIGR00392", "TIGR00408", "TIGR00422", "TIGR00425", "TIGR00435", "TIGR00442", "TIGR00460",
-    "TIGR00468", "TIGR00487", "TIGR00663", "TIGR00855", "TIGR00922", "TIGR00952", "TIGR00981",
-    "TIGR01009", "TIGR01011", "TIGR01017", "TIGR01021", "TIGR01024", "TIGR01029", "TIGR01032",
-    "TIGR01044", "TIGR01050", "TIGR01066", "TIGR01071", "TIGR01079",
-    "COG0012", "COG0016", "COG0018", "COG0048", "COG0049", "COG0052", "COG0080", "COG0081",
-    "COG0085", "COG0087", "COG0088", "COG0090", "COG0091", "COG0092", "COG0093", "COG0094",
-    "COG0096", "COG0097", "COG0098", "COG0099", "COG0100", "COG0102", "COG0103", "COG0124",
-    "COG0172", "COG0184", "COG0185", "COG0186", "COG0197", "COG0200", "COG0201", "COG0202",
-    "COG0215", "COG0256", "COG0495", "COG0522", "COG0525", "COG0533", "COG0541", "COG0552",
+/// Canonical 40 universal prokaryotic single-copy marker genes (Ciccarelli/Sorek/MaxBin2
+/// 40-COG set) with verified PFAM, TIGRFAM, and COG aliases per canonical gene.
+///
+/// Mapping all namespace aliases of the same universal gene to a single canonical ID (`0..40`)
+/// prevents mixed-namespace marker files (e.g. Pfam + TIGRFAM + COG) from double-counting
+/// the same gene in completeness estimates or missing cross-namespace duplicate contamination.
+pub const UNIVERSAL_40_GROUPS: [&[&str]; 40] = [
+    &["COG0012", "PF06071", "TIGR00092"],                             // ychF
+    &["COG0016", "PF01409", "TIGR00468"],                             // pheS
+    &["COG0018", "PF03485", "TIGR00456"],                             // argS
+    &["COG0048", "PF00164", "TIGR00981"],                             // rpsL (uS12)
+    &["COG0049", "PF00177", "TIGR01029"],                             // rpsG (uS7)
+    &["COG0052", "PF00318", "TIGR01011"],                             // rpsB (uS2)
+    &["COG0080", "PF03946", "PF00298"],                               // rplK (uL11)
+    &["COG0081", "PF00687", "TIGR01169"],                             // rplA (uL1)
+    &["COG0085", "PF04997", "PF04563", "TIGR02013", "TIGR03670"],     // rpoB
+    &["COG0087", "PF00297"],                                          // rplC (uL3)
+    &["COG0088", "PF00573", "TIGR03953"],                             // rplD (uL4)
+    &["COG0090", "PF00181", "PF03947", "TIGR01171"],                  // rplB (uL2)
+    &["COG0091", "PF00237", "TIGR01044"],                             // rplV (uL22)
+    &["COG0092", "PF00189", "TIGR01009"],                             // rpsC (uS3)
+    &["COG0093", "PF00238", "TIGR01067"],                             // rplN (uL14)
+    &["COG0094", "PF00281", "PF00673"],                               // rplE (uL5)
+    &["COG0096", "PF00410"],                                          // rpsH (uS8)
+    &["COG0097", "PF00347"],                                          // rplF (uL6)
+    &["COG0098", "PF00333", "PF03719", "TIGR01021"],                  // rpsE (uS5)
+    &["COG0099", "PF00416"],                                          // rpsM (uS13)
+    &["COG0100", "PF00411"],                                          // rpsK (uS11)
+    &["COG0102", "PF00572", "TIGR01066"],                             // rplM (uL13)
+    &["COG0103", "PF00380"],                                          // rpsI (uS9)
+    &["COG0124", "TIGR00442"],                                        // hisS
+    &["COG0172", "PF02403", "TIGR00414", "TIGR00415"],                // serS
+    &["COG0184", "PF00312", "TIGR00952"],                             // rpsO (uS15)
+    &["COG0185", "PF00203", "TIGR01050"],                             // rpsS (uS19)
+    &["COG0186", "PF00366"],                                          // rpsQ (uS17)
+    &["COG0197", "PF00252", "TIGR01164"],                             // rplP (uL16)
+    &["COG0200", "PF00828", "TIGR01071"],                             // rplO (uL15)
+    &["COG0201", "PF00344", "TIGR00967"],                             // secY
+    &["COG0202", "PF01000", "PF01193", "TIGR02027"],                  // rpoA
+    &["COG0215", "PF01406", "TIGR00435"],                             // cysS
+    &["COG0256", "PF00861", "TIGR00060"],                             // rplR (uL18)
+    &["COG0495", "PF13603", "TIGR00395", "TIGR00396"],                // leuS
+    &["COG0522", "PF00163", "TIGR01017", "TIGR01018"],                // rpsD (uS4)
+    &["COG0525", "TIGR00422"],                                        // valS
+    &["COG0533", "TIGR00329", "TIGR03723"],                           // tsaD/kae1
+    &["COG0541", "PF02978", "TIGR00959"],                             // ffh
+    &["COG0552", "TIGR00064"],                                        // ftsY
 ];
+
+/// Build lookup table mapping every PFAM/TIGR/COG alias in `UNIVERSAL_40_GROUPS` to its
+/// canonical gene index `0..40`.
+fn build_universal_40_map() -> HashMap<&'static str, usize> {
+    let mut map = HashMap::with_capacity(128);
+    for (gid, aliases) in UNIVERSAL_40_GROUPS.iter().enumerate() {
+        for &acc in *aliases {
+            map.insert(acc, gid);
+        }
+    }
+    map
+}
+
+#[inline]
+fn strip_accession_version(acc: &str) -> &str {
+    acc.split('.').next().unwrap_or(acc)
+}
 
 /// Indexed marker annotations aligned to `Dataset` contig indices.
 pub struct MarkerIndex {
@@ -50,21 +96,21 @@ impl MarkerIndex {
         raw_markers: &HashMap<String, Vec<String>>,
         markerset: usize,
     ) -> Self {
-        let univ40: HashSet<&str> = UNIVERSAL_40_MARKERS.iter().copied().collect();
+        let univ40_map = build_universal_40_map();
 
-        // Check whether restricting to the universal 40 set preserves substantial marker coverage.
+        // Check whether restricting to the universal 40 set preserves substantial canonical gene coverage.
         let restrict_40 = if markerset == 40 {
-            let mut matched = HashSet::new();
+            let mut matched_genes: HashSet<usize> = HashSet::new();
             for (cname, ms) in raw_markers {
                 if dataset.name_to_idx.contains_key(cname) {
                     for m in ms {
-                        if univ40.contains(m.as_str()) {
-                            matched.insert(m.as_str());
+                        if let Some(&gid) = univ40_map.get(strip_accession_version(m)) {
+                            matched_genes.insert(gid);
                         }
                     }
                 }
             }
-            matched.len() >= 15
+            matched_genes.len() >= 15
         } else {
             false
         };
@@ -77,27 +123,49 @@ impl MarkerIndex {
         // Iterate deterministically over dataset contigs.
         for (i, cname) in dataset.names.iter().enumerate() {
             if let Some(ms) = raw_markers.get(cname) {
-                let mut counts: HashMap<u16, usize> = HashMap::new();
+                // Track canonical IDs seen on this contig and per-(canonical_id, raw_accession)
+                // hit counts so cross-namespace aliases of the same gene on one contig collapse
+                // to a single copy rather than triggering false same-contig paralog flags.
+                let mut seen_ids: HashSet<u16> = HashSet::new();
+                let mut raw_acc_counts: HashMap<(u16, &str), usize> = HashMap::new();
                 for m in ms {
-                    if restrict_40 && !univ40.contains(m.as_str()) {
+                    let base = strip_accession_version(m);
+                    let univ_gid = univ40_map.get(base).copied();
+                    if restrict_40 && univ_gid.is_none() {
                         continue;
                     }
-                    let id = if let Some(&existing) = name_to_id.get(m) {
+                    let canonical_key: &str = if markerset == 40 {
+                        if let Some(gid) = univ_gid {
+                            UNIVERSAL_40_GROUPS[gid][0]
+                        } else {
+                            m.as_str()
+                        }
+                    } else {
+                        m.as_str()
+                    };
+                    let id = if let Some(&existing) = name_to_id.get(canonical_key) {
                         existing
                     } else {
                         let new_id = name_to_id.len() as u16;
-                        name_to_id.insert(m.clone(), new_id);
+                        name_to_id.insert(canonical_key.to_string(), new_id);
                         total_contig_hits.push(0);
                         same_contig_dup_hits.push(0);
                         new_id
                     };
-                    *counts.entry(id).or_insert(0) += 1;
+                    seen_ids.insert(id);
+                    *raw_acc_counts.entry((id, base)).or_insert(0) += 1;
                 }
-                let mut uniq: Vec<u16> = counts.keys().copied().collect();
+                let mut uniq: Vec<u16> = seen_ids.into_iter().collect();
                 uniq.sort_unstable();
-                for (&id, &cnt) in &counts {
-                    total_contig_hits[id as usize] += 1;
+                let mut dup_ids: HashSet<u16> = HashSet::new();
+                for (&(id, _), &cnt) in &raw_acc_counts {
                     if cnt > 1 {
+                        dup_ids.insert(id);
+                    }
+                }
+                for &id in &uniq {
+                    total_contig_hits[id as usize] += 1;
+                    if dup_ids.contains(&id) {
                         same_contig_dup_hits[id as usize] += 1;
                     }
                 }

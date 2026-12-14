@@ -30,7 +30,9 @@ pub fn run_stage2_and_finalize(
 ) -> BinningSummary {
     let n = ds.n_contigs;
 
-    let rem_nodes: Vec<usize> = (0..n).filter(|&i| !stage1.assigned[i]).collect();
+    let rem_nodes: Vec<usize> = (0..n)
+        .filter(|&i| !stage1.assigned[i] && ds.valid_kmer[i])
+        .collect();
     let m = rem_nodes.len();
 
     let mut stage2_bins: Vec<BinCentroid> = Vec::new();
@@ -794,7 +796,9 @@ fn adaptive_cosine_recruitment(
     assigned: &mut [bool],
 ) -> usize {
     let n = ds.n_contigs;
-    let mut unbinned: Vec<usize> = (0..n).filter(|&i| !assigned[i]).collect();
+    let mut unbinned: Vec<usize> = (0..n)
+        .filter(|&i| !assigned[i] && ds.valid_kmer[i])
+        .collect();
     if unbinned.is_empty() || bins.is_empty() {
         return 0;
     }

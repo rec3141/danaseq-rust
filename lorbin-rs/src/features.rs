@@ -79,6 +79,8 @@ pub struct FeatureDataset {
     pub names: Vec<String>,
     pub lengths: Vec<usize>,
     pub is_circular: Vec<bool>,
+    /// True if contig has valid k-mer information (`>= 1` valid 4-mer and `<= 50%` ambiguous bases).
+    pub valid_kmer: Vec<bool>,
     /// Raw zero-centered canonical 4-mer CLR vectors (`[N * 136]`).
     pub clr4: Vec<f32>,
     /// Squared L2 norms of `clr4` rows for O(D) exact Aitchison MSD.
@@ -112,24 +114,29 @@ pub struct FeatureDataset {
 }
 
 /// Computes canonical 4-mer and 5-mer CLR vectors in a single streaming pass over `seq`.
+/// Returns `true` when `seq` contains at least one valid 4-mer and at most 50% ambiguous bases.
 pub fn extract_kmer_clr_single(
     seq: &[u8],
     maps: &KmerMaps,
     out4: &mut [f32],
     out5: &mut [f32],
-) {
+) -> bool {
     let mut c4 = [0u32; TNF4_DIM];
     let mut c5 = [0u32; TNF5_DIM];
     let mut rolling = 0usize;
     let mut valid = 0usize;
+    let mut valid_bases = 0usize;
+    let mut valid_4mers = 0usize;
 
     for &b in seq {
         let code = base_to_bits(b);
         if code < 4 {
+            valid_bases += 1;
             rolling = ((rolling << 2) | (code as usize)) & 0x3FF;
             valid += 1;
             if valid >= 4 {
                 c4[maps.map4[rolling & 0xFF] as usize] += 1;
+                valid_4mers += 1;
                 if valid >= 5 {
                     c5[maps.map5[rolling] as usize] += 1;
                 }
@@ -161,6 +168,8 @@ pub fn extract_kmer_clr_single(
     for v in out5.iter_mut() {
         *v -= mean5 as f32;
     }
+
+    valid_4mers > 0 && valid_bases * 2 >= seq.len()
 }
 
 /// Adaptive 5-mer blend factor: 0 below 4 kb, rising smoothly to 1 at >= 20 kb.
@@ -197,6 +206,7 @@ pub fn build_from_fasta(
     let maps = KmerMaps::build();
     let mut clr4 = vec![0.0f32; n * TNF4_DIM];
     let mut clr5 = vec![0.0f32; n * TNF5_DIM];
+    let mut valid_kmer = vec![false; n];
 
     let n_threads = threads.max(1).min(n.max(1));
     let chunk = (n + n_threads - 1) / n_threads;
@@ -204,6 +214,7 @@ pub fn build_from_fasta(
     thread::scope(|sc| {
         let mut rem4 = clr4.as_mut_slice();
         let mut rem5 = clr5.as_mut_slice();
+        let mut rem_vk = valid_kmer.as_mut_slice();
         let maps_ref = &maps;
         for t in 0..n_threads {
             let start = t * chunk;
@@ -214,11 +225,13 @@ pub fn build_from_fasta(
             let count = end - start;
             let (sl4, r4) = rem4.split_at_mut(count * TNF4_DIM);
             let (sl5, r5) = rem5.split_at_mut(count * TNF5_DIM);
+            let (sl_vk, r_vk) = rem_vk.split_at_mut(count);
             rem4 = r4;
             rem5 = r5;
+            rem_vk = r_vk;
             sc.spawn(move || {
                 for li in 0..count {
-                    extract_kmer_clr_single(
+                    sl_vk[li] = extract_kmer_clr_single(
                         &contigs[start + li].seq,
                         maps_ref,
                         &mut sl4[li * TNF4_DIM..(li + 1) * TNF4_DIM],
@@ -248,6 +261,7 @@ pub fn build_from_fasta(
         names,
         lengths,
         is_circular,
+        valid_kmer,
         clr4,
         clr5,
         w5,
@@ -272,11 +286,13 @@ pub fn build_from_precomputed(
         .iter()
         .map(|nm| extra_circular.contains(nm))
         .collect();
+    let valid_kmer = vec![true; n];
     let w5 = vec![0.0f32; n];
     finalize_dataset(
         pf.names,
         pf.lengths,
         is_circular,
+        valid_kmer,
         pf.clr_tnf4,
         Vec::new(),
         w5,
@@ -294,6 +310,7 @@ fn finalize_dataset(
     names: Vec<String>,
     lengths: Vec<usize>,
     is_circular: Vec<bool>,
+    valid_kmer: Vec<bool>,
     clr4: Vec<f32>,
     clr5: Vec<f32>,
     w5: Vec<f32>,
@@ -345,11 +362,13 @@ fn finalize_dataset(
             let mut sum = 0.0f32;
             for s in 0..n_samples {
                 let d = depth_mean[off + s].max(0.0);
-                if d < min_d {
-                    min_d = d;
-                }
-                if d > max_d {
-                    max_d = d;
+                if valid_kmer[i] {
+                    if d < min_d {
+                        min_d = d;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
                 }
                 sum += d;
                 log_depth[off + s] = (d + eps).ln();
@@ -384,6 +403,7 @@ fn finalize_dataset(
         names,
         lengths,
         is_circular,
+        valid_kmer,
         clr4,
         norm2_4,
         noise4,

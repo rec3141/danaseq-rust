@@ -3,7 +3,7 @@ name = "maxbin-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency pure-Rust metagenomic binner implementing MaxBin2's length-adjusted TNF Gaussian and multi-sample abundance EM with marker-guided seeding and chimera splitting."
+description = "Zero-dependency pure-Rust MaxBin2-inspired metagenomic binner using analytic length-adjusted TNF Gaussians, NB/log1p-Gaussian abundance EM with a background class, and marker-guided or unseeded initialization."
 
 [dependencies]
 

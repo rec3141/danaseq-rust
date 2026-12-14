@@ -66,7 +66,7 @@ pub fn abd_weight_exponent(n_samples: usize) -> f64 {
     }
 }
 
-/// Computes the MetaBAT2 combined edge weight w(i, j) in [0, 1] for two dataset contigs.
+/// Computes the combined TNF/abundance edge weight w(i, j) in [0, 1] for two dataset contigs.
 /// Returns `None` if either modality fails its specificity gate or if w < min_s.
 #[inline]
 pub fn score_contig_pair(ds: &Dataset, i: usize, j: usize, params: &GraphParams) -> Option<f32> {
@@ -151,37 +151,53 @@ fn build_search_vectors(ds: &Dataset, core_ids: &[usize], threads: usize) -> (Ve
     }
 
     // 2. Parallel covariance matrix C = (H - mean)^T (H - mean) / n.
-    let chunk = (n + threads - 1) / threads;
-    let partial_covs: Vec<Vec<f64>> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let start = t * chunk;
-            let end = (start + chunk).min(n);
-            if start >= end {
-                continue;
+    // Partition into a fixed number of slices independent of `threads` so f64
+    // summation order is bit-identical across any thread count.
+    const PCA_CHUNKS: usize = 16;
+    let n_chunks = PCA_CHUNKS.min(n.max(1));
+    let slice_sz = (n + n_chunks - 1) / n_chunks;
+    let n_workers = threads.max(1).min(n_chunks);
+    let chunks_per_worker = (n_chunks + n_workers - 1) / n_workers;
+
+    let mut partial_covs: Vec<Vec<f64>> = (0..n_chunks)
+        .map(|_| vec![0.0f64; TNF_DIM * TNF_DIM])
+        .collect();
+    thread::scope(|s| {
+        let mut rem = partial_covs.as_mut_slice();
+        for w in 0..n_workers {
+            let c_start = w * chunks_per_worker;
+            if c_start >= n_chunks {
+                break;
             }
-            let ids_slice = &core_ids[start..end];
+            let c_end = (c_start + chunks_per_worker).min(n_chunks);
+            let (slot_slice, rest) = rem.split_at_mut(c_end - c_start);
+            rem = rest;
             let mean_ref = &mean_tnf;
-            handles.push(s.spawn(move || {
-                let mut cov = vec![0.0f64; TNF_DIM * TNF_DIM];
+            s.spawn(move || {
                 let mut diff = [0.0f64; TNF_DIM];
-                for &cid in ids_slice {
-                    let h = &ds.tnf_hellinger[cid];
-                    for k in 0..TNF_DIM {
-                        diff[k] = h[k] as f64 - mean_ref[k];
+                for (offset, cov) in slot_slice.iter_mut().enumerate() {
+                    let c_idx = c_start + offset;
+                    let start = c_idx * slice_sz;
+                    let end = (start + slice_sz).min(n);
+                    if start >= end {
+                        continue;
                     }
-                    for r in 0..TNF_DIM {
-                        let dr = diff[r];
-                        let row_off = r * TNF_DIM;
-                        for c in r..TNF_DIM {
-                            cov[row_off + c] += dr * diff[c];
+                    for &cid in &core_ids[start..end] {
+                        let h = &ds.tnf_hellinger[cid];
+                        for k in 0..TNF_DIM {
+                            diff[k] = h[k] as f64 - mean_ref[k];
+                        }
+                        for r in 0..TNF_DIM {
+                            let dr = diff[r];
+                            let row_off = r * TNF_DIM;
+                            for c in r..TNF_DIM {
+                                cov[row_off + c] += dr * diff[c];
+                            }
                         }
                     }
                 }
-                cov
-            }));
+            });
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     let mut cov = vec![0.0f64; TNF_DIM * TNF_DIM];
@@ -264,70 +280,78 @@ fn build_search_vectors(ds: &Dataset, core_ids: &[usize], threads: usize) -> (Ve
         }
     }
 
-    let partial_sums: Vec<(f64, f64)> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        let mut rest = vecs.as_mut_slice();
-        let mut offset = 0usize;
-        for t in 0..threads {
-            let count = if t + 1 == threads {
-                n - offset
-            } else {
-                chunk.min(n - offset)
-            };
-            if count == 0 {
-                continue;
+    let mut partial_sums = vec![(0.0f64, 0.0f64); n_chunks];
+    thread::scope(|s| {
+        let mut rem_vecs = vecs.as_mut_slice();
+        let mut rem_sums = partial_sums.as_mut_slice();
+        for w in 0..n_workers {
+            let c_start = w * chunks_per_worker;
+            if c_start >= n_chunks {
+                break;
             }
-            let (slice, tail) = rest.split_at_mut(count * dim);
-            rest = tail;
-            let ids_slice = &core_ids[offset..offset + count];
-            offset += count;
+            let c_end = (c_start + chunks_per_worker).min(n_chunks);
+            let row_start = (c_start * slice_sz).min(n);
+            let row_end = (c_end * slice_sz).min(n);
+            let (vec_slice, rest_vecs) = rem_vecs.split_at_mut((row_end - row_start) * dim);
+            rem_vecs = rest_vecs;
+            let (sum_slice, rest_sums) = rem_sums.split_at_mut(c_end - c_start);
+            rem_sums = rest_sums;
             let basis_ref = &basis;
             let mean_tnf_ref = &mean_tnf;
             let mean_abd_ref = &mean_log_abd;
             let abd_basis_ref = &abd_basis;
-            handles.push(s.spawn(move || {
-                let mut local_tnf_sq = 0.0f64;
-                let mut local_abd_sq = 0.0f64;
+            s.spawn(move || {
                 let mut tmp_a = vec![0.0f64; m];
-                for (local_i, &cid) in ids_slice.iter().enumerate() {
-                    let out = &mut slice[local_i * dim..(local_i + 1) * dim];
-                    let h = &ds.tnf_hellinger[cid];
-                    for p in 0..k_pca {
-                        let b = &basis_ref[p];
-                        let mut dot = 0.0f64;
-                        for k in 0..TNF_DIM {
-                            dot += (h[k] as f64 - mean_tnf_ref[k]) * b[k];
-                        }
-                        out[p] = dot as f32;
-                        local_tnf_sq += dot * dot;
+                for (offset, sum_slot) in sum_slice.iter_mut().enumerate() {
+                    let c_idx = c_start + offset;
+                    let start = (c_idx * slice_sz).min(n);
+                    let end = (start + slice_sz).min(n);
+                    if start >= end {
+                        continue;
                     }
-                    if m > 0 {
-                        let row = ds.depth_row(cid);
-                        for k in 0..m {
-                            tmp_a[k] = (1.0 + row[k] as f64).ln() - mean_abd_ref[k];
+                    let mut local_tnf_sq = 0.0f64;
+                    let mut local_abd_sq = 0.0f64;
+                    for row_idx in start..end {
+                        let cid = core_ids[row_idx];
+                        let local_i = row_idx - row_start;
+                        let out = &mut vec_slice[local_i * dim..(local_i + 1) * dim];
+                        let h = &ds.tnf_hellinger[cid];
+                        for p in 0..k_pca {
+                            let b = &basis_ref[p];
+                            let mut dot = 0.0f64;
+                            for k in 0..TNF_DIM {
+                                dot += (h[k] as f64 - mean_tnf_ref[k]) * b[k];
+                            }
+                            out[p] = dot as f32;
+                            local_tnf_sq += dot * dot;
                         }
-                        if abd_basis_ref.is_empty() {
+                        if m > 0 {
+                            let row = ds.depth_row(cid);
                             for k in 0..m {
-                                out[k_pca + k] = tmp_a[k] as f32;
-                                local_abd_sq += tmp_a[k] * tmp_a[k];
+                                tmp_a[k] = (1.0 + row[k] as f64).ln() - mean_abd_ref[k];
                             }
-                        } else {
-                            for p in 0..abd_dim {
-                                let b = &abd_basis_ref[p];
-                                let mut dot = 0.0f64;
+                            if abd_basis_ref.is_empty() {
                                 for k in 0..m {
-                                    dot += tmp_a[k] * b[k];
+                                    out[k_pca + k] = tmp_a[k] as f32;
+                                    local_abd_sq += tmp_a[k] * tmp_a[k];
                                 }
-                                out[k_pca + p] = dot as f32;
-                                local_abd_sq += dot * dot;
+                            } else {
+                                for p in 0..abd_dim {
+                                    let b = &abd_basis_ref[p];
+                                    let mut dot = 0.0f64;
+                                    for k in 0..m {
+                                        dot += tmp_a[k] * b[k];
+                                    }
+                                    out[k_pca + p] = dot as f32;
+                                    local_abd_sq += dot * dot;
+                                }
                             }
                         }
                     }
+                    *sum_slot = (local_tnf_sq, local_abd_sq);
                 }
-                (local_tnf_sq, local_abd_sq)
-            }));
+            });
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     for (ts, asq) in partial_sums {
@@ -474,6 +498,17 @@ fn insert_top_k(list: &mut Vec<(u32, f32)>, node: u32, w: f32, k: usize) {
 
 /// Builds the symmetric sparse adaptive k-NN similarity graph on `core_ids`.
 pub fn build_core_graph(ds: &Dataset, core_ids: &[usize], params: &GraphParams) -> SparseGraph {
+    build_core_graph_with_exact_limit(ds, core_ids, params, 2000)
+}
+
+/// Internal entry point parameterized by `exact_limit` so tests can exercise the
+/// approximate PCA + RP-Tree + NN-Descent path directly on smaller synthetic datasets.
+pub(crate) fn build_core_graph_with_exact_limit(
+    ds: &Dataset,
+    core_ids: &[usize],
+    params: &GraphParams,
+    exact_limit: usize,
+) -> SparseGraph {
     let n = core_ids.len();
     if n <= 1 {
         return SparseGraph {
@@ -490,7 +525,7 @@ pub fn build_core_graph(ds: &Dataset, core_ids: &[usize], params: &GraphParams) 
 
     let mut knn: Vec<Vec<(u32, f32)>>;
 
-    if n <= 2000 {
+    if n <= exact_limit {
         // Exact all-pairs search for small assemblies and unit tests.
         let chunk = (n + threads - 1) / threads;
         let parts: Vec<Vec<Vec<(u32, f32)>>> = thread::scope(|s| {
@@ -560,7 +595,7 @@ pub fn build_core_graph(ds: &Dataset, core_ids: &[usize], params: &GraphParams) 
             all
         });
 
-        // 3. Round 0: score all distinct leaf co-members with exact MetaBAT2 pair probability.
+        // 3. Round 0: score all distinct leaf co-members with exact TNF/abundance pair weights.
         let chunk = (n + threads - 1) / threads;
         let parts: Vec<Vec<Vec<(u32, f32)>>> = thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
@@ -683,12 +718,6 @@ pub fn build_core_graph(ds: &Dataset, core_ids: &[usize], params: &GraphParams) 
     }
 
     let max_edges = params.max_edges;
-    let mut offsets = Vec::with_capacity(n + 1);
-    offsets.push(0usize);
-    let mut neighbors = Vec::new();
-    let mut weights = Vec::new();
-    let mut directed_count = 0usize;
-
     for list in &mut sym {
         // Deduplicate by neighbor id, keeping max weight.
         list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -715,14 +744,43 @@ pub fn build_core_graph(ds: &Dataset, core_ids: &[usize], params: &GraphParams) 
         if list.len() > max_edges {
             list.truncate(max_edges);
         }
+        // Sort by neighbor id to support O(log deg) mutual-retention symmetry enforcement.
+        list.sort_unstable_by_key(|&(id, _)| id);
+    }
 
-        for &(v, w) in list.iter() {
+    // Enforce exact undirected symmetry after per-node truncation by retaining (u, v)
+    // only when both endpoints kept each other within their top `max_edges` lists.
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0usize);
+    let mut neighbors = Vec::new();
+    let mut weights = Vec::new();
+    let mut directed_count = 0usize;
+    let mut mutual = Vec::new();
+
+    for u in 0..n {
+        mutual.clear();
+        for &(v, w) in &sym[u] {
+            if sym[v as usize]
+                .binary_search_by_key(&(u as u32), |&(id, _)| id)
+                .is_ok()
+            {
+                mutual.push((v, w));
+            }
+        }
+        // Order CSR neighbors by descending weight (tie-broken by smaller node id).
+        mutual.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for &(v, w) in &mutual {
             neighbors.push(v);
             weights.push(w);
         }
-        directed_count += list.len();
+        directed_count += mutual.len();
         offsets.push(neighbors.len());
     }
+    debug_assert_eq!(directed_count % 2, 0);
 
     SparseGraph {
         n_nodes: n,

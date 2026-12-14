@@ -864,6 +864,8 @@ impl Workspace {
                 self.contig_to_bin[c as usize] = None;
             }
         }
+        // Drop pass-through contigs bound to the dissolved parent bin ID.
+        self.passthrough.retain(|(_, bid)| bid != bin_id);
 
         // Largest daughter gets __s1, matching workspace.py:1269.
         clean_groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -907,6 +909,7 @@ impl Workspace {
         }
         if cur.is_empty() {
             self.bin_to_contigs.remove(bin_id);
+            self.passthrough.retain(|(_, bid)| bid != bin_id);
         }
         (n_rem, bp_rem)
     }
@@ -940,6 +943,11 @@ impl Workspace {
         tgt_vec.extend_from_slice(&moved);
         tgt_vec.sort_unstable();
         tgt_vec.dedup();
+        for (_, bid) in &mut self.passthrough {
+            if *bid == src {
+                *bid = target.clone();
+            }
+        }
         Some((target, src))
     }
 
@@ -1015,6 +1023,7 @@ impl Workspace {
             });
             if src.is_empty() {
                 self.bin_to_contigs.remove(from_bin);
+                self.passthrough.retain(|(_, bid)| bid != from_bin);
             }
         }
         let n_moved = moved.len();
@@ -1030,11 +1039,14 @@ impl Workspace {
         (n_moved, bp)
     }
 
-    /// Exports sorted `(contig_name, bin_id)` rows including passthrough contigs.
+    /// Exports sorted `(contig_name, bin_id)` rows including passthrough contigs
+    /// whose bin ID still exists in the active workspace.
     pub fn export_rows(&self) -> Vec<(String, String)> {
         let mut rows: Vec<(String, String)> = Vec::with_capacity(self.n_contigs() + self.passthrough.len());
         for (cid, bid) in &self.passthrough {
-            rows.push((cid.clone(), bid.clone()));
+            if self.bin_to_contigs.contains_key(bid) {
+                rows.push((cid.clone(), bid.clone()));
+            }
         }
         for (i, opt_b) in self.contig_to_bin.iter().enumerate() {
             if let Some(ref bid) = opt_b {

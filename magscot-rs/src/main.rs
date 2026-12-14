@@ -22,7 +22,7 @@ use io::{
 fn print_root_usage() {
     eprintln!(
         "\
-magscot-rs 0.1.0 — Pure-Rust MAGScoT consensus bin refinement & FracMinHash ANI dereplication
+magscot-rs 0.1.0 — Pure-Rust MAGScoT-inspired consensus bin refinement & FracMinHash ANI dereplication
 
 USAGE:
     magscot-rs <SUBCOMMAND> [OPTIONS]
@@ -53,10 +53,11 @@ OPTIONS:
     --max-evalue <FLOAT>       Maximum E-value for HMMER tblout / 3-col TSV hits [default: 1e-5]
     --bins-dir <DIR>           Extract per-bin FASTA files into DIR (requires FASTA input)
     --summary <PATH>           Write per-bin quality summary TSV (default: <output_stem>_summary.tsv)
-    --score-weight-c <FLOAT>   Completeness weight [default: 1.0]
-    --score-weight-x <FLOAT>   Contamination weight [default: 0.5]
+    --score-weight-c <FLOAT>   Completeness weight w_c in linear `w_c * C - w_x * X` [default: 1.0]
+    --score-weight-x <FLOAT>   Contamination weight w_x in linear `w_c * C - w_x * X` [default: 0.5]
     --q5                       Shorthand for Q5 scoring (`C - 5*X`, sets --score-weight-x 5.0)
-    --min-score <FLOAT>        Minimum bin score on [0,1] scale (or >1 as %) [default: 0.5]
+    --min-score <FLOAT>        Minimum bin score threshold on [0,1] scale (or >1 as %) [default: 0.5]
+                               (Note: unlike upstream MAGScoT.R, `-t` sets `--threads`, not score threshold)
     --max-contamination <F>    Maximum contamination on [0,1] scale (or >1 as %) [default: 1.0]
     --min-size-bp <INT>        Minimum output bin size in bp [default: 200000]
     --min-input-bp <INT>       Minimum input bin size in bp [default: 50000]
@@ -65,7 +66,12 @@ OPTIONS:
     --max-iterations <INT>     Maximum iterative merging rounds [default: 2]
     --refine                   Greedily drop single contigs whose removal strictly increases bin score
     --prefix <STR>             Output bin ID prefix [default: magscot_rs]
-    --threads <INT>            Worker threads [default: 4]"
+    -t, --threads <INT>        Worker threads [default: 4]
+
+SCORING NOTES:
+    Uses linear scoring `score = w_c * C - w_x * X` (C, X in [0, 1]; default `1.0*C - 0.5*X`)
+    filtered by `score >= --min-score` (with 1e-9 IEEE-754 boundary tolerance) and
+    `X <= --max-contamination`, rather than upstream MAGScoT.R's `-c` extra contamination term."
     );
 }
 
@@ -90,7 +96,7 @@ OPTIONS:
     --kmer <INT>               Canonical k-mer length (7..=31) [default: 31]
     --scale <INT>              FracMinHash scale factor [default: 1000]
     --cluster-mode <MODE>      `greedy` (default, galah-style) or `single-linkage`
-    --threads <INT>            Worker threads [default: 4]"
+    -t, --threads <INT>        Worker threads [default: 4]"
     );
 }
 

@@ -1,5 +1,5 @@
-//! VAMB feature construction: 103-dim z-scored TNF + exact multi/single-sample
-//! abundance normalization.
+//! VAMB-style feature construction: 103-dim z-scored canonical-TNF projection
+//! plus multi/single-sample library-size and abundance normalization.
 
 use crate::io::{ContigRecord, DepthTable, PrecomputedTable};
 use crate::tnf::{

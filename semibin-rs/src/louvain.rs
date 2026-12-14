@@ -55,6 +55,8 @@ struct LevelGraph {
     ext_deg: Vec<f64>,
     node_size: Vec<f64>,
     m2: f64,
+    /// Base-graph node entropy constant `sum_{v in V_0} plogp(k_v)`, preserved across coarsening.
+    node_entropy: f64,
 }
 
 impl LevelGraph {
@@ -97,6 +99,7 @@ impl LevelGraph {
             cursor[e.v] += 1;
         }
         let ext_deg = deg.clone();
+        let node_entropy: f64 = deg.iter().map(|&d| plogp(d)).sum();
         Self {
             n,
             offsets,
@@ -107,6 +110,7 @@ impl LevelGraph {
             ext_deg,
             node_size: vec![1.0; n],
             m2,
+            node_entropy,
         }
     }
 
@@ -178,6 +182,7 @@ impl LevelGraph {
             ext_deg,
             node_size,
             m2: self.m2,
+            node_entropy: self.node_entropy,
         }
     }
 
@@ -192,11 +197,9 @@ impl LevelGraph {
                 let tau = 1.0 / resolution.max(1e-6);
                 let mut p_c = vec![0.0f64; max_c];
                 let mut q_c = vec![0.0f64; max_c];
-                let mut node_entropy = 0.0f64;
                 for u in 0..self.n {
                     let cu = comm[u];
                     p_c[cu] += self.deg[u];
-                    node_entropy += plogp(self.deg[u]);
                     for idx in self.offsets[u]..self.offsets[u + 1] {
                         if comm[self.nbrs[idx]] != cu {
                             q_c[cu] += self.weights[idx];
@@ -207,7 +210,7 @@ impl LevelGraph {
                 for &q in &q_c {
                     q_tot += q;
                 }
-                let mut l_tilde = plogp(tau * q_tot) - node_entropy;
+                let mut l_tilde = plogp(tau * q_tot) - self.node_entropy;
                 for c in 0..max_c {
                     if p_c[c] > 0.0 {
                         let tq = tau * q_c[c];
@@ -1291,6 +1294,31 @@ mod tests {
         assert!((cg.m2 - g.m2).abs() < 1e-6);
         assert!((cg.ext_deg[0] - 0.2).abs() < 1e-6);
         assert!((cg.ext_deg[1] - 0.2).abs() < 1e-6);
-        assert!(s_orig.is_finite() && s_coarse.is_finite());
+        assert!(
+            (s_orig - s_coarse).abs() < 1e-6,
+            "Coarsened Map Equation score must match base graph: s_orig={}, s_coarse={}",
+            s_orig,
+            s_coarse
+        );
+
+        // Also verify coarsened scoring under a non-trivial merge and an intermediate coarsening.
+        let s_merged_orig = g.score(&[0, 0, 0, 0, 0, 0], ClusterObjective::MapEquation, 1.0);
+        let s_merged_coarse = cg.score(&[0, 0], ClusterObjective::MapEquation, 1.0);
+        assert!(
+            (s_merged_orig - s_merged_coarse).abs() < 1e-6,
+            "Merged coarsened score mismatch: orig={}, coarse={}",
+            s_merged_orig,
+            s_merged_coarse
+        );
+
+        let sub = vec![0, 0, 1, 2, 3, 3];
+        let cg_sub = g.coarsen(&sub, 4);
+        let s_sub = cg_sub.score(&[0, 0, 1, 1], ClusterObjective::MapEquation, 1.0);
+        assert!(
+            (s_orig - s_sub).abs() < 1e-6,
+            "Intermediate coarsened score mismatch: orig={}, sub={}",
+            s_orig,
+            s_sub
+        );
     }
 }

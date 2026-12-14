@@ -235,7 +235,7 @@ fn parse_args() -> Result<CliConfig, String> {
 fn run(cfg: CliConfig) -> Result<(), String> {
     let t_total = Instant::now();
 
-    // Stage 1: Load inputs & build exact 103-dim TNF + normalized abundance features.
+    // Stage 1: Load inputs & build 103-dim canonical-TNF + normalized abundance features.
     let t1 = Instant::now();
     let dataset = if let Some(ref feat_path) = cfg.features {
         let table = read_features_tsv(feat_path, cfg.min_len)?;
@@ -416,9 +416,10 @@ mod tests {
     #[test]
     fn test_tnf_kernel_orthonormality_and_constraints() {
         let k = build_tnf_kernel_103();
+        let lut4 = build_canon4_lut();
         assert_eq!(k.len(), N_TNF_KERNEL * N_CANON_4MERS);
 
-        // Check rows are orthonormal: K * K^T = I_103.
+        // Check rows are orthonormal in unweighted R^136: K * K^T = I_103.
         for r1 in 0..N_TNF_KERNEL {
             for r2 in 0..N_TNF_KERNEL {
                 let mut dot = 0.0f64;
@@ -439,6 +440,141 @@ mod tests {
             let sum: f64 = (0..N_CANON_4MERS).map(|j| k[r1 * N_CANON_4MERS + j] as f64).sum();
             assert!(sum.abs() < 1e-4, "Row {} sum={} not orthogonal to 1", r1, sum);
         }
+
+        // Check orthogonality to all 32 Eulerian 3-mer flow-balance constraints.
+        let mut euler_count = 0usize;
+        for t in 0..64usize {
+            let rc_t = revcomp_kmer(t, 3);
+            if t > rc_t {
+                continue;
+            }
+            euler_count += 1;
+            let mut c = [0.0f64; N_CANON_4MERS];
+            for b in 0..4usize {
+                let k_in = (b << 6) | t;
+                let k_out = (t << 2) | b;
+                let w_in = if k_in == revcomp_kmer(k_in, 4) { 1.0 } else { 0.5 };
+                let w_out = if k_out == revcomp_kmer(k_out, 4) { 1.0 } else { 0.5 };
+                c[lut4[k_in] as usize] += w_in;
+                c[lut4[k_out] as usize] -= w_out;
+            }
+            for r in 0..N_TNF_KERNEL {
+                let dot: f64 = (0..N_CANON_4MERS)
+                    .map(|j| (k[r * N_CANON_4MERS + j] as f64) * c[j])
+                    .sum();
+                assert!(
+                    dot.abs() < 1e-4,
+                    "Row {} not orthogonal to Eulerian 3-mer constraint {}: dot={}",
+                    r,
+                    t,
+                    dot
+                );
+            }
+        }
+        assert_eq!(euler_count, 32);
+
+        // Verify lossless subspace projection on circular DNA sequences (where the
+        // 33 constraints hold identically without boundary edge effects): any difference
+        // between two circular-DNA canonical 4-mer frequency vectors is reconstructed
+        // losslessly via K^T (K (p1 - p2)).
+        let mut rng = Rng::seed_from_u64(9001);
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut make_circular_freqs = |gc_bias: f32| -> [f64; N_CANON_4MERS] {
+            let len = 4096usize;
+            let mut seq = Vec::with_capacity(len + 3);
+            for _ in 0..len {
+                let u = rng.next_f32();
+                let b = if u < gc_bias * 0.5 {
+                    bases[1]
+                } else if u < gc_bias {
+                    bases[2]
+                } else if u < gc_bias + (1.0 - gc_bias) * 0.5 {
+                    bases[0]
+                } else {
+                    bases[3]
+                };
+                seq.push(b);
+            }
+            // Wrap first 3 bases so every 3-mer has exact in-degree == out-degree.
+            for idx in 0..3 {
+                seq.push(seq[idx]);
+            }
+            let mut counts = [0u64; N_CANON_4MERS];
+            for w in seq.windows(4) {
+                let mut code = 0usize;
+                for &b in w {
+                    let v = match b {
+                        b'A' => 0,
+                        b'C' => 1,
+                        b'G' => 2,
+                        _ => 3,
+                    };
+                    code = (code << 2) | v;
+                }
+                counts[lut4[code] as usize] += 1;
+            }
+            let mut freqs = [0.0f64; N_CANON_4MERS];
+            for j in 0..N_CANON_4MERS {
+                freqs[j] = counts[j] as f64 / (len as f64);
+            }
+            freqs
+        };
+
+        let p1 = make_circular_freqs(0.35);
+        let p2 = make_circular_freqs(0.65);
+        let mut diff = [0.0f64; N_CANON_4MERS];
+        for j in 0..N_CANON_4MERS {
+            diff[j] = p1[j] - p2[j];
+        }
+        let mut proj = [0.0f64; N_TNF_KERNEL];
+        for r in 0..N_TNF_KERNEL {
+            proj[r] = (0..N_CANON_4MERS)
+                .map(|j| (k[r * N_CANON_4MERS + j] as f64) * diff[j])
+                .sum();
+        }
+        let mut recon = [0.0f64; N_CANON_4MERS];
+        for r in 0..N_TNF_KERNEL {
+            for j in 0..N_CANON_4MERS {
+                recon[j] += (k[r * N_CANON_4MERS + j] as f64) * proj[r];
+            }
+        }
+        let max_err = (0..N_CANON_4MERS)
+            .map(|j| (recon[j] - diff[j]).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err < 1e-5,
+            "103-dim TNF projection must reconstruct circular-DNA differences losslessly: max_err={}",
+            max_err
+        );
+
+        // Verify W = diag(1 if palindrome else 2) R^256 metric has strictly bounded
+        // condition number (singular values in [1/sqrt(2), 1] up to scaling), confirming
+        // the lossless bijection to VAMB's R^256-orthonormal kernel.
+        let mut w_diag = [2.0f64; N_CANON_4MERS];
+        let mut seen = [false; N_CANON_4MERS];
+        for code in 0..256usize {
+            let idx = lut4[code] as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                if code == revcomp_kmer(code, 4) {
+                    w_diag[idx] = 1.0;
+                }
+            }
+        }
+        let mut proj_norm2 = 0.0f64;
+        let mut w_norm2 = 0.0f64;
+        for j in 0..N_CANON_4MERS {
+            w_norm2 += w_diag[j] * diff[j] * diff[j];
+        }
+        for &v in &proj {
+            proj_norm2 += v * v;
+        }
+        let ratio = proj_norm2 / w_norm2;
+        assert!(
+            (0.5 - 1e-5..=1.0 + 1e-5).contains(&ratio),
+            "Bijection metric ratio ||K*d||^2 / ||d||_W^2 must lie in [0.5, 1.0], got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -921,6 +1057,10 @@ mod tests {
             }
         }
         let tnf = project_and_zscore_tnf(&tnf_136, n, false, &kernel, 1);
+        let tnf_t4 = project_and_zscore_tnf(&tnf_136, n, false, &kernel, 4);
+        let tnf_t8 = project_and_zscore_tnf(&tnf_136, n, false, &kernel, 8);
+        assert_eq!(tnf, tnf_t4);
+        assert_eq!(tnf, tnf_t8);
         let (abundance, log_total_depth) = normalize_abundances(&raw_depths, n, s);
         let ds = FeatureDataset {
             names,
