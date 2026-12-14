@@ -45,6 +45,7 @@ struct CliConfig {
     threads: usize,
     max_evalue: f64,
     min_score: f64,
+    use_model_cutoffs: bool,
 }
 
 enum BinInput {
@@ -103,7 +104,13 @@ fn run() -> Result<(), String> {
         has_marker_source = true;
     }
     if let Some(p) = &cfg.hmm_tblout {
-        let m = load_hmmer_tblout(p, &model, cfg.max_evalue, cfg.min_score)?;
+        let m = load_hmmer_tblout(
+            p,
+            &model,
+            cfg.max_evalue,
+            cfg.min_score,
+            cfg.use_model_cutoffs,
+        )?;
         merge_marker_maps(&mut contig_markers, m);
         has_marker_source = true;
     }
@@ -601,7 +608,9 @@ fn parse_args() -> Result<CliConfig, String> {
         threads: 2,
         max_evalue: 1e-5,
         min_score: 30.0,
+        use_model_cutoffs: true,
     };
+    let mut explicit_model_cutoffs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -670,6 +679,9 @@ fn parse_args() -> Result<CliConfig, String> {
                 cfg.max_evalue = s
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --max-evalue value: {}", s))?;
+                if !explicit_model_cutoffs {
+                    cfg.use_model_cutoffs = false;
+                }
             }
             "--min-score" => {
                 i += 1;
@@ -677,6 +689,17 @@ fn parse_args() -> Result<CliConfig, String> {
                 cfg.min_score = s
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --min-score value: {}", s))?;
+                if !explicit_model_cutoffs {
+                    cfg.use_model_cutoffs = false;
+                }
+            }
+            "--no-model-cutoffs" => {
+                cfg.use_model_cutoffs = false;
+                explicit_model_cutoffs = true;
+            }
+            "--model-cutoffs" => {
+                cfg.use_model_cutoffs = true;
+                explicit_model_cutoffs = true;
             }
             other => return Err(format!("unknown argument: {}", other)),
         }
@@ -719,8 +742,9 @@ OPTIONS:
   --rna-gff <PATH>            Write detected rRNA and tRNA loci as GFF3
   --out-dir, -o <DIR>         Output directory for quality_report.tsv and mimag_report.tsv
   --threads, -t <N>           Worker threads (default: 2)
-  --max-evalue <F64>          Max E-value for HMMER/DIAMOND hits (default: 1e-5)
-  --min-score <F64>           Min bit-score for HMMER/DIAMOND hits (default: 30.0)"
+  --max-evalue <F64>          Max E-value for HMMER/DIAMOND hits (disables per-model cutoffs; default: 1e-5)
+  --min-score <F64>           Min bit-score for HMMER/DIAMOND hits (disables per-model cutoffs; default: 30.0)
+  --no-model-cutoffs          Disable CheckM1 per-model GA/TC/NC cutoffs for --hmm-tblout"
     );
 }
 

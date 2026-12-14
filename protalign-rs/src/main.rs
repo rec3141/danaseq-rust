@@ -29,7 +29,7 @@ fn print_usage() {
          \x20 -d, --db <FILE>                 Indexed protein database (.pdbidx)\n\
          \x20 -q, --query <FILE>              Query protein FASTA (.faa or .faa.gz)\n\
          \x20 -o, --out <FILE>                Output tabular hits file (or '-' for stdout)\n\
-         \x20 -f, --outfmt 6 [FIELDS...]      Output columns (default: qseqid sseqid pident length evalue bitscore stitle)\n\
+         \x20 -f, --outfmt 6 [FIELDS...]      Output columns (default: qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore)\n\
          \x20 -k, --max-target-seqs <N>       Max target sequences per query (default: 25)\n\
          \x20 -e, --evalue <FLOAT>            Maximum E-value cutoff (default: 1e-5)\n\
          \x20 --min-pident, --id <FLOAT>      Minimum percent identity (default: 0)\n\

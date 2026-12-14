@@ -72,17 +72,22 @@ impl OutField {
     }
 }
 
-/// Default MarFERReT / BLASTP tabular columns:
-/// `qseqid sseqid pident length evalue bitscore stitle`.
+/// Default BLAST/DIAMOND `--outfmt 6` tabular columns:
+/// `qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore`.
 pub fn default_outfmt_fields() -> Vec<OutField> {
     vec![
         OutField::Qseqid,
         OutField::Sseqid,
         OutField::Pident,
         OutField::Length,
+        OutField::Mismatch,
+        OutField::Gapopen,
+        OutField::Qstart,
+        OutField::Qend,
+        OutField::Sstart,
+        OutField::Send,
         OutField::Evalue,
         OutField::Bitscore,
-        OutField::Stitle,
     ]
 }
 

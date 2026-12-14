@@ -117,6 +117,7 @@ fn eval_pair(
     let seq = db.seq(target_idx);
     let n_seqs = db.len();
 
+    let mut bias_est = 0.0_f64;
     if !cfg.max_mode {
         // Stage 1: MSV prefilter.
         let msv_res = msv_score(prof, seq, ws, msv_thresh_bits);
@@ -132,7 +133,6 @@ fn eval_pair(
         local_stats[0] += 1;
 
         // Stage 1.5: Fast composition bias screen.
-        let mut bias_est = 0.0_f64;
         if cfg.use_bias {
             bias_est = bias_filter_bits(prof, seq);
             if let Some(msv_b) = msv_bits_opt {
@@ -159,6 +159,12 @@ fn eval_pair(
     let raw_fwd_bits = forward_score_fast(prof, seq, ws);
     if !raw_fwd_bits.is_finite() {
         return None;
+    }
+    if !cfg.max_mode {
+        let fwd_p = exp_pvalue(raw_fwd_bits - bias_est, prof.stats_fwd);
+        if fwd_p > cfg.f3 {
+            return None;
+        }
     }
     if let Some(sc_min) = seq_cut {
         // Null2 bias is non-negative, so `raw_fwd_bits` is an upper bound on final score.
@@ -368,37 +374,61 @@ pub fn run_search(profiles: &[Profile], db: &ProteinDb, cfg: &SearchConfig) -> S
     }
 }
 
-/// Formats an E-value compactly matching HMMER3's `%9.2g` style (e.g., `5.3e-35`, `0.0012`, `0`).
+/// Formats an E-value matching C `printf("%.2g")` / HMMER3 `%9.2g` (e.g., `5.3e-35`, `0.0012`, `0`).
 pub fn format_evalue(val: f64) -> String {
+    if val.is_nan() {
+        return "nan".to_string();
+    }
     if !val.is_finite() {
-        return "inf".to_string();
+        return if val.is_sign_negative() { "-inf" } else { "inf" }.to_string();
     }
     if val == 0.0 {
         return "0".to_string();
     }
-    if val >= 1e-4 && val < 100.0 {
-        let s = format!("{:.2}", val);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        let s = format!("{:.1e}", val);
-        // Normalize exponent sign to match C `printf("%9.2g")` (e.g. `5.3e-35`, `1.2e+02`).
-        if let Some(pos) = s.find('e') {
-            let (mant, exp_part) = s.split_at(pos);
-            let mant_clean = if mant.ends_with(".0") {
-                &mant[..mant.len() - 2]
-            } else {
-                mant
+    let sign = if val < 0.0 { "-" } else { "" };
+    let abs = val.abs();
+    let sci = format!("{:.1e}", abs);
+    let Some((mant, exp_str)) = sci.split_once('e') else {
+        return format!("{}{}", sign, sci);
+    };
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let bytes = mant.as_bytes();
+    // `format!("{:.1e}", abs)` yields `"d0.d1"` for every finite positive f64.
+    if bytes.len() == 3 && bytes[1] == b'.' {
+        let d0 = bytes[0] as char;
+        let d1 = bytes[2] as char;
+        if (-4..2).contains(&exp) {
+            return match exp {
+                1 => format!("{}{}{}", sign, d0, d1),
+                0 => {
+                    if d1 == '0' {
+                        format!("{}{}", sign, d0)
+                    } else {
+                        format!("{}{}.{}", sign, d0, d1)
+                    }
+                }
+                _ => {
+                    let zeros = "0".repeat((-exp - 1) as usize);
+                    if d1 == '0' {
+                        format!("{}0.{}{}", sign, zeros, d0)
+                    } else {
+                        format!("{}0.{}{}{}", sign, zeros, d0, d1)
+                    }
+                }
             };
-            let exp_val: i32 = exp_part[1..].parse().unwrap_or(0);
-            if exp_val < 0 {
-                format!("{}e-{:02}", mant_clean, -exp_val)
-            } else {
-                format!("{}e+{:02}", mant_clean, exp_val)
-            }
-        } else {
-            s
         }
+        let mant_clean = if d1 == '0' {
+            d0.to_string()
+        } else {
+            format!("{}.{}", d0, d1)
+        };
+        return if exp < 0 {
+            format!("{}{}e-{:02}", sign, mant_clean, -exp)
+        } else {
+            format!("{}{}e+{:02}", sign, mant_clean, exp)
+        };
     }
+    format!("{}{}", sign, sci)
 }
 
 /// Writes exact HMMER3 19-column `--tblout` format compatible with `danaSeq`, `magscot-rs`, `binette-rs`, and `nclb-peel-rs`.

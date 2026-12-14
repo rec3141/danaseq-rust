@@ -385,13 +385,16 @@ pub fn protein_id_to_contig(prot_id: &str) -> &str {
     base
 }
 
-/// Loads HMMER3 `--tblout` (or `--domtblout`) hits into `contig_id -> Vec<MarkerHit>`.
-/// Deduplicates multiple hits on the same `(protein_id, marker_id)` by retaining the best bit-score.
+/// Loads HMMER3 `--tblout` or `--domtblout` hits into `contig_id -> Vec<MarkerHit>`.
+/// Detects `--domtblout` vs `--tblout` per row, applies CheckM1 `vetHit` per-model cutoffs
+/// (or generic `max_evalue`/`min_score` when `use_model_cutoffs` is false), and retains the
+/// highest bit-score per `(protein_id, marker_id)`.
 pub fn load_hmmer_tblout(
     path: &Path,
     model: &MarkerModel,
     max_evalue: f64,
     min_score: f64,
+    use_model_cutoffs: bool,
 ) -> Result<HashMap<String, Vec<MarkerHit>>, String> {
     let mut reader = open_maybe_gz(path)?;
     let mut best_per_prot: HashMap<(String, u16), f32> = HashMap::new();
@@ -414,10 +417,44 @@ pub fn load_hmmer_tblout(
             continue;
         }
         let target_prot = cols[0];
-        let query_name = cols[2];
-        let query_acc = cols[3];
 
-        // Resolve marker from either query accession (col 3) or query name (col 2).
+        // Distinguish HMMER3 --domtblout (tlen at col 2, qlen at col 5, dom#/of at cols 9-10)
+        // from --tblout (query name at col 2, query acc at col 3, E-value at col 4, score at col 5).
+        let is_domtbl = cols.len() >= 22
+            && cols[2].parse::<usize>().is_ok()
+            && cols[5].parse::<usize>().is_ok()
+            && cols[9].parse::<usize>().is_ok()
+            && cols[10].parse::<usize>().is_ok();
+
+        let (query_name, query_acc, evalue, full_score, dom_score, ali_cov) = if is_domtbl {
+            let (Ok(qlen), Ok(ev), Ok(sc), Ok(dsc), Ok(ali_from), Ok(ali_to)) = (
+                cols[5].parse::<usize>(),
+                cols[6].parse::<f64>(),
+                cols[7].parse::<f64>(),
+                cols[13].parse::<f64>(),
+                cols[17].parse::<usize>(),
+                cols[18].parse::<usize>(),
+            ) else {
+                continue;
+            };
+            let cov = if qlen > 0 {
+                Some((ali_to.saturating_sub(ali_from)) as f64 / (qlen as f64))
+            } else {
+                None
+            };
+            (cols[3], cols[4], ev, sc, dsc, cov)
+        } else {
+            let (Ok(ev), Ok(sc)) = (cols[4].parse::<f64>(), cols[5].parse::<f64>()) else {
+                continue;
+            };
+            let dsc = cols
+                .get(8)
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(sc);
+            (cols[2], cols[3], ev, sc, dsc, None)
+        };
+
+        // Resolve marker from either query accession or query name.
         let mid = match model
             .lookup_marker(query_acc)
             .or_else(|| model.lookup_marker(query_name))
@@ -426,26 +463,21 @@ pub fn load_hmmer_tblout(
             None => continue,
         };
 
-        // Standard tblout has full-seq E-value at col 4 and score at col 5.
-        // domtblout has target len at col 2, query name at col 3, query acc at col 4, E-value at col 6, score at col 7.
-        let (evalue, score) = if let (Ok(ev), Ok(sc)) = (cols[4].parse::<f64>(), cols[5].parse::<f64>()) {
-            (ev, sc)
-        } else if cols.len() >= 8 {
-            if let (Ok(ev), Ok(sc)) = (cols[6].parse::<f64>(), cols[7].parse::<f64>()) {
-                (ev, sc)
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        if evalue > max_evalue || score < min_score {
+        if !model.vet_hmmer_hit(
+            mid,
+            evalue,
+            full_score,
+            dom_score,
+            ali_cov,
+            use_model_cutoffs,
+            max_evalue,
+            min_score,
+        ) {
             continue;
         }
 
         let key = (target_prot.to_owned(), mid);
-        let sc32 = score as f32;
+        let sc32 = full_score as f32;
         best_per_prot
             .entry(key)
             .and_modify(|v| {
@@ -560,5 +592,93 @@ mod tests {
         assert_eq!(model.num_markers, 3);
         assert!(model.bacteria_idx.is_some());
         assert!(model.archaea_idx.is_some());
+    }
+
+    #[test]
+    fn test_load_hmmer_domtblout_parses_pfam_and_tigrfam_accurately() {
+        let model = MarkerModel::embedded_checkm1();
+        let tmp = std::env::temp_dir().join(format!(
+            "checkm_rs_domtbl_{}.domtblout",
+            std::process::id()
+        ));
+        // Real HMMER3 --domtblout layout (23 columns):
+        // col 2=tlen, col 3=qname, col 4=qacc, col 5=qlen, col 6=E-val, col 7=full_score,
+        // col 13=dom_score, col 17=ali_from, col 18=ali_to.
+        let content = "\
+#                                                                            --- full sequence --- -------------- this domain -------------   hmm coord   ali coord   env coord
+# target name        accession   tlen query name           accession   qlen   E-value  score  bias   #  of  c-Evalue  i-Evalue  score  bias  from    to  from    to  from    to  acc description of target
+contig1_1            -             55 Ribosomal_L39        PF00832.15    43   1.2e-12   46.5   0.3   1   1   1.4e-12   1.5e-12   46.1   0.3     2    42     5    45     4    46 0.96 ribosomal protein L39
+contig1_2            -            430 TIGR00967            TIGR00967    414   1.0e-120 410.0   0.0   1   1   1.1e-120  1.1e-120 409.2   0.0     1   410    10   420     9   421 0.99 secY translocase
+contig2_1            -             60 Ribosomal_L39        PF00832.15    43   2.0e-06   25.0   0.1   1   1   2.2e-06   2.2e-06   24.8   0.1     1    10     5    14     4    15 0.92 short pseudogene fragment
+";
+        fs::write(&tmp, content).unwrap();
+
+        let hits = load_hmmer_tblout(&tmp, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        let pf_id = model.lookup_marker("PF00832").unwrap();
+        let tigr_id = model.lookup_marker("TIGR00967").unwrap();
+
+        let c1 = hits.get("contig1").expect("contig1 must have Pfam and TIGRFAM hits");
+        assert_eq!(c1.len(), 2);
+        assert!(c1.iter().any(|h| h.marker_id == pf_id && (h.bitscore - 46.5).abs() < 0.01));
+        assert!(c1.iter().any(|h| h.marker_id == tigr_id && (h.bitscore - 410.0).abs() < 0.01));
+        // contig2_1 has ali_len/qlen = (14-5)/43 = 0.209 < 0.30 pseudogene threshold -> rejected.
+        assert!(
+            !hits.contains_key("contig2"),
+            "domtblout pseudogene fragment (<30% model length) must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_checkm1_vethit_rejects_weak_hits_and_respects_override() {
+        let model = MarkerModel::embedded_checkm1();
+        let tmp = std::env::temp_dir().join(format!(
+            "checkm_rs_vethit_{}.tblout",
+            std::process::id()
+        ));
+        // Unfiltered hmmsearch --tblout containing:
+        // - contigA_1: TIGR00967 (NC = 233.3) with strong 300.0 bits -> PASSES vetHit
+        // - contigA_2: TIGR00967 (NC = 233.3) weak paralog with 80.0 bits, E=1e-20 -> REJECTED by vetHit
+        // - contigB_1: PF00832 (GA = 21.6) real hit with 24.5 bits, E=1e-6 -> PASSES vetHit
+        // - contigB_2: PF00832 (GA = 21.6) weak hit with 18.0 bits, E=1e-6 -> REJECTED by vetHit
+        // - contigC_1: PF00181 (GA = 27.1) seq=28.0 but dom=19.0 (< 27.1) -> REJECTED by vetHit
+        let content = "\
+contigA_1  -  TIGR00967      TIGR00967   1.0e-90  300.0  0.0  1.1e-90  299.0  0.0  1.0  1  0  0  1  1  1  1  strong_tigr
+contigA_2  -  TIGR00967      TIGR00967   1.0e-20   80.0  0.0  1.2e-20   79.0  0.0  1.0  1  0  0  1  1  1  1  weak_paralog
+contigB_1  -  Ribosomal_L39  PF00832.15  1.0e-06   24.5  0.1  1.1e-06   24.2  0.1  1.0  1  0  0  1  1  1  1  real_pfam
+contigB_2  -  Ribosomal_L39  PF00832.15  1.0e-06   18.0  0.1  1.1e-06   17.8  0.1  1.0  1  0  0  1  1  1  1  below_ga
+contigC_1  -  Ribosomal_L2   PF00181.18  1.0e-07   28.0  0.2  2.0e-04   19.0  0.1  1.5  2  0  0  2  2  2  1  below_dom_ga
+";
+        fs::write(&tmp, content).unwrap();
+
+        // Default CheckM1 vetHit mode (use_model_cutoffs = true):
+        let vetted = load_hmmer_tblout(&tmp, &model, 1e-5, 30.0, true).unwrap();
+        let c_a = vetted.get("contigA").expect("contigA must retain strong TIGR00967");
+        assert_eq!(c_a.len(), 1, "weak TIGR00967 paralog (80 bits < NC 233.3) must be rejected");
+        assert!((c_a[0].bitscore - 300.0).abs() < 0.01);
+
+        let c_b = vetted.get("contigB").expect("contigB must retain real PF00832 (24.5 >= GA 21.6)");
+        assert_eq!(c_b.len(), 1, "below-GA PF00832 (18.0 < 21.6) must be rejected");
+        assert!((c_b[0].bitscore - 24.5).abs() < 0.01);
+
+        assert!(
+            !vetted.contains_key("contigC"),
+            "hit with dom_score below model GA domain cutoff must be rejected"
+        );
+
+        // Explicit CLI override (use_model_cutoffs = false, min_score = 30.0, max_evalue = 1e-5):
+        let overridden = load_hmmer_tblout(&tmp, &model, 1e-5, 30.0, false).unwrap();
+        assert_eq!(
+            overridden.get("contigA").unwrap().len(),
+            2,
+            "generic override must accept both >=30-bit TIGR00967 hits"
+        );
+        assert!(
+            !overridden.contains_key("contigB"),
+            "generic override min_score=30 must reject 24.5-bit hit"
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -3,8 +3,8 @@ use std::path::Path;
 
 use hmmscan_rs::dp::{
     evaluate_hit_full, exp_pvalue, forward_score_fast, forward_score_scalar, gumbel_inv_pvalue,
-    gumbel_pvalue, msv_score, msv_score_scalar, viterbi_score, viterbi_score_scalar, DpWorkspace,
-    MsvOutcome,
+    gumbel_pvalue, msv_score, msv_score_scalar, segment_envelopes, viterbi_score,
+    viterbi_score_scalar, DpWorkspace, MsvOutcome,
 };
 use hmmscan_rs::fasta::ProteinDb;
 use hmmscan_rs::hmm::{parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG};
@@ -422,5 +422,119 @@ fn gzip_multi_member_fasta_and_hmm_reading() {
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].name, "GzModel");
     assert_eq!(models[0].acc, "GZ0001");
+}
+
+#[test]
+fn format_evalue_hmmer_2g_precision_and_no_zero_truncation() {
+    let cases = [
+        (0.0, "0"),
+        (1e-50, "1e-50"),
+        (5.3e-35, "5.3e-35"),
+        (9.9e-5, "9.9e-05"),
+        (1e-4, "0.0001"),
+        (0.00045, "0.00045"),
+        (0.0012, "0.0012"),
+        (0.0049, "0.0049"),
+        (0.005, "0.005"),
+        (0.05, "0.05"),
+        (0.12, "0.12"),
+        (1.0, "1"),
+        (1.2, "1.2"),
+        (1.234, "1.2"),
+        (10.0, "10"),
+        (12.3, "12"),
+        (99.4, "99"),
+        (99.9, "1e+02"),
+        (100.0, "1e+02"),
+        (120.0, "1.2e+02"),
+        (f64::INFINITY, "inf"),
+        (f64::NAN, "nan"),
+    ];
+    for &(val, expected) in &cases {
+        let got = format_evalue(val);
+        assert_eq!(got, expected, "format_evalue({:?}) = {:?}", val, got);
+        if val > 0.0 && val.is_finite() {
+            assert_ne!(got, "0", "positive E-value {:?} must never format as \"0\"", val);
+        }
+    }
+}
+
+#[test]
+fn f3_forward_pvalue_filter_rejects_weak_hits_unless_max_mode() {
+    let hmm_txt = synthetic_hmm_text("SynMotif", "SYN0001", 10.0, 15.0, 8.0);
+    let models = parse_hmm_reader(Cursor::new(hmm_txt.as_bytes())).unwrap();
+    let profiles = vec![Profile::from_model(&models[0], 0)];
+
+    // Partial motif hit yields a marginal Forward P-value above F3 (1e-5) but E-value well below 10.0.
+    let faa = ">weak_partial\nMMMMACDEMMMMMMMMMM\n>strong_exact\nMMMMACDEFGHIKLMMMM\n";
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+
+    // Confirm the weak sequence actually lies in the (F3, 10.0 / N) P-value window.
+    let mut ws = DpWorkspace::new(profiles[0].length);
+    let weak_fwd = forward_score_fast(&profiles[0], db.seq(0), &mut ws);
+    let weak_p = exp_pvalue(weak_fwd, profiles[0].stats_fwd);
+    assert!(
+        weak_p > 1e-5 && (db.len() as f64) * weak_p < 10.0,
+        "weak_partial must have F3 < P < 10/N (got fwd={}, p={})",
+        weak_fwd,
+        weak_p
+    );
+
+    // With F1=1.0, F2=1.0 (open prefilters) and F3=1e-5, F3 alone rejects weak_partial.
+    let cfg_f3 = SearchConfig {
+        cutoff: CutoffMode::Evalue(10.0),
+        f1: 1.0,
+        f2: 1.0,
+        f3: 1e-5,
+        max_mode: false,
+        use_bias: false,
+        threads: 1,
+        ..Default::default()
+    };
+    let res_f3 = run_search(&profiles, &db, &cfg_f3);
+    assert_eq!(res_f3.hits.len(), 1, "F3 must filter weak_partial");
+    assert_eq!(db.id(res_f3.hits[0].target_idx), "strong_exact");
+    assert_eq!(res_f3.stats.passed_fwd, 1);
+
+    // In --max mode, F3 is bypassed and both hits pass E <= 10.0.
+    let cfg_max = SearchConfig {
+        max_mode: true,
+        ..cfg_f3
+    };
+    let res_max = run_search(&profiles, &db, &cfg_max);
+    assert_eq!(res_max.hits.len(), 2, "--max must bypass F3 and retain weak_partial");
+}
+
+#[test]
+fn segment_envelopes_skips_j_state_residues_without_single_residue_explosion() {
+    // Two real domains (positions 2..=6 and 15..=19) separated by an inter-domain J-state
+    // stretch (positions 7..=14) where both p_align >= 0.35 and p_j >= 0.35.
+    let l = 20usize;
+    let mut p_align = vec![0.0_f32; l + 1];
+    let mut p_j = vec![0.0_f32; l + 1];
+    for pos in 2..=6 {
+        p_align[pos] = 0.85;
+        p_j[pos] = 0.05;
+    }
+    for pos in 7..=14 {
+        p_align[pos] = 0.45;
+        p_j[pos] = 0.55;
+    }
+    for pos in 15..=19 {
+        p_align[pos] = 0.90;
+        p_j[pos] = 0.02;
+    }
+
+    let envs = segment_envelopes(&p_align, &p_j, l);
+    assert_eq!(
+        envs,
+        vec![(2, 6), (15, 19)],
+        "J-state residues must not spawn 1-residue envelopes"
+    );
+
+    // Stretch where every residue has p_align >= 0.35 && p_j >= 0.35 falls back to a single (1, l) envelope.
+    let all_hi_align = vec![0.5_f32; l + 1];
+    let all_hi_j = vec![0.5_f32; l + 1];
+    assert_eq!(segment_envelopes(&all_hi_align, &all_hi_j, l), vec![(1, l)]);
 }
 

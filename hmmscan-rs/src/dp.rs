@@ -1700,35 +1700,7 @@ pub fn evaluate_hit_full(
     let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
 
     // Segment contiguous domain envelopes from posterior aligned probabilities `p_align[1..=l]`.
-    let mut envelopes: Vec<(usize, usize)> = Vec::new();
-    let mut i = 1usize;
-    while i <= l {
-        if ws.p_align[i] >= 0.10 {
-            let start = i;
-            let mut peak = ws.p_align[i];
-            let mut end = i;
-            i += 1;
-            while i <= l {
-                if ws.p_align[i] >= 0.10 && ws.p_j[i] < 0.35 {
-                    if ws.p_align[i] > peak {
-                        peak = ws.p_align[i];
-                    }
-                    end = i;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if peak >= 0.35 {
-                envelopes.push((start, end));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if envelopes.is_empty() {
-        envelopes.push((1, l));
-    }
+    let envelopes = segment_envelopes(&ws.p_align, &ws.p_j, l);
 
     // Evaluate each domain envelope with unihit Forward + envelope Null2 bias.
     let n_env = envelopes.len() as u32;
@@ -1813,4 +1785,41 @@ pub fn evaluate_hit_full(
         rep: n_env,
         inc: inc_count,
     }
+}
+
+/// Segments contiguous domain envelopes from 1-based posterior probabilities `p_align[1..=l]`
+/// and inter-domain J-state probabilities `p_j[1..=l]`.
+/// Residues with `p_j[i] >= 0.35` belong to inter-domain linkers and never open or extend
+/// an envelope.
+pub fn segment_envelopes(p_align: &[f32], p_j: &[f32], l: usize) -> Vec<(usize, usize)> {
+    let mut envelopes: Vec<(usize, usize)> = Vec::new();
+    let mut i = 1usize;
+    while i <= l {
+        if p_align[i] >= 0.10 && p_j[i] < 0.35 {
+            let start = i;
+            let mut peak = p_align[i];
+            let mut end = i;
+            i += 1;
+            while i <= l {
+                if p_align[i] >= 0.10 && p_j[i] < 0.35 {
+                    if p_align[i] > peak {
+                        peak = p_align[i];
+                    }
+                    end = i;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if peak >= 0.35 {
+                envelopes.push((start, end));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if envelopes.is_empty() && l > 0 {
+        envelopes.push((1, l));
+    }
+    envelopes
 }

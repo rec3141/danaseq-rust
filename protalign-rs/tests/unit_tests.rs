@@ -16,7 +16,9 @@ use protalign_rs::marferret::{
     build_marferret_rollup, extract_contig_id, load_pfam, load_taxonomy, write_marferret_contigs,
     write_marferret_proteins,
 };
-use protalign_rs::search::{search_queries, SearchOptions};
+use protalign_rs::search::{
+    default_outfmt_fields, format_outfmt6_line, search_queries, OutField, SearchOptions,
+};
 use protalign_rs::seeds::{
     default_shapes, mix34, reduce_seq, sensitive_shapes, split_seed_key, SpacedSeed, REDUCED_AA,
 };
@@ -483,6 +485,70 @@ fn test_marferret_per_contig_rollup() {
         lines[1],
         "contig_A\t3\t3\tEukaryota;Stramenopiles;Bacillariophyta\tPF00005;PF00100;PF00200"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_default_outfmt6_is_standard_12_blast_diamond_columns() {
+    let fields = default_outfmt_fields();
+    assert_eq!(
+        fields,
+        vec![
+            OutField::Qseqid,
+            OutField::Sseqid,
+            OutField::Pident,
+            OutField::Length,
+            OutField::Mismatch,
+            OutField::Gapopen,
+            OutField::Qstart,
+            OutField::Qend,
+            OutField::Sstart,
+            OutField::Send,
+            OutField::Evalue,
+            OutField::Bitscore,
+        ]
+    );
+
+    let dir = tmp_dir("outfmt12");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+    let seq = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    fs::write(&ref_faa, format!(">ref_001 Catalase [E. coli]\n{}\n", seq)).unwrap();
+
+    let records = read_fasta_file(&ref_faa).unwrap();
+    build_index(&records, &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    let queries = vec![ProteinRecord {
+        id: "qry_1".to_string(),
+        title: "qry_1 test".to_string(),
+        seq: encode_seq(seq.as_bytes()),
+    }];
+    let opts = SearchOptions {
+        max_target_seqs: 1,
+        max_evalue: 1e-5,
+        threads: 1,
+        ..Default::default()
+    };
+    let hits = search_queries(&meta, &idx_path, &queries, &opts).unwrap();
+    assert_eq!(hits.len(), 1);
+
+    let line = format_outfmt6_line(&hits[0], &queries, &meta, &fields);
+    let cols: Vec<&str> = line.split('\t').collect();
+    assert_eq!(cols.len(), 12, "default -f 6 must emit 12 columns: {}", line);
+    assert_eq!(cols[0], "qry_1");
+    assert_eq!(cols[1], "ref_001");
+    assert!((cols[2].parse::<f64>().unwrap() - 100.0).abs() < 1e-6);
+    assert_eq!(cols[3].parse::<usize>().unwrap(), seq.len());
+    assert_eq!(cols[4].parse::<usize>().unwrap(), 0);
+    assert_eq!(cols[5].parse::<usize>().unwrap(), 0);
+    assert_eq!(cols[6].parse::<usize>().unwrap(), 1);
+    assert_eq!(cols[7].parse::<usize>().unwrap(), seq.len());
+    assert_eq!(cols[8].parse::<usize>().unwrap(), 1);
+    assert_eq!(cols[9].parse::<usize>().unwrap(), seq.len());
+    assert!(cols[10].parse::<f64>().unwrap() < 1e-5);
+    assert!(cols[11].parse::<f64>().unwrap() > 100.0);
 
     let _ = fs::remove_dir_all(&dir);
 }
