@@ -431,3 +431,281 @@ fn test_pair_reader_unequal_r1_r2_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_ktrim_mink_ignores_internal_adapter_lmers() {
+    let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACGATCTCGTATGCCGTCTTCTGCTTG";
+    let refs = vec![RefSequence {
+        name: "truseq_long".to_string(),
+        seq: adapter.to_vec(),
+    }];
+    let ix_r = KmerIndex::build(&refs, 23, 11, 1, true, KtrimMode::Right);
+
+    let insert = b"GCTACGTAGCTGATCGTAGCTACGATCGATCGATGCTAGCTGATCGTAGCGCTACGTAGCTGATCGTAGC";
+    // Internal 12-mer from adapter[25..37] at read 3' tip must NOT trigger mink trimming.
+    let mut read_internal = insert.to_vec();
+    read_internal.extend_from_slice(&adapter[25..37]);
+    assert_eq!(
+        ix_r.find_right_trim(&read_internal),
+        None,
+        "internal adapter L-mer must not trigger ktrim=r mink trim"
+    );
+
+    // True 12-mer adapter prefix tip adapter[0..12] MUST still trim at insert.len().
+    let mut read_tip = insert.to_vec();
+    read_tip.extend_from_slice(&adapter[..12]);
+    assert_eq!(
+        ix_r.find_right_trim(&read_tip).map(|(p, _)| p),
+        Some(insert.len())
+    );
+
+    // Same check for ktrim=l: internal L-mer at 5' end must not trim, suffix tip must trim.
+    let ix_l = KmerIndex::build(&refs, 23, 11, 1, true, KtrimMode::Left);
+    let mut left_internal = adapter[25..37].to_vec();
+    left_internal.extend_from_slice(insert);
+    assert_eq!(ix_l.find_left_trim(&left_internal), None);
+
+    let mut left_tip = adapter[adapter.len() - 12..].to_vec();
+    left_tip.extend_from_slice(insert);
+    assert_eq!(ix_l.find_left_trim(&left_tip).map(|(p, _)| p), Some(12));
+}
+
+#[test]
+fn test_overlap_low_complexity_rejected_and_quality_weighted_vstrict() {
+    let q = vec![b'I'; 150];
+    let mut r2_rc = Vec::new();
+    let mut q2_rc = Vec::new();
+
+    // 1) Pure homopolymer (A*150 / T*150) must never merge under any mode.
+    let poly_a = vec![b'A'; 150];
+    let poly_t = vec![b'T'; 150];
+    revcomp_into(&poly_t, &q, &mut r2_rc, &mut q2_rc);
+    for params in [
+        OverlapParams::default_merge(),
+        OverlapParams::strict_merge(),
+        OverlapParams::vstrict_merge(),
+        OverlapParams::loose_merge(),
+    ] {
+        assert!(
+            find_best_overlap(&poly_a, &q, &r2_rc, &q2_rc, &params, true).is_none(),
+            "homopolymer pair must not merge"
+        );
+    }
+
+    // 2) Dinucleotide periodic repeat (AC)_75 / (GT)_75 must never merge.
+    let ac75: Vec<u8> = b"AC".iter().copied().cycle().take(150).collect();
+    let gt75: Vec<u8> = b"GT".iter().copied().cycle().take(150).collect();
+    revcomp_into(&gt75, &q, &mut r2_rc, &mut q2_rc);
+    for params in [
+        OverlapParams::default_merge(),
+        OverlapParams::strict_merge(),
+        OverlapParams::vstrict_merge(),
+    ] {
+        assert!(
+            find_best_overlap(&ac75, &q, &r2_rc, &q2_rc, &params, true).is_none(),
+            "(AC)_75 / (GT)_75 periodic repeat must not merge"
+        );
+    }
+
+    // 3) Quality-weighted vstrict scoring: genuine 100-bp overlap with 8 Q2 errors merges,
+    // while 8 high-Q (Q35) mismatches are rejected.
+    let bases = [b'A', b'C', b'G', b'T'];
+    let mut state = 0xfeed_face_cafe_beefu64;
+    let mut frag = Vec::with_capacity(200);
+    for _ in 0..200 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        frag.push(bases[((state >> 62) & 3) as usize]);
+    }
+    let mut r1_lowq = frag[..150].to_vec();
+    let mut q1_lowq = vec![b'I'; 150];
+    let q1_hiq = vec![b'D'; 150]; // Q35
+    for k in 0..8 {
+        let pos = 55 + k * 10;
+        r1_lowq[pos] = if r1_lowq[pos] == b'A' { b'C' } else { b'A' };
+        q1_lowq[pos] = b'#'; // Q2 sequencing error
+    }
+    let r2 = rc(&frag[50..200]);
+    let q2 = vec![b'D'; 150]; // Q35
+    revcomp_into(&r2, &q2, &mut r2_rc, &mut q2_rc);
+
+    let hit_lowq = find_best_overlap(
+        &r1_lowq,
+        &q1_lowq,
+        &r2_rc,
+        &q2_rc,
+        &OverlapParams::vstrict_merge(),
+        true,
+    )
+    .expect("8 Q2 errors in 100-bp overlap must merge under quality-weighted vstrict");
+    assert_eq!(hit_lowq.insert_len, 200);
+    assert_eq!(hit_lowq.overlap_len, 100);
+
+    let hit_hiq = find_best_overlap(
+        &r1_lowq,
+        &q1_hiq,
+        &r2_rc,
+        &q2_rc,
+        &OverlapParams::vstrict_merge(),
+        true,
+    );
+    assert!(
+        hit_hiq.is_none(),
+        "8 Q35 mismatches in 100-bp overlap must be rejected under vstrict"
+    );
+}
+
+#[test]
+fn test_ecco_concordant_qual_n_fix_and_qdiff_guard() {
+    use crate::bbmerge::error_correct_overlap;
+    use crate::qc::OverlapHit;
+
+    // 20-bp full overlap:
+    // pos 0..16: concordant Q30 ('?') -> boosted to Q37 ('F')
+    // pos 16: R1='N' at Q40 ('I'), R2_rc='G' (R2='C') at Q20 ('5') -> R1 fixed to 'G' @ '5'
+    // pos 17: R1='A' at Q20 ('5'), R2_rc='N' (R2='N') at Q40 ('I') -> R2 fixed to 'T' @ '5'
+    // pos 18: discordant R1='A'@Q35 ('D') vs R2_rc='C'@Q32 ('A') (diff=3 < 6) -> untouched
+    // pos 19: discordant R1='G'@Q2 ('#') vs R2_rc='T'@Q38 ('G') (diff=36 >= 6) -> R1 fixed to 'T'
+    let mut r1 = FastqRecord {
+        header: b"r1".to_vec(),
+        seq: b"ACGTACGTACGTACGTNAAG".to_vec(),
+        qual: b"????????????????I5D#".to_vec(),
+    };
+    let r2_rc_seq = b"ACGTACGTACGTACGTGNCT";
+    let r2_rc_qual = b"????????????????5IAG";
+    let mut r2_seq = Vec::new();
+    let mut r2_qual = Vec::new();
+    revcomp_into(r2_rc_seq, r2_rc_qual, &mut r2_seq, &mut r2_qual);
+    let mut r2 = FastqRecord {
+        header: b"r2".to_vec(),
+        seq: r2_seq,
+        qual: r2_qual,
+    };
+
+    let hit = OverlapHit {
+        insert_len: 20,
+        r1_start: 0,
+        r2_rc_start: 0,
+        overlap_len: 20,
+        mismatches: 2,
+    };
+
+    let corrected = error_correct_overlap(&mut r1, &mut r2, hit, 33);
+    assert_eq!(corrected, 3, "expected 2 N-fixes + 1 high-qdiff fix");
+    // Concordant Q30+Q30 -> 30 + 30/4 = 37 -> ASCII 33+37 = 70 ('F')
+    assert!(r1.qual[..16].iter().all(|&q| q == b'F'));
+    assert!(r2.qual[4..].iter().all(|&q| q == b'F'));
+    // N in R1 replaced by mate even though N had higher quality
+    assert_eq!(r1.seq[16], b'G');
+    assert_eq!(r1.qual[16], b'5');
+    // N in R2 replaced by complement of R1 ('A' -> 'T')
+    assert_eq!(r2.seq[20 - 1 - 17], b'T');
+    assert_eq!(r2.qual[20 - 1 - 17], b'5');
+    // Small qdiff (3 < 6) left untouched
+    assert_eq!(r1.seq[18], b'A');
+    assert_eq!(r2.seq[20 - 1 - 18], b'G'); // complement of 'C'
+    // Large qdiff (36 >= 6) corrected
+    assert_eq!(r1.seq[19], b'T');
+    assert_eq!(r1.qual[19], 33 + 36);
+}
+
+#[test]
+fn test_clumpify_dupesubs_2_pigeonhole_and_bucket_scan() {
+    let s1 = b"GCTACGTAGCTGATCGTAGCTACGATCGATCGATGCTAGCTGATCGTAGCGCTACGTAGC".to_vec(); // 60 bp
+    let s2 = b"TGCATGCATCGATCGATCGTACGATCGTAGCTAGCATCGATCGATCGATCATCGATCGAT".to_vec(); // 60 bp
+    let q_lo = vec![b'5'; 60];
+    let q_hi = vec![b'I'; 60];
+
+    let mk_pair = |hdr: &[u8], r1s: Vec<u8>, r1q: Vec<u8>, r2s: Vec<u8>, r2q: Vec<u8>| ReadUnit {
+        r1: FastqRecord {
+            header: hdr.to_vec(),
+            seq: r1s,
+            qual: r1q,
+        },
+        r2: Some(FastqRecord {
+            header: hdr.to_vec(),
+            seq: r2s,
+            qual: r2q,
+        }),
+    };
+
+    // 2-substitution duplicate: 1 sub in R1 + 1 sub in R2.
+    let mut s1_1mm = s1.clone();
+    s1_1mm[10] = if s1_1mm[10] == b'A' { b'T' } else { b'A' };
+    let mut s2_1mm = s2.clone();
+    s2_1mm[50] = if s2_1mm[50] == b'C' { b'G' } else { b'C' };
+
+    // Distinct pair differing by >= 3 substitutions from both p0 and p1.
+    let mut s1_2mm = s1_1mm.clone();
+    s1_2mm[35] = if s1_2mm[35] == b'A' { b'G' } else { b'A' };
+    let mut s2_3mm = s2_1mm.clone();
+    s2_3mm[15] = if s2_3mm[15] == b'A' { b'C' } else { b'A' };
+    s2_3mm[25] = if s2_3mm[25] == b'T' { b'G' } else { b'T' };
+
+    let units = vec![
+        mk_pair(b"p0", s1.clone(), q_lo.clone(), s2.clone(), q_lo.clone()),
+        mk_pair(b"p1", s1_1mm.clone(), q_hi.clone(), s2_1mm.clone(), q_hi.clone()),
+        mk_pair(b"p3", s1_2mm.clone(), q_hi.clone(), s2_3mm.clone(), q_hi.clone()),
+    ];
+    // With subs=2: p0 and p1 collapse (keep higher-Q p1); p3 (>=3 subs away) is kept.
+    let keep_s2 = crate::clumpify::deduplicate_units(&units, false, 40.0, 2, 33);
+    assert_eq!(keep_s2, vec![false, true, true]);
+
+    // With subs=1: p0 and p1 (2 subs apart) are NOT collapsed.
+    let keep_s1 = crate::clumpify::deduplicate_units(&units[..2], false, 40.0, 1, 33);
+    assert_eq!(keep_s1, vec![true, true]);
+
+    // Dead-entry MAX_BUCKET_SCAN regression: 40 copies with strictly increasing quality.
+    // All 39 replaced entries must not saturate MAX_BUCKET_SCAN=32.
+    let mut rising_units = Vec::new();
+    for i in 0..40u8 {
+        let qual = vec![35 + i; 60];
+        rising_units.push(ReadUnit {
+            r1: FastqRecord {
+                header: format!("r{i}").into_bytes(),
+                seq: s1.clone(),
+                qual,
+            },
+            r2: None,
+        });
+    }
+    let keep_rising = crate::clumpify::deduplicate_units(&rising_units, false, 40.0, 2, 33);
+    assert_eq!(keep_rising.iter().filter(|&&k| k).count(), 1);
+    assert!(keep_rising[39], "only the highest-quality 40th copy should remain");
+
+    // Optical tile-crowding regression: 40 copies on tiles 1101..1140 must not hide
+    // a true optical duplicate pair on tile 1141 within distance 10.
+    let mut opt_units = Vec::new();
+    for t in 0..40 {
+        let hdr = format!("M1:1:FC:1:{}:500:500", 1101 + t);
+        opt_units.push(ReadUnit {
+            r1: FastqRecord {
+                header: hdr.into_bytes(),
+                seq: s1.clone(),
+                qual: q_hi.clone(),
+            },
+            r2: None,
+        });
+    }
+    opt_units.push(ReadUnit {
+        r1: FastqRecord {
+            header: b"M1:1:FC:1:1141:500:500".to_vec(),
+            seq: s1.clone(),
+            qual: q_lo.clone(),
+        },
+        r2: None,
+    });
+    opt_units.push(ReadUnit {
+        r1: FastqRecord {
+            header: b"M1:1:FC:1:1141:505:505".to_vec(),
+            seq: s1_1mm.clone(),
+            qual: q_hi.clone(),
+        },
+        r2: None,
+    });
+    let keep_opt = crate::clumpify::deduplicate_units(&opt_units, true, 40.0, 2, 33);
+    assert_eq!(keep_opt.iter().filter(|&&k| k).count(), 41);
+    assert!(!keep_opt[40], "lower-Q optical duplicate on tile 1141 must be removed");
+    assert!(keep_opt[41], "higher-Q optical duplicate on tile 1141 must be kept");
+}

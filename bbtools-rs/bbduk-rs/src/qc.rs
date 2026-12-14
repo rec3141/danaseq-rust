@@ -308,15 +308,135 @@ pub struct OverlapHit {
     pub mismatches: usize,
 }
 
+/// Lookup table converting Phred quality (0..=63) to base correctness probability
+/// (matching BBTools `BBMergeOverlapper.probCorrect3`).
+const PROB_CORRECT: [f64; 64] = [
+    0.000, 0.251, 0.369, 0.499, 0.602, 0.684, 0.749, 0.800, 0.842, 0.874, 0.900, 0.921, 0.937,
+    0.950, 0.960, 0.968, 0.975, 0.980, 0.984, 0.987, 0.990, 0.992, 0.994, 0.995, 0.996, 0.997,
+    0.997, 0.998, 0.998, 0.999, 0.999, 0.999, 0.999, 0.999, 1.000, 1.000, 1.000, 1.000, 1.000,
+    1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000,
+    1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000,
+];
+
+/// Compute BBTools-compatible 3-mer overlap complexity score (`ones * 4 + twos`).
+/// Low-complexity sequences (homopolymers=5, dinucleotides=10, trinucleotides=15) score far below
+/// typical complex overlaps (>=39).
+pub fn overlap_entropy_score(seq: &[u8]) -> usize {
+    let mut counts = [0u16; 64];
+    let mut kmer = 0usize;
+    let mut run = 0usize;
+    let mut ones = 0usize;
+    let mut twos = 0usize;
+
+    for &b in seq {
+        let c = BASE_TO_2BIT[b as usize];
+        if c < 4 {
+            kmer = ((kmer << 2) | (c as usize)) & 63;
+            run += 1;
+            if run >= 3 {
+                let cnt = counts[kmer].saturating_add(1);
+                counts[kmer] = cnt;
+                if cnt == 1 {
+                    ones += 1;
+                } else if cnt == 2 {
+                    twos += 1;
+                }
+            }
+        } else {
+            run = 0;
+            kmer = 0;
+        }
+    }
+    ones * 4 + twos
+}
+
+/// Minimum suffix length of `seq` required to reach 3-mer complexity `min_score`.
+fn min_overlap_by_entropy_tail(seq: &[u8], min_score: usize) -> usize {
+    if min_score == 0 {
+        return 0;
+    }
+    let mut counts = [0u16; 64];
+    let mut kmer = 0usize;
+    let mut run = 0usize;
+    let mut ones = 0usize;
+    let mut twos = 0usize;
+
+    for (i, &b) in seq.iter().rev().enumerate() {
+        let c = BASE_TO_2BIT[b as usize];
+        if c < 4 {
+            kmer = ((kmer << 2) | (c as usize)) & 63;
+            run += 1;
+            if run >= 3 {
+                let cnt = counts[kmer].saturating_add(1);
+                counts[kmer] = cnt;
+                if cnt == 1 {
+                    ones += 1;
+                } else if cnt == 2 {
+                    twos += 1;
+                }
+                if ones * 4 + twos >= min_score {
+                    return i + 1;
+                }
+            }
+        } else {
+            run = 0;
+            kmer = 0;
+        }
+    }
+    seq.len() + 1
+}
+
+/// Minimum prefix length of `seq` required to reach 3-mer complexity `min_score`.
+fn min_overlap_by_entropy_head(seq: &[u8], min_score: usize) -> usize {
+    if min_score == 0 {
+        return 0;
+    }
+    let mut counts = [0u16; 64];
+    let mut kmer = 0usize;
+    let mut run = 0usize;
+    let mut ones = 0usize;
+    let mut twos = 0usize;
+
+    for (i, &b) in seq.iter().enumerate() {
+        let c = BASE_TO_2BIT[b as usize];
+        if c < 4 {
+            kmer = ((kmer << 2) | (c as usize)) & 63;
+            run += 1;
+            if run >= 3 {
+                let cnt = counts[kmer].saturating_add(1);
+                counts[kmer] = cnt;
+                if cnt == 1 {
+                    ones += 1;
+                } else if cnt == 2 {
+                    twos += 1;
+                }
+                if ones * 4 + twos >= min_score {
+                    return i + 1;
+                }
+            }
+        } else {
+            run = 0;
+            kmer = 0;
+        }
+    }
+    seq.len() + 1
+}
+
 /// Parameters controlling paired-end overlap detection.
 #[derive(Debug, Clone, Copy)]
 pub struct OverlapParams {
     pub min_overlap: usize,
     pub min_insert: usize,
     pub max_mismatch_ratio: f64,
-    pub max_mismatches: usize,
-    /// Minimum score margin over the second-best candidate alignment.
-    pub min_margin: i32,
+    pub max_mismatches: Option<usize>,
+    /// Minimum ratio multiplier (`second_best_ratio / best_ratio`) to avoid ambiguous overlaps.
+    pub ratio_margin: f64,
+    /// Numerator offset in `(weighted_bad + ratio_offset) / overlap_len`.
+    pub ratio_offset: f64,
+    /// Minimum acceptable ratio for the second-best candidate alignment.
+    pub min_second_ratio: f64,
+    /// Minimum 3-mer complexity score (`ones * 4 + twos`) required for the overlap region.
+    pub min_entropy: usize,
     pub qin: u8,
 }
 
@@ -325,31 +445,40 @@ impl OverlapParams {
         Self {
             min_overlap: 12,
             min_insert: 35,
-            max_mismatch_ratio: 0.12,
-            max_mismatches: 15,
-            min_margin: 2,
+            max_mismatch_ratio: 0.09,
+            max_mismatches: None,
+            ratio_margin: 5.5,
+            ratio_offset: 0.55,
+            min_second_ratio: 0.10,
+            min_entropy: 39,
             qin: 33,
         }
     }
 
     pub fn strict_merge() -> Self {
         Self {
-            min_overlap: 14,
+            min_overlap: 12,
             min_insert: 35,
-            max_mismatch_ratio: 0.08,
-            max_mismatches: 8,
-            min_margin: 4,
+            max_mismatch_ratio: 0.075,
+            max_mismatches: None,
+            ratio_margin: 7.5,
+            ratio_offset: 0.55,
+            min_second_ratio: 0.12,
+            min_entropy: 42,
             qin: 33,
         }
     }
 
     pub fn vstrict_merge() -> Self {
         Self {
-            min_overlap: 16,
+            min_overlap: 12,
             min_insert: 35,
             max_mismatch_ratio: 0.05,
-            max_mismatches: 5,
-            min_margin: 6,
+            max_mismatches: None,
+            ratio_margin: 12.0,
+            ratio_offset: 0.50,
+            min_second_ratio: 0.16,
+            min_entropy: 52,
             qin: 33,
         }
     }
@@ -358,9 +487,12 @@ impl OverlapParams {
         Self {
             min_overlap: 8,
             min_insert: 20,
-            max_mismatch_ratio: 0.20,
-            max_mismatches: 20,
-            min_margin: 1,
+            max_mismatch_ratio: 0.11,
+            max_mismatches: None,
+            ratio_margin: 4.7,
+            ratio_offset: 0.40,
+            min_second_ratio: 0.08,
+            min_entropy: 30,
             qin: 33,
         }
     }
@@ -370,8 +502,11 @@ impl OverlapParams {
             min_overlap: 14,
             min_insert: 14,
             max_mismatch_ratio: 0.08,
-            max_mismatches: 4,
-            min_margin: 5,
+            max_mismatches: None,
+            ratio_margin: 5.5,
+            ratio_offset: 0.55,
+            min_second_ratio: 0.12,
+            min_entropy: 30,
             qin: 33,
         }
     }
@@ -400,6 +535,19 @@ pub fn find_readthrough_overlap(
     params: &OverlapParams,
 ) -> Option<OverlapHit> {
     find_best_overlap_bounded(r1, q1, r2_rc, q2_rc, params, true, true)
+}
+
+#[inline]
+fn fill_base_probs(seq: &[u8], qual: &[u8], qin: u8, out: &mut [f64]) {
+    for i in 0..seq.len() {
+        let b = unsafe { *seq.get_unchecked(i) };
+        if BASE_TO_2BIT[b as usize] >= 4 {
+            out[i] = 0.0;
+        } else {
+            let q = unsafe { *qual.get_unchecked(i) }.saturating_sub(qin).min(63) as usize;
+            out[i] = PROB_CORRECT[q];
+        }
+    }
 }
 
 fn find_best_overlap_bounded(
@@ -431,8 +579,52 @@ fn find_best_overlap_bounded(
         return None;
     }
 
-    let mut best_score = i32::MIN;
-    let mut second_score = i32::MIN;
+    // Raise effective minimum overlap on low-complexity ends (matching BBTools BBMergeOverlapper).
+    let (eff_min_ov_normal, eff_min_ov_rt) = if params.min_entropy > 0 {
+        let tail1 = min_overlap_by_entropy_tail(r1, params.min_entropy);
+        let head2 = min_overlap_by_entropy_head(r2_rc, params.min_entropy);
+        let normal = params.min_overlap.max(tail1).max(head2);
+        let rt = if allow_readthrough {
+            let head1 = min_overlap_by_entropy_head(r1, params.min_entropy);
+            let tail2 = min_overlap_by_entropy_tail(r2_rc, params.min_entropy);
+            params.min_overlap.max(head1).max(tail2)
+        } else {
+            params.min_overlap
+        };
+        (normal, rt)
+    } else {
+        (params.min_overlap, params.min_overlap)
+    };
+
+    let min_possible = eff_min_ov_normal.min(eff_min_ov_rt);
+    if min_possible > l1.min(l2) {
+        return None;
+    }
+
+    // Precompute per-base correctness probabilities (stack-allocated for standard reads <= 512 bp).
+    let mut stack_p1 = [0.0f64; 512];
+    let mut stack_p2 = [0.0f64; 512];
+    let mut heap_p1: Vec<f64> = Vec::new();
+    let mut heap_p2: Vec<f64> = Vec::new();
+    let p1: &[f64] = if l1 <= 512 {
+        fill_base_probs(r1, q1, params.qin, &mut stack_p1[..l1]);
+        &stack_p1[..l1]
+    } else {
+        heap_p1.resize(l1, 0.0);
+        fill_base_probs(r1, q1, params.qin, &mut heap_p1);
+        &heap_p1
+    };
+    let p2: &[f64] = if l2 <= 512 {
+        fill_base_probs(r2_rc, q2_rc, params.qin, &mut stack_p2[..l2]);
+        &stack_p2[..l2]
+    } else {
+        heap_p2.resize(l2, 0.0);
+        fill_base_probs(r2_rc, q2_rc, params.qin, &mut heap_p2);
+        &heap_p2
+    };
+
+    let mut best_ratio = f64::INFINITY;
+    let mut second_best_ratio = f64::INFINITY;
     let mut best_hit: Option<OverlapHit> = None;
 
     for ins in min_i..=max_i {
@@ -446,50 +638,60 @@ fn find_best_overlap_bounded(
             continue;
         }
         let r2_start = l2.saturating_sub(ins);
-        let max_mm = ((ov_len as f64) * params.max_mismatch_ratio)
-            .floor()
-            .min(params.max_mismatches as f64) as usize;
+        if r2_start == 0 && r1_start + ov_len == l1 {
+            if ov_len < eff_min_ov_normal {
+                continue;
+            }
+        } else if r1_start == 0 && r2_start + ov_len == l2 && ov_len < eff_min_ov_rt {
+            continue;
+        }
+
+        let cap_ratio = (best_ratio.min(params.max_mismatch_ratio) * params.ratio_margin)
+            .max(params.min_second_ratio)
+            .max(params.max_mismatch_ratio);
+        let bad_limit = cap_ratio * (ov_len as f64) - params.ratio_offset + 1e-9;
 
         let s1 = &r1[r1_start..r1_start + ov_len];
         let s2 = &r2_rc[r2_start..r2_start + ov_len];
+        let ap = &p1[r1_start..r1_start + ov_len];
+        let bp = &p2[r2_start..r2_start + ov_len];
 
+        let mut good = 0.0f64;
+        let mut bad = 0.0f64;
         let mut mm = 0usize;
-        let mut ns = 0usize;
-        let mut bad_q_pen = 0i32;
+        let mut raw_matches = 0usize;
         let mut exceeded = false;
 
         for idx in 0..ov_len {
+            let w = unsafe { *ap.get_unchecked(idx) * *bp.get_unchecked(idx) };
+            if w == 0.0 {
+                continue;
+            }
             let b1 = unsafe { *s1.get_unchecked(idx) };
             let b2 = unsafe { *s2.get_unchecked(idx) };
-            if b1 == b2 {
-                if b1 == b'N' || b1 == b'n' {
-                    ns += 1;
-                }
-            } else if b1 == b'N' || b1 == b'n' || b2 == b'N' || b2 == b'n' {
-                ns += 1;
+            if b1 == b2 || b1.eq_ignore_ascii_case(&b2) {
+                good += w;
+                raw_matches += 1;
             } else {
+                bad += w;
                 mm += 1;
-                if mm > max_mm {
+                if bad > bad_limit {
                     exceeded = true;
                     break;
                 }
-                let q1v = unsafe { *q1.get_unchecked(r1_start + idx) }.saturating_sub(params.qin) as i32;
-                let q2v = unsafe { *q2_rc.get_unchecked(r2_start + idx) }.saturating_sub(params.qin) as i32;
-                bad_q_pen += q1v.min(q2v).max(2);
             }
         }
         if exceeded {
             continue;
         }
-        let good = ov_len.saturating_sub(mm + ns);
-        if good < params.min_overlap.min(ov_len) / 2 + 1 {
+        if raw_matches < params.min_overlap.min(ov_len) / 2 + 1 || good <= 0.0 {
             continue;
         }
-        // Score rewards matching bases and penalizes mismatches (especially high-quality mismatches).
-        let score = (good as i32) * 2 - (mm as i32) * 6 - bad_q_pen / 5;
-        if score > best_score {
-            second_score = best_score;
-            best_score = score;
+
+        let ratio = (bad + params.ratio_offset) / (ov_len as f64);
+        if ratio < best_ratio {
+            second_best_ratio = best_ratio;
+            best_ratio = ratio;
             best_hit = Some(OverlapHit {
                 insert_len: ins,
                 r1_start,
@@ -497,22 +699,34 @@ fn find_best_overlap_bounded(
                 overlap_len: ov_len,
                 mismatches: mm,
             });
-        } else if score > second_score {
-            second_score = score;
+        } else if ratio < second_best_ratio {
+            second_best_ratio = ratio;
         }
     }
 
     let hit = best_hit?;
-    let min_req_score = if readthrough_only {
-        (params.min_overlap as i32) * 2 - 4
-    } else {
-        params.min_overlap as i32
-    };
-    if best_score < min_req_score {
+    if best_ratio > params.max_mismatch_ratio {
         return None;
     }
-    if second_score != i32::MIN && (best_score - second_score) < params.min_margin {
+    if let Some(max_mm) = params.max_mismatches {
+        if hit.mismatches > max_mm {
+            return None;
+        }
+    }
+    if second_best_ratio < params.min_second_ratio {
         return None;
+    }
+    if second_best_ratio < best_ratio * params.ratio_margin {
+        return None;
+    }
+    if params.min_entropy > 0 {
+        let ov_s1 = &r1[hit.r1_start..hit.r1_start + hit.overlap_len];
+        let ov_s2 = &r2_rc[hit.r2_rc_start..hit.r2_rc_start + hit.overlap_len];
+        if overlap_entropy_score(ov_s1) < params.min_entropy
+            || overlap_entropy_score(ov_s2) < params.min_entropy
+        {
+            return None;
+        }
     }
     Some(hit)
 }

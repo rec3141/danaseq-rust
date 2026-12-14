@@ -65,18 +65,27 @@ impl BbmergeConfig {
                 .map_err(|_| format!("invalid maxratio '{v}'"))?;
         }
         if let Some(v) = args.get(&["mismatches"]) {
-            params.max_mismatches = v
-                .parse()
-                .map_err(|_| format!("invalid mismatches '{v}'"))?;
+            params.max_mismatches = Some(
+                v.parse()
+                    .map_err(|_| format!("invalid mismatches '{v}'"))?,
+            );
         }
+        if let Some(v) = args.get(&["minentropy", "entropy"]) {
+            params.min_entropy = v
+                .parse()
+                .map_err(|_| format!("invalid minentropy '{v}'"))?;
+        }
+
+        let ecco = args.get_bool(&["ecco"], false)?;
+        let mix = args.get_bool(&["mix"], ecco)?;
 
         Ok(Self {
             io,
             outu1,
             outu2,
             ihist_path: args.get(&["ihist"]).map(str::to_string),
-            ecco: args.get_bool(&["ecco"], false)?,
-            mix: args.get_bool(&["mix"], false)?,
+            ecco,
+            mix,
             params,
             threads: args.threads()?,
         })
@@ -347,17 +356,34 @@ fn process_merge_chunk(
             if let Some(h) = hit {
                 stats.pairs_merged += 1;
                 *stats.ihist.entry(h.insert_len).or_insert(0) += 1;
-                let corr = error_correct_overlap(&mut unit.r1, &mut r2, h, ctx.cfg.mix, qin);
+                let corr = error_correct_overlap(&mut unit.r1, &mut r2, h, qin);
                 stats.bases_corrected += corr;
+                if ctx.write_out {
+                    unit.r1.append_to_buf(&mut out_buf1);
+                    if ctx.split_out {
+                        r2.append_to_buf(&mut out_buf2);
+                    } else {
+                        r2.append_to_buf(&mut out_buf1);
+                    }
+                }
             } else {
                 stats.pairs_unmerged += 1;
-            }
-            if ctx.write_out {
-                unit.r1.append_to_buf(&mut out_buf1);
-                if ctx.split_out {
-                    r2.append_to_buf(&mut out_buf2);
-                } else {
-                    r2.append_to_buf(&mut out_buf1);
+                if ctx.cfg.mix {
+                    if ctx.write_out {
+                        unit.r1.append_to_buf(&mut out_buf1);
+                        if ctx.split_out {
+                            r2.append_to_buf(&mut out_buf2);
+                        } else {
+                            r2.append_to_buf(&mut out_buf1);
+                        }
+                    }
+                } else if ctx.write_unmerged {
+                    unit.r1.append_to_buf(&mut unmerged_buf1);
+                    if ctx.split_unmerged {
+                        r2.append_to_buf(&mut unmerged_buf2);
+                    } else {
+                        r2.append_to_buf(&mut unmerged_buf1);
+                    }
                 }
             }
         } else if let Some(h) = hit {
@@ -369,7 +395,16 @@ fn process_merge_chunk(
             }
         } else {
             stats.pairs_unmerged += 1;
-            if ctx.write_unmerged {
+            if ctx.cfg.mix {
+                if ctx.write_out {
+                    unit.r1.append_to_buf(&mut out_buf1);
+                    if ctx.split_out {
+                        r2.append_to_buf(&mut out_buf2);
+                    } else {
+                        r2.append_to_buf(&mut out_buf1);
+                    }
+                }
+            } else if ctx.write_unmerged {
                 unit.r1.append_to_buf(&mut unmerged_buf1);
                 if ctx.split_unmerged {
                     r2.append_to_buf(&mut unmerged_buf2);
@@ -456,12 +491,17 @@ pub fn build_merged_read(
     }
 }
 
+/// Minimum Phred quality advantage required before overwriting a called base during `ecco`.
+const MIN_ECCO_QDIFF: u8 = 6;
+
 /// Error-correct mismatches in the overlapping region of R1 and R2 in-place (`ecco=t`).
+/// Always adjusts concordant overlap qualities (matching BBTools `Read.joinRead`),
+/// always replaces `N` with a defined mate base, and requires `|q1 - q2| >= MIN_ECCO_QDIFF`
+/// before overwriting a called base.
 pub fn error_correct_overlap(
     r1: &mut FastqRecord,
     r2: &mut FastqRecord,
     hit: OverlapHit,
-    mix: bool,
     qin: u8,
 ) -> u64 {
     let l2 = r2.seq.len();
@@ -478,36 +518,37 @@ pub fn error_correct_overlap(
         let b2_rc = COMPLEMENT_BYTE[r2.seq[i2] as usize];
         let q2 = r2.qual[i2];
 
-        if b1 == b2_rc {
-            if mix {
-                let avg = (((q1.saturating_sub(qin) as u16) + (q2.saturating_sub(qin) as u16)) / 2)
-                    as u8;
-                let boosted = qin
-                    .saturating_add(
-                        q1.saturating_sub(qin)
-                            .max(q2.saturating_sub(qin))
-                            .saturating_add(avg / 2)
-                            .min(41),
-                    )
-                    .min(max_q);
-                r1.qual[i1] = boosted;
-                r2.qual[i2] = boosted;
-            }
-        } else if q1 > q2 && b1 != b'N' && b1 != b'n' {
-            r2.seq[i2] = COMPLEMENT_BYTE[b1 as usize];
-            let adj = qin.saturating_add(q1.saturating_sub(q2).max(2)).min(max_q);
-            r2.qual[i2] = adj;
-            if mix {
-                r1.qual[i1] = adj;
-            }
-            corrected += 1;
-        } else if q2 > q1 && b2_rc != b'N' && b2_rc != b'n' {
+        let b1_def = !matches!(b1, b'N' | b'n');
+        let b2_def = !matches!(b2_rc, b'N' | b'n');
+        let q1p = q1.saturating_sub(qin);
+        let q2p = q2.saturating_sub(qin);
+
+        if !b1_def && !b2_def {
+            continue;
+        } else if !b1_def {
             r1.seq[i1] = b2_rc;
-            let adj = qin.saturating_add(q2.saturating_sub(q1).max(2)).min(max_q);
+            r1.qual[i1] = q2;
+            corrected += 1;
+        } else if !b2_def {
+            r2.seq[i2] = COMPLEMENT_BYTE[b1 as usize];
+            r2.qual[i2] = q1;
+            corrected += 1;
+        } else if b1.eq_ignore_ascii_case(&b2_rc) {
+            let boosted_phred = q1p.max(q2p).saturating_add(q1p.min(q2p) / 4).min(41);
+            let boosted = qin.saturating_add(boosted_phred).min(max_q);
+            r1.qual[i1] = boosted;
+            r2.qual[i2] = boosted;
+        } else if q1p >= q2p.saturating_add(MIN_ECCO_QDIFF) {
+            r2.seq[i2] = COMPLEMENT_BYTE[b1 as usize];
+            let adj = qin.saturating_add((q1p - q2p).max(2)).min(max_q);
             r1.qual[i1] = adj;
-            if mix {
-                r2.qual[i2] = adj;
-            }
+            r2.qual[i2] = adj;
+            corrected += 1;
+        } else if q2p >= q1p.saturating_add(MIN_ECCO_QDIFF) {
+            r1.seq[i1] = b2_rc;
+            let adj = qin.saturating_add((q2p - q1p).max(2)).min(max_q);
+            r1.qual[i1] = adj;
+            r2.qual[i2] = adj;
             corrected += 1;
         }
     }

@@ -296,8 +296,6 @@ impl KmerIndex {
             let n_lens = k - mink;
             for idx in 0..n_lens {
                 let len = mink + idx;
-                let lmask = (1u64 << (2 * len)) - 1;
-                let lrc_shift = 2 * (len - 1);
                 let mut table = KmerMap::with_capacity(refs.len().saturating_mul(64));
 
                 for (ref_id, r) in refs.iter().enumerate() {
@@ -305,7 +303,7 @@ impl KmerIndex {
                     if r.seq.len() < len {
                         continue;
                     }
-                    // Index tip k-mers (prefix for ktrim=r, suffix for ktrim=l) with optional hdist=1.
+                    // Index tip k-mers only (prefix for ktrim=r, suffix for ktrim=l) with optional hdist=1.
                     let tip_slice = match ktrim {
                         KtrimMode::Right => &r.seq[..len],
                         KtrimMode::Left => &r.seq[r.seq.len() - len..],
@@ -350,29 +348,6 @@ impl KmerIndex {
                                         table.insert_if_absent(mf.min(mr), rid);
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    // For short adapter-like references (<= 500 bp), also index exact internal L-mers.
-                    if r.seq.len() <= 500 {
-                        let mut fwd = 0u64;
-                        let mut rev = 0u64;
-                        let mut valid = 0usize;
-                        for &b in &r.seq {
-                            let c = BASE_TO_2BIT[b as usize];
-                            if c < 4 {
-                                fwd = ((fwd << 2) | c as u64) & lmask;
-                                rev = (rev >> 2) | (((c ^ 3) as u64) << lrc_shift);
-                                valid += 1;
-                                if valid >= len {
-                                    let key = if rcomp { fwd.min(rev) } else { fwd };
-                                    table.insert_if_absent(key, rid);
-                                }
-                            } else {
-                                fwd = 0;
-                                rev = 0;
-                                valid = 0;
                             }
                         }
                     }

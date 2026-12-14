@@ -1,4 +1,4 @@
-//! `clumpify` optical and exact/1-mismatch deduplication (safe on SRA headers)
+//! `clumpify` optical and exact/substitution deduplication (safe on SRA headers)
 //! plus lightweight k-mer error correction (`ecc`).
 
 use std::collections::{HashMap, HashSet};
@@ -12,6 +12,7 @@ use crate::io::{
 use crate::kmer::BASE_TO_2BIT;
 
 const MAX_BUCKET_SCAN: usize = 32;
+const FNV_OFFSET_64: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[derive(Debug, Clone)]
 pub struct ClumpifyConfig {
@@ -30,8 +31,16 @@ impl ClumpifyConfig {
         let optical = args.get_bool(&["optical"], false)?;
         let dedupe = args.get_bool(&["dedupe"], optical)?;
         let ecc = args.get_bool(&["ecc"], false)?;
-        // Default subs=1 when dedupe is active so both exact and 1-mismatch duplicates are caught.
-        let subs = args.get_usize(&["subs", "dupesubs"], 1)?;
+        // Default subs=2 matches BBTools clumpify dupesubs=2.
+        let raw_subs = args.get_usize(&["subs", "dupesubs"], 2)?;
+        let subs = if raw_subs > 2 {
+            eprintln!(
+                "[WARNING] clumpify dupesubs={raw_subs} exceeds supported maximum 2; clamping to 2"
+            );
+            2
+        } else {
+            raw_subs
+        };
         let dupedist = args.get_f64(&["dupedist"], 40.0)?;
         let passes = args.get_usize(&["passes"], 1)?.clamp(1, 4);
 
@@ -52,7 +61,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
         eprintln!(
             "bbduk-rs clumpify - Pure-Rust drop-in replacement for BBTools clumpify.sh\n\
              Usage: bbduk-rs clumpify in=<fq> [in2=<fq>] out=<fq> [out2=<fq>]\n\
-             Flags: dedupe optical dupedist=40 subs=1 ecc passes=1 reorder interleaved=t|f t=N"
+             Flags: dedupe optical dupedist=40 dupesubs=2 ecc passes=1 reorder interleaved=t|f t=N"
         );
         return Ok(());
     }
@@ -109,7 +118,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    // Load all units for optical dedup, 1-mismatch dedup, or ECC.
+    // Load all units for optical dedup, mismatch dedup, or ECC.
     let mut units: Vec<ReadUnit> = Vec::new();
     while let Some(u) = reader.next_unit().map_err(|e| e.to_string())? {
         units.push(u);
@@ -146,7 +155,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Deduplicate `units` using exact + optional 1-mismatch pigeonhole hashing.
+/// Deduplicate `units` using exact + optional pigeonhole mismatch hashing (`subs <= 2`).
 /// When `optical` is true, duplicates are only removed if on the same `(lane, tile)`
 /// within Euclidean distance `<= dupedist`. Keeps the highest-quality representative.
 pub fn deduplicate_units(
@@ -159,6 +168,8 @@ pub fn deduplicate_units(
     let n = units.len();
     let mut keep = vec![true; n];
     let dist_sq_max = dupedist * dupedist;
+    let max_mm = subs.min(2);
+    let num_slices = if max_mm >= 1 { max_mm + 1 } else { 0 };
 
     let quals: Vec<u32> = units.iter().map(|u| unit_qual_sum(u, qin)).collect();
     let coords: Vec<Option<IlluminaCoord>> = if optical {
@@ -167,21 +178,23 @@ pub fn deduplicate_units(
         Vec::new()
     };
 
-    // Exact match buckets keyed by 128-bit sequence hash.
-    let mut exact_map: HashMap<u128, Vec<usize>> = HashMap::with_capacity(n);
-    // Pigeonhole half-key buckets for 1-mismatch detection when `subs >= 1`.
-    let mut left_map: HashMap<(u32, u32, u64), Vec<usize>> = if subs >= 1 {
-        HashMap::with_capacity(n)
-    } else {
-        HashMap::new()
-    };
-    let mut right_map: HashMap<(u32, u32, u64), Vec<usize>> = if subs >= 1 {
-        HashMap::with_capacity(n)
-    } else {
-        HashMap::new()
-    };
+    // Exact match buckets keyed by `(lane, tile, h128)` (lane/tile = 0 in non-optical mode).
+    let mut exact_map: HashMap<(u32, u32, u128), Vec<usize>> = HashMap::with_capacity(n);
+    // Pigeonhole slice buckets (`max_mm + 1` equal slices across `r1 || r2`) for `max_mm` in 1..=2.
+    let mut slice_maps: Vec<HashMap<(u32, u32, u32, u32, u64), Vec<usize>>> = (0..num_slices)
+        .map(|_| HashMap::with_capacity(n))
+        .collect();
 
     for i in 0..n {
+        let (lane, tile) = if optical {
+            match coords[i] {
+                Some(c) => (c.lane, c.tile),
+                None => continue,
+            }
+        } else {
+            (0, 0)
+        };
+
         let u = &units[i];
         let h128 = hash_unit_128(u);
         let l1 = u.r1.seq.len() as u32;
@@ -190,68 +203,125 @@ pub fn deduplicate_units(
         let mut dup_of: Option<usize> = None;
 
         // 1. Check exact matches first.
-        if let Some(bucket) = exact_map.get(&h128) {
-            for &j in bucket.iter().take(MAX_BUCKET_SCAN) {
-                if !keep[j] {
-                    continue;
-                }
-                if units_within_hamming(u, &units[j], 0)
-                    && (!optical || coords_within_dist(coords[i], coords[j], dist_sq_max))
-                {
-                    dup_of = Some(j);
-                    break;
-                }
-            }
+        if let Some(bucket) = exact_map.get_mut(&(lane, tile, h128)) {
+            dup_of = scan_bucket_for_dup(
+                bucket,
+                &keep,
+                units,
+                u,
+                0,
+                optical,
+                if optical { coords[i] } else { None },
+                &coords,
+                dist_sq_max,
+            );
         }
 
-        // 2. Check 1-mismatch candidates via pigeonhole left/right half hashes.
-        let (lh, rh) = if subs >= 1 {
-            half_hashes(u)
+        // 2. Check mismatch candidates via `(max_mm + 1)` pigeonhole slice hashes.
+        let sh = if num_slices > 0 {
+            slice_hashes(u, num_slices)
         } else {
-            (0, 0)
+            [0u64; 3]
         };
-        if dup_of.is_none() && subs >= 1 {
-            let max_mm = subs.min(1);
-            'search: for (map, key) in [(&left_map, (l1, l2, lh)), (&right_map, (l1, l2, rh))] {
-                if let Some(bucket) = map.get(&key) {
-                    for &j in bucket.iter().take(MAX_BUCKET_SCAN) {
-                        if !keep[j] {
-                            continue;
-                        }
-                        if units_within_hamming(u, &units[j], max_mm)
-                            && (!optical || coords_within_dist(coords[i], coords[j], dist_sq_max))
-                        {
-                            dup_of = Some(j);
-                            break 'search;
-                        }
+        if dup_of.is_none() && num_slices > 0 {
+            for s in 0..num_slices {
+                if let Some(bucket) = slice_maps[s].get_mut(&(lane, tile, l1, l2, sh[s])) {
+                    dup_of = scan_bucket_for_dup(
+                        bucket,
+                        &keep,
+                        units,
+                        u,
+                        max_mm,
+                        optical,
+                        if optical { coords[i] } else { None },
+                        &coords,
+                        dist_sq_max,
+                    );
+                    if dup_of.is_some() {
+                        break;
                     }
                 }
             }
         }
 
-        if let Some(j) = dup_of {
+        let insert_i = if let Some(j) = dup_of {
             // Keep the higher-quality representative.
             if quals[i] > quals[j] {
                 keep[j] = false;
                 keep[i] = true;
-                exact_map.entry(h128).or_default().push(i);
-                if subs >= 1 {
-                    left_map.entry((l1, l2, lh)).or_default().push(i);
-                    right_map.entry((l1, l2, rh)).or_default().push(i);
-                }
+                true
             } else {
                 keep[i] = false;
+                false
             }
         } else {
-            exact_map.entry(h128).or_default().push(i);
-            if subs >= 1 {
-                left_map.entry((l1, l2, lh)).or_default().push(i);
-                right_map.entry((l1, l2, rh)).or_default().push(i);
+            true
+        };
+
+        if insert_i {
+            push_live(exact_map.entry((lane, tile, h128)).or_default(), i, &keep);
+            for s in 0..num_slices {
+                push_live(
+                    slice_maps[s]
+                        .entry((lane, tile, l1, l2, sh[s]))
+                        .or_default(),
+                    i,
+                    &keep,
+                );
             }
         }
     }
 
     keep
+}
+
+/// Scan up to `MAX_BUCKET_SCAN` live entries in `bucket`, skipping replaced entries
+/// and compacting dead entries when they accumulate.
+#[allow(clippy::too_many_arguments)]
+fn scan_bucket_for_dup(
+    bucket: &mut Vec<usize>,
+    keep: &[bool],
+    units: &[ReadUnit],
+    query: &ReadUnit,
+    max_mm: usize,
+    optical: bool,
+    query_coord: Option<IlluminaCoord>,
+    coords: &[Option<IlluminaCoord>],
+    dist_sq_max: f64,
+) -> Option<usize> {
+    let mut live_checked = 0usize;
+    let mut dead_seen = 0usize;
+    let mut found = None;
+
+    for &j in bucket.iter().rev() {
+        if !keep[j] {
+            dead_seen += 1;
+            continue;
+        }
+        if units_within_hamming(query, &units[j], max_mm)
+            && (!optical || coords_within_dist(query_coord, coords[j], dist_sq_max))
+        {
+            found = Some(j);
+            break;
+        }
+        live_checked += 1;
+        if live_checked >= MAX_BUCKET_SCAN {
+            break;
+        }
+    }
+
+    if dead_seen >= 8 {
+        bucket.retain(|&idx| keep[idx]);
+    }
+    found
+}
+
+#[inline]
+fn push_live(bucket: &mut Vec<usize>, idx: usize, keep: &[bool]) {
+    while bucket.last().is_some_and(|&j| !keep[j]) {
+        bucket.pop();
+    }
+    bucket.push(idx);
 }
 
 fn coords_within_dist(a: Option<IlluminaCoord>, b: Option<IlluminaCoord>, dist_sq_max: f64) -> bool {
@@ -335,31 +405,33 @@ fn hash_unit_128(u: &ReadUnit) -> u128 {
     ((h1 as u128) << 64) | (h2 as u128)
 }
 
-/// Split total sequence `(r1 || r2)` into two halves for pigeonhole 1-mismatch indexing.
-fn half_hashes(u: &ReadUnit) -> (u64, u64) {
+/// Split total sequence `(r1 || r2)` into `num_slices` (`2` or `3`) equal disjoint slices
+/// for pigeonhole mismatch indexing (`subs = num_slices - 1`).
+fn slice_hashes(u: &ReadUnit, num_slices: usize) -> [u64; 3] {
     let l1 = u.r1.seq.len();
     let l2 = u.r2.as_ref().map_or(0, |r| r.seq.len());
     let total = l1 + l2;
-    let mid = total / 2;
+    let mut out = [0u64; 3];
 
-    let mut lh = 0xcbf2_9ce4_8422_2325u64;
-    let mut rh = 0xcbf2_9ce4_8422_2325u64;
-
-    if mid <= l1 {
-        lh = hash_slice_64(lh, &u.r1.seq[..mid]);
-        rh = hash_slice_64(rh, &u.r1.seq[mid..]);
-        if let Some(ref r2) = u.r2 {
-            rh = hash_slice_64(rh ^ 0xff, &r2.seq);
+    for s in 0..num_slices {
+        let start = s * total / num_slices;
+        let end = (s + 1) * total / num_slices;
+        let mut h = FNV_OFFSET_64;
+        if end <= l1 {
+            h = hash_slice_64(h, &u.r1.seq[start..end]);
+        } else if start >= l1 {
+            if let Some(ref r2) = u.r2 {
+                h = hash_slice_64(h, &r2.seq[start - l1..end - l1]);
+            }
+        } else {
+            h = hash_slice_64(h, &u.r1.seq[start..l1]);
+            if let Some(ref r2) = u.r2 {
+                h = hash_slice_64(h ^ 0xff, &r2.seq[..end - l1]);
+            }
         }
-    } else {
-        lh = hash_slice_64(lh, &u.r1.seq);
-        if let Some(ref r2) = u.r2 {
-            let cut = mid - l1;
-            lh = hash_slice_64(lh ^ 0xff, &r2.seq[..cut]);
-            rh = hash_slice_64(rh, &r2.seq[cut..]);
-        }
+        out[s] = h;
     }
-    (lh, rh)
+    out
 }
 
 /// Lightweight k-mer abundance error correction for `clumpify ecc` mode.

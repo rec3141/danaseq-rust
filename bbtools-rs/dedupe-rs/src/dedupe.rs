@@ -1060,13 +1060,14 @@ fn find_container_for_query(
     }
 
     let max_edits_id = ((lq as f64) * (1.0 - cfg.min_identity / 100.0)).floor().max(0.0) as usize;
-    let max_edits = match cfg.max_edits {
-        Some(e) => e.max(max_edits_id),
-        None => max_edits_id,
-    };
-    let allow_near = (max_edits > 0 || cfg.max_subs > 0) && lq >= cfg.min_overlap;
-    let margin = if allow_near {
-        (max_edits + 16) as isize
+    let allowed_indels = cfg.max_edits.unwrap_or(0);
+    let abs_subs = cfg.max_subs.max(allowed_indels);
+    let allowed_subs = abs_subs.max(max_edits_id);
+    // Indel/banded alignment is gated strictly on maxedits > 0 (matching BBTools Dedupe.java).
+    let allow_indels = allowed_indels > 0 && lq >= cfg.min_overlap;
+    let allow_near = (allow_indels || allowed_subs > 0) && lq >= cfg.min_overlap;
+    let margin = if allow_indels {
+        (allowed_indels + 16) as isize
     } else {
         0isize
     };
@@ -1117,8 +1118,8 @@ fn find_container_for_query(
             .then_with(|| a.2.cmp(&b.2))
     });
 
-    let diag_tol = if allow_near {
-        (max_edits as isize + 16).max(32)
+    let diag_tol = if allow_indels {
+        (allowed_indels as isize + 16).max(32)
     } else {
         0isize
     };
@@ -1225,13 +1226,12 @@ fn find_container_for_query(
         }
 
         // Fast ungapped substitution check.
-        let allowed_subs = max_edits.max(cfg.max_subs);
         if median_off >= 0 {
             let off = median_off as usize;
             if off + lq <= t_seq.len() {
                 if let Some(mism) = count_mismatches_bounded(q_oriented, &t_seq[off..off + lq], allowed_subs) {
                     let id = 100.0 * ((lq - mism) as f64) / (lq as f64);
-                    if id >= cfg.min_identity {
+                    if mism <= abs_subs || id >= cfg.min_identity {
                         return Some(AbsorbInfo {
                             parent: t_cid as usize,
                             kind: AbsorbKind::Containment,
@@ -1245,8 +1245,8 @@ fn find_container_for_query(
             }
         }
 
-        // Anchor-guided banded edit-distance verification for alignments with indels.
-        if max_edits > 0 {
+        // Anchor-guided banded edit-distance verification for alignments with indels (maxedits > 0 only).
+        if allow_indels {
             anchors.clear();
             for &(_, _, _, qp, tp) in &raw_hits[lo..hi] {
                 if qp + k <= lq && tp + k <= t_seq.len() && &q_oriented[qp..qp + k] == &t_seq[tp..tp + k] {
@@ -1254,7 +1254,7 @@ fn find_container_for_query(
                 }
             }
             if let Some((id, start, end)) =
-                verify_anchored_containment(q_oriented, t_seq, k, anchors, max_edits, cfg.min_identity, dp)
+                verify_anchored_containment(q_oriented, t_seq, k, anchors, allowed_indels, cfg.min_identity, dp)
             {
                 return Some(AbsorbInfo {
                     parent: t_cid as usize,
@@ -1271,6 +1271,63 @@ fn find_container_for_query(
     None
 }
 
+/// Ungapped substitution containment check using anchor-implied offsets.
+fn verify_ungapped_from_anchors(
+    q: &[u8],
+    t: &[u8],
+    anchors: &[(usize, usize)],
+    allowed_subs: usize,
+    abs_subs: usize,
+    min_identity: f64,
+) -> Option<(f64, usize, usize)> {
+    let lq = q.len();
+    let lt = t.len();
+    if lq > lt || anchors.is_empty() {
+        return None;
+    }
+
+    let mut offsets: Vec<usize> = anchors
+        .iter()
+        .filter_map(|&(qp, tp)| {
+            if tp >= qp {
+                let off = tp - qp;
+                if off + lq <= lt {
+                    return Some(off);
+                }
+            }
+            None
+        })
+        .collect();
+    if offsets.is_empty() {
+        return None;
+    }
+    offsets.sort_unstable();
+
+    // Rank distinct offsets by anchor vote count (descending).
+    let mut ranked: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < offsets.len() {
+        let off = offsets[i];
+        let mut j = i + 1;
+        while j < offsets.len() && offsets[j] == off {
+            j += 1;
+        }
+        ranked.push((j - i, off));
+        i = j;
+    }
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for &(_, off) in ranked.iter().take(4) {
+        if let Some(mism) = count_mismatches_bounded(q, &t[off..off + lq], allowed_subs) {
+            let id = 100.0 * ((lq - mism) as f64) / (lq as f64);
+            if mism <= abs_subs || id >= min_identity {
+                return Some((id, off, off + lq));
+            }
+        }
+    }
+    None
+}
+
 /// Direct pairwise verification used to confirm transitive root containment.
 fn verify_against_target(
     q_seq: &[u8],
@@ -1282,14 +1339,14 @@ fn verify_against_target(
     dp: &mut BandedScratch,
 ) -> Option<(f64, bool, usize, usize)> {
     let lq = q_seq.len();
-    if lq < k || t_seq.len() < lq.saturating_sub(lq / 10) {
+    let allowed_indels = cfg.max_edits.unwrap_or(0);
+    let allow_indels = allowed_indels > 0 && lq >= cfg.min_overlap;
+    if lq < k || t_seq.len() < lq.saturating_sub(if allow_indels { allowed_indels } else { 0 }) {
         return None;
     }
     let max_edits_id = ((lq as f64) * (1.0 - cfg.min_identity / 100.0)).floor().max(0.0) as usize;
-    let max_edits = match cfg.max_edits {
-        Some(e) => e.max(max_edits_id),
-        None => max_edits_id,
-    };
+    let abs_subs = cfg.max_subs.max(allowed_indels);
+    let allowed_subs = abs_subs.max(max_edits_id);
 
     let mut t_mins = Vec::new();
     let mut q_mins = Vec::new();
@@ -1320,23 +1377,37 @@ fn verify_against_target(
 
     if !fwd_anchors.is_empty() {
         if let Some((id, s, e)) =
-            verify_anchored_containment(q_seq, t_seq, k, &mut fwd_anchors, max_edits, cfg.min_identity, dp)
+            verify_ungapped_from_anchors(q_seq, t_seq, &fwd_anchors, allowed_subs, abs_subs, cfg.min_identity)
         {
             return Some((id, true, s, e));
+        }
+        if allow_indels {
+            if let Some((id, s, e)) =
+                verify_anchored_containment(q_seq, t_seq, k, &mut fwd_anchors, allowed_indels, cfg.min_identity, dp)
+            {
+                return Some((id, true, s, e));
+            }
         }
     }
     if cfg.absorb_rc && !rev_anchors.is_empty() {
         revcomp_upper_into(q_seq, rc_buf);
-        if let Some((id, s, e)) = verify_anchored_containment(
-            rc_buf,
-            t_seq,
-            k,
-            &mut rev_anchors,
-            max_edits,
-            cfg.min_identity,
-            dp,
-        ) {
+        if let Some((id, s, e)) =
+            verify_ungapped_from_anchors(rc_buf, t_seq, &rev_anchors, allowed_subs, abs_subs, cfg.min_identity)
+        {
             return Some((id, false, s, e));
+        }
+        if allow_indels {
+            if let Some((id, s, e)) = verify_anchored_containment(
+                rc_buf,
+                t_seq,
+                k,
+                &mut rev_anchors,
+                allowed_indels,
+                cfg.min_identity,
+                dp,
+            ) {
+                return Some((id, false, s, e));
+            }
         }
     }
     None
@@ -1476,7 +1547,7 @@ fn verify_anchored_containment(
 
     let denom = lq.max(aln_end.saturating_sub(aln_start)).max(1);
     let identity = 100.0 * (1.0 - (total_edits as f64) / (denom as f64));
-    if total_edits <= max_edits && identity >= min_identity {
+    if total_edits <= max_edits {
         Some((identity, aln_start, aln_end))
     } else {
         None

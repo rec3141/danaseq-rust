@@ -684,3 +684,231 @@ fn test_bbduk_truncated_gzip_qual_mismatch_and_unequal_pairs_fail() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_bbmerge_low_complexity_non_merge_and_mix_ecco_routing() {
+    let dir = temp_dir("bbmerge_p1");
+    let lc_in = dir.join("low_complex.fq");
+    let lc_out = dir.join("lc_merged.fq");
+    let lc_unmerged = dir.join("lc_unmerged.fq");
+
+    // 1) Low-complexity pairs ((AC)_75 / (GT)_75 and poly-A / poly-T) must NOT merge under strict.
+    let ac = "AC".repeat(75);
+    let gt = "GT".repeat(75);
+    let pa = "A".repeat(150);
+    let pt = "T".repeat(150);
+    let q150 = "I".repeat(150);
+    let mut lc_txt = String::new();
+    for i in 0..5 {
+        lc_txt.push_str(&format!(
+            "@ac{i}\n{ac}\n+\n{q150}\n@ac{i}\n{gt}\n+\n{q150}\n\
+             @pa{i}\n{pa}\n+\n{q150}\n@pa{i}\n{pt}\n+\n{q150}\n"
+        ));
+    }
+    fs::write(&lc_in, lc_txt).unwrap();
+
+    let lc_run = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", lc_in.display()),
+            &format!("out={}", lc_out.display()),
+            &format!("outu={}", lc_unmerged.display()),
+            "strict",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(lc_run.status.success(), "{}", String::from_utf8_lossy(&lc_run.stderr));
+    assert_eq!(read_fastq_records(&lc_out).len(), 0, "low-complexity pairs must not merge");
+    assert_eq!(read_fastq_records(&lc_unmerged).len(), 20, "all 10 pairs must remain unmerged");
+
+    // 2) Routing & ecco quality/accuracy: 1 overlapping pair (with 8 Q2 errors in R1 + Q30 bases)
+    //    + 1 non-overlapping pair.
+    let pairs_in = dir.join("mix_pairs.fq");
+    let frag = pseudo_seq(7701, 200);
+    let mut r1_bytes = frag[..150].as_bytes().to_vec();
+    let mut q1_bytes = vec![b'?'; 150]; // Q30
+    for k in 0..8 {
+        let pos = 55 + k * 10;
+        r1_bytes[pos] = if r1_bytes[pos] == b'A' { b'C' } else { b'A' };
+        q1_bytes[pos] = b'#'; // Q2 sequencing error
+    }
+    let r1 = String::from_utf8(r1_bytes).unwrap();
+    let q1 = String::from_utf8(q1_bytes).unwrap();
+    let r2 = revcomp_str(&frag[50..200]);
+    let q2 = "?".repeat(150); // Q30
+    let u1 = pseudo_seq(7702, 150);
+    let u2 = pseudo_seq(7703, 150);
+    fs::write(
+        &pairs_in,
+        format!("@ov\n{r1}\n+\n{q1}\n@ov\n{r2}\n+\n{q2}\n@un\n{u1}\n+\n{q2}\n@un\n{u2}\n+\n{q2}\n"),
+    )
+    .unwrap();
+
+    // 2a) Non-ecco mix=t (no outu): retains both merged (1) and unmerged pair (2) = 3 records.
+    let mix_out = dir.join("non_ecco_mix.fq");
+    let run_mix = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", pairs_in.display()),
+            &format!("out={}", mix_out.display()),
+            "mix=t",
+            "vstrict",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_mix.status.success(), "{}", String::from_utf8_lossy(&run_mix.stderr));
+    let mix_recs = read_fastq_records(&mix_out);
+    assert_eq!(mix_recs.len(), 3, "non-ecco mix=t must output 1 merged + 2 unmerged records");
+    assert_eq!(mix_recs[0].1, frag);
+    assert_eq!(mix_recs[1].0, "@un");
+    assert_eq!(mix_recs[2].0, "@un");
+
+    // 2b) ecco=t mix=f: only overlapping corrected pair goes to out (2 records),
+    //     unmerged pair goes to outu (2 records), and concordant Q30 bases are boosted to 'F' (Q37).
+    let ecco_mf_out = dir.join("ecco_mixf.fq");
+    let ecco_mf_outu = dir.join("ecco_mixf_u.fq");
+    let run_ecco_mf = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", pairs_in.display()),
+            &format!("out={}", ecco_mf_out.display()),
+            &format!("outu={}", ecco_mf_outu.display()),
+            "ecco=t",
+            "mix=f",
+            "vstrict",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_ecco_mf.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_ecco_mf.stderr)
+    );
+    let mf_out_recs = read_fastq_records(&ecco_mf_out);
+    let mf_outu_recs = read_fastq_records(&ecco_mf_outu);
+    assert_eq!(mf_out_recs.len(), 2, "ecco mix=f must write only overlapping pair to out");
+    assert_eq!(mf_outu_recs.len(), 2, "ecco mix=f must route unmerged pair to outu");
+    assert_eq!(mf_out_recs[0].1, &frag[..150], "all 8 Q2 errors in R1 must be fixed under vstrict");
+    // Concordant overlap position (e.g. pos 60) must be boosted from '?' (Q30) to 'F' (Q37) even with mix=f!
+    assert_eq!(mf_out_recs[0].2.as_bytes()[60], b'F');
+
+    // 2c) ecco=t (mix omitted -> defaults to mix=t): all 4 records written to out.
+    let ecco_def_out = dir.join("ecco_default.fq");
+    let run_ecco_def = Command::new(bin_path())
+        .args([
+            "bbmerge",
+            &format!("in={}", pairs_in.display()),
+            &format!("out={}", ecco_def_out.display()),
+            "ecco=t",
+            "vstrict",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_ecco_def.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_ecco_def.stderr)
+    );
+    let def_recs = read_fastq_records(&ecco_def_out);
+    assert_eq!(def_recs.len(), 4, "ecco without mix= must default to mix=t (all 4 records)");
+    assert_eq!(def_recs[0].1, &frag[..150]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_clumpify_default_dupesubs_2_cli() {
+    let dir = temp_dir("clumpify_subs2");
+    let in_fq = dir.join("in.fq");
+    let out_fq = dir.join("out.fq");
+
+    let s1 = pseudo_seq(8801, 100);
+    let s2 = pseudo_seq(8802, 100);
+    let mut s1_1mm = s1.as_bytes().to_vec();
+    s1_1mm[15] = if s1_1mm[15] == b'A' { b'T' } else { b'A' };
+    let mut s2_1mm = s2.as_bytes().to_vec();
+    s2_1mm[75] = if s2_1mm[75] == b'C' { b'G' } else { b'C' };
+    let s1_1mm = String::from_utf8(s1_1mm).unwrap();
+    let s2_1mm = String::from_utf8(s2_1mm).unwrap();
+
+    // Distinct pair with 3 substitutions from both p1 and p2.
+    let mut s1_3mm = s1.as_bytes().to_vec();
+    for pos in [5, 30, 60] {
+        s1_3mm[pos] = if s1_3mm[pos] == b'A' { b'G' } else { b'A' };
+    }
+    let s1_3mm = String::from_utf8(s1_3mm).unwrap();
+
+    let q_lo = "5".repeat(100);
+    let q_hi = "I".repeat(100);
+    let txt = format!(
+        "@p1\n{s1}\n+\n{q_lo}\n@p1\n{s2}\n+\n{q_lo}\n\
+         @p2\n{s1_1mm}\n+\n{q_hi}\n@p2\n{s2_1mm}\n+\n{q_hi}\n\
+         @p3\n{s1_3mm}\n+\n{q_hi}\n@p3\n{s2}\n+\n{q_hi}\n"
+    );
+    fs::write(&in_fq, txt).unwrap();
+
+    // Default clumpify dedupe uses dupesubs=2 (no explicit dupesubs flag).
+    let out = Command::new(bin_path())
+        .args([
+            "clumpify",
+            &format!("in={}", in_fq.display()),
+            "interleaved=t",
+            &format!("out={}", out_fq.display()),
+            "dedupe",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let recs = read_fastq_records(&out_fq);
+    assert_eq!(recs.len(), 4, "default dupesubs=2 must collapse 2-sub pair and retain 3-sub pair");
+    assert_eq!(recs[0].0, "@p2");
+    assert_eq!(recs[2].0, "@p3");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_mink_internal_adapter_not_trimmed_cli() {
+    let dir = temp_dir("mink_internal");
+    let in_fq = dir.join("in.fq");
+    let out_fq = dir.join("out.fq");
+
+    // Built-in TruSeq adapter sequence in adapters.fa.
+    let truseq = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
+    let base = pseudo_seq(9901, 138);
+    // Read 1 ends with internal 12-mer truseq[20..32] -> must NOT be trimmed.
+    let read_internal = format!("{}{}", base, &truseq[20..32]);
+    // Read 2 ends with prefix tip 12-mer truseq[0..12] -> MUST be trimmed to 138 bp.
+    let read_tip = format!("{}{}", base, &truseq[..12]);
+    let q = "I".repeat(150);
+
+    fs::write(
+        &in_fq,
+        format!("@internal\n{read_internal}\n+\n{q}\n@tip\n{read_tip}\n+\n{q}\n"),
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", out_fq.display()),
+            "ref=adapters",
+            "ktrim=r",
+            "k=23",
+            "mink=11",
+            "hdist=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let recs = read_fastq_records(&out_fq);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].1.len(), 150, "internal adapter L-mer at read tip must not be trimmed");
+    assert_eq!(recs[1].1.len(), 138, "true adapter prefix tip must be trimmed");
+    let _ = fs::remove_dir_all(&dir);
+}

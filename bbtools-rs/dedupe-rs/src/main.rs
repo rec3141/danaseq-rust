@@ -672,7 +672,8 @@ mod tests {
             gz.finish().unwrap();
         }
 
-        let cfg = DedupeConfig {
+        // Default maxedits=0: absorbs exact and SNP-only containments, keeps indel variant `near_sub`.
+        let cfg_no_indels = DedupeConfig {
             inputs: vec![in_fa.to_string_lossy().into_owned()],
             out: out_fa.to_string_lossy().into_owned(),
             clusters_tsv: Some(clusters.to_string_lossy().into_owned()),
@@ -681,16 +682,31 @@ mod tests {
             threads: 2,
             ..Default::default()
         };
-        let summary = run_dedupe(&cfg).unwrap();
+        let summary_no_indels = run_dedupe(&cfg_no_indels).unwrap();
+        assert_eq!(summary_no_indels.input_contigs, 7);
+        assert_eq!(summary_no_indels.containment_removed, 3);
+        assert_eq!(summary_no_indels.kept_contigs, 4);
+
+        let cluster_no_indels = fs::read_to_string(&clusters).unwrap();
+        assert!(cluster_no_indels.contains("exact_sub\tparent\tcontainment\t100.00\t+"));
+        assert!(cluster_no_indels.contains("exact_rc_sub\tparent\tcontainment\t100.00\t-"));
+        assert!(cluster_no_indels.contains("near_sub\tnear_sub\tkept\t"));
+        assert!(cluster_no_indels.contains("near_rc_sub\tparent\tcontainment\t"));
+        assert!(cluster_no_indels.contains("divergent\tdivergent\tkept\t"));
+        assert!(cluster_no_indels.contains("unrelated\tunrelated\tkept\t"));
+
+        // With maxedits=5: indel variant `near_sub` (4 SNPs + 1 deletion = 5 edits) is also absorbed.
+        let cfg_with_indels = DedupeConfig {
+            max_edits: Some(5),
+            ..cfg_no_indels
+        };
+        let summary = run_dedupe(&cfg_with_indels).unwrap();
         assert_eq!(summary.input_contigs, 7);
         assert_eq!(summary.containment_removed, 4);
         assert_eq!(summary.kept_contigs, 3);
 
         let cluster_text = fs::read_to_string(&clusters).unwrap();
-        assert!(cluster_text.contains("exact_sub\tparent\tcontainment\t100.00\t+"));
-        assert!(cluster_text.contains("exact_rc_sub\tparent\tcontainment\t100.00\t-"));
         assert!(cluster_text.contains("near_sub\tparent\tcontainment\t"));
-        assert!(cluster_text.contains("near_rc_sub\tparent\tcontainment\t"));
         assert!(cluster_text.contains("divergent\tdivergent\tkept\t"));
         assert!(cluster_text.contains("unrelated\tunrelated\tkept\t"));
         let _ = fs::remove_dir_all(&dir);
@@ -985,6 +1001,123 @@ mod tests {
         assert!(kept_txt.contains(">NODE_1_2\n"));
         let dup_txt = fs::read_to_string(&out_dupes).unwrap();
         assert!(dup_txt.contains(">NODE_1_3\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dedupe_indel_gating_on_maxedits() {
+        let dir = temp_dir("indel_gating");
+        let in_fa = dir.join("contigs.fa");
+        let out_fa = dir.join("out.fa");
+        let clusters = dir.join("clusters.tsv");
+
+        let base = deterministic_dna(1000, 31415);
+        // 1-deletion variant (999 bp, 99.9% identity).
+        let del1 = mutate_seq(&base, &[], Some(500));
+        // 1-insertion variant inside a 950-bp slice (951 bp, 99.9% identity).
+        let mut ins1 = base[20..970].to_vec();
+        ins1.insert(450, b'G');
+        // 5-SNP ungapped variant (1000 bp, 99.5% identity).
+        let snp5 = mutate_seq(&base, &[100, 300, 500, 700, 900], None);
+
+        {
+            let mut f = fs::File::create(&in_fa).unwrap();
+            writeln!(f, ">base\n{}", String::from_utf8_lossy(&base)).unwrap();
+            writeln!(f, ">del1\n{}", String::from_utf8_lossy(&del1)).unwrap();
+            writeln!(f, ">ins1\n{}", String::from_utf8_lossy(&ins1)).unwrap();
+            writeln!(f, ">snp5\n{}", String::from_utf8_lossy(&snp5)).unwrap();
+        }
+
+        // 1) minidentity=99 without maxedits (default 0): snp5 absorbed, del1 & ins1 kept.
+        let s_default = run_dedupe(&DedupeConfig {
+            inputs: vec![in_fa.to_string_lossy().into_owned()],
+            out: out_fa.to_string_lossy().into_owned(),
+            clusters_tsv: Some(clusters.to_string_lossy().into_owned()),
+            min_identity: 99.0,
+            min_overlap: 200,
+            max_edits: None,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s_default.kept_contigs, 3, "minidentity=99 without maxedits must keep indel variants");
+        assert_eq!(s_default.containment_removed, 1);
+        let ctxt = fs::read_to_string(&clusters).unwrap();
+        assert!(ctxt.contains("snp5\tbase\tcontainment\t"));
+        assert!(ctxt.contains("del1\tdel1\tkept\t"));
+        assert!(ctxt.contains("ins1\tins1\tkept\t"));
+
+        // 2) minidentity=99 with explicit maxedits=0: same behavior (indels kept).
+        let s_zero = run_dedupe(&DedupeConfig {
+            inputs: vec![in_fa.to_string_lossy().into_owned()],
+            out: out_fa.to_string_lossy().into_owned(),
+            min_identity: 99.0,
+            min_overlap: 200,
+            max_edits: Some(0),
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s_zero.kept_contigs, 3);
+        assert_eq!(s_zero.containment_removed, 1);
+
+        // 3) minidentity=99 with maxedits=2: del1, ins1, and snp5 all absorbed.
+        let s_ed2 = run_dedupe(&DedupeConfig {
+            inputs: vec![in_fa.to_string_lossy().into_owned()],
+            out: out_fa.to_string_lossy().into_owned(),
+            min_identity: 99.0,
+            min_overlap: 200,
+            max_edits: Some(2),
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s_ed2.kept_contigs, 1, "maxedits=2 must absorb 1-indel variants");
+        assert_eq!(s_ed2.containment_removed, 3);
+
+        // 4) minidentity=100 with maxedits=2: del1 & ins1 (1 edit <= 2) absorbed, snp5 (5 > 2) kept.
+        let s_id100_ed2 = run_dedupe(&DedupeConfig {
+            inputs: vec![in_fa.to_string_lossy().into_owned()],
+            out: out_fa.to_string_lossy().into_owned(),
+            min_identity: 100.0,
+            min_overlap: 200,
+            max_edits: Some(2),
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s_id100_ed2.kept_contigs, 2);
+        assert_eq!(s_id100_ed2.containment_removed, 2);
+
+        // 5) Transitive chain check (root -> mid -> leaf) without maxedits uses ungapped verification.
+        let chain_fa = dir.join("chain.fa");
+        let root = deterministic_dna(1200, 27182);
+        // mid: 1000-bp slice of root with 4 SNPs (99.6% vs root)
+        let mid = mutate_seq(&root[100..1100], &[120, 320, 520, 720], None);
+        // leaf_snp: 800-bp slice of mid with 2 more SNPs (total 6 SNPs vs root = 99.25% >= 99%)
+        let leaf_snp = mutate_seq(&mid[100..900], &[200, 600], None);
+        // leaf_excess: 800-bp slice of mid with 6 more SNPs (total 10 SNPs vs root = 98.75% < 99% -> fails transitive root check!)
+        let leaf_excess = mutate_seq(&mid[100..900], &[50, 150, 250, 350, 450, 550], None);
+        {
+            let mut f = fs::File::create(&chain_fa).unwrap();
+            writeln!(f, ">root\n{}", String::from_utf8_lossy(&root)).unwrap();
+            writeln!(f, ">mid\n{}", String::from_utf8_lossy(&mid)).unwrap();
+            writeln!(f, ">leaf_snp\n{}", String::from_utf8_lossy(&leaf_snp)).unwrap();
+            writeln!(f, ">leaf_excess\n{}", String::from_utf8_lossy(&leaf_excess)).unwrap();
+        }
+        let s_chain = run_dedupe(&DedupeConfig {
+            inputs: vec![chain_fa.to_string_lossy().into_owned()],
+            out: out_fa.to_string_lossy().into_owned(),
+            min_identity: 99.0,
+            min_overlap: 200,
+            max_edits: None,
+            threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s_chain.kept_contigs, 2, "root + leaf_excess kept; mid + leaf_snp absorbed");
+        assert_eq!(s_chain.containment_removed, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
