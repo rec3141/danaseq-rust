@@ -493,3 +493,236 @@ fn pearson_r(xs: &[f64], ys: &[f64]) -> f64 {
     }
     num / (dx2 * dy2).sqrt()
 }
+
+#[test]
+fn test_fasta_query_reads_and_fastq_plus_validation() {
+    use std::io::Cursor;
+    use strobe_rs::seq::FastqReader;
+
+    let mut rng = XorShift64(0xabcd_ef01_2345_6789);
+    let ref_seq = rng.random_dna(5000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "ctg_fa".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+
+    // Multi-line and single-line FASTA query reads (including reverse strand).
+    let read1 = &ref_seq[500..650];
+    let read2 = revcomp(&ref_seq[1500..1650]);
+    let read3 = &ref_seq[2500..2650];
+    let fa_path = temp_path("query_reads.fa");
+    {
+        let mut f = fs::File::create(&fa_path).unwrap();
+        writeln!(f, ">fa_r1 extra comment").unwrap();
+        writeln!(f, "{}", std::str::from_utf8(&read1[..75]).unwrap()).unwrap();
+        writeln!(f, "{}", std::str::from_utf8(&read1[75..]).unwrap()).unwrap();
+        writeln!(f, ">fa_r2/1").unwrap();
+        writeln!(f, "{}", std::str::from_utf8(&read2).unwrap()).unwrap();
+        writeln!(f, ">fa_r3").unwrap();
+        writeln!(f, "{}", std::str::from_utf8(read3).unwrap()).unwrap();
+    }
+
+    // Direct parser check: 3 records, clean names without '>', empty qual.
+    let mut reader = FastqReader::open(fa_path.to_str().unwrap()).unwrap();
+    let r1 = reader.next_record(false).unwrap().unwrap();
+    let r2 = reader.next_record(true).unwrap().unwrap();
+    let r3 = reader.next_record(false).unwrap().unwrap();
+    assert!(reader.next_record(false).unwrap().is_none());
+    assert_eq!(r1.name, b"fa_r1");
+    assert_eq!(r1.seq, read1);
+    assert!(r1.qual.is_empty());
+    assert_eq!(r2.name, b"fa_r2");
+    assert_eq!(r2.seq, read2);
+    assert_eq!(r3.name, b"fa_r3");
+    assert_eq!(r3.seq, read3);
+
+    // End-to-end SAM mapping of FASTA reads must map all 3 with valid QNAME and QUAL = '*'.
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map fasta".to_string(),
+    };
+    let mut sam_out = Vec::new();
+    let stats = run_mapping(
+        &idx,
+        &ReadInput::SingleEnd(fa_path.to_string_lossy().into_owned()),
+        &cfg,
+        &mut sam_out,
+    )
+    .unwrap();
+    let _ = fs::remove_file(&fa_path);
+
+    assert_eq!(stats.total_reads, 3);
+    assert_eq!(stats.mapped_reads, 3);
+    let sam_str = String::from_utf8(sam_out).unwrap();
+    let aln_lines: Vec<&str> = sam_str.lines().filter(|l| !l.starts_with('@')).collect();
+    assert_eq!(aln_lines.len(), 3);
+    let names: Vec<&str> = aln_lines
+        .iter()
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(names, vec!["fa_r1", "fa_r2/1", "fa_r3"]);
+    for line in &aln_lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[9].len(), 150);
+        assert_eq!(cols[10], "*", "FASTA query SAM record must emit QUAL='*'");
+    }
+
+    // FASTQ record missing '+' separator must fail with InvalidData.
+    let bad_fq = b"@r1\nACGTACGT\nNOT_A_PLUS\nIIIIIIII\n";
+    let mut bad_reader = FastqReader::from_bufread(Box::new(Cursor::new(&bad_fq[..])));
+    let err = bad_reader
+        .next_record(false)
+        .expect_err("FASTQ without '+' line must return Err");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Garbage header byte (neither '@' nor '>') must fail with InvalidData.
+    let bad_hdr = b"#not_a_record\nACGT\n";
+    let mut bad_hdr_reader = FastqReader::from_bufread(Box::new(Cursor::new(&bad_hdr[..])));
+    let err2 = bad_hdr_reader
+        .next_record(false)
+        .expect_err("unrecognized header byte must return Err");
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn test_aemb_multithreaded_returns_err_on_malformed_input_without_panic() {
+    let mut rng = XorShift64(0x2233_4455_6677_8899);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "ctg_aemb".to_string(),
+            seq: rng.random_dna(3000),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+
+    // Truncated FASTQ (missing quality line).
+    let bad_se = temp_path("bad_aemb_se.fq");
+    fs::write(&bad_se, "@r1\nACGTACGTACGTACGTACGTACGT\n+\n").unwrap();
+
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: true,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map --aemb".to_string(),
+    };
+
+    let mut out = Vec::new();
+    let res_se = run_mapping(
+        &idx,
+        &ReadInput::SingleEnd(bad_se.to_string_lossy().into_owned()),
+        &cfg,
+        &mut out,
+    );
+    assert!(
+        res_se.is_err(),
+        "--aemb SE under -t 2 must return Err cleanly without panicking"
+    );
+
+    // Malformed PE (interleaved with invalid '+' separator).
+    let bad_pe = temp_path("bad_aemb_pe.fq");
+    fs::write(
+        &bad_pe,
+        "@p1/1\nACGTACGT\n+\nIIIIIIII\n@p1/2\nACGTACGT\nBADSEP\nIIIIIIII\n",
+    )
+    .unwrap();
+    out.clear();
+    let res_pe = run_mapping(
+        &idx,
+        &ReadInput::Interleaved(bad_pe.to_string_lossy().into_owned()),
+        &cfg,
+        &mut out,
+    );
+    assert!(
+        res_pe.is_err(),
+        "--aemb PE under -t 2 must return Err cleanly without panicking"
+    );
+
+    let _ = fs::remove_file(&bad_se);
+    let _ = fs::remove_file(&bad_pe);
+}
+
+#[test]
+fn test_truncated_gzip_returns_unexpected_eof() {
+    use std::io::Read;
+    use strobe_rs::gz::{GzReader, GzWriter};
+
+    let mut rng = XorShift64(0x7777_8888_9999_aaaa);
+    let ref_seq = rng.random_dna(4000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "ctg_gz".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+
+    let full_gz = temp_path("full_reads.fa.gz");
+    {
+        let mut gz = GzWriter::create(&full_gz, 6).unwrap();
+        for i in 0..20 {
+            let start = (i * 100) % 3500;
+            writeln!(
+                gz,
+                ">r{}\n{}",
+                i,
+                std::str::from_utf8(&ref_seq[start..start + 150]).unwrap()
+            )
+            .unwrap();
+        }
+        gz.finish().unwrap();
+    }
+    let gz_bytes = fs::read(&full_gz).unwrap();
+    let _ = fs::remove_file(&full_gz);
+    assert!(gz_bytes.len() > 20);
+
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: true,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map --aemb".to_string(),
+    };
+
+    // Test both trailer truncation (4 bytes) and mid-stream truncation (50%).
+    for &cut in &[4usize, gz_bytes.len() / 2] {
+        let trunc_gz = temp_path(&format!("trunc_{}.fa.gz", cut));
+        fs::write(&trunc_gz, &gz_bytes[..gz_bytes.len() - cut]).unwrap();
+
+        let mut reader = GzReader::open(&trunc_gz).unwrap();
+        let mut buf = Vec::new();
+        let err = reader
+            .read_to_end(&mut buf)
+            .expect_err("truncated .gz must return Err in GzReader");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut out = Vec::new();
+        let map_res = run_mapping(
+            &idx,
+            &ReadInput::SingleEnd(trunc_gz.to_string_lossy().into_owned()),
+            &cfg,
+            &mut out,
+        );
+        let _ = fs::remove_file(&trunc_gz);
+        assert!(
+            map_res.is_err(),
+            "truncated .fa.gz (cut={}) must return Err in run_mapping",
+            cut
+        );
+    }
+}

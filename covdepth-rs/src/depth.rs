@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -54,6 +55,7 @@ pub struct SampleDepthResult {
     pub label: String,
     pub contigs: Vec<ContigMeta>,
     pub stats: Vec<ContigStats>,
+    pub has_complete_header: bool,
     pub chosen_min_id: f64,
     pub reads_total: u64,
     pub reads_passed: u64,
@@ -350,6 +352,109 @@ pub fn format_jgi_float(val: f64) -> String {
     }
 }
 
+/// Aligns contigs across samples by name and validates `(name, len)` consistency.
+/// Samples with complete reference headers (BAM, SAM, or PAF with `--fasta`) must share
+/// the exact same set of `(name, len)` contigs; headerless PAF samples contribute to the
+/// canonical union while still checking length consistency for shared contig names.
+fn align_sample_contigs(
+    samples: &[SampleDepthResult],
+) -> io::Result<(Vec<ContigMeta>, Vec<Vec<Option<usize>>>)> {
+    let mut per_sample_maps: Vec<HashMap<&str, usize>> = Vec::with_capacity(samples.len());
+    for s in samples {
+        if s.contigs.len() != s.stats.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "internal contig/stats length mismatch in '{}' ({} vs {})",
+                    s.label,
+                    s.contigs.len(),
+                    s.stats.len()
+                ),
+            ));
+        }
+        let mut map: HashMap<&str, usize> = HashMap::with_capacity(s.contigs.len());
+        for (idx, c) in s.contigs.iter().enumerate() {
+            if map.insert(c.name.as_str(), idx).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate contig '{}' in '{}'", c.name, s.label),
+                ));
+            }
+        }
+        per_sample_maps.push(map);
+    }
+
+    let first_complete_idx = samples.iter().position(|s| s.has_complete_header);
+    let mut canonical: Vec<ContigMeta> = Vec::new();
+    let mut canon_map: HashMap<&str, usize> = HashMap::new();
+
+    if let Some(ref_si) = first_complete_idx {
+        for c in &samples[ref_si].contigs {
+            canon_map.insert(c.name.as_str(), canonical.len());
+            canonical.push(c.clone());
+        }
+    }
+
+    for (si, s) in samples.iter().enumerate() {
+        for c in &s.contigs {
+            if let Some(&canon_idx) = canon_map.get(c.name.as_str()) {
+                if canonical[canon_idx].len != c.len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "contig '{}' length mismatch: {} vs {} in '{}'",
+                            c.name, canonical[canon_idx].len, c.len, s.label
+                        ),
+                    ));
+                }
+            } else if s.has_complete_header {
+                let ref_label = &samples[first_complete_idx.unwrap()].label;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "contig '{}' present in '{}' but missing from '{}'",
+                        c.name, s.label, ref_label
+                    ),
+                ));
+            } else {
+                canon_map.insert(c.name.as_str(), canonical.len());
+                canonical.push(c.clone());
+            }
+        }
+
+        if s.has_complete_header {
+            let ref_si = first_complete_idx.unwrap();
+            if si != ref_si && s.contigs.len() != samples[ref_si].contigs.len() {
+                let missing = samples[ref_si]
+                    .contigs
+                    .iter()
+                    .find(|c| !per_sample_maps[si].contains_key(c.name.as_str()))
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("<unknown>");
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "contig '{}' present in '{}' but missing from '{}'",
+                        missing, samples[ref_si].label, s.label
+                    ),
+                ));
+            }
+        }
+    }
+
+    let sample_maps: Vec<Vec<Option<usize>>> = per_sample_maps
+        .iter()
+        .map(|map| {
+            canonical
+                .iter()
+                .map(|c| map.get(c.name.as_str()).copied())
+                .collect()
+        })
+        .collect();
+
+    Ok((canonical, sample_maps))
+}
+
 /// Writes JGI MetaBAT2-compatible `depths.txt` (`contigName\tcontigLen\ttotalAvgDepth\t<bam>\t<bam>-var...`).
 pub fn write_jgi_depths(
     samples: &[SampleDepthResult],
@@ -359,21 +464,7 @@ pub fn write_jgi_depths(
     if samples.is_empty() {
         return Ok(());
     }
-    let ref_contigs = &samples[0].contigs;
-    for s in samples.iter().skip(1) {
-        if s.contigs.len() != ref_contigs.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "contig count mismatch between '{}' ({}) and '{}' ({})",
-                    samples[0].label,
-                    ref_contigs.len(),
-                    s.label,
-                    s.contigs.len()
-                ),
-            ));
-        }
-    }
+    let (canonical, sample_maps) = align_sample_contigs(samples)?;
 
     let stdout_handle = io::stdout();
     let mut writer: Box<dyn Write> = match output {
@@ -387,13 +478,15 @@ pub fn write_jgi_depths(
     }
     writeln!(writer)?;
 
-    for (idx, contig) in ref_contigs.iter().enumerate() {
+    for (canon_idx, contig) in canonical.iter().enumerate() {
         if contig.len < min_contig_len {
             continue;
         }
         let mut total_avg = 0.0f64;
-        for s in samples {
-            total_avg += s.stats[idx].mean;
+        for (si, s) in samples.iter().enumerate() {
+            if let Some(idx) = sample_maps[si][canon_idx] {
+                total_avg += s.stats[idx].mean;
+            }
         }
         write!(
             writer,
@@ -402,8 +495,10 @@ pub fn write_jgi_depths(
             contig.len,
             format_jgi_float(total_avg)
         )?;
-        for s in samples {
-            let st = s.stats[idx];
+        for (si, s) in samples.iter().enumerate() {
+            let st = sample_maps[si][canon_idx]
+                .map(|idx| s.stats[idx])
+                .unwrap_or_default();
             write!(
                 writer,
                 "\t{}\t{}",
@@ -425,7 +520,7 @@ pub fn write_breadth_tsv(
     if samples.is_empty() {
         return Ok(());
     }
-    let ref_contigs = &samples[0].contigs;
+    let (canonical, sample_maps) = align_sample_contigs(samples)?;
     let mut writer = BufWriter::with_capacity(262144, File::create(output)?);
 
     write!(writer, "contigName\tcontigLen")?;
@@ -438,13 +533,15 @@ pub fn write_breadth_tsv(
     }
     writeln!(writer)?;
 
-    for (idx, contig) in ref_contigs.iter().enumerate() {
+    for (canon_idx, contig) in canonical.iter().enumerate() {
         if contig.len < min_contig_len {
             continue;
         }
         write!(writer, "{}\t{}", contig.name, contig.len)?;
-        for s in samples {
-            let st = s.stats[idx];
+        for (si, s) in samples.iter().enumerate() {
+            let st = sample_maps[si][canon_idx]
+                .map(|idx| s.stats[idx])
+                .unwrap_or_default();
             write!(
                 writer,
                 "\t{:.6}\t{:.6}\t{:.6}",
@@ -515,5 +612,101 @@ mod tests {
             ont_noisy.push(800, 0.91);
         }
         assert_eq!(ont_noisy.decide().chosen_min_id, 0.80);
+    }
+
+    #[test]
+    fn align_contigs_handles_headerless_paf_union_and_rejects_mismatches() {
+        let s1 = SampleDepthResult {
+            label: "s1.paf".into(),
+            contigs: vec![
+                ContigMeta { name: "c2".into(), len: 500 },
+                ContigMeta { name: "c1".into(), len: 400 },
+            ],
+            stats: vec![
+                ContigStats { mean: 10.0, var: 1.0, breadth_1x: 0.9, breadth_5x: 0.8, breadth_10x: 0.5 },
+                ContigStats { mean: 2.0, var: 0.5, breadth_1x: 0.4, breadth_5x: 0.0, breadth_10x: 0.0 },
+            ],
+            has_complete_header: false,
+            chosen_min_id: 0.97,
+            reads_total: 10,
+            reads_passed: 10,
+        };
+        let s2 = SampleDepthResult {
+            label: "s2.paf".into(),
+            contigs: vec![
+                ContigMeta { name: "c1".into(), len: 400 },
+                ContigMeta { name: "c3".into(), len: 600 },
+            ],
+            stats: vec![
+                ContigStats { mean: 6.0, var: 2.0, breadth_1x: 0.7, breadth_5x: 0.5, breadth_10x: 0.0 },
+                ContigStats { mean: 8.0, var: 3.0, breadth_1x: 0.6, breadth_5x: 0.4, breadth_10x: 0.1 },
+            ],
+            has_complete_header: false,
+            chosen_min_id: 0.97,
+            reads_total: 10,
+            reads_passed: 10,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let depth_path = std::env::temp_dir().join(format!("covdepth_paf_union_{}.tsv", ts));
+        let breadth_path = std::env::temp_dir().join(format!("covdepth_paf_union_b_{}.tsv", ts));
+
+        write_jgi_depths(&[s1.clone(), s2.clone()], 0, Some(&depth_path)).unwrap();
+        write_breadth_tsv(&[s1, s2], 0, &breadth_path).unwrap();
+
+        let depth_txt = std::fs::read_to_string(&depth_path).unwrap();
+        let lines: Vec<&str> = depth_txt.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1], "c2\t500\t10\t10\t1\t0\t0");
+        assert_eq!(lines[2], "c1\t400\t8\t2\t0.5\t6\t2");
+        assert_eq!(lines[3], "c3\t600\t8\t0\t0\t8\t3");
+
+        let breadth_txt = std::fs::read_to_string(&breadth_path).unwrap();
+        let blines: Vec<&str> = breadth_txt.lines().collect();
+        assert_eq!(blines.len(), 4);
+        assert!(blines[1].starts_with("c2\t500\t0.900000\t0.800000\t0.500000\t0.000000\t0.000000\t0.000000"));
+        assert!(blines[2].starts_with("c1\t400\t0.400000\t0.000000\t0.000000\t0.700000\t0.500000\t0.000000"));
+        assert!(blines[3].starts_with("c3\t600\t0.000000\t0.000000\t0.000000\t0.600000\t0.400000\t0.100000"));
+
+        let _ = std::fs::remove_file(&depth_path);
+        let _ = std::fs::remove_file(&breadth_path);
+
+        // Length mismatch across BAM headers must fail in both writers.
+        let b1 = SampleDepthResult {
+            label: "b1.bam".into(),
+            contigs: vec![ContigMeta { name: "c1".into(), len: 500 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let b2_bad_len = SampleDepthResult {
+            label: "b2.bam".into(),
+            contigs: vec![ContigMeta { name: "c1".into(), len: 600 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let b2_bad_name = SampleDepthResult {
+            label: "b2_name.bam".into(),
+            contigs: vec![ContigMeta { name: "c2".into(), len: 500 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        assert!(write_jgi_depths(&[b1.clone(), b2_bad_len.clone()], 0, Some(&depth_path)).is_err());
+        assert!(write_breadth_tsv(&[b1.clone(), b2_bad_len], 0, &breadth_path).is_err());
+        assert!(write_jgi_depths(&[b1.clone(), b2_bad_name.clone()], 0, Some(&depth_path)).is_err());
+        assert!(write_breadth_tsv(&[b1, b2_bad_name], 0, &breadth_path).is_err());
+        let _ = std::fs::remove_file(&depth_path);
+        let _ = std::fs::remove_file(&breadth_path);
     }
 }

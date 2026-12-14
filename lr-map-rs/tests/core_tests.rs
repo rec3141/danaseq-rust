@@ -211,7 +211,7 @@ fn test_primary_vs_secondary_mapq_and_repeat_discrimination() {
     let cfg = MapConfig::from_preset(Preset::MapOnt);
     let mut scratch = ChainScratch::default();
 
-    // Unique read should have high MAPQ (40) and only 1 primary alignment.
+    // Unique read should have maximum MAPQ (60) and only 1 primary alignment.
     let rec_uniq = SeqRecord {
         name: "uniq".to_string(),
         seq: unique_a[2000..6000].to_vec(),
@@ -221,7 +221,7 @@ fn test_primary_vs_secondary_mapq_and_repeat_discrimination() {
     assert_eq!(alns_uniq.len(), 1);
     assert!(alns_uniq[0].is_primary);
     assert_eq!(alns_uniq[0].sub_score, 0);
-    assert_eq!(alns_uniq[0].mapq, 40);
+    assert_eq!(alns_uniq[0].mapq, 60);
 
     // Identical duplicated region should yield 1 primary with MAPQ=0 and 1 secondary with MAPQ=0.
     let rec_rep = SeqRecord {
@@ -238,10 +238,39 @@ fn test_primary_vs_secondary_mapq_and_repeat_discrimination() {
     assert_eq!(alns_rep[0].sub_score, alns_rep[1].chain_score);
 
     // Direct check of MAPQ formula edge cases.
-    assert_eq!(compute_chain_mapq(100, 0, 10, 0), 40);
-    assert_eq!(compute_chain_mapq(100, 0, 2, 0), 20);
-    assert_eq!(compute_chain_mapq(100, 50, 10, 1), 20);
+    assert_eq!(compute_chain_mapq(100, 0, 10, 0), 60);
+    assert_eq!(compute_chain_mapq(100, 0, 2, 0), 30);
+    assert_eq!(compute_chain_mapq(100, 50, 10, 1), 30);
     assert_eq!(compute_chain_mapq(100, 100, 10, 1), 0);
+    assert!(compute_chain_mapq(100, 50, 10, 4) < compute_chain_mapq(100, 50, 10, 1));
+
+    // Diverged paralog: primary clearly beats competing secondary, yielding 0 < MAPQ < 60.
+    let paralog = mutate_dna(&repeat_block, 0.05, 0.0, 555);
+    let mut ref_a = random_dna(5_000, 701);
+    ref_a.extend_from_slice(&repeat_block);
+    let mut ref_b = random_dna(5_000, 702);
+    ref_b.extend_from_slice(&paralog);
+    let idx_par = MinimizerIndex::build_from_records(
+        &[("refA".to_string(), ref_a), ("refB".to_string(), ref_b)],
+        15,
+        10,
+        0.0002,
+        2,
+    );
+    let rec_par = SeqRecord {
+        name: "paralog_read".to_string(),
+        seq: repeat_block[500..4500].to_vec(),
+        qual: Vec::new(),
+    };
+    let alns_par = map_record(&idx_par, &rec_par, &cfg, &mut scratch);
+    assert!(!alns_par.is_empty());
+    assert!(alns_par[0].is_primary);
+    assert!(alns_par[0].sub_score > 0 && alns_par[0].sub_score < alns_par[0].chain_score);
+    assert!(
+        alns_par[0].mapq > 0 && alns_par[0].mapq < 60,
+        "secondary-competing primary hit should have 0 < MAPQ < 60, got {}",
+        alns_par[0].mapq
+    );
 }
 
 #[test]
@@ -639,5 +668,78 @@ fn test_streaming_gzip_fastq_and_index_cli_pipeline() {
     let _ = std::fs::remove_file(&ref_fa);
     let _ = std::fs::remove_file(&idx_path);
     let _ = std::fs::remove_file(&q_fq_gz);
+    let _ = std::fs::remove_file(&out_paf);
+}
+
+#[test]
+fn test_truncated_gzip_query_returns_unexpected_eof() {
+    use std::io::Read;
+
+    let ref_seq = random_dna(10_000, 9090);
+    let tmp_dir = std::env::temp_dir();
+    let ref_fa = tmp_dir.join("lr_map_rs_trunc_ref.fa");
+    let raw_fa = tmp_dir.join("lr_map_rs_trunc_q.fa");
+    let trunc_fa_gz = tmp_dir.join("lr_map_rs_trunc_q.fa.gz");
+    let out_paf = tmp_dir.join("lr_map_rs_trunc_out.paf");
+
+    std::fs::write(
+        &ref_fa,
+        format!(">ref1\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+    )
+    .unwrap();
+    let mut fa_body = String::new();
+    for i in 0..8 {
+        let start = i * 500;
+        fa_body.push_str(&format!(
+            ">q{}\n{}\n",
+            i,
+            std::str::from_utf8(&ref_seq[start..start + 2000]).unwrap()
+        ));
+    }
+    std::fs::write(&raw_fa, &fa_body).unwrap();
+    let gz_bytes = Command::new("gzip")
+        .args(["-c"])
+        .arg(&raw_fa)
+        .output()
+        .expect("gzip required")
+        .stdout;
+    let _ = std::fs::remove_file(&raw_fa);
+    assert!(gz_bytes.len() > 20);
+
+    // Check both trailer truncation (4 bytes) and mid-stream truncation (50%).
+    for &cut in &[4usize, gz_bytes.len() / 2] {
+        std::fs::write(&trunc_fa_gz, &gz_bytes[..gz_bytes.len() - cut]).unwrap();
+
+        let mut gz = lr_map_rs::gz::GzReader::open(&trunc_fa_gz).unwrap();
+        let mut buf = Vec::new();
+        let err = gz
+            .read_to_end(&mut buf)
+            .expect_err("truncated .gz must fail in GzReader");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let args: Vec<String> = [
+            "lr-map-rs",
+            "-x",
+            "map-ont",
+            "-t",
+            "2",
+            "-o",
+            out_paf.to_str().unwrap(),
+            ref_fa.to_str().unwrap(),
+            trunc_fa_gz.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cfg = parse_args(&args).unwrap().unwrap();
+        assert!(
+            lr_map_rs::run(&cfg).is_err(),
+            "truncated .fa.gz (cut={}) must fail end-to-end",
+            cut
+        );
+    }
+
+    let _ = std::fs::remove_file(&ref_fa);
+    let _ = std::fs::remove_file(&trunc_fa_gz);
     let _ = std::fs::remove_file(&out_paf);
 }

@@ -1261,64 +1261,65 @@ fn run_aemb_se<W: Write + Send>(
         let (work_tx, work_rx) = mpsc::sync_channel::<Vec<FastqRecord>>(threads * 2);
         let work_rx = Arc::new(Mutex::new(work_rx));
 
-        let per_thread: Vec<(Vec<f64>, u64, u64)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                let rx = Arc::clone(&work_rx);
-                handles.push(scope.spawn(move || {
-                    let mut scratch = AlignScratch::new();
-                    let mut local_counts = vec![0.0f64; n_refs];
-                    let mut tot = 0u64;
-                    let mut mapped = 0u64;
-                    loop {
-                        let item = {
-                            let guard = rx.lock().unwrap();
-                            guard.recv()
-                        };
-                        let Ok(recs) = item else {
-                            break;
-                        };
-                        for rec in &recs {
-                            tot += 1;
-                            mapped += aemb_single(
-                                rec,
-                                index,
-                                &cfg.align,
-                                &mut scratch,
-                                &mut local_counts,
-                            );
+        let per_thread: Vec<(Vec<f64>, u64, u64)> =
+            std::thread::scope(|scope| -> io::Result<Vec<(Vec<f64>, u64, u64)>> {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let rx = Arc::clone(&work_rx);
+                    handles.push(scope.spawn(move || {
+                        let mut scratch = AlignScratch::new();
+                        let mut local_counts = vec![0.0f64; n_refs];
+                        let mut tot = 0u64;
+                        let mut mapped = 0u64;
+                        loop {
+                            let item = {
+                                let guard = rx.lock().unwrap();
+                                guard.recv()
+                            };
+                            let Ok(recs) = item else {
+                                break;
+                            };
+                            for rec in &recs {
+                                tot += 1;
+                                mapped += aemb_single(
+                                    rec,
+                                    index,
+                                    &cfg.align,
+                                    &mut scratch,
+                                    &mut local_counts,
+                                );
+                            }
                         }
-                    }
-                    (local_counts, tot, mapped)
-                }));
-            }
-
-            let reader_res: io::Result<()> = (|| {
-                loop {
-                    let mut chunk = Vec::with_capacity(SE_CHUNK_SIZE);
-                    for _ in 0..SE_CHUNK_SIZE {
-                        match reader.next_record(false)? {
-                            Some(rec) => chunk.push(rec),
-                            None => break,
-                        }
-                    }
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    if work_tx.send(chunk).is_err() {
-                        break;
-                    }
+                        (local_counts, tot, mapped)
+                    }));
                 }
-                Ok(())
-            })();
-            drop(work_tx);
-            let collected: Vec<_> = handles
-                .into_iter()
-                .map(|h| h.join().expect("aemb se worker panicked"))
-                .collect();
-            reader_res.expect("FASTQ read error during --aemb");
-            collected
-        });
+
+                let reader_res: io::Result<()> = (|| {
+                    loop {
+                        let mut chunk = Vec::with_capacity(SE_CHUNK_SIZE);
+                        for _ in 0..SE_CHUNK_SIZE {
+                            match reader.next_record(false)? {
+                                Some(rec) => chunk.push(rec),
+                                None => break,
+                            }
+                        }
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        if work_tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })();
+                drop(work_tx);
+                let collected: Vec<_> = handles
+                    .into_iter()
+                    .map(|h| h.join().expect("aemb se worker panicked"))
+                    .collect();
+                reader_res?;
+                Ok(collected)
+            })?;
 
         for (lc, tot, mapped) in per_thread {
             stats.total_reads += tot;
@@ -1359,56 +1360,63 @@ fn run_aemb_pe<W: Write + Send>(
             mpsc::sync_channel::<Vec<(FastqRecord, FastqRecord)>>(threads * 2);
         let work_rx = Arc::new(Mutex::new(work_rx));
 
-        let per_thread: Vec<(Vec<f64>, u64, u64, u64)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                let rx = Arc::clone(&work_rx);
-                handles.push(scope.spawn(move || {
-                    let mut ps = PairScratch::new();
-                    let mut local_counts = vec![0.0f64; n_refs];
-                    let mut tot = 0u64;
-                    let mut mapped = 0u64;
-                    let mut proper = 0u64;
+        let per_thread: Vec<(Vec<f64>, u64, u64, u64)> =
+            std::thread::scope(|scope| -> io::Result<Vec<(Vec<f64>, u64, u64, u64)>> {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let rx = Arc::clone(&work_rx);
+                    handles.push(scope.spawn(move || {
+                        let mut ps = PairScratch::new();
+                        let mut local_counts = vec![0.0f64; n_refs];
+                        let mut tot = 0u64;
+                        let mut mapped = 0u64;
+                        let mut proper = 0u64;
+                        loop {
+                            let item = {
+                                let guard = rx.lock().unwrap();
+                                guard.recv()
+                            };
+                            let Ok(pairs) = item else {
+                                break;
+                            };
+                            for (r1, r2) in &pairs {
+                                tot += 2;
+                                let (m, pp) = aemb_pair(
+                                    r1,
+                                    r2,
+                                    index,
+                                    &cfg.align,
+                                    &mut ps,
+                                    &mut local_counts,
+                                );
+                                mapped += m;
+                                proper += pp;
+                            }
+                        }
+                        (local_counts, tot, mapped, proper)
+                    }));
+                }
+
+                let reader_res: io::Result<()> = (|| {
                     loop {
-                        let item = {
-                            let guard = rx.lock().unwrap();
-                            guard.recv()
-                        };
-                        let Ok(pairs) = item else {
+                        let chunk = preader.read_chunk(PE_CHUNK_SIZE)?;
+                        if chunk.is_empty() {
                             break;
-                        };
-                        for (r1, r2) in &pairs {
-                            tot += 2;
-                            let (m, pp) =
-                                aemb_pair(r1, r2, index, &cfg.align, &mut ps, &mut local_counts);
-                            mapped += m;
-                            proper += pp;
+                        }
+                        if work_tx.send(chunk).is_err() {
+                            break;
                         }
                     }
-                    (local_counts, tot, mapped, proper)
-                }));
-            }
-
-            let reader_res: io::Result<()> = (|| {
-                loop {
-                    let chunk = preader.read_chunk(PE_CHUNK_SIZE)?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    if work_tx.send(chunk).is_err() {
-                        break;
-                    }
-                }
-                Ok(())
-            })();
-            drop(work_tx);
-            let collected: Vec<_> = handles
-                .into_iter()
-                .map(|h| h.join().expect("aemb pe worker panicked"))
-                .collect();
-            reader_res.expect("FASTQ read error during --aemb");
-            collected
-        });
+                    Ok(())
+                })();
+                drop(work_tx);
+                let collected: Vec<_> = handles
+                    .into_iter()
+                    .map(|h| h.join().expect("aemb pe worker panicked"))
+                    .collect();
+                reader_res?;
+                Ok(collected)
+            })?;
 
         for (lc, tot, mapped, proper) in per_thread {
             stats.total_reads += tot;

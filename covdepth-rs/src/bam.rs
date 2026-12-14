@@ -547,6 +547,7 @@ pub fn process_bam(
         label,
         contigs,
         stats,
+        has_complete_header: true,
         chosen_min_id: min_id,
         reads_total,
         reads_passed,
@@ -671,5 +672,117 @@ mod tests {
         assert_eq!(res_auto.reads_passed, 3);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn permuted_bam_headers_align_by_contig_name() {
+        use crate::depth::{write_breadth_tsv, write_jgi_depths};
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bam1_path = std::env::temp_dir().join(format!("covdepth_perm1_{}.bam", ts));
+        let bam2_path = std::env::temp_dir().join(format!("covdepth_perm2_{}.bam", ts));
+        let depth_path = std::env::temp_dir().join(format!("covdepth_perm_depths_{}.tsv", ts));
+        let breadth_path = std::env::temp_dir().join(format!("covdepth_perm_breadth_{}.tsv", ts));
+
+        // BAM 1 header order: [c1 (500), c2 (500)]
+        // 1 read on c1 (tid 0), 0 reads on c2 (tid 1).
+        let bam1_bytes = build_synthetic_bam(
+            &[("c1", 500), ("c2", 500)],
+            &[encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 0)],
+        );
+        // BAM 2 header order: [c2 (500), c1 (500)] (permuted!)
+        // 3 reads on c2 (tid 0), 2 reads on c1 (tid 1).
+        let bam2_bytes = build_synthetic_bam(
+            &[("c2", 500), ("c1", 500)],
+            &[
+                encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 0),
+                encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 0),
+                encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 0),
+                encode_bam_record(1, 150, 0, 60, &[(100, 0)], 100, 0),
+                encode_bam_record(1, 150, 0, 60, &[(100, 0)], 100, 0),
+            ],
+        );
+        fs::write(&bam1_path, &bam1_bytes).unwrap();
+        fs::write(&bam2_path, &bam2_bytes).unwrap();
+
+        let cfg = DepthConfig {
+            min_id: MinIdPolicy::Fixed(0.97),
+            end_trim: 75,
+            ..Default::default()
+        };
+        let r1 = process_bam(&bam1_path, cfg, 2).unwrap();
+        let r2 = process_bam(&bam2_path, cfg, 2).unwrap();
+
+        write_jgi_depths(&[r1.clone(), r2.clone()], 0, Some(&depth_path)).unwrap();
+        write_breadth_tsv(&[r1, r2], 0, &breadth_path).unwrap();
+
+        // Trimmed interior is [75, 425) = 350 bp; 100 bp per read.
+        // c1: bam1 = 100/350, bam2 = 200/350, total = 300/350
+        // c2: bam1 = 0,       bam2 = 300/350, total = 300/350
+        let depth_txt = fs::read_to_string(&depth_path).unwrap();
+        let dlines: Vec<&str> = depth_txt.lines().collect();
+        assert_eq!(dlines.len(), 3);
+        let c1_cols: Vec<&str> = dlines[1].split('\t').collect();
+        let c2_cols: Vec<&str> = dlines[2].split('\t').collect();
+        assert_eq!(c1_cols[0], "c1");
+        assert_eq!(c2_cols[0], "c2");
+        let c1_b1: f64 = c1_cols[3].parse().unwrap();
+        let c1_b2: f64 = c1_cols[5].parse().unwrap();
+        let c1_tot: f64 = c1_cols[2].parse().unwrap();
+        let c2_b1: f64 = c2_cols[3].parse().unwrap();
+        let c2_b2: f64 = c2_cols[5].parse().unwrap();
+        let c2_tot: f64 = c2_cols[2].parse().unwrap();
+        assert!((c1_b1 - 100.0 / 350.0).abs() < 1e-5);
+        assert!((c1_b2 - 200.0 / 350.0).abs() < 1e-5);
+        assert!((c1_tot - 300.0 / 350.0).abs() < 1e-5);
+        assert!(c2_b1.abs() < 1e-9);
+        assert!((c2_b2 - 300.0 / 350.0).abs() < 1e-5);
+        assert!((c2_tot - 300.0 / 350.0).abs() < 1e-5);
+
+        let breadth_txt = fs::read_to_string(&breadth_path).unwrap();
+        let blines: Vec<&str> = breadth_txt.lines().collect();
+        assert_eq!(blines.len(), 3);
+        let b1_cols: Vec<&str> = blines[1].split('\t').collect();
+        let b2_cols: Vec<&str> = blines[2].split('\t').collect();
+        assert_eq!(b1_cols[0], "c1");
+        assert_eq!(b2_cols[0], "c2");
+        // c1: bam1 ge1x = 0.2, bam2 ge1x = 0.2
+        assert!((b1_cols[2].parse::<f64>().unwrap() - 0.2).abs() < 1e-5);
+        assert!((b1_cols[5].parse::<f64>().unwrap() - 0.2).abs() < 1e-5);
+        // c2: bam1 ge1x = 0.0, bam2 ge1x = 0.2
+        assert!(b2_cols[2].parse::<f64>().unwrap().abs() < 1e-9);
+        assert!((b2_cols[5].parse::<f64>().unwrap() - 0.2).abs() < 1e-5);
+
+        let _ = fs::remove_file(&bam1_path);
+        let _ = fs::remove_file(&bam2_path);
+        let _ = fs::remove_file(&depth_path);
+        let _ = fs::remove_file(&breadth_path);
+    }
+
+    #[test]
+    fn truncated_bam_returns_error_under_parallel_threads() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("covdepth_trunc_par_{}.bam", ts));
+
+        let records: Vec<Vec<u8>> = (0..200)
+            .map(|i| encode_bam_record(0, 100 + (i % 100), 0, 60, &[(100, 0)], 100, 0))
+            .collect();
+        let bam_bytes = build_synthetic_bam(&[("c1", 500)], &records);
+        fs::write(&path, &bam_bytes[..bam_bytes.len() - 40]).unwrap();
+
+        let cfg = DepthConfig {
+            min_id: MinIdPolicy::Fixed(0.97),
+            end_trim: 75,
+            ..Default::default()
+        };
+        let res = process_bam(&path, cfg, 4);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_err(), "truncated BAM must return Err under -t 4");
     }
 }

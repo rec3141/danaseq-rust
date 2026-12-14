@@ -336,6 +336,7 @@ pub fn process_sam(path: &Path, cfg: DepthConfig) -> io::Result<SampleDepthResul
         label,
         contigs,
         stats,
+        has_complete_header: true,
         chosen_min_id: min_id,
         reads_total,
         reads_passed,
@@ -534,7 +535,18 @@ pub fn process_paf(
         }
 
         let tid = match name_to_tid.get(tname) {
-            Some(&t) => t,
+            Some(&t) => {
+                if contigs[t].len != tlen {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "PAF target '{}' length mismatch: {} vs {}",
+                            tname, contigs[t].len, tlen
+                        ),
+                    ));
+                }
+                t
+            }
             None => {
                 let t = contigs.len();
                 name_to_tid.insert(tname.to_string(), t);
@@ -577,6 +589,7 @@ pub fn process_paf(
         label,
         contigs,
         stats,
+        has_complete_header: ref_contigs.is_some(),
         chosen_min_id: min_id,
         reads_total,
         reads_passed,

@@ -131,10 +131,11 @@ pub struct FastqRecord {
     pub qual: Vec<u8>,
 }
 
-/// Streaming FASTQ reader (handles plain text and gzip via `BufRead`).
+/// Streaming FASTQ/FASTA reader (handles plain text and gzip via `BufRead`).
 pub struct FastqReader {
     reader: Box<dyn BufRead + Send>,
     line_buf: Vec<u8>,
+    pending_header: Option<Vec<u8>>,
 }
 
 impl FastqReader {
@@ -142,6 +143,7 @@ impl FastqReader {
         Ok(Self {
             reader: open_reader(path)?,
             line_buf: Vec::with_capacity(512),
+            pending_header: None,
         })
     }
 
@@ -149,29 +151,42 @@ impl FastqReader {
         Self {
             reader,
             line_buf: Vec::with_capacity(512),
+            pending_header: None,
         }
     }
 
-    /// Reads the next FASTQ record, returning `Ok(None)` at EOF.
+    /// Reads the next FASTQ or FASTA record, returning `Ok(None)` at EOF.
     /// Normalizes QNAME to the first header token and strips trailing `/1` or `/2` when `strip_pair_suffix` is true.
     pub fn next_record(&mut self, strip_pair_suffix: bool) -> io::Result<Option<FastqRecord>> {
-        // Line 1: header
-        loop {
-            self.line_buf.clear();
-            let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
-            if n == 0 {
-                return Ok(None);
-            }
-            trim_newline(&mut self.line_buf);
-            if !self.line_buf.is_empty() {
-                break;
-            }
-        }
-        let header = if self.line_buf[0] == b'@' {
-            &self.line_buf[1..]
+        // Line 1: header (either buffered from previous FASTA lookahead or read fresh).
+        let header_line = if let Some(pending) = self.pending_header.take() {
+            pending
         } else {
-            &self.line_buf[..]
+            loop {
+                self.line_buf.clear();
+                let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                trim_newline(&mut self.line_buf);
+                if !self.line_buf.is_empty() {
+                    break self.line_buf.clone();
+                }
+            }
         };
+
+        let first = header_line[0];
+        if first != b'@' && first != b'>' {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "expected '@' (FASTQ) or '>' (FASTA) record header, got '{}'",
+                    first as char
+                ),
+            ));
+        }
+
+        let header = &header_line[1..];
         let mut end = header
             .iter()
             .position(|&c| c == b' ' || c == b'\t')
@@ -185,7 +200,38 @@ impl FastqReader {
         }
         let name = header[..end].to_vec();
 
-        // Line 2: sequence
+        if first == b'>' {
+            // Multi-line FASTA record: read sequence lines until EOF or next record header.
+            let mut seq = Vec::new();
+            loop {
+                self.line_buf.clear();
+                let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
+                if n == 0 {
+                    break;
+                }
+                trim_newline(&mut self.line_buf);
+                if self.line_buf.is_empty() {
+                    continue;
+                }
+                if self.line_buf[0] == b'>' || self.line_buf[0] == b'@' {
+                    self.pending_header = Some(self.line_buf.clone());
+                    break;
+                }
+                seq.reserve(self.line_buf.len());
+                for &b in &self.line_buf {
+                    if !b.is_ascii_whitespace() {
+                        seq.push(NORM_BASE[b as usize]);
+                    }
+                }
+            }
+            return Ok(Some(FastqRecord {
+                name,
+                seq,
+                qual: Vec::new(),
+            }));
+        }
+
+        // FASTQ Line 2: sequence
         self.line_buf.clear();
         let n2 = self.reader.read_until(b'\n', &mut self.line_buf)?;
         if n2 == 0 {
@@ -198,7 +244,7 @@ impl FastqReader {
         let mut seq = self.line_buf.clone();
         normalize_seq(&mut seq);
 
-        // Line 3: '+' separator
+        // FASTQ Line 3: '+' separator
         self.line_buf.clear();
         let n3 = self.reader.read_until(b'\n', &mut self.line_buf)?;
         if n3 == 0 {
@@ -207,8 +253,15 @@ impl FastqReader {
                 "truncated FASTQ record at '+' line",
             ));
         }
+        trim_newline(&mut self.line_buf);
+        if self.line_buf.first() != Some(&b'+') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected '+' separator line in FASTQ record",
+            ));
+        }
 
-        // Line 4: quality
+        // FASTQ Line 4: quality
         self.line_buf.clear();
         let n4 = self.reader.read_until(b'\n', &mut self.line_buf)?;
         if n4 == 0 {

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -82,6 +82,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Reusable raw-DEFLATE inflater backed by system libz (`windowBits = -15`).
@@ -453,13 +454,38 @@ impl Read for GzReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let max_len = buf.len().min(c_uint::MAX as usize) as c_uint;
+        let max_len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, max_len) };
         if n < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "zlib gzread failed",
-            ));
+            let mut errnum: c_int = 0;
+            let msg = unsafe {
+                let ptr = gzerror(self.handle, &mut errnum);
+                if ptr.is_null() {
+                    "zlib gzread failed".to_string()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+        }
+        if n == 0 {
+            let mut errnum: c_int = 0;
+            let msg = unsafe {
+                let ptr = gzerror(self.handle, &mut errnum);
+                if ptr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            if errnum != 0 {
+                let err_msg = if msg.is_empty() {
+                    format!("truncated or corrupt gzip stream (zlib err {})", errnum)
+                } else {
+                    msg
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, err_msg));
+            }
         }
         Ok(n as usize)
     }
@@ -599,24 +625,24 @@ impl BgzfParallelReader {
                 }
             }));
         }
-        drop(out_tx);
+        let reader_out_tx = out_tx;
 
         handles.push(thread::spawn(move || {
             let mut batch_id = 0usize;
+            let mut final_err: Option<io::Error> = None;
             loop {
                 let mut blocks = Vec::with_capacity(BLOCKS_PER_BATCH);
-                let mut io_err = None;
                 for _ in 0..BLOCKS_PER_BATCH {
                     match read_next_bgzf_block(&mut reader) {
                         Ok(Some(b)) => blocks.push(b),
                         Ok(None) => break,
                         Err(e) => {
-                            io_err = Some(e);
+                            final_err = Some(e);
                             break;
                         }
                     }
                 }
-                if let Some(_e) = io_err {
+                if final_err.is_some() {
                     break;
                 }
                 if blocks.is_empty() {
@@ -629,6 +655,10 @@ impl BgzfParallelReader {
                 batch_id += 1;
             }
             drop(worker_txs);
+            if let Some(e) = final_err {
+                let _ = reader_out_tx.send((batch_id, Err(e)));
+            }
+            drop(reader_out_tx);
         }));
 
         Ok(Self {
@@ -761,5 +791,71 @@ mod tests {
         par.read_to_end(&mut decoded_par).expect("read_to_end par");
         assert_eq!(decoded_par, payload);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bgzf_parallel_reader_propagates_truncation_error() {
+        // Test both a small stream (< 64 blocks) and a multi-batch stream (> 64 blocks).
+        for payload_len in [200_000usize, 4_500_000usize] {
+            let mut payload = Vec::with_capacity(payload_len);
+            for i in 0..payload_len {
+                payload.push(((i * 31 + 7) & 0xff) as u8);
+            }
+            let compressed = compress_bgzf(&payload).expect("compress_bgzf");
+            // Truncate inside the final non-empty BGZF block (removing EOF marker + tail bytes).
+            let truncated = &compressed[..compressed.len() - 40];
+
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "covdepth_bgzf_trunc_{}_{}.bgz",
+                payload_len, ts
+            ));
+            std::fs::write(&path, truncated).unwrap();
+
+            let mut par = BgzfParallelReader::open(&path, 4).expect("open parallel");
+            let mut decoded = Vec::new();
+            let res = par.read_to_end(&mut decoded);
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                res.is_err(),
+                "truncated BGZF (payload_len={}) must return Err in BgzfParallelReader",
+                payload_len
+            );
+        }
+    }
+
+    #[test]
+    fn gz_reader_rejects_truncated_gzip_stream() {
+        let mut payload = Vec::with_capacity(32_768);
+        for i in 0..32_768usize {
+            payload.push(b'A' + (i % 4) as u8);
+        }
+        // A BGZF block is a valid gzip stream; truncating its trailer or body yields a truncated .gz.
+        let compressed = compress_bgzf(&payload).expect("compress_bgzf");
+
+        for &cut in &[4usize, compressed.len() / 2] {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("covdepth_gz_trunc_{}_{}.gz", cut, ts));
+            std::fs::write(&path, &compressed[..compressed.len() - cut]).unwrap();
+
+            let mut gz = GzReader::open(&path).expect("GzReader::open");
+            let mut out = Vec::new();
+            let res = gz.read_to_end(&mut out);
+            let _ = std::fs::remove_file(&path);
+            let err = res.expect_err("truncated gzip stream must return Err");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "expected UnexpectedEof for cut={}, got {:?}",
+                cut,
+                err
+            );
+        }
     }
 }

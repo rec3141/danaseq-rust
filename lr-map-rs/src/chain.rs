@@ -430,15 +430,16 @@ pub fn chain_anchors(
     selected
 }
 
-/// Computes chaining MAPQ: `40 * (1 - second_score / best_score) * min(1, n_anchors / 4)`
-/// with a gentle multi-copy repeat penalty when `n_sub > 1`.
+/// Computes chaining MAPQ on a 0..=60 scale:
+/// `60 * (1 - second_score / best_score) * min(1, n_anchors / 4)`
+/// with a multi-copy repeat penalty when `n_sub > 1`.
 pub fn compute_chain_mapq(best_score: i32, second_score: i32, n_anchors: u32, n_sub: u32) -> u8 {
     if best_score <= 0 {
         return 0;
     }
     let ratio = (second_score.max(0) as f64) / (best_score as f64);
     let anchor_factor = ((n_anchors as f64) / 4.0).min(1.0);
-    let mut q = 40.0 * (1.0 - ratio).max(0.0) * anchor_factor;
+    let mut q = 60.0 * (1.0 - ratio).max(0.0) * anchor_factor;
     if second_score > 0 && n_sub > 1 {
         q -= 4.343 * (n_sub as f64).ln();
     }

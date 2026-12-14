@@ -323,17 +323,23 @@ fn append_sam_record(
     push_i32(buf, tlen);
     buf.push(b'\t');
 
-    if is_rev {
+    if seq.is_empty() {
+        buf.push(b'*');
+    } else if is_rev {
         for &b in seq.iter().rev() {
             buf.push(COMP_BASE[b as usize]);
         }
-        buf.push(b'\t');
+    } else {
+        buf.extend_from_slice(seq);
+    }
+    buf.push(b'\t');
+    if qual.is_empty() || qual.len() != seq.len() {
+        buf.push(b'*');
+    } else if is_rev {
         for &q in qual.iter().rev() {
             buf.push(q);
         }
     } else {
-        buf.extend_from_slice(seq);
-        buf.push(b'\t');
         buf.extend_from_slice(qual);
     }
 
