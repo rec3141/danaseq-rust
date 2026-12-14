@@ -2,9 +2,14 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
+
+extern "C" {
+    fn dup(oldfd: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
+}
 
 #[link(name = "z")]
 extern "C" {
@@ -47,12 +52,17 @@ impl GzReader {
         Ok(Self { handle })
     }
 
-    /// Open a gzip/transparent stream over an existing file descriptor (such as stdin).
+    /// Open a gzip/transparent stream over an existing file descriptor (such as a duplicated stdin fd).
+    /// Takes ownership of `fd` and closes it on error or drop.
     pub fn from_fd(fd: c_int) -> io::Result<Self> {
         let mode = CString::new("rb").unwrap();
         let handle = unsafe { gzdopen(fd, mode.as_ptr()) };
         if handle.is_null() {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            unsafe {
+                close(fd);
+            }
+            return Err(err);
         }
         unsafe {
             gzbuffer(handle, GZ_BUF_SIZE);
@@ -196,21 +206,23 @@ pub fn is_gzip_file<P: AsRef<Path>>(path: P) -> io::Result<bool> {
     Ok(n == 2 && magic[0] == 0x1f && magic[1] == 0x8b)
 }
 
-/// Input stream supporting plain files, gzip files, and stdin (`-`).
+/// Input stream supporting plain files, gzip files, and stdin (`-`) with automatic gzip detection.
 pub enum AutoReader {
     Plain(File),
     Gzip(GzReader),
-    Stdin(BufReader<io::Stdin>),
 }
 
 impl AutoReader {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let p = path.as_ref();
         if p == Path::new("-") {
-            return Ok(AutoReader::Stdin(BufReader::with_capacity(
-                IO_BUF_SIZE,
-                io::stdin(),
-            )));
+            // Duplicate fd 0 so dropping GzReader closes only the dup'd descriptor;
+            // zlib gzdopen("rb") detects gzip magic (0x1f 0x8b) and passes plain streams through.
+            let dup_fd = unsafe { dup(0) };
+            if dup_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(AutoReader::Gzip(GzReader::from_fd(dup_fd)?));
         }
         if is_gzip_file(p)? {
             Ok(AutoReader::Gzip(GzReader::open(p)?))
@@ -226,7 +238,6 @@ impl Read for AutoReader {
         match self {
             AutoReader::Plain(f) => f.read(buf),
             AutoReader::Gzip(g) => g.read(buf),
-            AutoReader::Stdin(s) => s.read(buf),
         }
     }
 }

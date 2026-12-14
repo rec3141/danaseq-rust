@@ -162,58 +162,65 @@ struct ProcessedBatch {
     qc: QcStats,
 }
 
+fn usage_text() -> &'static str {
+    "fastprep-rs 0.1.0 — Pure-Rust single-pass streaming Illumina paired-end preprocessor\n\
+     \n\
+     INPUTS (required: either -1/-2 or --interleaved):\n\
+       -1, --in1 <FILE>             Read 1 FASTQ (.fq/.fastq[.gz])\n\
+       -2, --in2 <FILE>             Read 2 FASTQ (.fq/.fastq[.gz])\n\
+       --interleaved <FILE>         Interleaved paired-end FASTQ (.fq[.gz])\n\
+     \n\
+     OUTPUTS:\n\
+       --out-interleaved <FILE>     Output surviving paired reads interleaved (.fq[.gz])\n\
+       --out1 <FILE>                Output surviving R1 reads (.fq[.gz])\n\
+       --out2 <FILE>                Output surviving R2 reads (.fq[.gz])\n\
+       --out-merged <FILE>          Output merged reads (.fq[.gz]); implies --merge\n\
+       --qc-json <FILE>             Write FastQC-style summary statistics JSON\n\
+     \n\
+     STAGE CONTROLS (standalone fastprep-rs defaults):\n\
+       --dedupe / --no-dedupe       Enable/disable canonical PCR+optical dedup [default: on]\n\
+       --optical-dist <INT>         Optical tile distance px for native headers [default: 100]\n\
+       --optical-only               Only drop optical duplicates (keep distant PCR copies)\n\
+       --adapters <builtin|none|FA> Adapter reference [default: builtin]\n\
+       --no-adapters                Disable adapter trimming\n\
+       --adapter-k <INT>            Adapter k-mer length [default: 23]\n\
+       --adapter-mink <INT>         Right-end partial adapter min length [default: 11]\n\
+       --adapter-hdist <0|1>        Adapter Hamming mismatch tolerance [default: 1]\n\
+       --tbo / --no-tbo             Trim-by-overlap read-through detection [default: on]\n\
+       --tpe / --no-tpe             Trim equal-length pairs evenly on adapter hit [default: on]\n\
+       --phix <builtin|none|FA>     PhiX contaminant reference [default: builtin]\n\
+       --artifacts <builtin|none|FA> Sequencing artifacts reference [default: builtin]\n\
+       --no-phix                    Disable PhiX + artifact k-mer filtering\n\
+       --filter-k <INT>             PhiX/artifact k-mer length [default: 31]\n\
+       --min-entropy <FLOAT>        Min sliding-window k-mer entropy (0=off) [default: 0.95]\n\
+       --no-entropy                 Disable low-complexity entropy filter\n\
+       --entropy-window <INT>       Entropy sliding window bp [default: 50]\n\
+       --entropy-k <INT>            Entropy k-mer length [default: 5]\n\
+       --qtrim <INT>                Integer (Q - trimq) Mott Phred threshold, pre-merge (0=off) [default: 10]\n\
+       --no-qtrim                   Disable quality trimming\n\
+       --qtrim-mode <rl|r|l|none>   Ends to quality-trim [default: rl]\n\
+       --minlen <INT>               Pair-synchronized minimum read length [default: 50]\n\
+       --merge / --no-merge         Enable/disable paired-end overlap merging [default: off]\n\
+       --merge-min-overlap <INT>    Minimum overlap length to merge [default: 12]\n\
+       --merge-max-mm-rate <FLOAT>  Max overlap mismatch rate [default: 0.10]\n\
+       --merge-strict               Stricter merge thresholds (min_overlap=16, rate=0.05)\n\
+     \n\
+     NOTES:\n\
+       Pipeline order: dedupe -> adapter trim (tbo/tpe) -> PhiX/artifact/entropy filter ->\n\
+       pre-merge integer Mott qtrim/minlen -> optional overlap merge. Does not perform\n\
+       force-trim-modulo (ftm) or tile quality filtering.\n\
+     \n\
+     GENERAL:\n\
+       -t, --threads <INT>          Worker threads [default: 4]\n\
+       --gzip-level <1-9>           Native zlib output compression level [default: 2]\n\
+       --max-pairs <INT>            Stop after reading N input pairs (testing/benchmarking)\n\
+       --strict-headers             Abort on any normalized pair ID mismatch\n\
+       -h, --help                   Show this help message\n\
+       -V, --version                Show version"
+}
+
 fn print_usage() {
-    eprintln!(
-        "fastprep-rs 0.1.0 — Pure-Rust single-pass streaming Illumina paired-end preprocessor\n\
-         \n\
-         INPUTS (required: either -1/-2 or --interleaved):\n\
-           -1, --in1 <FILE>             Read 1 FASTQ (.fq/.fastq[.gz])\n\
-           -2, --in2 <FILE>             Read 2 FASTQ (.fq/.fastq[.gz])\n\
-           --interleaved <FILE>         Interleaved paired-end FASTQ (.fq[.gz])\n\
-         \n\
-         OUTPUTS:\n\
-           --out-interleaved <FILE>     Output surviving paired reads interleaved (.fq[.gz])\n\
-           --out1 <FILE>                Output surviving R1 reads (.fq[.gz])\n\
-           --out2 <FILE>                Output surviving R2 reads (.fq[.gz])\n\
-           --out-merged <FILE>          Output merged reads (.fq[.gz]); implies --merge\n\
-           --qc-json <FILE>             Write FastQC-style summary statistics JSON\n\
-         \n\
-         STAGE CONTROLS (defaults match danaSeq/illumina_assembly):\n\
-           --dedupe / --no-dedupe       Enable/disable canonical PCR+optical dedup [default: on]\n\
-           --optical-dist <INT>         Optical tile distance px for native headers [default: 100]\n\
-           --optical-only               Only drop optical duplicates (keep distant PCR copies)\n\
-           --adapters <builtin|none|FA> Adapter reference [default: builtin]\n\
-           --no-adapters                Disable adapter trimming\n\
-           --adapter-k <INT>            Adapter k-mer length [default: 23]\n\
-           --adapter-mink <INT>         Right-end partial adapter min length [default: 11]\n\
-           --adapter-hdist <0|1>        Adapter Hamming mismatch tolerance [default: 1]\n\
-           --tbo / --no-tbo             Trim-by-overlap read-through detection [default: on]\n\
-           --tpe / --no-tpe             Trim equal-length pairs evenly on adapter hit [default: on]\n\
-           --phix <builtin|none|FA>     PhiX contaminant reference [default: builtin]\n\
-           --artifacts <builtin|none|FA> Sequencing artifacts reference [default: builtin]\n\
-           --no-phix                    Disable PhiX + artifact k-mer filtering\n\
-           --filter-k <INT>             PhiX/artifact k-mer length [default: 31]\n\
-           --min-entropy <FLOAT>        Min sliding-window k-mer entropy (0=off) [default: 0.95]\n\
-           --no-entropy                 Disable low-complexity entropy filter\n\
-           --entropy-window <INT>       Entropy sliding window bp [default: 50]\n\
-           --entropy-k <INT>            Entropy k-mer length [default: 5]\n\
-           --qtrim <INT>                Mott Phred quality trim threshold (0=off) [default: 10]\n\
-           --no-qtrim                   Disable quality trimming\n\
-           --qtrim-mode <rl|r|l|none>   Ends to quality-trim [default: rl]\n\
-           --minlen <INT>               Pair-synchronized minimum read length [default: 50]\n\
-           --merge / --no-merge         Enable/disable paired-end overlap merging [default: off]\n\
-           --merge-min-overlap <INT>    Minimum overlap length to merge [default: 12]\n\
-           --merge-max-mm-rate <FLOAT>  Max overlap mismatch rate [default: 0.10]\n\
-           --merge-strict               Stricter merge thresholds (min_overlap=16, rate=0.05)\n\
-         \n\
-         GENERAL:\n\
-           -t, --threads <INT>          Worker threads [default: 4]\n\
-           --gzip-level <1-9>           Native zlib output compression level [default: 2]\n\
-           --max-pairs <INT>            Stop after reading N input pairs (testing/benchmarking)\n\
-           --strict-headers             Abort on any normalized pair ID mismatch\n\
-           -h, --help                   Show this help message\n\
-           -V, --version                Show version"
-    );
+    eprintln!("{}", usage_text());
 }
 
 fn parse_ref_source(val: &str) -> RefSource {
@@ -1549,5 +1556,19 @@ mod tests {
         assert!(res.is_err(), "pipeline must fail on trailer-truncated .fq.gz");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_usage_text_accurately_reflects_defaults() {
+        let help = usage_text();
+        let cfg = Config::default();
+        assert!(
+            !help.contains("match danaSeq/illumina_assembly"),
+            "help text must not inaccurately claim defaults match danaSeq/illumina_assembly"
+        );
+        assert!(help.contains(&format!("[default: {}]", cfg.minlen)));
+        assert!(help.contains(&format!("[default: {}]", cfg.optical_dist)));
+        assert!(help.contains("[default: rl]"));
+        assert!(help.contains("pre-merge"));
     }
 }

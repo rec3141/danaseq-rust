@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::fastq::{parse_illumina_coord, OpticalCoord, ReadPair};
-use crate::kmer::{mix64, BASE_TO_2BIT};
+use crate::kmer::mix64;
 
 /// Summary counters returned for each deduplicated batch.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,7 +17,7 @@ pub struct DedupBatchStats {
 
 #[derive(Clone, Copy)]
 struct TableEntry {
-    hash: u64,
+    hash: u128,
     best_q_x100: u16,
     has_coord: bool,
     lane_tile: u64,
@@ -25,44 +25,66 @@ struct TableEntry {
     y: i32,
 }
 
-/// Canonical 64-bit pair signature hashing `(R1 prefix+suffix, R2 prefix+suffix)`
+/// Canonical 128-bit pair signature hashing the full `(R1, R2)` sequences
 /// symmetrically across mate order `(R1, R2)` vs `(R2, R1)`.
 ///
-/// Uses up to 31 bp from the 5' prefix and 31 bp from the 3' suffix of each mate,
-/// incorporating sequence lengths so unrelated read lengths cannot collide.
-pub fn pair_dedup_hash(r1: &[u8], r2: &[u8]) -> u64 {
-    let h1 = mate_signature(r1);
-    let h2 = mate_signature(r2);
+/// Hashes every base of both mates case-insensitively while preserving `N`
+/// distinctly from `A`/`C`/`G`/`T` and incorporating mate lengths.
+pub fn pair_dedup_hash(r1: &[u8], r2: &[u8]) -> u128 {
+    let s1 = mate_signature(r1);
+    let s2 = mate_signature(r2);
     // Combine in both orders and canonicalize via min to catch strand-swapped duplicates.
-    let fwd = mix64(h1 ^ mix64(h2.wrapping_add(0x9e3779b97f4a7c15)));
-    let rev = mix64(h2 ^ mix64(h1.wrapping_add(0x9e3779b97f4a7c15)));
+    let fwd_lo = mix64((s1 as u64) ^ mix64((s2 as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)));
+    let fwd_hi = mix64(
+        ((s1 >> 64) as u64) ^ mix64(((s2 >> 64) as u64).wrapping_add(0xbf58_476d_1ce4_e5b9)),
+    );
+    let rev_lo = mix64((s2 as u64) ^ mix64((s1 as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)));
+    let rev_hi = mix64(
+        ((s2 >> 64) as u64) ^ mix64(((s1 >> 64) as u64).wrapping_add(0xbf58_476d_1ce4_e5b9)),
+    );
+    let fwd = ((fwd_hi as u128) << 64) | (fwd_lo as u128);
+    let rev = ((rev_hi as u128) << 64) | (rev_lo as u128);
     let canon = fwd.min(rev);
-    // Reserve u64::MAX as empty-slot sentinel
-    if canon == u64::MAX { 0 } else { canon }
+    // Reserve u128::MAX as empty-slot sentinel.
+    if canon == u128::MAX { 0 } else { canon }
 }
 
-/// Compute a 64-bit 2-bit-packed signature of a mate's prefix (<=31 bp), suffix (<=31 bp), and length.
+/// Compute a 128-bit case-insensitive hash over the entire mate sequence,
+/// preserving `N` and non-ACGT bytes distinctly from `A`/`C`/`G`/`T`.
 #[inline]
-fn mate_signature(seq: &[u8]) -> u64 {
-    let len = seq.len();
-    let pref_len = len.min(31);
-    let suff_start = len.saturating_sub(31);
+fn mate_signature(seq: &[u8]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (seq.len() as u64);
+    let mut h2: u64 =
+        0x243f_6a88_85a3_08d3 ^ (seq.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
-    let mut pref: u64 = 0;
-    for &b in &seq[..pref_len] {
-        let code = BASE_TO_2BIT[b as usize];
-        let v = if code == 0xFF { 0 } else { code as u64 };
-        pref = (pref << 2) | v;
+    let mut chunks = seq.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0].to_ascii_uppercase(),
+            chunk[1].to_ascii_uppercase(),
+            chunk[2].to_ascii_uppercase(),
+            chunk[3].to_ascii_uppercase(),
+            chunk[4].to_ascii_uppercase(),
+            chunk[5].to_ascii_uppercase(),
+            chunk[6].to_ascii_uppercase(),
+            chunk[7].to_ascii_uppercase(),
+        ]);
+        h1 = mix64(h1 ^ word);
+        h2 = mix64(h2.wrapping_add(word.rotate_left(29)));
     }
 
-    let mut suff: u64 = 0;
-    for &b in &seq[suff_start..] {
-        let code = BASE_TO_2BIT[b as usize];
-        let v = if code == 0xFF { 0 } else { code as u64 };
-        suff = (suff << 2) | v;
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        for (i, &b) in rem.iter().enumerate() {
+            tail[i] = b.to_ascii_uppercase();
+        }
+        let word = u64::from_le_bytes(tail);
+        h1 = mix64(h1 ^ word ^ ((rem.len() as u64) << 56));
+        h2 = mix64(h2.wrapping_add(word.rotate_left(17)));
     }
 
-    mix64(pref) ^ mix64(suff.wrapping_add((len as u64) << 48))
+    ((mix64(h1) as u128) << 64) | (mix64(h2) as u128)
 }
 
 #[inline]
@@ -94,19 +116,20 @@ fn is_within_optical_dist(a: OpticalCoord, b: OpticalCoord, dist_sq: i64) -> boo
 /// Streaming single-pass deduplicator.
 ///
 /// Within each incoming batch, duplicates are resolved so the copy with the strictly
-/// highest mean Phred quality survives. Across batches, seen signatures are tracked in
-/// a compact open-addressed hash table (~24 bytes/unique pair) with optional optical
-/// coordinate distance classification when native Illumina `>=6`-colon headers are present.
+/// highest mean Phred quality survives. Across batches, full-sequence 128-bit signatures
+/// are tracked in an open-addressed hash table (PCR+optical mode) or a per-signature
+/// coordinate list (optical-only mode) so all kept tile coordinates remain active across batches.
 pub struct Deduplicator {
     slots: Vec<TableEntry>,
     mask: usize,
     len: usize,
     optical_dist_sq: i64,
     optical_only: bool,
+    optical_coords: HashMap<u128, Vec<OpticalCoord>>,
 }
 
 const EMPTY_ENTRY: TableEntry = TableEntry {
-    hash: u64::MAX,
+    hash: u128::MAX,
     best_q_x100: 0,
     has_coord: false,
     lane_tile: 0,
@@ -116,14 +139,26 @@ const EMPTY_ENTRY: TableEntry = TableEntry {
 
 impl Deduplicator {
     pub fn new(expected_unique: usize, optical_dist: i32, optical_only: bool) -> Self {
-        let cap = (expected_unique.saturating_mul(2).max(1024)).next_power_of_two();
         let d = (optical_dist.max(0)) as i64;
-        Self {
-            slots: vec![EMPTY_ENTRY; cap],
-            mask: cap - 1,
-            len: 0,
-            optical_dist_sq: d * d,
-            optical_only,
+        if optical_only {
+            Self {
+                slots: Vec::new(),
+                mask: 0,
+                len: 0,
+                optical_dist_sq: d * d,
+                optical_only: true,
+                optical_coords: HashMap::with_capacity(expected_unique.max(1024)),
+            }
+        } else {
+            let cap = (expected_unique.saturating_mul(2).max(1024)).next_power_of_two();
+            Self {
+                slots: vec![EMPTY_ENTRY; cap],
+                mask: cap - 1,
+                len: 0,
+                optical_dist_sq: d * d,
+                optical_only: false,
+                optical_coords: HashMap::new(),
+            }
         }
     }
 
@@ -132,9 +167,9 @@ impl Deduplicator {
         let new_mask = new_cap - 1;
         let mut new_slots = vec![EMPTY_ENTRY; new_cap];
         for e in &self.slots {
-            if e.hash != u64::MAX {
+            if e.hash != u128::MAX {
                 let mut idx = (e.hash as usize) & new_mask;
-                while new_slots[idx].hash != u64::MAX {
+                while new_slots[idx].hash != u128::MAX {
                     idx = (idx + 1) & new_mask;
                 }
                 new_slots[idx] = *e;
@@ -145,14 +180,14 @@ impl Deduplicator {
     }
 
     #[inline]
-    fn find_slot(&self, hash: u64) -> Option<usize> {
+    fn find_slot(&self, hash: u128) -> Option<usize> {
         let mut idx = (hash as usize) & self.mask;
         loop {
             let slot_hash = self.slots[idx].hash;
             if slot_hash == hash {
                 return Some(idx);
             }
-            if slot_hash == u64::MAX {
+            if slot_hash == u128::MAX {
                 return None;
             }
             idx = (idx + 1) & self.mask;
@@ -165,7 +200,7 @@ impl Deduplicator {
         }
         let mut idx = (entry.hash as usize) & self.mask;
         loop {
-            if self.slots[idx].hash == u64::MAX {
+            if self.slots[idx].hash == u128::MAX {
                 self.slots[idx] = entry;
                 self.len += 1;
                 return;
@@ -209,7 +244,7 @@ impl Deduplicator {
         // For optical_only mode, retain all copies unless optically close to an already-kept copy.
         let mut keep_flags = vec![false; n];
         if !self.optical_only {
-            let mut batch_best: HashMap<u64, usize> = HashMap::with_capacity(n);
+            let mut batch_best: HashMap<u128, usize> = HashMap::with_capacity(n);
             for i in 0..n {
                 let h = hashes[i];
                 // Check global table from earlier batches first
@@ -279,50 +314,43 @@ impl Deduplicator {
                 }
             }
         } else {
-            // Optical-only mode: only drop pairs with identical hash AND same tile within optical_dist
-            let mut batch_seen: HashMap<u64, Vec<usize>> = HashMap::with_capacity(n);
+            // Optical-only mode: only drop pairs with identical full-sequence signature AND same
+            // tile within optical_dist against any previously kept coordinate for that signature.
+            let mut batch_seen: HashMap<u128, Vec<usize>> = HashMap::with_capacity(n);
             for i in 0..n {
                 let h = hashes[i];
                 let Some(ci) = coords[i] else {
                     keep_flags[i] = true;
-                    stats.kept += 1;
                     continue;
                 };
-                // Check against earlier batches
-                if let Some(slot_idx) = self.find_slot(h) {
-                    let prev = self.slots[slot_idx];
-                    if prev.has_coord
-                        && is_within_optical_dist(
-                            ci,
-                            OpticalCoord {
-                                lane_tile: prev.lane_tile,
-                                x: prev.x,
-                                y: prev.y,
-                            },
-                            self.optical_dist_sq,
-                        )
+                // Check against all retained coordinates from earlier batches.
+                if let Some(prev_coords) = self.optical_coords.get(&h) {
+                    if prev_coords
+                        .iter()
+                        .any(|&cp| is_within_optical_dist(ci, cp, self.optical_dist_sq))
                     {
                         stats.optical_dups += 1;
                         continue;
                     }
                 }
-                // Check against same-batch optical clusters
+                // Check against live same-batch optical cluster representatives.
                 let entry_list = batch_seen.entry(h).or_default();
-                let mut optical_match: Option<usize> = None;
-                for &prev_i in entry_list.iter() {
+                let mut optical_slot: Option<usize> = None;
+                for (slot, &prev_i) in entry_list.iter().enumerate() {
                     if let Some(cp) = coords[prev_i] {
                         if is_within_optical_dist(ci, cp, self.optical_dist_sq) {
-                            optical_match = Some(prev_i);
+                            optical_slot = Some(slot);
                             break;
                         }
                     }
                 }
-                if let Some(p) = optical_match {
+                if let Some(slot) = optical_slot {
+                    let p = entry_list[slot];
                     stats.optical_dups += 1;
                     if mean_qs[i] > mean_qs[p] && keep_flags[p] {
                         keep_flags[p] = false;
                         keep_flags[i] = true;
-                        entry_list.push(i);
+                        entry_list[slot] = i;
                     }
                 } else {
                     keep_flags[i] = true;
@@ -333,14 +361,7 @@ impl Deduplicator {
             for i in 0..n {
                 if keep_flags[i] {
                     if let Some(c) = coords[i] {
-                        self.insert_entry(TableEntry {
-                            hash: hashes[i],
-                            best_q_x100: mean_qs[i],
-                            has_coord: true,
-                            lane_tile: c.lane_tile,
-                            x: c.x,
-                            y: c.y,
-                        });
+                        self.optical_coords.entry(hashes[i]).or_default().push(c);
                     }
                     stats.kept += 1;
                 }
@@ -428,5 +449,82 @@ mod tests {
         assert_eq!(stats.pcr_dups, 1);
         assert_eq!(stats.optical_dups, 0);
         assert_eq!(kept[0].r1.header, b"ERR15799235.2/1");
+    }
+
+    #[test]
+    fn test_dedup_hashes_full_sequence_and_preserves_n() {
+        // Two 150-bp reads with identical 31-bp prefix AND identical 31-bp suffix,
+        // differing only at internal base 75.
+        let prefix = b"ACGTACGTACGTACGTACGTACGTACGTACG"; // 31 bp
+        let suffix = b"TGCATGCATGCATGCATGCATGCATGCATGC"; // 31 bp
+        let mut r1_a = Vec::with_capacity(150);
+        r1_a.extend_from_slice(prefix);
+        r1_a.extend_from_slice(&vec![b'C'; 88]);
+        r1_a.extend_from_slice(suffix);
+        let mut r1_b = r1_a.clone();
+        r1_b[75] = b'G'; // Internal difference outside first/last 31 bp
+
+        let r2 = b"GGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCCAATTGGCC";
+        assert_ne!(
+            pair_dedup_hash(&r1_a, r2),
+            pair_dedup_hash(&r1_b, r2),
+            "internal base difference outside 31-bp ends must produce distinct hashes"
+        );
+
+        // N must be hashed distinctly from A (not collapsed to A).
+        let mut r1_n = r1_a.clone();
+        r1_n[0] = b'N';
+        assert_ne!(
+            pair_dedup_hash(&r1_a, r2),
+            pair_dedup_hash(&r1_n, r2),
+            "N must not collide with A in pair_dedup_hash"
+        );
+
+        // Lowercase and uppercase of the same sequence must match.
+        let r1_lower: Vec<u8> = r1_a.iter().map(|b| b.to_ascii_lowercase()).collect();
+        assert_eq!(pair_dedup_hash(&r1_a, r2), pair_dedup_hash(&r1_lower, r2));
+
+        let p_a = make_pair(b"r1/1", &r1_a, b'F', r2, b'F');
+        let p_b = make_pair(b"r2/1", &r1_b, b'F', r2, b'F');
+        let p_n = make_pair(b"r3/1", &r1_n, b'F', r2, b'F');
+        let mut dedup = Deduplicator::new(100, 100, false);
+        let (kept, stats) = dedup.filter_batch(vec![p_a, p_b, p_n]);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(stats.pcr_dups, 0);
+    }
+
+    #[test]
+    fn test_optical_only_retains_all_coords_across_batches() {
+        let s1 = b"ACGTACGTACGTACGTACGTACGTACGTACGTTTTAAACCCGGGACGTACGTACGTACGTACGT";
+        let s2 = b"TTGGCCAATTGGCCAATTGGCCAATTGGCCAACGTACGTACGTACGTTGGCCAATTGGCCAATT";
+
+        let mut dedup = Deduplicator::new(100, 100, true);
+
+        // Batch 1: two distant copies on same tile — copy 2 has higher Q than copy 1.
+        // Both must be kept AND both coordinates must remain tracked.
+        let b1_a = make_pair(b"INST:1:FC1:1:1101:100:100 1:N:0:AAAA", s1, b'5', s2, b'5');
+        let b1_b = make_pair(b"INST:1:FC1:1:1101:5000:5000 1:N:0:AAAA", s1, b'I', s2, b'I');
+        let b1_sra = make_pair(b"SRR1.1", s1, b'I', s2, b'I');
+        let (kept1, st1) = dedup.filter_batch(vec![b1_a, b1_b, b1_sra]);
+        assert_eq!(kept1.len(), 3);
+        assert_eq!(st1.kept, 3, "non-native header in optical_only must not double-count kept");
+        assert_eq!(st1.optical_dups, 0);
+
+        // Batch 2: optical dup of earlier lower-Q copy A (110, 110), optical dup of copy B (5010, 5010),
+        // and a third distant copy E (9000, 9000).
+        let b2_near_a = make_pair(b"INST:1:FC1:1:1101:110:110 1:N:0:AAAA", s1, b'F', s2, b'F');
+        let b2_near_b = make_pair(b"INST:1:FC1:1:1101:5010:5010 1:N:0:AAAA", s1, b'F', s2, b'F');
+        let b2_far = make_pair(b"INST:1:FC1:1:1101:9000:9000 1:N:0:AAAA", s1, b'F', s2, b'F');
+        let (kept2, st2) = dedup.filter_batch(vec![b2_near_a, b2_near_b, b2_far]);
+        assert_eq!(kept2.len(), 1);
+        assert_eq!(kept2[0].r1.header, b"INST:1:FC1:1:1101:9000:9000 1:N:0:AAAA");
+        assert_eq!(st2.optical_dups, 2, "must catch optical dups of BOTH earlier kept coords");
+        assert_eq!(st2.kept, 1);
+
+        // Batch 3: optical dup of Batch 2's distant copy E (9015, 9015).
+        let b3_near_far = make_pair(b"INST:1:FC1:1:1101:9015:9015 1:N:0:AAAA", s1, b'I', s2, b'I');
+        let (kept3, st3) = dedup.filter_batch(vec![b3_near_far]);
+        assert_eq!(kept3.len(), 0);
+        assert_eq!(st3.optical_dups, 1);
     }
 }

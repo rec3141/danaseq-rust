@@ -326,36 +326,93 @@ fn test_bbmerge_normal_and_ecco_with_ihist() {
 fn test_clumpify_sra_and_native_headers() {
     let dir = temp_dir("clumpify");
     let sra_in = dir.join("sra.fq");
-    let sra_out = dir.join("sra_out.fq");
+    let sra_opt_out = dir.join("sra_opt_out.fq");
+    let sra_pcr_out = dir.join("sra_pcr_out.fq");
+    let nat_in = dir.join("native.fq");
+    let nat_out = dir.join("native_out.fq");
 
     let s1 = pseudo_seq(701, 100);
     let s2 = pseudo_seq(702, 100);
     let q_hi = "I".repeat(100);
     let q_lo = "5".repeat(100);
 
-    // Duplicate SRA pairs (optical flag must NOT crash/hang on SRA headers)
+    // 1) Optical mode on non-native/SRA headers must warn and keep all reads (no silent PCR dedupe).
     let sra_txt = format!(
         "@SRR100.1\n{s1}\n+\n{q_lo}\n@SRR100.1\n{s2}\n+\n{q_lo}\n\
          @SRR100.2\n{s1}\n+\n{q_hi}\n@SRR100.2\n{s2}\n+\n{q_hi}\n"
     );
     fs::write(&sra_in, sra_txt).unwrap();
 
-    let out = Command::new(bin_path())
+    let out_opt = Command::new(bin_path())
         .args([
             "clumpify",
             &format!("in={}", sra_in.display()),
             "interleaved=t",
-            &format!("out={}", sra_out.display()),
+            &format!("out={}", sra_opt_out.display()),
             "dedupe",
             "optical",
             "t=2",
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let recs = read_fastq_records(&sra_out);
-    assert_eq!(recs.len(), 2);
-    assert_eq!(recs[0].0, "@SRR100.2"); // Kept higher-Q duplicate
+    let stderr_opt = String::from_utf8_lossy(&out_opt.stderr);
+    assert!(out_opt.status.success(), "{stderr_opt}");
+    assert!(
+        stderr_opt.contains("[WARNING]"),
+        "expected warning on stderr when optical mode runs on non-native headers: {stderr_opt}"
+    );
+    let opt_recs = read_fastq_records(&sra_opt_out);
+    assert_eq!(
+        opt_recs.len(),
+        4,
+        "optical mode on non-native headers must keep all reads instead of falling back to PCR dedupe"
+    );
+
+    // 2) Plain PCR dedupe (without `optical`) on SRA headers still collapses duplicates.
+    let out_pcr = Command::new(bin_path())
+        .args([
+            "clumpify",
+            &format!("in={}", sra_in.display()),
+            "interleaved=t",
+            &format!("out={}", sra_pcr_out.display()),
+            "dedupe",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_pcr.status.success(), "{}", String::from_utf8_lossy(&out_pcr.stderr));
+    let pcr_recs = read_fastq_records(&sra_pcr_out);
+    assert_eq!(pcr_recs.len(), 2);
+    assert_eq!(pcr_recs[0].0, "@SRR100.2"); // Kept higher-Q duplicate
+
+    // 3) Optical mode on native Illumina headers removes close optical dup while keeping distant copy.
+    let nat_txt = format!(
+        "@INST:1:FC1:1:1101:100:100 1:N:0:1\n{s1}\n+\n{q_lo}\n\
+         @INST:1:FC1:1:1101:100:100 2:N:0:1\n{s2}\n+\n{q_lo}\n\
+         @INST:1:FC1:1:1101:110:110 1:N:0:1\n{s1}\n+\n{q_hi}\n\
+         @INST:1:FC1:1:1101:110:110 2:N:0:1\n{s2}\n+\n{q_hi}\n\
+         @INST:1:FC1:1:1101:5000:5000 1:N:0:1\n{s1}\n+\n{q_hi}\n\
+         @INST:1:FC1:1:1101:5000:5000 2:N:0:1\n{s2}\n+\n{q_hi}\n"
+    );
+    fs::write(&nat_in, nat_txt).unwrap();
+    let out_nat = Command::new(bin_path())
+        .args([
+            "clumpify",
+            &format!("in={}", nat_in.display()),
+            "interleaved=t",
+            &format!("out={}", nat_out.display()),
+            "dedupe",
+            "optical",
+            "dupedist=40",
+            "t=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_nat.status.success(), "{}", String::from_utf8_lossy(&out_nat.stderr));
+    let nat_recs = read_fastq_records(&nat_out);
+    assert_eq!(nat_recs.len(), 4, "must drop close optical dup and keep distant copy");
+    assert!(nat_recs[0].0.contains(":110:110"));
+    assert!(nat_recs[2].0.contains(":5000:5000"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -910,5 +967,194 @@ fn test_bbduk_mink_internal_adapter_not_trimmed_cli() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].1.len(), 150, "internal adapter L-mer at read tip must not be trimmed");
     assert_eq!(recs[1].1.len(), 138, "true adapter prefix tip must be trimmed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_multiline_fasta_in_and_fasta_out_extensions() {
+    let dir = temp_dir("fasta_io");
+    let in_fa = dir.join("wrapped.fa");
+    let s1 = pseudo_seq(1101, 120);
+    let s2 = pseudo_seq(1102, 90);
+    let wrapped = format!(
+        ">ctg1 desc\n{}\n{}\n>ctg2\n{}\n{}\n",
+        &s1[..60],
+        &s1[60..],
+        &s2[..45],
+        &s2[45..]
+    );
+    fs::write(&in_fa, wrapped).unwrap();
+
+    // Test plain FASTA extensions (.fa, .fna, .fasta).
+    for ext in ["fa", "fna", "fasta"] {
+        let out_p = dir.join(format!("out.{ext}"));
+        let run = Command::new(bin_path())
+            .args([
+                &format!("in={}", in_fa.display()),
+                &format!("out={}", out_p.display()),
+                "t=2",
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let txt = fs::read_to_string(&out_p).unwrap();
+        assert_eq!(txt, format!(">ctg1 desc\n{s1}\n>ctg2\n{s2}\n"));
+    }
+
+    // Test gzipped FASTA extensions (.fa.gz, .fna.gz, .fasta.gz) via round-trip read back.
+    for ext in ["fa.gz", "fna.gz", "fasta.gz"] {
+        let out_gz = dir.join(format!("out.{ext}"));
+        let roundtrip = dir.join(format!("rt_{ext}.fa"));
+        let run = Command::new(bin_path())
+            .args([
+                &format!("in={}", in_fa.display()),
+                &format!("out={}", out_gz.display()),
+                "t=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let gz_bytes = fs::read(&out_gz).unwrap();
+        assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b], "must write gzipped {ext}");
+
+        let dec = Command::new(bin_path())
+            .args([
+                &format!("in={}", out_gz.display()),
+                &format!("out={}", roundtrip.display()),
+                "t=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+        assert_eq!(
+            fs::read_to_string(&roundtrip).unwrap(),
+            format!(">ctg1 desc\n{s1}\n>ctg2\n{s2}\n")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbmerge_auto_unsupported_extension_flags_warn_and_help() {
+    let dir = temp_dir("bbmerge_auto_warn");
+    let in_fq = dir.join("pairs.fq");
+    let out_fq = dir.join("merged.fq");
+
+    let frag = pseudo_seq(1201, 180);
+    let r1 = &frag[..120];
+    let r2 = revcomp_str(&frag[60..180]);
+    let q = "I".repeat(120);
+    fs::write(&in_fq, format!("@p1\n{r1}\n+\n{q}\n@p1\n{r2}\n+\n{q}\n")).unwrap();
+
+    // --help documents that extend2=, rem, k=, prefilter= are not implemented.
+    let help = Command::new(bin_path())
+        .args(["bbmerge-auto", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stderr);
+    for flag in ["extend2=", "rem", "k=", "prefilter="] {
+        assert!(
+            help_txt.contains(flag),
+            "bbmerge --help must mention {flag}: {help_txt}"
+        );
+    }
+
+    // Passing extension flags emits a clear [WARNING] on stderr while overlap-merging cleanly.
+    let run = Command::new(bin_path())
+        .args([
+            "bbmerge-auto",
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", out_fq.display()),
+            "rem",
+            "k=62",
+            "extend2=50",
+            "prefilter=2",
+            "strict",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    assert!(stderr.contains("[WARNING]"), "expected warning on stderr: {stderr}");
+    for flag in ["extend2", "rem", "k", "prefilter"] {
+        assert!(stderr.contains(flag), "warning must name '{flag}': {stderr}");
+    }
+    let recs = read_fastq_records(&out_fq);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].1, frag);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_qin_auto_phred64_qtrim_and_n_base_q0_cli() {
+    let dir = temp_dir("qin64_nq0");
+    let in_p64 = dir.join("phred64.fq");
+    let out_auto = dir.join("out_auto.fq");
+    let out_implicit = dir.join("out_implicit.fq");
+
+    // 70 bp Q40 ('h' = 104) with one N at pos 20 + 30 bp Q2 ('B' = 66) tail.
+    let mut seq = pseudo_seq(1301, 100).into_bytes();
+    seq[20] = b'N';
+    let seq = String::from_utf8(seq).unwrap();
+    let qual_p64 = format!("{}{}", "h".repeat(70), "B".repeat(30));
+    fs::write(&in_p64, format!("@r1\n{seq}\n+\n{qual_p64}\n")).unwrap();
+
+    for (out_path, extra) in [(&out_auto, Some("qin=auto")), (&out_implicit, None)] {
+        let mut args = vec![
+            format!("in={}", in_p64.display()),
+            format!("out={}", out_path.display()),
+            "qtrim=r".to_string(),
+            "trimq=10".to_string(),
+            "t=1".to_string(),
+        ];
+        if let Some(flag) = extra {
+            args.push(flag.to_string());
+        }
+        let run = Command::new(bin_path()).args(&args).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let recs = read_fastq_records(out_path);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].1.len(),
+            70,
+            "Phred+64 Q2 ('B') tail must be trimmed under qtrim=r trimq=10"
+        );
+        let qbytes = recs[0].2.as_bytes();
+        assert_eq!(qbytes[0], b'I', "Phred+64 'h' must convert to Phred+33 'I'");
+        assert_eq!(qbytes[20], b'!', "N base quality must be normalized to Q0 ('!')");
+    }
+
+    // Phred+33 read with N/n at Q2 ('#') and Q40 ('I') -> both normalized to '!' (Q0).
+    let in_n = dir.join("n_q0.fq");
+    let out_n = dir.join("n_q0_out.fq");
+    let mut s = pseudo_seq(1302, 80).into_bytes();
+    s[10] = b'N';
+    s[40] = b'n';
+    let s = String::from_utf8(s).unwrap();
+    let mut q = vec![b'I'; 80];
+    q[10] = b'#';
+    q[40] = b'I';
+    let q = String::from_utf8(q).unwrap();
+    fs::write(&in_n, format!("@rn\n{s}\n+\n{q}\n")).unwrap();
+
+    let run_n = Command::new(bin_path())
+        .args([
+            &format!("in={}", in_n.display()),
+            &format!("out={}", out_n.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_n.status.success(), "{}", String::from_utf8_lossy(&run_n.stderr));
+    let n_recs = read_fastq_records(&out_n);
+    assert_eq!(n_recs.len(), 1);
+    assert_eq!(n_recs[0].2.as_bytes()[10], b'!');
+    assert_eq!(n_recs[0].2.as_bytes()[40], b'!');
+    assert_eq!(n_recs[0].2.as_bytes()[0], b'I');
+
     let _ = fs::remove_dir_all(&dir);
 }

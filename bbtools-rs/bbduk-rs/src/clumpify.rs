@@ -1,4 +1,4 @@
-//! `clumpify` optical and exact/substitution deduplication (safe on SRA headers)
+//! `clumpify` optical and exact/substitution deduplication
 //! plus lightweight k-mer error correction (`ecc`).
 
 use std::collections::{HashMap, HashSet};
@@ -61,7 +61,9 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
         eprintln!(
             "bbduk-rs clumpify - Pure-Rust drop-in replacement for BBTools clumpify.sh\n\
              Usage: bbduk-rs clumpify in=<fq> [in2=<fq>] out=<fq> [out2=<fq>]\n\
-             Flags: dedupe optical dupedist=40 dupesubs=2 ecc passes=1 reorder interleaved=t|f t=N"
+             Flags: dedupe optical dupedist=40 dupesubs=2 ecc passes=1 reorder qin=auto|33|64 interleaved=t|f t=N\n\
+             Note: optical mode requires native Illumina tile coordinates (>=6 colons); on\n\
+                   non-native/unparseable headers a warning is emitted and all reads are kept."
         );
         return Ok(());
     }
@@ -83,17 +85,38 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
         .map(|h| header_first_token_colons(h) >= 6 && parse_illumina_coord(h).is_some())
         .unwrap_or(false);
 
-    let optical_active = if cfg.optical && !native_headers {
-        eprintln!(
-            "[INFO] Non-native/SRA headers detected (<6 colons) — skipping optical coordinates, using safe sequence deduplication"
-        );
-        false
+    let (dedupe_active, optical_active) = if cfg.optical && !native_headers {
+        if first_header.is_some() {
+            eprintln!(
+                "[WARNING] clumpify optical mode requires native Illumina tile coordinates (>=6 colons); non-native/unparseable headers detected — skipping optical deduplication and keeping all reads (omit 'optical' for full PCR/sequence deduplication)"
+            );
+        }
+        (false, false)
     } else {
-        cfg.optical
+        (cfg.dedupe, cfg.optical)
     };
 
-    // Fast streaming path: exact non-optical dedupe (subs == 0) without buffering all reads.
-    if cfg.dedupe && !optical_active && cfg.subs == 0 && !cfg.ecc {
+    // Fast streaming path: passthrough (no dedupe, no ecc) or exact non-optical dedupe (subs == 0).
+    if !dedupe_active && !cfg.ecc {
+        let mut in_units = 0u64;
+        while let Some(unit) = reader.next_unit().map_err(|e| e.to_string())? {
+            in_units += 1;
+            writer
+                .write_unit(&unit.r1, unit.r2.as_ref())
+                .map_err(|e| e.to_string())?;
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+        print_clumpify_summary(
+            in_units,
+            in_units,
+            reader.paired,
+            false,
+            t0.elapsed().as_secs_f64(),
+        );
+        return Ok(());
+    }
+
+    if dedupe_active && !optical_active && cfg.subs == 0 && !cfg.ecc {
         let mut seen: HashSet<u128> = HashSet::new();
         let mut in_units = 0u64;
         let mut kept_units = 0u64;
@@ -126,11 +149,11 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
     let in_units = units.len() as u64;
 
     if cfg.ecc && !units.is_empty() {
-        apply_lightweight_ecc(&mut units, cfg.io.qin, cfg.passes);
+        apply_lightweight_ecc(&mut units, 33, cfg.passes);
     }
 
-    let keep_mask = if cfg.dedupe && !units.is_empty() {
-        deduplicate_units(&units, optical_active, cfg.dupedist, cfg.subs, cfg.io.qin)
+    let keep_mask = if dedupe_active && !units.is_empty() {
+        deduplicate_units(&units, optical_active, cfg.dupedist, cfg.subs, 33)
     } else {
         vec![true; units.len()]
     };

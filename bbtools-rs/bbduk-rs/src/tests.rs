@@ -4,7 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 
-use crate::cli::{IoConfig, ParsedArgs};
+use crate::cli::{wants_fasta_output, IoConfig, ParsedArgs};
 use crate::io::{
     gunzip_bytes, header_first_token_colons, headers_look_paired, parse_illumina_coord,
     FastqReader, FastqRecord, GzipReader, GzipWriter, PairReader, ReadUnit, RefSequence,
@@ -411,7 +411,7 @@ fn test_pair_reader_unequal_r1_r2_errors() {
         interleaved: None,
         zip_level: 1,
         max_reads: None,
-        qin: 33,
+        qin: Some(33),
     };
     let mut pr1 = PairReader::open(&cfg_r1_longer, false).unwrap();
     assert!(pr1.next_unit().unwrap().is_some());
@@ -708,4 +708,104 @@ fn test_clumpify_dupesubs_2_pigeonhole_and_bucket_scan() {
     assert_eq!(keep_opt.iter().filter(|&&k| k).count(), 41);
     assert!(!keep_opt[40], "lower-Q optical duplicate on tile 1141 must be removed");
     assert!(keep_opt[41], "higher-Q optical duplicate on tile 1141 must be kept");
+}
+
+#[test]
+fn test_multiline_fasta_read_input_and_n_q0() {
+    let fasta = b">rec1 desc\nACGTACGT\nTGCATGCA\nAANnTT\n\n>rec2\nGGGG\r\nCCCC\r\n>empty\n>rec3\nACGT\n";
+    let mut reader = FastqReader::new(Box::new(&fasta[..]));
+
+    let r1 = reader.next_record().unwrap().expect("rec1");
+    assert_eq!(r1.header, b"rec1 desc");
+    assert_eq!(r1.seq, b"ACGTACGTTGCATGCAAANnTT");
+    assert_eq!(r1.qual.len(), r1.seq.len());
+    // N/n bases get Q0 ('!'); ACGT bases keep synthesized Q30 ('?').
+    assert_eq!(r1.qual[18], b'!');
+    assert_eq!(r1.qual[19], b'!');
+    assert_eq!(r1.qual[0], b'?');
+
+    let r2 = reader.next_record().unwrap().expect("rec2");
+    assert_eq!(r2.header, b"rec2");
+    assert_eq!(r2.seq, b"GGGGCCCC");
+
+    let empty = reader.next_record().unwrap().expect("empty");
+    assert_eq!(empty.header, b"empty");
+    assert!(empty.seq.is_empty());
+
+    let r3 = reader.next_record().unwrap().expect("rec3");
+    assert_eq!(r3.header, b"rec3");
+    assert_eq!(r3.seq, b"ACGT");
+
+    assert!(reader.next_record().unwrap().is_none());
+}
+
+#[test]
+fn test_fastq_n_base_quality_normalized_to_q0() {
+    let fq = b"@r1\nACNGnT\n+\nII#II?\n";
+    let mut reader = FastqReader::new(Box::new(&fq[..]));
+    let rec = reader.next_record().unwrap().expect("r1");
+    assert_eq!(rec.seq, b"ACNGnT");
+    assert_eq!(rec.qual, b"II!I!?");
+}
+
+#[test]
+fn test_qin_auto_parsing_and_phred64_conversion() {
+    let parsed_auto = ParsedArgs::parse(&["qin=auto".to_string()]).unwrap();
+    assert_eq!(IoConfig::from_args(&parsed_auto).unwrap().qin, None);
+
+    let parsed_default = ParsedArgs::parse(&[]).unwrap();
+    assert_eq!(IoConfig::from_args(&parsed_default).unwrap().qin, None);
+
+    let parsed_64 = ParsedArgs::parse(&["qin=64".to_string()]).unwrap();
+    assert_eq!(IoConfig::from_args(&parsed_64).unwrap().qin, Some(64));
+
+    let dir = std::env::temp_dir().join(format!(
+        "bbduk_rs_qin_auto_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Phred+64 read containing an N base (quality 'B' = 66 = Q2 in Phred+64) and Q40 ('h' = 104).
+    let p64 = dir.join("p64.fq");
+    std::fs::write(&p64, "@r1\nACNTG\n+\nhhBhB\n").unwrap();
+
+    let cfg = IoConfig {
+        in1: Some(p64.to_string_lossy().into_owned()),
+        in2: None,
+        out1: None,
+        out2: None,
+        outm1: None,
+        outm2: None,
+        interleaved: Some(false),
+        zip_level: 1,
+        max_reads: None,
+        qin: None,
+    };
+    let mut pr = PairReader::open(&cfg, false).unwrap();
+    assert_eq!(pr.detected_qin(), 64);
+    let unit = pr.next_unit().unwrap().expect("unit");
+    // 'h' (104) -> 33 + 40 = 'I'; 'B' (66) -> 33 + 2 = '#'; N base at index 2 -> '!' (Q0).
+    assert_eq!(unit.r1.qual, b"II!I#");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wants_fasta_output_extensions() {
+    for p in [
+        "out.fa",
+        "out.fna",
+        "out.fasta",
+        "out.fa.gz",
+        "out.fna.gz",
+        "out.fasta.gz",
+        "OUT.FASTA.GZ",
+        "stdout.fa",
+    ] {
+        assert!(wants_fasta_output(p), "expected FASTA for {p}");
+    }
+    for p in ["out.fq", "out.fastq", "out.fq.gz", "out.fastq.gz", "stdout.fq", "-"] {
+        assert!(!wants_fasta_output(p), "expected FASTQ for {p}");
+    }
 }

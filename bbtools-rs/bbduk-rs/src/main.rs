@@ -106,12 +106,14 @@ fn print_top_help() {
         "bbduk-rs {} - Pure-Rust drop-in CLI for BBTools (bbduk, clumpify, filterbytile, bbmerge)\n\
          \n\
          Usage:\n\
-           bbduk-rs [bbduk]        in=<fq> [in2=<fq>] out=<fq> [ref=...] [k=...] [qtrim=...] ...\n\
+           bbduk-rs [bbduk]        in=<fq|fa> [in2=<fq|fa>] out=<fq|fa> [ref=...] [k=...] [qtrim=...] ...\n\
            bbduk-rs clumpify       in=<fq> [in2=<fq>] out=<fq> [dedupe] [optical] [ecc] ...\n\
            bbduk-rs filterbytile   in=<fq> [in2=<fq>] out=<fq> [qd=1.0] ...\n\
            bbduk-rs bbmerge        in=<fq> [in2=<fq>] out=<fq> [outu=<fq>] [ecco=t] [ihist=<txt>] ...\n\
          \n\
-         Also supports direct symlink dispatch as bbduk.sh, clumpify.sh, filterbytile.sh, bbmerge.sh.",
+         Also supports direct symlink dispatch as bbduk.sh, clumpify.sh, filterbytile.sh, bbmerge.sh,\n\
+         and bbmerge-auto.sh (note: bbmerge-auto k-mer extension flags extend2=, rem, k=, prefilter=\n\
+         are not implemented; overlap-only merging is performed with a stderr warning).",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -224,7 +224,8 @@ pub struct IoConfig {
     pub interleaved: Option<bool>,
     pub zip_level: i32,
     pub max_reads: Option<usize>,
-    pub qin: u8,
+    /// Input Phred quality offset (`None` = auto-detect 33 vs 64, `Some(n)` = fixed offset).
+    pub qin: Option<u8>,
 }
 
 impl IoConfig {
@@ -238,7 +239,19 @@ impl IoConfig {
         let interleaved = args.get_opt_bool(&["interleaved", "int"])?;
         let zip_level = args.zip_level()?;
         let max_reads = args.max_reads()?;
-        let qin = args.get_usize(&["qin"], 33)? as u8;
+        let qin = match args.get(&["qin"]) {
+            None => None,
+            Some(v) if v.eq_ignore_ascii_case("auto") => None,
+            Some(v) => {
+                let n = parse_usize_suffix(v).ok_or_else(|| {
+                    format!("invalid qin value '{v}' (expected auto, 33, or 64)")
+                })?;
+                if n > 126 {
+                    return Err(format!("invalid qin value '{v}' (out of range 0..=126)"));
+                }
+                Some(n as u8)
+            }
+        };
 
         Ok(Self {
             in1,
@@ -269,9 +282,13 @@ pub fn is_stdin_spec(path: &str) -> bool {
         || lower == "stdin.fq"
         || lower == "stdin.fastq"
         || lower == "stdin.fa"
+        || lower == "stdin.fna"
         || lower == "stdin.fasta"
         || lower == "stdin.fq.gz"
         || lower == "stdin.fastq.gz"
+        || lower == "stdin.fa.gz"
+        || lower == "stdin.fna.gz"
+        || lower == "stdin.fasta.gz"
 }
 
 pub fn is_stdout_spec(path: &str) -> bool {
@@ -281,11 +298,22 @@ pub fn is_stdout_spec(path: &str) -> bool {
         || lower == "stdout.fq"
         || lower == "stdout.fastq"
         || lower == "stdout.fa"
+        || lower == "stdout.fna"
         || lower == "stdout.fasta"
         || lower == "stdout.fq.gz"
         || lower == "stdout.fastq.gz"
+        || lower == "stdout.fa.gz"
+        || lower == "stdout.fna.gz"
+        || lower == "stdout.fasta.gz"
 }
 
 pub fn wants_gzip_output(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".gz")
+}
+
+/// Return true when `path` specifies a FASTA output extension (`.fa`, `.fna`, `.fasta`, optionally `.gz`).
+pub fn wants_fasta_output(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gz").unwrap_or(&lower);
+    stem.ends_with(".fa") || stem.ends_with(".fna") || stem.ends_with(".fasta")
 }

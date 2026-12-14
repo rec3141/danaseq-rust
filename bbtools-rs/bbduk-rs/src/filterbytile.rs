@@ -5,7 +5,9 @@ use std::fs::File;
 use std::io;
 use std::time::Instant;
 
-use crate::cli::{is_stdin_spec, is_stdout_spec, wants_gzip_output, IoConfig, ParsedArgs};
+use crate::cli::{
+    is_stdin_spec, is_stdout_spec, wants_fasta_output, wants_gzip_output, IoConfig, ParsedArgs,
+};
 use crate::io::{
     header_first_token_colons, parse_illumina_coord, PairReader, PairWriter, ReadUnit,
 };
@@ -81,8 +83,8 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
         eprintln!(
             "[INFO] Non-native/SRA headers (<6 colons) — filterbytile instant passthrough"
         );
-        // Raw byte-copy fast path when input and output are single files with matching compression.
-        if can_raw_copy(&cfg.io) {
+        // Raw byte-copy fast path when input and output are single files with matching compression and format.
+        if can_raw_copy(&cfg.io, reader.detected_qin()) {
             let in_p = cfg.io.in1.as_deref().unwrap();
             let out_p = cfg.io.out1.as_deref().unwrap();
             drop(reader);
@@ -208,8 +210,12 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn can_raw_copy(io_cfg: &IoConfig) -> bool {
-    if io_cfg.in2.is_some() || io_cfg.out2.is_some() || io_cfg.max_reads.is_some() {
+fn can_raw_copy(io_cfg: &IoConfig, detected_qin: u8) -> bool {
+    if io_cfg.in2.is_some()
+        || io_cfg.out2.is_some()
+        || io_cfg.max_reads.is_some()
+        || detected_qin != 33
+    {
         return false;
     }
     match (io_cfg.in1.as_deref(), io_cfg.out1.as_deref()) {
@@ -218,6 +224,7 @@ fn can_raw_copy(io_cfg: &IoConfig) -> bool {
                 && !is_stdout_spec(out_p)
                 && in_p != out_p
                 && wants_gzip_output(in_p) == wants_gzip_output(out_p)
+                && wants_fasta_output(in_p) == wants_fasta_output(out_p)
         }
         _ => false,
     }
@@ -246,10 +253,7 @@ fn accumulate_read(
         Some(c) => c,
         None => return,
     };
-    let qsum: u64 = qual
-        .iter()
-        .map(|&b| b.saturating_sub(cfg.io.qin) as u64)
-        .sum();
+    let qsum: u64 = qual.iter().map(|&b| b.saturating_sub(33) as u64).sum();
     let bases = qual.len() as u64;
 
     let mkey = MicroTileKey {

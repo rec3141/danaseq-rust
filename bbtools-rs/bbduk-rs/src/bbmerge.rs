@@ -7,7 +7,7 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use crate::cli::{IoConfig, ParsedArgs};
+use crate::cli::{parse_bool, wants_fasta_output, IoConfig, ParsedArgs};
 use crate::io::{FastqRecord, PairReader, PairWriter, ReadUnit};
 use crate::kmer::COMPLEMENT_BYTE;
 use crate::qc::{find_best_overlap, revcomp_into, OverlapHit, OverlapParams};
@@ -48,7 +48,22 @@ impl BbmergeConfig {
         } else {
             OverlapParams::default_merge()
         };
-        params.qin = io.qin;
+        params.qin = 33;
+        let mut unsupported_ext: Vec<&str> = Vec::new();
+        for &flag in &["extend2", "rem", "k", "prefilter"] {
+            if let Some(val) = args.kv.get(flag) {
+                if flag == "rem" && parse_bool(val) == Some(false) {
+                    continue;
+                }
+                unsupported_ext.push(flag);
+            }
+        }
+        if !unsupported_ext.is_empty() {
+            eprintln!(
+                "[WARNING] bbmerge: k-mer extension options ({}) are not implemented; running overlap-only merging without k-mer read extension",
+                unsupported_ext.join(", ")
+            );
+        }
         if let Some(v) = args.get(&["minoverlap"]) {
             params.min_overlap = v
                 .parse()
@@ -135,6 +150,10 @@ struct MergeCtx {
     split_out: bool,
     write_unmerged: bool,
     split_unmerged: bool,
+    out_fasta1: bool,
+    out_fasta2: bool,
+    unmerged_fasta1: bool,
+    unmerged_fasta2: bool,
 }
 
 pub fn run_bbmerge(args: &ParsedArgs) -> Result<(), String> {
@@ -142,7 +161,11 @@ pub fn run_bbmerge(args: &ParsedArgs) -> Result<(), String> {
         eprintln!(
             "bbduk-rs bbmerge - Pure-Rust drop-in replacement for BBTools bbmerge.sh\n\
              Usage: bbduk-rs bbmerge in=<fq> [in2=<fq>] out=<merged.fq> [outu=<unmerged.fq>]\n\
-             Flags: ecco=t|f mix=t|f strict vstrict loose minoverlap=12 mininsert=35 ihist=<txt> t=N"
+             Flags: ecco=t|f mix=t|f strict vstrict loose minoverlap=12 mininsert=35 maxratio=0.09\n\
+                    mismatches=N minentropy=0.42 qin=auto|33|64 ihist=<txt> t=N\n\
+             Note: bbmerge-auto k-mer read extension options (extend2=, rem, k=, prefilter=) are\n\
+                   not implemented; overlap-only merging is performed and a stderr warning is\n\
+                   emitted when those flags are passed."
         );
         return Ok(());
     }
@@ -168,6 +191,10 @@ pub fn run_bbmerge(args: &ParsedArgs) -> Result<(), String> {
         split_out: cfg.io.out2.is_some(),
         write_unmerged: unmerged_writer.is_active(),
         split_unmerged: cfg.outu2.is_some(),
+        out_fasta1: cfg.io.out1.as_deref().map_or(false, wants_fasta_output),
+        out_fasta2: cfg.io.out2.as_deref().map_or(false, wants_fasta_output),
+        unmerged_fasta1: cfg.outu1.as_deref().map_or(false, wants_fasta_output),
+        unmerged_fasta2: cfg.outu2.as_deref().map_or(false, wants_fasta_output),
         cfg,
     };
 
@@ -334,7 +361,7 @@ fn process_merge_chunk(
         Vec::new()
     };
 
-    let qin = ctx.cfg.io.qin;
+    let qin = 33u8;
 
     for mut unit in chunk {
         stats.pairs_in += 1;
@@ -359,30 +386,31 @@ fn process_merge_chunk(
                 let corr = error_correct_overlap(&mut unit.r1, &mut r2, h, qin);
                 stats.bases_corrected += corr;
                 if ctx.write_out {
-                    unit.r1.append_to_buf(&mut out_buf1);
+                    unit.r1.append_formatted(&mut out_buf1, ctx.out_fasta1);
                     if ctx.split_out {
-                        r2.append_to_buf(&mut out_buf2);
+                        r2.append_formatted(&mut out_buf2, ctx.out_fasta2);
                     } else {
-                        r2.append_to_buf(&mut out_buf1);
+                        r2.append_formatted(&mut out_buf1, ctx.out_fasta1);
                     }
                 }
             } else {
                 stats.pairs_unmerged += 1;
                 if ctx.cfg.mix {
                     if ctx.write_out {
-                        unit.r1.append_to_buf(&mut out_buf1);
+                        unit.r1.append_formatted(&mut out_buf1, ctx.out_fasta1);
                         if ctx.split_out {
-                            r2.append_to_buf(&mut out_buf2);
+                            r2.append_formatted(&mut out_buf2, ctx.out_fasta2);
                         } else {
-                            r2.append_to_buf(&mut out_buf1);
+                            r2.append_formatted(&mut out_buf1, ctx.out_fasta1);
                         }
                     }
                 } else if ctx.write_unmerged {
-                    unit.r1.append_to_buf(&mut unmerged_buf1);
+                    unit.r1
+                        .append_formatted(&mut unmerged_buf1, ctx.unmerged_fasta1);
                     if ctx.split_unmerged {
-                        r2.append_to_buf(&mut unmerged_buf2);
+                        r2.append_formatted(&mut unmerged_buf2, ctx.unmerged_fasta2);
                     } else {
-                        r2.append_to_buf(&mut unmerged_buf1);
+                        r2.append_formatted(&mut unmerged_buf1, ctx.unmerged_fasta1);
                     }
                 }
             }
@@ -391,25 +419,26 @@ fn process_merge_chunk(
             *stats.ihist.entry(h.insert_len).or_insert(0) += 1;
             if ctx.write_out {
                 let merged = build_merged_read(&unit.r1, rc_seq, rc_qual, h, qin);
-                merged.append_to_buf(&mut out_buf1);
+                merged.append_formatted(&mut out_buf1, ctx.out_fasta1);
             }
         } else {
             stats.pairs_unmerged += 1;
             if ctx.cfg.mix {
                 if ctx.write_out {
-                    unit.r1.append_to_buf(&mut out_buf1);
+                    unit.r1.append_formatted(&mut out_buf1, ctx.out_fasta1);
                     if ctx.split_out {
-                        r2.append_to_buf(&mut out_buf2);
+                        r2.append_formatted(&mut out_buf2, ctx.out_fasta2);
                     } else {
-                        r2.append_to_buf(&mut out_buf1);
+                        r2.append_formatted(&mut out_buf1, ctx.out_fasta1);
                     }
                 }
             } else if ctx.write_unmerged {
-                unit.r1.append_to_buf(&mut unmerged_buf1);
+                unit.r1
+                    .append_formatted(&mut unmerged_buf1, ctx.unmerged_fasta1);
                 if ctx.split_unmerged {
-                    r2.append_to_buf(&mut unmerged_buf2);
+                    r2.append_formatted(&mut unmerged_buf2, ctx.unmerged_fasta2);
                 } else {
-                    r2.append_to_buf(&mut unmerged_buf1);
+                    r2.append_formatted(&mut unmerged_buf1, ctx.unmerged_fasta1);
                 }
             }
         }

@@ -7,7 +7,7 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use crate::cli::{IoConfig, ParsedArgs};
+use crate::cli::{wants_fasta_output, IoConfig, ParsedArgs};
 use crate::io::{FastqRecord, PairReader, PairWriter, ReadUnit};
 use crate::kmer::{KmerIndex, KtrimMode};
 use crate::qc::{
@@ -188,6 +188,10 @@ struct SharedCtx {
     split_match: bool,
     write_pass: bool,
     write_match: bool,
+    pass_fasta1: bool,
+    pass_fasta2: bool,
+    match_fasta1: bool,
+    match_fasta2: bool,
 }
 
 pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
@@ -235,14 +239,18 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     let mut overlap_params = OverlapParams::tbo_default();
-    overlap_params.qin = cfg.io.qin;
+    overlap_params.qin = 33;
 
     let ctx = SharedCtx {
         split_pass: cfg.io.out2.is_some(),
         split_match: cfg.io.outm2.is_some(),
         write_pass: pass_writer.is_active(),
         write_match: match_writer.is_active(),
-        qual_lut: QualLut::new(cfg.io.qin),
+        pass_fasta1: cfg.io.out1.as_deref().map_or(false, wants_fasta_output),
+        pass_fasta2: cfg.io.out2.as_deref().map_or(false, wants_fasta_output),
+        match_fasta1: cfg.io.outm1.as_deref().map_or(false, wants_fasta_output),
+        match_fasta2: cfg.io.outm2.as_deref().map_or(false, wants_fasta_output),
+        qual_lut: QualLut::new(33),
         ent_cfg: EntropyConfig::new(cfg.entropy_k, cfg.entropy_window),
         overlap_params,
         cfg,
@@ -554,6 +562,8 @@ fn process_chunk(
                     &unit.r1,
                     unit.r2.as_ref(),
                     ctx.split_match,
+                    ctx.match_fasta1,
+                    ctx.match_fasta2,
                     &mut match_buf1,
                     &mut match_buf2,
                 );
@@ -625,6 +635,8 @@ fn process_chunk(
                 &unit.r1,
                 unit.r2.as_ref(),
                 ctx.split_pass,
+                ctx.pass_fasta1,
+                ctx.pass_fasta2,
                 &mut pass_buf1,
                 &mut pass_buf2,
             );
@@ -706,15 +718,17 @@ fn append_unit(
     r1: &FastqRecord,
     r2: Option<&FastqRecord>,
     split: bool,
+    fasta1: bool,
+    fasta2: bool,
     buf1: &mut Vec<u8>,
     buf2: &mut Vec<u8>,
 ) {
-    r1.append_to_buf(buf1);
+    r1.append_formatted(buf1, fasta1);
     if let Some(rec2) = r2 {
         if split {
-            rec2.append_to_buf(buf2);
+            rec2.append_formatted(buf2, fasta2);
         } else {
-            rec2.append_to_buf(buf1);
+            rec2.append_formatted(buf1, fasta1);
         }
     }
 }
@@ -826,10 +840,10 @@ fn print_bbduk_summary(s: &BbdukStats, secs: f64) {
 fn print_help() {
     eprintln!(
         "bbduk-rs bbduk - Pure-Rust drop-in replacement for BBTools bbduk.sh\n\
-         Usage: bbduk-rs [bbduk] in=<fq> [in2=<fq>] out=<fq> [out2=<fq>] [outm=<fq>] [outu=<fq>]\n\
+         Usage: bbduk-rs [bbduk] in=<fq|fa> [in2=<fq|fa>] out=<fq|fa> [out2=<fq|fa>] [outm=<fq|fa>] [outu=<fq|fa>]\n\
          Flags: ref=<fa|adapters,artifacts,phix,lambda> literal=<seq> k=27 mink=0 hdist=0..2\n\
                 ktrim=r|l|f kmask=<char|lc> rcomp=t|f tbo tpe ftm=0\n\
                 qtrim=r|l|rl|f trimq=6 maq=-1 minlen=10 maxlen=0 maxns=-1\n\
-                entropy=-1 entropywindow=50 entropyk=5 stats=<tsv> interleaved=t|f t=N"
+                entropy=-1 entropywindow=50 entropyk=5 qin=auto|33|64 stats=<tsv> interleaved=t|f t=N"
     );
 }

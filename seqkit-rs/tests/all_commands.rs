@@ -936,3 +936,128 @@ fn test_truncated_gzip_returns_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_gzip_auto_detect_on_stdin() {
+    let dir = make_tmp_dir("stdin_gz");
+    let bin = env!("CARGO_BIN_EXE_seqkit-rs");
+
+    // 1. Single-member gzipped FASTA piped to `stats -` and `seq -rp -w 0`.
+    let gz1_path = dir.join("part1.fa.gz");
+    {
+        let mut w = GzWriter::create(&gz1_path, 6).unwrap();
+        writeln!(w, ">c1\nAACGTT\n>c2\nGGGGCCCC\n>c3\nACGTACGTAC").unwrap();
+        w.finish().unwrap();
+    }
+    let gz1_bytes = fs::read(&gz1_path).unwrap();
+    assert_eq!(&gz1_bytes[..2], &[0x1f, 0x8b]);
+
+    let mut child = Command::new(bin)
+        .args(["stats", "-T", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&gz1_bytes).unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "stats on gzipped stdin failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let data_line = stdout.lines().nth(1).expect("stats data row");
+    let cols: Vec<&str> = data_line.split('\t').collect();
+    assert_eq!(cols[1], "FASTA");
+    assert_eq!(cols[3], "3"); // num_seqs
+    assert_eq!(cols[4], "24"); // sum_len = 6 + 8 + 10
+
+    let mut child_seq = Command::new(bin)
+        .args(["seq", "-rp", "-w", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_seq
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&gz1_bytes)
+        .unwrap();
+    let res_seq = child_seq.wait_with_output().unwrap();
+    assert!(
+        res_seq.status.success(),
+        "seq on gzipped stdin failed: {}",
+        String::from_utf8_lossy(&res_seq.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&res_seq.stdout),
+        ">c1\nAACGTT\n>c2\nGGGGCCCC\n>c3\nGTACGTACGT\n"
+    );
+
+    // 2. Multi-member concatenated gzipped FASTQ piped to `stats -T -`.
+    let gz_fq1 = dir.join("m1.fq.gz");
+    let gz_fq2 = dir.join("m2.fq.gz");
+    {
+        let mut w = GzWriter::create(&gz_fq1, 4).unwrap();
+        writeln!(w, "@r1\nACGTACGT\n+\nIIIIIIII").unwrap();
+        w.finish().unwrap();
+    }
+    {
+        let mut w = GzWriter::create(&gz_fq2, 4).unwrap();
+        writeln!(w, "@r2\nTGCATGCA\n+\nIIIIIIII").unwrap();
+        w.finish().unwrap();
+    }
+    let mut multi_gz = fs::read(&gz_fq1).unwrap();
+    multi_gz.extend_from_slice(&fs::read(&gz_fq2).unwrap());
+
+    let mut child_multi = Command::new(bin)
+        .args(["stats", "-T", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_multi
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&multi_gz)
+        .unwrap();
+    let res_multi = child_multi.wait_with_output().unwrap();
+    assert!(
+        res_multi.status.success(),
+        "stats on multi-member gzip stdin failed: {}",
+        String::from_utf8_lossy(&res_multi.stderr)
+    );
+    let multi_out = String::from_utf8_lossy(&res_multi.stdout);
+    let multi_cols: Vec<&str> = multi_out.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(multi_cols[1], "FASTQ");
+    assert_eq!(multi_cols[3], "2");
+    assert_eq!(multi_cols[4], "16");
+
+    // 3. Truncated gzip piped to stdin must exit non-zero.
+    let trunc_bytes = &gz1_bytes[..gz1_bytes.len() - 4];
+    let mut child_trunc = Command::new(bin)
+        .args(["stats", "-T", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_trunc
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(trunc_bytes)
+        .unwrap();
+    let res_trunc = child_trunc.wait_with_output().unwrap();
+    assert!(
+        !res_trunc.status.success(),
+        "truncated gzipped stdin must exit non-zero"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -6,7 +6,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
 use std::ptr;
 
-use crate::cli::{is_stdin_spec, is_stdout_spec, wants_gzip_output, IoConfig};
+use crate::cli::{is_stdin_spec, is_stdout_spec, wants_fasta_output, wants_gzip_output, IoConfig};
 
 const IO_BUF_SIZE: usize = 256 * 1024;
 const Z_OK: c_int = 0;
@@ -463,6 +463,38 @@ impl FastqRecord {
         buf.push(b'\n');
     }
 
+    pub fn write_fasta_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(b">")?;
+        w.write_all(&self.header)?;
+        w.write_all(b"\n")?;
+        w.write_all(&self.seq)?;
+        w.write_all(b"\n")
+    }
+
+    pub fn append_fasta_to_buf(&self, buf: &mut Vec<u8>) {
+        buf.push(b'>');
+        buf.extend_from_slice(&self.header);
+        buf.push(b'\n');
+        buf.extend_from_slice(&self.seq);
+        buf.push(b'\n');
+    }
+
+    pub fn write_formatted<W: Write>(&self, w: &mut W, fasta: bool) -> io::Result<()> {
+        if fasta {
+            self.write_fasta_to(w)
+        } else {
+            self.write_to(w)
+        }
+    }
+
+    pub fn append_formatted(&self, buf: &mut Vec<u8>, fasta: bool) {
+        if fasta {
+            self.append_fasta_to_buf(buf);
+        } else {
+            self.append_to_buf(buf);
+        }
+    }
+
     pub fn truncate_right(&mut self, new_len: usize) {
         if new_len < self.seq.len() {
             self.seq.truncate(new_len);
@@ -489,7 +521,26 @@ impl FastqRecord {
     }
 }
 
+/// Number of initial reads scanned when `qin=auto` is active.
+const AUTO_QIN_PEEK: usize = 100;
+
+/// Normalize a record's quality string to internal Phred+33 and set quality of `N`/`n` bases to Q0 (`'!'`).
+pub fn normalize_record_qualities(rec: &mut FastqRecord, is_fastq: bool, qin: u8) {
+    if is_fastq && qin != 33 {
+        for q in &mut rec.qual {
+            let phred = q.saturating_sub(qin).min(93);
+            *q = 33 + phred;
+        }
+    }
+    for (&base, q) in rec.seq.iter().zip(rec.qual.iter_mut()) {
+        if base == b'N' || base == b'n' {
+            *q = b'!';
+        }
+    }
+}
+
 /// Fast raw-byte line reader avoiding per-line UTF-8 validation.
+/// Supports FASTQ and single- or multi-line FASTA records.
 pub struct FastqReader {
     inner: Box<dyn Read + Send>,
     buf: Vec<u8>,
@@ -497,6 +548,9 @@ pub struct FastqReader {
     len: usize,
     eof: bool,
     peeked: Option<FastqRecord>,
+    pending_line: Option<Vec<u8>>,
+    qin: u8,
+    normalize_qual: bool,
 }
 
 impl FastqReader {
@@ -508,11 +562,25 @@ impl FastqReader {
             len: 0,
             eof: false,
             peeked: None,
+            pending_line: None,
+            qin: 33,
+            normalize_qual: true,
         }
     }
 
     pub fn from_path(path: &str) -> io::Result<Self> {
         Ok(Self::new(open_input_stream(path)?))
+    }
+
+    fn from_path_raw(path: &str) -> io::Result<Self> {
+        let mut r = Self::from_path(path)?;
+        r.normalize_qual = false;
+        Ok(r)
+    }
+
+    pub fn set_qin(&mut self, qin: u8) {
+        self.qin = qin;
+        self.normalize_qual = true;
     }
 
     fn read_line_bytes(&mut self, dst: &mut Vec<u8>) -> io::Result<bool> {
@@ -550,19 +618,21 @@ impl FastqReader {
         }
     }
 
-    pub fn next_record(&mut self) -> io::Result<Option<FastqRecord>> {
-        if let Some(rec) = self.peeked.take() {
-            return Ok(Some(rec));
-        }
-        let mut header_line = Vec::with_capacity(96);
-        loop {
-            if !self.read_line_bytes(&mut header_line)? {
-                return Ok(None);
+    fn next_record_with_kind(&mut self) -> io::Result<Option<(FastqRecord, bool)>> {
+        let header_line = if let Some(line) = self.pending_line.take() {
+            line
+        } else {
+            let mut line = Vec::with_capacity(96);
+            loop {
+                if !self.read_line_bytes(&mut line)? {
+                    return Ok(None);
+                }
+                if !line.is_empty() {
+                    break;
+                }
             }
-            if !header_line.is_empty() {
-                break;
-            }
-        }
+            line
+        };
 
         if header_line[0] == b'@' {
             let header = header_line[1..].to_vec();
@@ -597,14 +667,35 @@ impl FastqReader {
                     ),
                 ));
             }
-            Ok(Some(FastqRecord { header, seq, qual }))
+            let mut rec = FastqRecord { header, seq, qual };
+            if self.normalize_qual {
+                normalize_record_qualities(&mut rec, true, self.qin);
+            }
+            Ok(Some((rec, true)))
         } else if header_line[0] == b'>' {
-            // FASTA fallback: synthesize dummy Q30 qualities
+            // FASTA input (single-line or wrapped multi-line): synthesize Q30 qualities internally.
             let header = header_line[1..].to_vec();
             let mut seq = Vec::with_capacity(160);
-            let _ = self.read_line_bytes(&mut seq)?;
+            let mut line = Vec::with_capacity(160);
+            loop {
+                if !self.read_line_bytes(&mut line)? {
+                    break;
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                if line[0] == b'>' {
+                    self.pending_line = Some(line);
+                    break;
+                }
+                seq.extend_from_slice(&line);
+            }
             let qual = vec![b'?'; seq.len()];
-            Ok(Some(FastqRecord { header, seq, qual }))
+            let mut rec = FastqRecord { header, seq, qual };
+            if self.normalize_qual {
+                normalize_record_qualities(&mut rec, false, 33);
+            }
+            Ok(Some((rec, false)))
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -614,6 +705,13 @@ impl FastqReader {
                 ),
             ))
         }
+    }
+
+    pub fn next_record(&mut self) -> io::Result<Option<FastqRecord>> {
+        if let Some(rec) = self.peeked.take() {
+            return Ok(Some(rec));
+        }
+        Ok(self.next_record_with_kind()?.map(|(rec, _)| rec))
     }
 
     pub fn peek_record(&mut self) -> io::Result<Option<&FastqRecord>> {
@@ -631,7 +729,8 @@ pub struct ReadUnit {
     pub r2: Option<FastqRecord>,
 }
 
-/// Unified reader supporting single-end, paired two-file, and interleaved FASTQ inputs.
+/// Unified reader supporting single-end, paired two-file, and interleaved FASTQ/FASTA inputs.
+/// Normalizes Phred+64 inputs to Phred+33 internally and sets `N`/`n` qualities to Q0 (`'!'`).
 pub struct PairReader {
     r1: FastqReader,
     r2: Option<FastqReader>,
@@ -640,6 +739,7 @@ pub struct PairReader {
     buf_idx: usize,
     max_units: Option<usize>,
     read_units: usize,
+    detected_qin: u8,
 }
 
 impl PairReader {
@@ -649,50 +749,123 @@ impl PairReader {
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing in= or in1="))?;
 
-        if let Some(in2) = io_cfg.in2.as_deref() {
-            return Ok(Self {
-                r1: FastqReader::from_path(in1)?,
-                r2: Some(FastqReader::from_path(in2)?),
-                paired: true,
-                buffered: Vec::new(),
-                buf_idx: 0,
-                max_units: io_cfg.max_reads,
-                read_units: 0,
-            });
-        }
+        let has_in2 = io_cfg.in2.is_some();
+        let mut r2 = match io_cfg.in2.as_deref() {
+            Some(in2) => Some(FastqReader::from_path(in2)?),
+            None => None,
+        };
 
-        let mut reader = FastqReader::from_path(in1)?;
-        let mut buffered = Vec::new();
-        let paired = if force_paired || io_cfg.out2.is_some() || io_cfg.outm2.is_some() {
+        let (mut r1, buffered, detected_qin) = if let Some(explicit_qin) = io_cfg.qin {
+            let mut reader = FastqReader::from_path(in1)?;
+            reader.set_qin(explicit_qin);
+            if let Some(ref mut r2_reader) = r2 {
+                r2_reader.set_qin(explicit_qin);
+            }
+            let mut buf = Vec::new();
+            let need_interleaved_probe = !has_in2
+                && !force_paired
+                && io_cfg.out2.is_none()
+                && io_cfg.outm2.is_none()
+                && io_cfg.interleaved.is_none();
+            if need_interleaved_probe {
+                if let Some(rec1) = reader.next_record()? {
+                    buf.push(rec1);
+                    if let Some(rec2) = reader.next_record()? {
+                        buf.push(rec2);
+                    }
+                }
+            }
+            (reader, buf, explicit_qin)
+        } else {
+            // Auto-detect Phred+33 vs Phred+64 by scanning raw quality bytes from initial records.
+            let mut reader = FastqReader::from_path_raw(in1)?;
+            let mut raw_buf: Vec<(FastqRecord, bool)> = Vec::new();
+            let peek_limit = match io_cfg.max_reads {
+                Some(limit) => {
+                    let mult = if !has_in2 && (force_paired || io_cfg.interleaved != Some(false)) {
+                        2
+                    } else {
+                        1
+                    };
+                    limit.saturating_mul(mult).min(AUTO_QIN_PEEK)
+                }
+                None => AUTO_QIN_PEEK,
+            };
+            let mut saw_lt_59 = false;
+            let mut saw_gt_74 = false;
+            while raw_buf.len() < peek_limit {
+                let Some((rec, is_fastq)) = reader.next_record_with_kind()? else {
+                    break;
+                };
+                if is_fastq {
+                    for &b in &rec.qual {
+                        if b < 59 {
+                            saw_lt_59 = true;
+                            break;
+                        }
+                        if b > 74 {
+                            saw_gt_74 = true;
+                        }
+                    }
+                }
+                raw_buf.push((rec, is_fastq));
+                if saw_lt_59 && (has_in2 || raw_buf.len() >= 2) {
+                    break;
+                }
+            }
+            let detected = if !saw_lt_59 && saw_gt_74 { 64 } else { 33 };
+            if detected != 33 {
+                eprintln!(
+                    "[INFO] Auto-detected Phred+{detected} quality encoding (qin={detected}); converting to Phred+33 internally"
+                );
+            }
+            reader.set_qin(detected);
+            if let Some(ref mut r2_reader) = r2 {
+                r2_reader.set_qin(detected);
+            }
+            let mut buf = Vec::with_capacity(raw_buf.len());
+            for (mut rec, is_fastq) in raw_buf {
+                normalize_record_qualities(&mut rec, is_fastq, detected);
+                buf.push(rec);
+            }
+            (reader, buf, detected)
+        };
+
+        let paired = if has_in2 {
+            true
+        } else if force_paired || io_cfg.out2.is_some() || io_cfg.outm2.is_some() {
             true
         } else if let Some(explicit) = io_cfg.interleaved {
             explicit
+        } else if buffered.len() >= 2 {
+            headers_look_paired(&buffered[0].header, &buffered[1].header)
         } else {
-            // Auto-detect interleaved pairing by comparing the first two headers.
-            if let Some(rec1) = reader.next_record()? {
-                if let Some(rec2) = reader.next_record()? {
-                    let is_pair = headers_look_paired(&rec1.header, &rec2.header);
-                    buffered.push(rec1);
-                    buffered.push(rec2);
-                    is_pair
-                } else {
-                    buffered.push(rec1);
-                    false
-                }
-            } else {
+            // Fall back to peeking if explicit_qin didn't pre-fill two records.
+            if buffered.is_empty() {
                 false
+            } else {
+                let mut is_pair = false;
+                if let Some(rec2) = r1.peek_record()? {
+                    is_pair = headers_look_paired(&buffered[0].header, &rec2.header);
+                }
+                is_pair
             }
         };
 
         Ok(Self {
-            r1: reader,
-            r2: None,
+            r1,
+            r2,
             paired,
             buffered,
             buf_idx: 0,
             max_units: io_cfg.max_reads,
             read_units: 0,
+            detected_qin,
         })
+    }
+
+    pub fn detected_qin(&self) -> u8 {
+        self.detected_qin
     }
 
     fn next_r1(&mut self) -> io::Result<Option<FastqRecord>> {
@@ -861,14 +1034,19 @@ fn parse_ascii_i32(b: &[u8]) -> Option<i32> {
     Some(if neg { -u } else { u })
 }
 
-/// Paired or single-file output sink (supports interleaved single file or split R1/R2 files).
+/// Paired or single-file output sink (supports interleaved single file or split R1/R2 files,
+/// writing FASTA when the output path has a FASTA extension and FASTQ otherwise).
 pub struct PairWriter {
     w1: Option<Box<dyn Write + Send>>,
     w2: Option<Box<dyn Write + Send>>,
+    fasta1: bool,
+    fasta2: bool,
 }
 
 impl PairWriter {
     pub fn open(out1: Option<&str>, out2: Option<&str>, zip_level: i32) -> io::Result<Self> {
+        let fasta1 = out1.map_or(false, wants_fasta_output);
+        let fasta2 = out2.map_or(false, wants_fasta_output);
         let w1 = match out1 {
             Some(p) => Some(open_output_stream(p, zip_level)?),
             None => None,
@@ -877,7 +1055,12 @@ impl PairWriter {
             Some(p) => Some(open_output_stream(p, zip_level)?),
             None => None,
         };
-        Ok(Self { w1, w2 })
+        Ok(Self {
+            w1,
+            w2,
+            fasta1,
+            fasta2,
+        })
     }
 
     pub fn is_active(&self) -> bool {
@@ -886,12 +1069,12 @@ impl PairWriter {
 
     pub fn write_unit(&mut self, r1: &FastqRecord, r2: Option<&FastqRecord>) -> io::Result<()> {
         if let Some(ref mut w1) = self.w1 {
-            r1.write_to(w1)?;
+            r1.write_formatted(w1, self.fasta1)?;
             if let Some(rec2) = r2 {
                 if let Some(ref mut w2) = self.w2 {
-                    rec2.write_to(w2)?;
+                    rec2.write_formatted(w2, self.fasta2)?;
                 } else {
-                    rec2.write_to(w1)?;
+                    rec2.write_formatted(w1, self.fasta1)?;
                 }
             }
         }
