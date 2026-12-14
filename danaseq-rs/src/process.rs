@@ -33,8 +33,29 @@ struct Rusage {
     ru_nivcsw: i64,
 }
 
+const RUSAGE_SELF: i32 = 0;
+
 extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
+    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+}
+
+fn timeval_to_secs(tv: Timeval) -> f64 {
+    (tv.tv_sec as f64) + (tv.tv_usec as f64) * 1e-6
+}
+
+fn self_rusage() -> Option<(f64, f64, u64)> {
+    let mut rusage = Rusage::default();
+    let ret = unsafe { getrusage(RUSAGE_SELF, &mut rusage) };
+    if ret == 0 {
+        Some((
+            timeval_to_secs(rusage.ru_utime),
+            timeval_to_secs(rusage.ru_stime),
+            rusage.ru_maxrss.max(0) as u64,
+        ))
+    } else {
+        None
+    }
 }
 
 /// Resource and timing metrics captured for a single subprocess stage.
@@ -110,8 +131,8 @@ pub fn run_stage(
         128 + (status_raw & 0x7f)
     };
 
-    let user_sec = (rusage.ru_utime.tv_sec as f64) + (rusage.ru_utime.tv_usec as f64) * 1e-6;
-    let sys_sec = (rusage.ru_stime.tv_sec as f64) + (rusage.ru_stime.tv_usec as f64) * 1e-6;
+    let user_sec = timeval_to_secs(rusage.ru_utime);
+    let sys_sec = timeval_to_secs(rusage.ru_stime);
     let peak_rss_kb = rusage.ru_maxrss.max(0) as u64;
     let peak_rss_mb = (peak_rss_kb as f64) / 1024.0;
 
@@ -133,21 +154,53 @@ pub fn run_stage(
     })
 }
 
-/// Creates a synthetic stage record for in-process pure-Rust steps (e.g. tblout conversion, bin FASTA export).
-pub fn in_process_stage(name: &str, tool: &str, wall_sec: f64, note: Option<String>) -> StageRecord {
-    StageRecord {
-        name: name.to_string(),
-        tool: tool.to_string(),
-        command: vec![format!("danaseq-rs::{}", name)],
-        status: "ok".to_string(),
-        exit_code: 0,
-        wall_sec,
-        user_sec: wall_sec,
-        sys_sec: 0.0,
-        peak_rss_kb: read_self_vmhwm_kb(),
-        peak_rss_mb: (read_self_vmhwm_kb() as f64) / 1024.0,
-        log_path: None,
-        note,
+/// Captures wall clock and `getrusage(RUSAGE_SELF)` CPU deltas around an in-process step.
+#[derive(Debug, Clone, Copy)]
+pub struct InProcessTimer {
+    start_wall: Instant,
+    start_cpu: Option<(f64, f64)>,
+}
+
+impl InProcessTimer {
+    /// Records the start wall time and current process user/system CPU times.
+    pub fn start() -> Self {
+        let start_cpu = self_rusage().map(|(u, s, _)| (u, s));
+        Self {
+            start_wall: Instant::now(),
+            start_cpu,
+        }
+    }
+
+    /// Finalizes a stage record using measured `getrusage(RUSAGE_SELF)` user/sys CPU deltas
+    /// and a single `VmHWM` read (falling back to `ru_maxrss` when `/proc/self/status` is unavailable).
+    pub fn finish(self, name: &str, tool: &str, note: Option<String>) -> StageRecord {
+        let wall_sec = self.start_wall.elapsed().as_secs_f64();
+        let end_ru = self_rusage();
+        let (user_sec, sys_sec) = match (self.start_cpu, end_ru) {
+            (Some((u0, s0)), Some((u1, s1, _))) => ((u1 - u0).max(0.0), (s1 - s0).max(0.0)),
+            _ => (0.0, 0.0),
+        };
+        let mut peak_rss_kb = read_self_vmhwm_kb();
+        if peak_rss_kb == 0 {
+            if let Some((_, _, maxrss)) = end_ru {
+                peak_rss_kb = maxrss;
+            }
+        }
+        let peak_rss_mb = (peak_rss_kb as f64) / 1024.0;
+        StageRecord {
+            name: name.to_string(),
+            tool: tool.to_string(),
+            command: vec![format!("danaseq-rs::{}", name)],
+            status: "ok".to_string(),
+            exit_code: 0,
+            wall_sec,
+            user_sec,
+            sys_sec,
+            peak_rss_kb,
+            peak_rss_mb,
+            log_path: None,
+            note,
+        }
     }
 }
 

@@ -405,3 +405,177 @@ fn post_peel_empty_binner_is_omitted_from_trace_binners_used() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bin_specs_use_repeated_flags_support_equals_and_validate_commas_and_bams() {
+    let root = unique_dir("bins_special_chars");
+
+    write_fake_tool(
+        &root,
+        "covdepth-rs",
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > covdepth.args\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; printf 'contigName\\tcontigLen\\ttotalAvgDepth\\ts1.bam\\ts1.bam-var\\nc1\\t12\\t10.0\\t10.0\\t0.0\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "eukscreen-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "orfcall-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -a) shift; printf '>c1_1\\nM*\\n' > \"$1\" ;;\n\
+             -o) shift; printf '##gff-version 3\\n' > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "hmmscan-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "metabat-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; printf 'c1\\tbin1\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "semibin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--out\" ]; then shift; printf 'c1\\tbin2\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "comebin-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "nclb-peel-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; printf 'c1\\tbin1\\n' > \"$1\" ;;\n\
+             --report) shift; printf '{}' > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "binette-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --out) shift; : > \"$1\" ;;\n\
+             --summary-tsv) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "magscot-rs",
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > magscot.args\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; : > \"$1\" ;;\n\
+             --summary) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(&root, "checkm-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "rrna-sort-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "mge-scan-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "bgc-defense-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(&root, "vizprep-rs", "#!/bin/sh\nexit 0\n");
+
+    fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+    fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+    let special_bam = root.join("sample,1=lane2.bam");
+    fs::write(&special_bam, b"BAM").unwrap();
+
+    // 1) Outdir containing '=' and BAM file containing ',' and '=' must succeed,
+    //    passing separate `--bins <name>=<path>` flags to magscot-rs and the intact BAM path to covdepth-rs.
+    let out_eq = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "input.fa",
+            "--bams",
+            "sample,1=lane2.bam",
+            "--markers",
+            "pre_markers.json",
+            "--outdir",
+            "out=run1",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
+    assert!(out_eq.status.success(), "pipeline with '=' outdir failed: {stderr_eq}");
+
+    let cov_args = fs::read_to_string(root.join("covdepth.args")).unwrap();
+    assert!(
+        cov_args.lines().any(|l| l == "sample,1=lane2.bam"),
+        "expected intact comma+equals BAM path in covdepth args:\n{cov_args}"
+    );
+
+    let magscot_args = fs::read_to_string(root.join("magscot.args")).unwrap();
+    let magscot_lines: Vec<&str> = magscot_args.lines().collect();
+    assert!(
+        magscot_lines
+            .windows(2)
+            .any(|w| w == ["--bins", "metabat_rs=out=run1/05_peel/metabat_rs_peeled.tsv"]),
+        "expected separate --bins flag for metabat_rs:\n{magscot_args}"
+    );
+    assert!(
+        magscot_lines
+            .windows(2)
+            .any(|w| w == ["--bins", "semibin_rs=out=run1/05_peel/semibin_rs_peeled.tsv"]),
+        "expected separate --bins flag for semibin_rs:\n{magscot_args}"
+    );
+
+    // 2) Outdir containing ',' fails with a clear diagnostic instead of silently splitting args in magscot-rs.
+    let out_comma = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "input.fa",
+            "--bams",
+            "sample,1=lane2.bam",
+            "--markers",
+            "pre_markers.json",
+            "--outdir",
+            "out,run2",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_comma.status.success());
+    let stderr_comma = String::from_utf8_lossy(&out_comma.stderr);
+    assert!(
+        stderr_comma.contains("','"),
+        "expected clear comma validation error, got: {stderr_comma}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -552,10 +552,38 @@ fn test_prodigal_meta_multithread_determinism_and_flags() {
     }
 }
 
+fn resolve_system_prodigal(prodigal_bin: &std::path::Path, require_upstream: bool) -> Result<bool, String> {
+    if prodigal_bin.exists() {
+        Ok(true)
+    } else if require_upstream {
+        Err(format!(
+            "REQUIRE_UPSTREAM_PRODIGAL=1 is set, but {} was not found",
+            prodigal_bin.display()
+        ))
+    } else {
+        Ok(false)
+    }
+}
+
+#[test]
+fn test_require_upstream_prodigal_guard() {
+    let missing = std::path::Path::new("/nonexistent/prodigal-binary-for-test");
+    assert_eq!(resolve_system_prodigal(missing, false).unwrap(), false);
+    let err = resolve_system_prodigal(missing, true).unwrap_err();
+    assert!(err.contains("REQUIRE_UPSTREAM_PRODIGAL=1"), "{err}");
+}
+
 #[test]
 fn test_prodigal_meta_exact_parity_with_system_prodigal() {
     let prodigal_bin = std::path::Path::new("/usr/bin/prodigal");
-    if !prodigal_bin.exists() {
+    let require_upstream = std::env::var("REQUIRE_UPSTREAM_PRODIGAL")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    if !resolve_system_prodigal(prodigal_bin, require_upstream).unwrap_or_else(|e| panic!("{e}")) {
+        eprintln!(
+            "skipping system Prodigal parity test: {} not found (set REQUIRE_UPSTREAM_PRODIGAL=1 to fail)",
+            prodigal_bin.display()
+        );
         return;
     }
 
@@ -588,24 +616,31 @@ fn test_prodigal_meta_exact_parity_with_system_prodigal() {
     let mut rust_faa = Vec::new();
     write_faa(&mut rust_faa, &contigs, &rust_res).unwrap();
     let rust_faa_s = String::from_utf8(rust_faa).unwrap();
+    let mut rust_gff = Vec::new();
+    write_gff3(&mut rust_gff, &contigs, &rust_res).unwrap();
+    let rust_gff_s = String::from_utf8(rust_gff).unwrap();
 
     // Run /usr/bin/prodigal -p meta on the exact same FASTA via temp files.
     let pid = std::process::id();
     let tmp_fa = std::env::temp_dir().join(format!("orfcall_parity_test_{}.fa", pid));
     let tmp_faa = std::env::temp_dir().join(format!("orfcall_parity_test_{}.faa", pid));
+    let tmp_gff = std::env::temp_dir().join(format!("orfcall_parity_test_{}.gff", pid));
     std::fs::write(&tmp_fa, &fasta_text).unwrap();
     let status = std::process::Command::new(prodigal_bin)
-        .args(["-p", "meta", "-q", "-i"])
+        .args(["-p", "meta", "-f", "gff", "-q", "-i"])
         .arg(&tmp_fa)
         .arg("-a")
         .arg(&tmp_faa)
-        .args(["-o", "/dev/null"])
+        .arg("-o")
+        .arg(&tmp_gff)
         .status()
         .expect("run /usr/bin/prodigal");
     assert!(status.success());
     let ref_faa_s = std::fs::read_to_string(&tmp_faa).unwrap();
+    let ref_gff_s = std::fs::read_to_string(&tmp_gff).unwrap();
     let _ = std::fs::remove_file(&tmp_fa);
     let _ = std::fs::remove_file(&tmp_faa);
+    let _ = std::fs::remove_file(&tmp_gff);
 
     fn parse_faa(text: &str) -> Vec<(String, usize, usize, i8, String)> {
         let mut out = Vec::new();
@@ -633,10 +668,27 @@ fn test_prodigal_meta_exact_parity_with_system_prodigal() {
         out
     }
 
+    fn parse_model_data(gff: &str) -> Vec<String> {
+        gff.lines()
+            .filter_map(|l| l.strip_prefix("# Model Data:"))
+            .map(|rest| {
+                // Compare gc_cont/transl_table/uses_sd fields regardless of version/run_type prefix.
+                rest.find("gc_cont=")
+                    .map(|idx| rest[idx..].trim().to_string())
+                    .unwrap_or_else(|| rest.trim().to_string())
+            })
+            .collect()
+    }
+
     let ref_genes = parse_faa(&ref_faa_s);
     let cand_genes = parse_faa(&rust_faa_s);
     assert!(!ref_genes.is_empty());
     assert_eq!(ref_genes, cand_genes, "exact coordinate and AA parity mismatch");
+    assert_eq!(
+        parse_model_data(&ref_gff_s),
+        parse_model_data(&rust_gff_s),
+        "# Model Data header mismatch vs system Prodigal"
+    );
 }
 
 #[test]
@@ -769,4 +821,143 @@ fn test_code4_prodigal_meta_low_gc_density() {
         "expected >= 80% coding density with Prodigal-meta table 4, got {:.1}%",
         density * 100.0
     );
+}
+
+#[test]
+fn test_fasta_ignores_non_alphabetic_chars_like_prodigal() {
+    let clean = concat!(
+        "TTAGCGAGGAGGTATA",
+        "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCG",
+        "GGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTT",
+        "TCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTG",
+        "GCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGG",
+        "CAGGTGGCCACCGTCCTCTCTGCCCCCGCCAAAATCACCAACCACCTGGTGGCGATGATT",
+        "GAAAAAACCATTAGCGGCCAGGATGCTTTACCCAATATCAGCGATGCCGAACGTATTTTT",
+        "GCCGAACTTTTGACGGGACTCGCCGCCGCCCAGCCGGGGTTCCCGCTGGCGCAATTGAAA",
+        "ACTTTCGTCGATCAGGAATTTGCCCAAATAAAACATGTCCTGCATGGCATTAGTTTGTTG",
+        "GGGCAGTGCCCGGATAGCATCAACGCTGCGCTGATTTGCCGTGGCGAGAAAATGTCGATC",
+        "GCCATTATGGCCGGCGTATTAGAAGCGCGCGGTCACAACGTTACTGTTATCGATCCGGTC",
+        "TAA",
+        "ACACACACACAC"
+    );
+    // Insert alignment gaps, digits, periods, asterisks, and spaces around and inside the sequence.
+    let noisy = format!(
+        "---123...*** {} 456---{}***...789",
+        &clean[..200],
+        &clean[200..]
+    );
+    let fa_clean = format!(">c1\n{}\n", clean);
+    let fa_noisy = format!(">c1\n{}\n", noisy);
+
+    let c_clean = read_fasta(Cursor::new(fa_clean.as_bytes())).unwrap();
+    let c_noisy = read_fasta(Cursor::new(fa_noisy.as_bytes())).unwrap();
+    assert_eq!(c_noisy[0].len(), c_clean[0].len());
+    assert_eq!(c_noisy[0].seq, c_clean[0].seq);
+
+    // Alphabetic IUPAC ambiguity characters remain encoded as N.
+    let iupac = read_fasta(Cursor::new(b">amb\nA-C*G.T12NRY\n".as_slice())).unwrap();
+    assert_eq!(iupac[0].len(), 7);
+    assert_eq!(iupac[0].acgt_count, 4);
+
+    // Gene coordinates must be identical with and without non-alphabetic characters.
+    let cfg = CallConfig {
+        threads: 1,
+        ..CallConfig::default()
+    };
+    let r_clean = call_all_prodigal_meta(&c_clean, &cfg);
+    let r_noisy = call_all_prodigal_meta(&c_noisy, &cfg);
+    assert_eq!(r_clean[0].genes.len(), r_noisy[0].genes.len());
+    assert!(!r_clean[0].genes.is_empty());
+    for (a, b) in r_clean[0].genes.iter().zip(r_noisy[0].genes.iter()) {
+        assert_eq!((a.start, a.end, a.strand), (b.start, b.end, b.strand));
+    }
+}
+
+#[test]
+fn test_prodigal_meta_golden_parity_and_gff_model_data() {
+    // Self-contained golden test verified against Prodigal 2.6.3 `-p meta -f gff`.
+    let thr_a = concat!(
+        "TTAGCGAGGAGGTATA",
+        "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCG",
+        "GGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTT",
+        "TCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTG",
+        "GCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGG",
+        "CAGGTGGCCACCGTCCTCTCTGCCCCCGCCAAAATCACCAACCACCTGGTGGCGATGATT",
+        "GAAAAAACCATTAGCGGCCAGGATGCTTTACCCAATATCAGCGATGCCGAACGTATTTTT",
+        "GCCGAACTTTTGACGGGACTCGCCGCCGCCCAGCCGGGGTTCCCGCTGGCGCAATTGAAA",
+        "ACTTTCGTCGATCAGGAATTTGCCCAAATAAAACATGTCCTGCATGGCATTAGTTTGTTG",
+        "GGGCAGTGCCCGGATAGCATCAACGCTGCGCTGATTTGCCGTGGCGAGAAAATGTCGATC",
+        "GCCATTATGGCCGGCGTATTAGAAGCGCGCGGTCACAACGTTACTGTTATCGATCCGGTC",
+        "TAA",
+        "ACACACACACAC"
+    );
+    let fasta = format!(">short_fallback\nAAAA\n>ecoli_thrA_frag\n{}\n", thr_a);
+    let contigs = read_fasta(Cursor::new(fasta.as_bytes())).unwrap();
+    let cfg = CallConfig {
+        threads: 1,
+        ..CallConfig::default()
+    };
+    let results = call_all_prodigal_meta(&contigs, &cfg);
+
+    // Fallback contig has 0 genes and uses Prodigal model 0 (gc=29.30, transl_table=4, uses_sd=1).
+    assert!(results[0].genes.is_empty());
+    assert_eq!(results[0].code, GeneticCode::Code4);
+    assert!(results[0].uses_sd);
+
+    // Golden CDS coordinate & protein parity on ecoli_thrA_frag.
+    assert_eq!(results[1].genes.len(), 1);
+    let g = &results[1].genes[0];
+    assert_eq!((g.start_1based(), g.end_1based(), g.strand), (164, 619, 1));
+    let mut faa = Vec::new();
+    write_faa(&mut faa, &contigs, &results).unwrap();
+    let faa_s = String::from_utf8(faa).unwrap();
+    let aa_seq: String = faa_s
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .collect::<Vec<_>>()
+        .join("");
+    assert_eq!(
+        aa_seq,
+        "MRVLKFGGTSVANAERFLRVADILESNARQGQVATVLSAPAKITNHLVAMIEKTISGQDA\
+         LPNISDAERIFAELLTGLAAAQPGFPLAQLKTFVDQEFAQIKHVLHGISLLGQCPDSINA\
+         ALICRGEKMSIAIMAGVLEARGHNVTVIDPV*"
+    );
+
+    // GFF # Model Data uses winning Prodigal model GC (50.70, not raw contig GC 52.14)
+    // and model 0 fallback (gc_cont=29.30;transl_table=4;uses_sd=1).
+    let mut gff = Vec::new();
+    write_gff3(&mut gff, &contigs, &results).unwrap();
+    let gff_s = String::from_utf8(gff).unwrap();
+    let model_lines: Vec<&str> = gff_s
+        .lines()
+        .filter(|l| l.starts_with("# Model Data:"))
+        .collect();
+    assert_eq!(model_lines.len(), 2, "{gff_s}");
+    assert!(
+        model_lines[0].ends_with("gc_cont=29.30;transl_table=4;uses_sd=1"),
+        "unexpected fallback Model Data: {}",
+        model_lines[0]
+    );
+    assert!(
+        model_lines[1].ends_with("gc_cont=50.70;transl_table=11;uses_sd=1"),
+        "unexpected winning Model Data: {}",
+        model_lines[1]
+    );
+}
+
+#[test]
+fn test_help_documents_caller_backends() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orfcall-rs"))
+        .arg("--help")
+        .output()
+        .expect("run orfcall-rs --help");
+    assert!(out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("Prodigal-meta-exact"), "{text}");
+    assert!(text.contains("custom DP/EM caller"), "{text}");
+    assert!(text.contains("15/25/111"), "{text}");
 }

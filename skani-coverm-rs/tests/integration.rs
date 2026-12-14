@@ -1755,3 +1755,71 @@ fn skani_triangle_cli_defaults_to_phylip_ani_and_supports_sparse_and_distance() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coverm_exact_one_flag_value_means_one_percent_not_hundred_percent() {
+    let dir = unique_tmp_dir("coverm_exact_one_pct");
+    // 2000 bp contig with one 100 bp read: 50M50S (50% aligned), NM:i:5 (90% identity over 50 bp),
+    // covering 50/2000 = 2.5% of the contig.
+    // All three thresholds set to exact `1` (meaning 1%) must keep the read and the contig.
+    let seq100 = "A".repeat(100);
+    let qual100 = "I".repeat(100);
+    let sam_path = dir.join("exact_one.sam");
+    let sam_txt = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:2000\n\
+         r1\t0\tc1\t1\t60\t50M50S\t*\t0\t0\t{seq100}\t{qual100}\tNM:i:5\n"
+    );
+    fs::write(&sam_path, sam_txt).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+    let out = std::process::Command::new(bin)
+        .args([
+            "coverm-contig",
+            "--contig-end-exclusion",
+            "0",
+            "--min-covered-fraction",
+            "1",
+            "--min-read-percent-identity",
+            "1",
+            "--min-read-aligned-percent",
+            "1",
+            "-b",
+        ])
+        .arg(&sam_path)
+        .output()
+        .expect("run coverm-contig with exact 1 flags");
+    assert!(
+        out.status.success(),
+        "coverm-contig failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let cols: Vec<&str> = stdout.lines().nth(1).unwrap().split('\t').collect();
+    let mean: f64 = cols[1].parse().unwrap();
+    // 50 covered bases / 2000 bp = 0.025
+    assert!(
+        (mean - 0.025).abs() < 1e-6,
+        "exact `1` must mean 1% (not 100%), expected mean 0.025, got {mean}"
+    );
+
+    // Passing `100` for --min-covered-fraction still requires 100% coverage and zeroes the contig.
+    let out_100 = std::process::Command::new(bin)
+        .args([
+            "coverm-contig",
+            "--contig-end-exclusion",
+            "0",
+            "--min-covered-fraction",
+            "100",
+            "-b",
+        ])
+        .arg(&sam_path)
+        .output()
+        .expect("run coverm-contig with --min-covered-fraction 100");
+    assert!(out_100.status.success());
+    let stdout_100 = String::from_utf8(out_100.stdout).unwrap();
+    let cols_100: Vec<&str> = stdout_100.lines().nth(1).unwrap().split('\t').collect();
+    let mean_100: f64 = cols_100[1].parse().unwrap();
+    assert_eq!(mean_100, 0.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

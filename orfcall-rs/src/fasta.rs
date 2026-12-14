@@ -130,7 +130,9 @@ pub fn read_fasta<R: Read>(reader: R) -> io::Result<Vec<Contig>> {
         } else if cur_id.is_some() {
             cur_seq.reserve(line.len());
             for &ch in &line {
-                if ch.is_ascii_whitespace() {
+                // Skip non-alphabetic characters (whitespace, gaps '-', '*', '.', digits)
+                // to match Prodigal's isalpha sequence filtering.
+                if !ch.is_ascii_alphabetic() {
                     continue;
                 }
                 let enc = encode_base(ch);

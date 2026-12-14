@@ -117,6 +117,8 @@ pub struct ContigResult {
     pub contig_index: usize,
     pub code: GeneticCode,
     pub uses_sd: bool,
+    /// GC fraction (`0.0..=1.0`) of the selected model when available (e.g. Prodigal-meta model GC).
+    pub model_gc: Option<f64>,
     pub dp_score: f64,
     pub genes: Vec<PredictedGene>,
 }
@@ -173,6 +175,7 @@ fn call_contig_with_bin(
             contig_index: contig.index,
             code,
             uses_sd: bin.uses_sd,
+            model_gc: None,
             dp_score: 0.0,
             genes: Vec::new(),
         };
@@ -217,6 +220,7 @@ fn call_contig_with_bin(
         contig_index: contig.index,
         code,
         uses_sd: bin.uses_sd,
+        model_gc: None,
         dp_score,
         genes,
     }

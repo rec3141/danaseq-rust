@@ -35,8 +35,12 @@ fn print_help() {
            -d, --nucleotides <FILE>    Write gene nucleotide sequences FASTA (.fna)\n\
            -o, --gff <FILE>            Write gene coordinates in GFF3 format (.gff3)\n\
            -g, --code <CODE>           Genetic code: 11, 4, 15, 25, 111, or auto (default: 11)\n\
+                                       Default -g 11, -g 4, and --auto-code (codes 11/4) use the\n\
+                                       Prodigal-meta-exact caller; codes 15/25/111 and --fast use\n\
+                                       the custom DP/EM caller (beta)\n\
                --auto-code             Alias for -g auto (detect 11/4/15/111 automatically)\n\
-               --fast                  Use the fast EM engine instead of Prodigal 50-model metagenomic mode\n\
+               --fast                  Use the custom DP/EM caller (beta) instead of the\n\
+                                       Prodigal-meta-exact 50-model caller\n\
                --min-gene-bp <N>       Minimum complete gene length in bp (default: 90)\n\
                --min-edge-bp <N>       Minimum partial edge gene length in bp (default: 60)\n\
            -t, --threads <N>           Number of worker threads (default: 2)\n\

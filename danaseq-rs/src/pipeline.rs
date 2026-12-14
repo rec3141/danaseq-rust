@@ -6,7 +6,7 @@ use crate::fasta::{
 };
 use crate::json::{escape_str, format_opt_str, format_str_array};
 use crate::markers::{tblout_to_markers_json, write_embedded_marker_sets};
-use crate::process::{in_process_stage, run_stage, StageRecord};
+use crate::process::{run_stage, InProcessTimer, StageRecord};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,6 +93,23 @@ fn reset_stage_dir(dir: &Path) -> Result<(), String> {
     }
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create {}: {}", dir.display(), e))
+}
+
+/// Formats a `<name>=<path>` bin specification and validates delimiter constraints
+/// for the target CLI parser.
+fn format_bin_spec(name: &str, path: &Path, allow_comma_in_path: bool) -> Result<String, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.contains('=') || clean_name.contains(',') {
+        return Err(format!("invalid binner label for --bins spec: '{}'", name));
+    }
+    let path_str = path.display().to_string();
+    if !allow_comma_in_path && path_str.contains(',') {
+        return Err(format!(
+            "bin path for '{}' contains ',', which magscot-rs --bins splits on: {}",
+            clean_name, path_str
+        ));
+    }
+    Ok(format!("{}={}", clean_name, path_str))
 }
 
 fn count_binned_contigs(tsv: &Path) -> usize {
@@ -458,17 +475,16 @@ fn run_mag_pipeline_stages(
     let s2_dir = cfg.outdir.join("02_orfcall");
     reset_stage_dir(&s2_dir)?;
     let contigs_1kb = s2_dir.join("contigs_1kb.fa");
-    let t_filt = Instant::now();
+    let t_filt = InProcessTimer::start();
     let (kept_n, kept_bp, tot_n, _tot_bp) =
         filter_fasta_min_len(&active_fasta, &contigs_1kb, cfg.min_contig_len)?;
     let orf_input = if kept_n == tot_n {
         let _ = fs::remove_file(&contigs_1kb);
         active_fasta.clone()
     } else {
-        let rec = in_process_stage(
+        let rec = t_filt.finish(
             "02a_filter_1kb",
             "danaseq-rs",
-            t_filt.elapsed().as_secs_f64(),
             Some(format!(
                 "kept {}/{} contigs ({} bp) >= {} bp",
                 kept_n, tot_n, kept_bp, cfg.min_contig_len
@@ -560,12 +576,11 @@ fn run_mag_pipeline_stages(
         state.hmm_db_used = Some(hmm_db);
         hmmscan_produced_tbl = markers_tbl.is_file();
 
-        let t_conv = Instant::now();
+        let t_conv = InProcessTimer::start();
         let conv_stats = tblout_to_markers_json(&markers_tbl, &markers_json, 1e-5)?;
-        let rec = in_process_stage(
+        let rec = t_conv.finish(
             "03b_markers_json",
             "danaseq-rs",
-            t_conv.elapsed().as_secs_f64(),
             Some(format!(
                 "rows={} proteins={} contigs={} marker_entries={}",
                 conv_stats.total_rows,
@@ -818,20 +833,24 @@ fn run_mag_pipeline_stages(
     )?;
     record_stage_or_fail(stages, rec, true)?;
 
-    // 6b. magscot-rs consensus
+    // 6b. magscot-rs consensus (pass one --bins <name>=<path> flag per binner).
     let magscot_tsv = s6_dir.join("magscot_rs.tsv");
     let magscot_summary = s6_dir.join("magscot_rs_summary.tsv");
-    let bins_spec: String = peeled_outputs
-        .iter()
-        .map(|(n, p)| format!("{}={}", n, p.display()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let magscot_args = vec![
-        "consensus".to_string(),
-        "--bins".to_string(),
-        bins_spec,
+    let markers_str = markers_json.display().to_string();
+    if markers_str.contains(',') {
+        return Err(format!(
+            "markers path contains ',', which magscot-rs --markers splits on: {}",
+            markers_str
+        ));
+    }
+    let mut magscot_args = vec!["consensus".to_string()];
+    for (n, p) in &peeled_outputs {
+        magscot_args.push("--bins".to_string());
+        magscot_args.push(format_bin_spec(n, p, false)?);
+    }
+    magscot_args.extend([
         "--markers".to_string(),
-        markers_json.display().to_string(),
+        markers_str,
         "--marker-sets".to_string(),
         marker_sets_path.display().to_string(),
         "--fasta".to_string(),
@@ -843,7 +862,7 @@ fn run_mag_pipeline_stages(
         "--refine".to_string(),
         "--threads".to_string(),
         t_str.clone(),
-    ];
+    ]);
     let rec = run_stage(
         "06b_magscot_rs",
         "magscot-rs",
@@ -854,17 +873,16 @@ fn run_mag_pipeline_stages(
     record_stage_or_fail(stages, rec, true)?;
 
     // 6c. Extract per-bin FASTA files for binette_rs and magscot_rs.
-    let t_ext = Instant::now();
+    let t_ext = InProcessTimer::start();
     let binette_bins_dir = s6_dir.join("binette_rs_bins");
     let magscot_bins_dir = s6_dir.join("magscot_rs_bins");
     let (n_bin_b, n_ctg_b, bp_b) =
         extract_bins_fasta(&cfg.fasta, &binette_tsv, &binette_bins_dir)?;
     let (n_bin_m, n_ctg_m, bp_m) =
         extract_bins_fasta(&cfg.fasta, &magscot_tsv, &magscot_bins_dir)?;
-    let rec = in_process_stage(
+    let rec = t_ext.finish(
         "06c_extract_bins",
         "danaseq-rs",
-        t_ext.elapsed().as_secs_f64(),
         Some(format!(
             "binette_rs: {} bins ({} contigs, {} bp); magscot_rs: {} bins ({} contigs, {} bp)",
             n_bin_b, n_ctg_b, bp_b, n_bin_m, n_ctg_m, bp_m
@@ -996,9 +1014,9 @@ fn run_mag_pipeline_stages(
         "--depths".to_string(),
         depths_path.display().to_string(),
         "--bins".to_string(),
-        format!("binette_rs={}", binette_tsv.display()),
+        format_bin_spec("binette_rs", &binette_tsv, true)?,
         "--bins".to_string(),
-        format!("magscot_rs={}", magscot_tsv.display()),
+        format_bin_spec("magscot_rs", &magscot_tsv, true)?,
         "--primary-binner".to_string(),
         "binette_rs".to_string(),
         "-t".to_string(),
@@ -1080,5 +1098,27 @@ mod tests {
         assert!(auto.contains(field));
         assert_eq!(auto.replacen(field, "", 1), default);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_bin_spec_validates_labels_and_commas() {
+        // Paths containing '=' are valid because consumers split on the first '='.
+        assert_eq!(
+            format_bin_spec("metabat_rs", Path::new("/tmp/run=1/metabat.tsv"), false).unwrap(),
+            "metabat_rs=/tmp/run=1/metabat.tsv"
+        );
+        // Paths containing ',' are rejected for comma-splitting consumers (magscot-rs)
+        // and allowed for repeated-flag consumers (vizprep-rs).
+        let err = format_bin_spec("metabat_rs", Path::new("/tmp/run,1/metabat.tsv"), false)
+            .unwrap_err();
+        assert!(err.contains("','"), "{err}");
+        assert_eq!(
+            format_bin_spec("binette_rs", Path::new("/tmp/run,1/binette.tsv"), true).unwrap(),
+            "binette_rs=/tmp/run,1/binette.tsv"
+        );
+        // Invalid labels with '=' or ',' or empty are rejected.
+        assert!(format_bin_spec("", Path::new("a.tsv"), true).is_err());
+        assert!(format_bin_spec("bad=name", Path::new("a.tsv"), true).is_err());
+        assert!(format_bin_spec("bad,name", Path::new("a.tsv"), true).is_err());
     }
 }

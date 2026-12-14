@@ -100,7 +100,10 @@ fn parse_pct_or_frac(s: &str, name: &str) -> Result<f64, String> {
     let v: f64 = s
         .parse()
         .map_err(|_| format!("invalid float for {}: {}", name, s))?;
-    if v > 0.0 && v <= 1.0 {
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!("{} must be in [0, 100], got {}", name, s));
+    }
+    if v > 0.0 && v < 1.0 {
         Ok(v * 100.0)
     } else {
         Ok(v)
@@ -111,7 +114,10 @@ fn parse_frac_or_pct(s: &str, name: &str) -> Result<f64, String> {
     let v: f64 = s
         .parse()
         .map_err(|_| format!("invalid float for {}: {}", name, s))?;
-    if v > 1.0 {
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!("{} must be in [0, 100], got {}", name, s));
+    }
+    if v >= 1.0 {
         Ok(v / 100.0)
     } else {
         Ok(v)
@@ -953,5 +959,31 @@ fn main() {
     if let Err(err) = result {
         eprintln!("[skani-coverm-rs] error: {}", err);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_frac_or_pct, parse_pct_or_frac};
+
+    #[test]
+    fn coverm_percent_parsers_treat_exact_one_as_one_percent() {
+        assert!((parse_pct_or_frac("0", "--flag").unwrap() - 0.0).abs() < 1e-12);
+        assert!((parse_pct_or_frac("0.95", "--flag").unwrap() - 95.0).abs() < 1e-12);
+        assert!((parse_pct_or_frac("1", "--flag").unwrap() - 1.0).abs() < 1e-12);
+        assert!((parse_pct_or_frac("1.0", "--flag").unwrap() - 1.0).abs() < 1e-12);
+        assert!((parse_pct_or_frac("95", "--flag").unwrap() - 95.0).abs() < 1e-12);
+        assert!((parse_pct_or_frac("100", "--flag").unwrap() - 100.0).abs() < 1e-12);
+        assert!(parse_pct_or_frac("-1", "--flag").is_err());
+        assert!(parse_pct_or_frac("101", "--flag").is_err());
+
+        assert!((parse_frac_or_pct("0", "--flag").unwrap() - 0.0).abs() < 1e-12);
+        assert!((parse_frac_or_pct("0.1", "--flag").unwrap() - 0.1).abs() < 1e-12);
+        assert!((parse_frac_or_pct("1", "--flag").unwrap() - 0.01).abs() < 1e-12);
+        assert!((parse_frac_or_pct("1.0", "--flag").unwrap() - 0.01).abs() < 1e-12);
+        assert!((parse_frac_or_pct("10", "--flag").unwrap() - 0.10).abs() < 1e-12);
+        assert!((parse_frac_or_pct("100", "--flag").unwrap() - 1.0).abs() < 1e-12);
+        assert!(parse_frac_or_pct("-0.5", "--flag").is_err());
+        assert!(parse_frac_or_pct("100.1", "--flag").is_err());
     }
 }

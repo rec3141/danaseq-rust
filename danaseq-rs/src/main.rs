@@ -13,7 +13,7 @@ mod shims;
 
 use pipeline::{default_crates_root, run_mag_pipeline, MagRunConfig};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process as std_process;
 
 fn print_usage() {
@@ -33,7 +33,7 @@ fn print_usage() {
          MAG-RUN OPTIONS:\n\
            --fasta <FILE>           Input assembly contigs FASTA (required)\n\
            --depths <FILE>          MetaBAT2 JGI depths.txt or contig-depth TSV\n\
-           --bams <FILE[,FILE...]>  Optional BAM/SAM/PAF files (runs covdepth-rs if --depths omitted)\n\
+           --bams <FILE[,FILE...]>  Optional BAM/SAM/PAF files; repeatable (runs covdepth-rs if --depths omitted)\n\
            --outdir <DIR>           Output directory for all 8 stages & pipeline_trace.json (required)\n\
            --threads, -t <INT>      Worker threads per stage [default: 4]\n\
            --hmm-db <FILE>          CheckM1 207-marker HMM DB [default: $DANASEQ_HMM_DB]\n\
@@ -57,6 +57,26 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
     args.get(*idx)
         .cloned()
         .ok_or_else(|| format!("missing value for {}", flag))
+}
+
+/// Appends one or more BAM/SAM/PAF paths from a `--bams` argument.
+/// If the raw value names an existing path (even if it contains `,` or `=`), it is kept intact;
+/// otherwise comma-separated entries are split for backwards compatibility.
+fn parse_bams_arg(val: &str, out: &mut Vec<PathBuf>) {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if Path::new(trimmed).exists() {
+        out.push(PathBuf::from(trimmed));
+        return;
+    }
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if !p.is_empty() {
+            out.push(PathBuf::from(p));
+        }
+    }
 }
 
 fn run_cli() -> Result<(), String> {
@@ -174,14 +194,9 @@ fn run_cli() -> Result<(), String> {
                     "--depths" | "-a" => {
                         depths = Some(PathBuf::from(next_arg(rest, &mut i, "--depths")?))
                     }
-                    "--bams" => {
+                    "--bams" | "--bam" => {
                         let val = next_arg(rest, &mut i, "--bams")?;
-                        for part in val.split(',') {
-                            let trimmed = part.trim();
-                            if !trimmed.is_empty() {
-                                bams.push(PathBuf::from(trimmed));
-                            }
-                        }
+                        parse_bams_arg(&val, &mut bams);
                     }
                     "--outdir" | "-o" => {
                         outdir = Some(PathBuf::from(next_arg(rest, &mut i, "--outdir")?))
@@ -388,6 +403,50 @@ NODE_2_2             -          Ribosomal_S7         PF00177.16   0.5       12.0
         assert!(rec.peak_rss_kb > 0);
         let logged = fs::read_to_string(&log).unwrap();
         assert!(logged.contains("hello_danaseq"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_in_process_timer_measures_real_rusage_cpu_and_single_vmhwm() {
+        let timer = process::InProcessTimer::start();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let rec = timer.finish("sleep_step", "danaseq-rs", Some("sleep check".to_string()));
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.exit_code, 0);
+        assert!(rec.wall_sec >= 0.05, "wall_sec too small: {}", rec.wall_sec);
+        // Sleeping does not consume user CPU time, so user_sec must be far below wall_sec.
+        assert!(
+            rec.user_sec < rec.wall_sec * 0.5,
+            "user_sec ({:.4}) should reflect getrusage CPU delta, not wall_sec ({:.4})",
+            rec.user_sec,
+            rec.wall_sec
+        );
+        assert!(rec.sys_sec >= 0.0);
+        assert!(rec.peak_rss_kb > 0);
+        assert!((rec.peak_rss_mb - (rec.peak_rss_kb as f64) / 1024.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_parse_bams_arg_preserves_existing_comma_and_equals_paths() {
+        let dir = temp_test_dir("bams_special");
+        let special = dir.join("sample,1=lane2.bam");
+        fs::write(&special, b"BAM").unwrap();
+
+        let mut bams = Vec::new();
+        parse_bams_arg(special.to_str().unwrap(), &mut bams);
+        assert_eq!(bams, vec![special.clone()]);
+
+        // Non-existent comma-separated list still splits cleanly.
+        let mut split_bams = Vec::new();
+        parse_bams_arg("a.bam, b.bam ,c=1.bam", &mut split_bams);
+        assert_eq!(
+            split_bams,
+            vec![
+                PathBuf::from("a.bam"),
+                PathBuf::from("b.bam"),
+                PathBuf::from("c=1.bam"),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

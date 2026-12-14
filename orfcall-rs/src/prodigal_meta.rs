@@ -1807,7 +1807,14 @@ fn call_contig_prodigal_meta_filtered(
     cfg: &CallConfig,
     sc: &mut ContigScratch,
 ) -> ContigResult {
-    let fallback_code = if trans_table_filter == Some(4) {
+    let fallback_model = match trans_table_filter {
+        Some(tt) => models
+            .iter()
+            .find(|m| m.trans_table == tt)
+            .unwrap_or(&models[0]),
+        None => &models[0],
+    };
+    let fallback_code = if fallback_model.trans_table == 4 {
         GeneticCode::Code4
     } else {
         GeneticCode::Code11
@@ -1817,7 +1824,8 @@ fn call_contig_prodigal_meta_filtered(
         return ContigResult {
             contig_index: contig.index,
             code: fallback_code,
-            uses_sd: true,
+            uses_sd: fallback_model.uses_sd,
+            model_gc: Some(fallback_model.gc),
             dp_score: 0.0,
             genes: Vec::new(),
         };
@@ -1875,23 +1883,22 @@ fn call_contig_prodigal_meta_filtered(
         }
     }
 
-    let (code, uses_sd) = match best_model_idx {
-        Some(idx) => {
-            let m = &models[idx];
-            let c = if m.trans_table == 4 {
-                GeneticCode::Code4
-            } else {
-                GeneticCode::Code11
-            };
-            (c, m.uses_sd)
-        }
-        None => (fallback_code, true),
+    let selected_model = best_model_idx
+        .map(|idx| &models[idx])
+        .unwrap_or(fallback_model);
+    let code = if selected_model.trans_table == 4 {
+        GeneticCode::Code4
+    } else {
+        GeneticCode::Code11
     };
+    let uses_sd = selected_model.uses_sd;
+    let model_gc = Some(selected_model.gc);
 
     ContigResult {
         contig_index: contig.index,
         code,
         uses_sd,
+        model_gc,
         dp_score: if best_model_idx.is_some() {
             max_score
         } else {

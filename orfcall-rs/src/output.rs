@@ -104,11 +104,12 @@ pub fn write_gff3<W: Write>(
             contig.len(),
             seqhdr
         )?;
+        let model_gc_pct = res.model_gc.unwrap_or_else(|| contig.gc_fraction()) * 100.0;
         writeln!(
             writer,
             "# Model Data: version=orfcall-rs.v{};run_type=Metagenomic;gc_cont={:.2};transl_table={};uses_sd={}",
             VERSION,
-            contig.gc_fraction() * 100.0,
+            model_gc_pct,
             res.code.id(),
             if res.uses_sd { 1 } else { 0 }
         )?;
