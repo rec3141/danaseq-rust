@@ -23,7 +23,7 @@ pub struct DepthConfig {
 impl Default for DepthConfig {
     fn default() -> Self {
         Self {
-            min_id: MinIdPolicy::Auto,
+            min_id: MinIdPolicy::Fixed(0.97),
             end_trim: 75,
             min_mapq: 0,
             exclude_supplementary: false,

@@ -595,23 +595,31 @@ pub fn strand_matches(a: u8, b: u8, same_strand: bool, opp_strand: bool) -> bool
     }
 }
 
-/// Returns overlap length in bp and whether `[a_s, a_e)` overlaps `[b_s, b_e)` under bedtools rules.
+/// Returns the effective half-open span for overlap, coverage, flank, and mask operations.
+/// Zero-length BED features (`start == end`) are widened to `[start.saturating_sub(1), end + 1)`,
+/// matching bedtools' 2-bp zero-length window.
+#[inline]
+pub fn effective_span(start: u64, end: u64) -> (u64, u64) {
+    if start == end {
+        (start.saturating_sub(1), end.saturating_add(1))
+    } else {
+        (start, end)
+    }
+}
+
+/// Returns whether `[a_s, a_e)` overlaps `[b_s, b_e)` and the overlap length in bp under bedtools rules.
+/// Zero-length features are evaluated using their widened 2-bp `[start-1, end+1)` span.
 #[inline]
 pub fn intervals_overlap(a_s: u64, a_e: u64, b_s: u64, b_e: u64) -> (bool, u64) {
-    if a_s < a_e && b_s < b_e {
-        let s = a_s.max(b_s);
-        let e = a_e.min(b_e);
-        if s < e {
-            (true, e - s)
-        } else {
-            (false, 0)
-        }
-    } else if a_s == a_e && b_s == b_e {
-        (a_s == b_s, 0)
-    } else if a_s == a_e {
-        (a_s >= b_s && a_s <= b_e, 0)
+    let (ea_s, ea_e) = effective_span(a_s, a_e);
+    let (eb_s, eb_e) = effective_span(b_s, b_e);
+    let s = ea_s.max(eb_s);
+    let e = ea_e.min(eb_e);
+    if s < e {
+        let ov_len = if a_s == a_e || b_s == b_e { 0 } else { e - s };
+        (true, ov_len)
     } else {
-        (b_s >= a_s && b_s <= a_e, 0)
+        (false, 0)
     }
 }
 
@@ -684,9 +692,10 @@ impl IntervalIndex {
     pub fn build(table: &FeatureTable, num_chroms: usize) -> Self {
         let mut buckets: Vec<Vec<IndexedInterval>> = (0..num_chroms).map(|_| Vec::new()).collect();
         for (idx, r) in table.records.iter().enumerate() {
+            let (es, ee) = effective_span(r.start, r.end);
             buckets[r.chrom_id as usize].push(IndexedInterval {
-                start: r.start,
-                end: r.end,
+                start: es,
+                end: ee,
                 strand: r.strand,
                 rec_idx: idx as u32,
             });
@@ -723,22 +732,14 @@ impl IntervalIndex {
         if ci.entries.is_empty() {
             return;
         }
-        let hi = if start < end {
-            ci.entries.partition_point(|e| e.start < end)
-        } else {
-            ci.entries.partition_point(|e| e.start <= end)
-        };
+        let (q_s, q_e) = effective_span(start, end);
+        let hi = ci.entries.partition_point(|e| e.start < q_e);
         if hi == 0 {
             return;
         }
-        let lo = if start < end {
-            ci.prefix_max_end[..hi].partition_point(|&m| m <= start)
-        } else {
-            ci.prefix_max_end[..hi].partition_point(|&m| m < start)
-        };
+        let lo = ci.prefix_max_end[..hi].partition_point(|&m| m <= q_s);
         for &e in &ci.entries[lo..hi] {
-            let (ov, _) = intervals_overlap(start, end, e.start, e.end);
-            if ov {
+            if e.start < q_e && e.end > q_s {
                 cb(e);
             }
         }

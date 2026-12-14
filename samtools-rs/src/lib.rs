@@ -58,6 +58,7 @@ pub fn parse_flag_spec(s: &str) -> io::Result<u16> {
 
 /// Parses a region string `rname`, `rname:start`, or `rname:start-end` (1-based inclusive)
 /// into `(rname, beg_0based, end_0based_excl)` using optional contig length.
+/// `rname:start` spans from `start` through the end of the contig (`end = None`).
 pub fn parse_region(reg: &str) -> io::Result<(String, Option<i32>, Option<i32>)> {
     if let Some(colon) = reg.rfind(':') {
         let rname = &reg[..colon];
@@ -89,11 +90,26 @@ pub fn parse_region(reg: &str) -> io::Result<(String, Option<i32>, Option<i32>)>
                 io::Error::new(io::ErrorKind::InvalidInput, format!("invalid region '{}'", reg))
             })?;
             let beg = (pos - 1).max(0);
-            Ok((rname.to_string(), Some(beg), Some(pos)))
+            Ok((rname.to_string(), Some(beg), None))
         }
     } else {
         Ok((reg.to_string(), None, None))
     }
+}
+
+/// Parses a region string against a contig table so exact contig names containing `:` resolve
+/// to the entire contig before splitting on the last colon.
+pub fn parse_region_with_lookup<F>(
+    reg: &str,
+    has_contig: F,
+) -> io::Result<(String, Option<i32>, Option<i32>)>
+where
+    F: Fn(&str) -> bool,
+{
+    if has_contig(reg) {
+        return Ok((reg.to_string(), None, None));
+    }
+    parse_region(reg)
 }
 
 /// Formats a floating-point value matching C `printf("%.*g", precision, val)` (used by `samtools coverage`).

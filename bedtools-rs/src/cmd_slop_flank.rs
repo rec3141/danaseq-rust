@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use crate::io_util::open_output;
-use crate::record::{stream_feature_events, write_with_coords, ChromTable, StreamEvent};
+use crate::record::{effective_span, stream_feature_events, write_with_coords, ChromTable, StreamEvent};
 
 pub fn run_slop(args: &[String]) -> io::Result<()> {
     run_common(args, false)
@@ -174,37 +174,42 @@ fn emit_slop_or_flank(
     } else {
         (raw_l, raw_r)
     };
-    let feat_len = end.saturating_sub(start) as f64;
+    let (base_start, base_end) = if is_flank {
+        effective_span(start, end)
+    } else {
+        (start, end)
+    };
+    let feat_len = base_end.saturating_sub(base_start) as f64;
     let dl = if pct {
-        (feat_len * l_val).round() as i64
+        (feat_len * l_val) as i64
     } else {
         l_val as i64
     };
     let dr = if pct {
-        (feat_len * r_val).round() as i64
+        (feat_len * r_val) as i64
     } else {
         r_val as i64
     };
 
     if !is_flank {
-        let ns = ((start as i64) - dl).clamp(0, chrom_len as i64) as u64;
-        let ne = ((end as i64) + dr).clamp(0, chrom_len as i64) as u64;
+        let ns = ((base_start as i64) - dl).clamp(0, chrom_len as i64) as u64;
+        let ne = ((base_end as i64) + dr).clamp(0, chrom_len as i64) as u64;
         if ns <= ne {
             write_with_coords(w, line, fmt, ns, ne)?;
             w.write_all(b"\n")?;
         }
     } else {
         if dl > 0 {
-            let fs = start.saturating_sub(dl as u64);
-            let fe = start.min(chrom_len);
+            let fs = base_start.saturating_sub(dl as u64);
+            let fe = base_start.min(chrom_len);
             if fs < fe {
                 write_with_coords(w, line, fmt, fs, fe)?;
                 w.write_all(b"\n")?;
             }
         }
         if dr > 0 {
-            let fs = end.min(chrom_len);
-            let fe = end.saturating_add(dr as u64).min(chrom_len);
+            let fs = base_end.min(chrom_len);
+            let fe = base_end.saturating_add(dr as u64).min(chrom_len);
             if fs < fe {
                 write_with_coords(w, line, fmt, fs, fe)?;
                 w.write_all(b"\n")?;

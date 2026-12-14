@@ -6,7 +6,7 @@ use crate::bai::{find_bai_for_bam, BaiIndex};
 use crate::bam::{BamHeader, BamRecordRef};
 use crate::bgzf::{BgzfReader, BgzfWriter};
 use crate::sam::{format_sam_record, AlignmentReader};
-use crate::{parse_flag_spec, parse_region};
+use crate::{parse_flag_spec, parse_region_with_lookup};
 
 #[derive(Clone, Debug)]
 pub struct ViewConfig {
@@ -474,7 +474,8 @@ fn parse_regions_against_header(
             out.push((-1, -1, i32::MAX));
             continue;
         }
-        let (rname, beg_opt, end_opt) = parse_region(reg)?;
+        let (rname, beg_opt, end_opt) =
+            parse_region_with_lookup(reg, |name| target_map.is_some_and(|m| m.contains_key(name)))?;
         let tid = target_map
             .and_then(|m| m.get(&rname).copied())
             .ok_or_else(|| {
@@ -513,6 +514,7 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
     let file = File::open(bam_path)?;
     let mut bgzf = BgzfReader::from_seekable_file(file)?;
     let header = BamHeader::read_from(&mut bgzf)?;
+    let header_end_voff = bgzf.virtual_offset();
     let bai = BaiIndex::read_from_path(bai_path)?;
     let tmap = header.target_map();
     let regions = parse_regions_against_header(&cfg.regions, &header, Some(&tmap))?;
@@ -534,6 +536,33 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
     let mut scratch = Vec::with_capacity(4096);
     for (tid, beg, end) in regions {
         if tid < 0 {
+            let mut unplaced_start = header_end_voff;
+            for rf in &bai.refs {
+                if rf.ref_end > unplaced_start {
+                    unplaced_start = rf.ref_end;
+                }
+                for chunks in rf.bins.values() {
+                    for &(_, cend) in chunks {
+                        if cend > unplaced_start {
+                            unplaced_start = cend;
+                        }
+                    }
+                }
+            }
+            bgzf.seek_virtual(unplaced_start)?;
+            while let Some((_, _, raw)) = bgzf.next_bam_record(&mut scratch)? {
+                let rec = BamRecordRef::new(raw)?;
+                if rec.ref_id() >= 0 {
+                    continue;
+                }
+                if cfg.matches(rec) {
+                    if cfg.count_only {
+                        count += 1;
+                    } else if let Some(s) = sink.as_mut() {
+                        s.write_record(rec, &header)?;
+                    }
+                }
+            }
             continue;
         }
         let chunks = bai.query_chunks(tid as usize, beg, end);

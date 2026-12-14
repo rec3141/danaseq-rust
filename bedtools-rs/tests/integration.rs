@@ -462,3 +462,201 @@ fn test_gzip_io_and_determinism() {
     assert_eq!(content, ">chr1:5-15\nCGTACGTACG\n>chr1:10-25\nGTACGTACGTACGTA\n");
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn test_closest_iu_id_honors_d_ref_a_and_b() {
+    let d = temp_dir("closest_d_modes");
+    let a = write_text(
+        &d,
+        "a.bed",
+        "chr1\t100\t110\ta_minus\t0\t-\nchr1\t100\t110\ta_plus\t0\t+\n",
+    );
+    let b = write_text(
+        &d,
+        "b.bed",
+        "chr1\t50\t60\tb_left_plus\t0\t+\n\
+         chr1\t50\t60\tb_left_minus\t0\t-\n\
+         chr1\t150\t160\tb_right_plus\t0\t+\n\
+         chr1\t150\t160\tb_right_minus\t0\t-\n",
+    );
+
+    // -D ref -iu ignores left (upstream relative to ref) even for '-' strand A.
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "ref", "-iu"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n"
+    );
+    // -D ref -id ignores right (downstream relative to ref) even for '-' strand A.
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "ref", "-id"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_plus\t0\t+\t-41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_minus\t0\t-\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_plus\t0\t+\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_minus\t0\t-\t-41\n"
+    );
+    // -D a -iu flips upstream for '-' strand A (ignores right, keeps left with +41).
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "a", "-iu"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_minus\t0\t-\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n"
+    );
+    // -D b -iu uses each candidate B's strand: keeps left '+' (+41) and right '-' (+41).
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "b", "-iu"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_plus\t0\t+\t41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n"
+    );
+    // -D b -id keeps left '-' (-41) and right '+' (-41).
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "b", "-id"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t50\t60\tb_left_minus\t0\t-\t-41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_plus\t0\t+\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_minus\t0\t-\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_plus\t0\t+\t-41\n"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_slop_and_flank_pct_truncates_not_rounds() {
+    let d = temp_dir("slop_flank_pct");
+    let genome = write_text(&d, "g.fai", "chr1\t1000\n");
+    let bed = write_text(&d, "in.bed", "chr1\t100\t201\n");
+
+    // 101 * 0.5 = 50.5 -> truncates to 50 (not 51) -> [50, 251)
+    assert_eq!(
+        run_cli(&["slop", "-i", &bed, "-g", &genome, "-b", "0.5", "-pct"]),
+        "chr1\t50\t251\n"
+    );
+    // 101 * 0.0099 = 0.9999 -> truncates to 0 -> [100, 201)
+    assert_eq!(
+        run_cli(&["slop", "-i", &bed, "-g", &genome, "-b", "0.0099", "-pct"]),
+        "chr1\t100\t201\n"
+    );
+    // Flank 101 * 0.5 = 50.5 -> truncates to 50 -> [50, 100) and [201, 251)
+    assert_eq!(
+        run_cli(&["flank", "-i", &bed, "-g", &genome, "-b", "0.5", "-pct"]),
+        "chr1\t50\t100\nchr1\t201\t251\n"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_zero_length_bed_features_2bp_window() {
+    let d = temp_dir("zero_len");
+    let genome = write_text(&d, "g.fai", "chr1\t1000\n");
+    let z = write_text(&d, "z.bed", "chr1\t100\t100\tz1\n");
+    let b = write_text(
+        &d,
+        "b.bed",
+        "chr1\t98\t99\tb_98_99\n\
+         chr1\t99\t100\tb_99_100\n\
+         chr1\t100\t101\tb_100_101\n\
+         chr1\t101\t102\tb_101_102\n",
+    );
+
+    // Intersect: zero-length [100, 100) overlaps [99, 100) and [100, 101) via [99, 101).
+    assert_eq!(
+        run_cli(&["intersect", "-a", &z, "-b", &b, "-wo"]),
+        "chr1\t100\t100\tz1\tchr1\t99\t100\tb_99_100\t0\n\
+         chr1\t100\t100\tz1\tchr1\t100\t101\tb_100_101\t0\n"
+    );
+    assert_eq!(
+        run_cli(&["intersect", "-a", &b, "-b", &z]),
+        "chr1\t99\t100\tb_99_100\nchr1\t100\t101\tb_100_101\n"
+    );
+
+    // Coverage: zero-length A has 2 bp span [99, 101) covered by 2 features; zero-length B covers [99, 101).
+    assert_eq!(
+        run_cli(&["coverage", "-a", &z, "-b", &b]),
+        "chr1\t100\t100\tz1\t2\t2\t2\t1.0000000\n"
+    );
+    assert_eq!(
+        run_cli(&["coverage", "-a", &b, "-b", &z]),
+        "chr1\t98\t99\tb_98_99\t0\t0\t1\t0.0000000\n\
+         chr1\t99\t100\tb_99_100\t1\t1\t1\t1.0000000\n\
+         chr1\t100\t101\tb_100_101\t1\t1\t1\t1.0000000\n\
+         chr1\t101\t102\tb_101_102\t0\t0\t1\t0.0000000\n"
+    );
+
+    // Genomecov: zero-length [100, 100) covers [99, 101).
+    assert_eq!(
+        run_cli(&["genomecov", "-i", &z, "-g", &genome, "-bg"]),
+        "chr1\t99\t101\t1\n"
+    );
+
+    // Flank widens zero-length to [99, 101) before flanking; slop uses [100, 100).
+    assert_eq!(
+        run_cli(&["flank", "-i", &z, "-g", &genome, "-b", "10"]),
+        "chr1\t89\t99\tz1\nchr1\t101\t111\tz1\n"
+    );
+    assert_eq!(
+        run_cli(&["slop", "-i", &z, "-g", &genome, "-b", "10"]),
+        "chr1\t90\t110\tz1\n"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_getfasta_rna_split_and_maskfasta_full_header() {
+    let d = temp_dir("getfasta_maskfasta_flags");
+    let fa = write_text(&d, "r.fa", ">chr1 extra header info\nAAAACCCCGGGGTTTT\n");
+    let bed12 = write_text(
+        &d,
+        "b12.bed",
+        "chr1\t0\t12\tg1\t0\t-\t0\t12\t0\t2\t4,4,\t0,8,\n",
+    );
+    let bed_strand = write_text(
+        &d,
+        "bs.bed",
+        "chr1\t0\t16\tp\t0\t+\nchr1\t0\t16\tm\t0\t-\n",
+    );
+
+    // BED12 -split extracts blocks [0,4)=AAAA and [8,12)=GGGG -> AAAAGGGG; -s -rna revcomps to CCCCUUUU.
+    assert_eq!(
+        run_cli(&["getfasta", "-fi", &fa, "-bed", &bed12, "-split", "-s", "-rna"]),
+        ">chr1:0-12(-)\nCCCCUUUU\n"
+    );
+    // -split without -s returns forward spliced sequence.
+    assert_eq!(
+        run_cli(&["getfasta", "-fi", &fa, "-bed", &bed12, "-split"]),
+        ">chr1:0-12\nAAAAGGGG\n"
+    );
+    // -s -rna keeps '+' as-is and complements A->U on '-' strand.
+    assert_eq!(
+        run_cli(&["getfasta", "-fi", &fa, "-bed", &bed_strand, "-s", "-rna"]),
+        ">chr1:0-16(+)\nAAAACCCCGGGGTTTT\n>chr1:0-16(-)\nAAAACCCCGGGGUUUU\n"
+    );
+
+    // maskfasta strips header description by default and preserves full header with -fullHeader.
+    let mbed = write_text(&d, "m.bed", "chr1\t2\t6\n");
+    let fo_def = d.join("m_def.fa").to_string_lossy().into_owned();
+    let fo_full = d.join("m_full.fa").to_string_lossy().into_owned();
+    run_cli(&["maskfasta", "-fi", &fa, "-bed", &mbed, "-fo", &fo_def]);
+    assert_eq!(fs::read_to_string(&fo_def).unwrap(), ">chr1\nAANNNNCCGGGGTTTT\n");
+
+    run_cli(&[
+        "maskfasta", "-fi", &fa, "-bed", &mbed, "-fo", &fo_full, "-fullHeader",
+    ]);
+    assert_eq!(
+        fs::read_to_string(&fo_full).unwrap(),
+        ">chr1 extra header info\nAANNNNCCGGGGTTTT\n"
+    );
+
+    // Zero-length BED in maskfasta masks [start-1, end+1).
+    let zbed = write_text(&d, "mz.bed", "chr1\t5\t5\n");
+    let fo_z = d.join("m_z.fa").to_string_lossy().into_owned();
+    run_cli(&["maskfasta", "-fi", &fa, "-bed", &zbed, "-fo", &fo_z]);
+    assert_eq!(fs::read_to_string(&fo_z).unwrap(), ">chr1\nAAAANNCCGGGGTTTT\n");
+
+    let _ = fs::remove_dir_all(&d);
+}

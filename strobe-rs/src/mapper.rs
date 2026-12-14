@@ -10,7 +10,7 @@ use crate::align::{
 };
 use crate::index::StrobeIndex;
 use crate::sam::{compute_mapq, format_pe_sam, format_se_sam, write_sam_header, ReadGroup};
-use crate::seq::{revcomp_into, FastqReader, FastqRecord};
+use crate::seq::{estimate_read_len, revcomp_into, FastqReader, FastqRecord};
 use crate::strobe::mix64;
 
 #[inline]
@@ -954,6 +954,47 @@ fn run_sam_se<W: Write + Send>(
     Ok(total_stats)
 }
 
+/// Estimates mean read length across up to `max_reads` initial reads from `input`.
+/// Returns `Ok(None)` when the input is non-seekable stdin (`"-"`) or empty.
+pub fn estimate_read_len_for_input(input: &ReadInput, max_reads: usize) -> io::Result<Option<usize>> {
+    match input {
+        ReadInput::SingleEnd(p) | ReadInput::Interleaved(p) => estimate_read_len(p, max_reads),
+        ReadInput::PairedEnd(p1, p2) => {
+            if p1 == "-" || p2 == "-" || max_reads == 0 {
+                return Ok(None);
+            }
+            let n1 = (max_reads / 2).max(1);
+            let n2 = max_reads.saturating_sub(n1);
+            let mut total_bp = 0usize;
+            let mut count = 0usize;
+            for (path, limit) in [(p1.as_str(), n1), (p2.as_str(), n2)] {
+                if limit == 0 {
+                    continue;
+                }
+                let mut reader = FastqReader::open(path)?;
+                let mut taken = 0usize;
+                while taken < limit {
+                    match reader.next_record(false)? {
+                        Some(rec) => {
+                            if !rec.seq.is_empty() {
+                                total_bp += rec.seq.len();
+                                count += 1;
+                                taken += 1;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if count == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((total_bp + count / 2) / count))
+            }
+        }
+    }
+}
+
 struct PairReader {
     r1: FastqReader,
     r2: Option<FastqReader>,
@@ -971,6 +1012,17 @@ impl PairReader {
 
     fn next_pair(&mut self) -> io::Result<Option<(FastqRecord, FastqRecord)>> {
         let Some(rec1) = self.r1.next_record(true)? else {
+            if let Some(r2) = &mut self.r2 {
+                if let Some(extra) = r2.next_record(true)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "R2 has extra trailing record '{}' after R1 EOF",
+                            String::from_utf8_lossy(&extra.name)
+                        ),
+                    ));
+                }
+            }
             return Ok(None);
         };
         let rec2_opt = match &mut self.r2 {
@@ -983,6 +1035,16 @@ impl PairReader {
                 "unpaired mate at EOF",
             ));
         };
+        if rec1.name != rec2.name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "paired-end mate QNAME mismatch: '{}' vs '{}'",
+                    String::from_utf8_lossy(&rec1.name),
+                    String::from_utf8_lossy(&rec2.name)
+                ),
+            ));
+        }
         Ok(Some((rec1, rec2)))
     }
 

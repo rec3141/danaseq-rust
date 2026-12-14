@@ -271,13 +271,47 @@ impl FastqReader {
             ));
         }
         trim_newline(&mut self.line_buf);
-        let qual = if self.line_buf.len() == seq.len() {
-            self.line_buf.clone()
-        } else {
-            vec![b'I'; seq.len()]
-        };
+        if self.line_buf.len() != seq.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "FASTQ quality length ({}) does not match sequence length ({}) for read '{}'",
+                    self.line_buf.len(),
+                    seq.len(),
+                    String::from_utf8_lossy(&name)
+                ),
+            ));
+        }
+        let qual = self.line_buf.clone();
 
         Ok(Some(FastqRecord { name, seq, qual }))
+    }
+}
+
+/// Estimates mean read length from up to `max_reads` non-empty records in a FASTQ/FASTA file.
+/// Returns `Ok(None)` for stdin (`"-"`) or when no non-empty reads are present.
+pub fn estimate_read_len(path: &str, max_reads: usize) -> io::Result<Option<usize>> {
+    if path == "-" || max_reads == 0 {
+        return Ok(None);
+    }
+    let mut reader = FastqReader::open(path)?;
+    let mut total_bp: usize = 0;
+    let mut count: usize = 0;
+    while count < max_reads {
+        match reader.next_record(false)? {
+            Some(rec) => {
+                if !rec.seq.is_empty() {
+                    total_bp += rec.seq.len();
+                    count += 1;
+                }
+            }
+            None => break,
+        }
+    }
+    if count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((total_bp + count / 2) / count))
     }
 }
 

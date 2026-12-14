@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 use crate::io_util::{open_input, open_output};
-use crate::record::stream_feature_file;
+use crate::record::{effective_span, stream_feature_file};
 
 pub fn run(args: &[String]) -> io::Result<()> {
     let mut fi_path: Option<String> = None;
@@ -12,6 +12,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut fo_path: Option<String> = None;
     let mut soft = false;
     let mut mask_char: u8 = b'N';
+    let mut full_header = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -55,7 +56,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 }
                 mask_char = bytes[0];
             }
-            "-fullHeader" => {}
+            "-fullHeader" => full_header = true,
             "--threads" => {
                 i += 1;
             }
@@ -86,11 +87,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
     // Group and merge mask intervals per chromosome.
     let mut raw_masks: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
     stream_feature_file(&bed_file, None, |_fmt, _line, chrom, start, end, _strand| {
-        if start < end {
+        let (es, ee) = effective_span(start, end);
+        if es < ee {
             raw_masks
                 .entry(chrom.to_owned())
                 .or_default()
-                .push((start, end));
+                .push((es, ee));
         }
         Ok(())
     })?;
@@ -129,15 +131,33 @@ pub fn run(args: &[String]) -> io::Result<()> {
         }
         if buf[0] == b'>' {
             let hdr = &buf[1..];
-            let end_idx = hdr
+            let mut full_end = hdr.len();
+            while full_end > 0 && (hdr[full_end - 1] == b'\n' || hdr[full_end - 1] == b'\r') {
+                full_end -= 1;
+            }
+            let end_idx = hdr[..full_end]
                 .iter()
-                .position(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
-                .unwrap_or(hdr.len());
+                .position(|&b| b == b' ' || b == b'\t')
+                .unwrap_or(full_end);
             let name = std::str::from_utf8(&hdr[..end_idx]).unwrap_or("");
-            cur_intervals = raw_masks.get(name).map(|v| v.as_slice());
+            let full_name = std::str::from_utf8(&hdr[..full_end]).unwrap_or("");
+            cur_intervals = if full_header {
+                raw_masks
+                    .get(full_name)
+                    .or_else(|| raw_masks.get(name))
+                    .map(|v| v.as_slice())
+            } else {
+                raw_masks.get(name).map(|v| v.as_slice())
+            };
             iv_idx = 0;
             seq_pos = 0;
-            out.write_all(&buf)?;
+            if full_header {
+                out.write_all(&buf)?;
+            } else {
+                out.write_all(b">")?;
+                out.write_all(&hdr[..end_idx])?;
+                out.write_all(b"\n")?;
+            }
             continue;
         }
 

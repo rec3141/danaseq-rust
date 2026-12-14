@@ -5,7 +5,7 @@ use crate::bam::{
     BamRecordRef, BAM_FDUP, BAM_FQCFAIL, BAM_FSECONDARY, BAM_FUNMAP,
 };
 use crate::sam::AlignmentReader;
-use crate::{format_c_g, parse_flag_spec, parse_region};
+use crate::{format_c_g, parse_flag_spec, parse_region_with_lookup};
 
 #[derive(Clone, Debug)]
 pub struct CoverageConfig {
@@ -194,8 +194,8 @@ pub fn compute_coverage(cfg: &CoverageConfig) -> io::Result<Vec<ContigCoverage>>
     let n_ref = header.targets.len();
 
     let region_filter: Option<(usize, i32, i32)> = if let Some(ref reg) = cfg.region {
-        let (rname, beg_opt, end_opt) = parse_region(reg)?;
         let tmap = header.target_map();
+        let (rname, beg_opt, end_opt) = parse_region_with_lookup(reg, |name| tmap.contains_key(name))?;
         let tid = *tmap.get(&rname).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

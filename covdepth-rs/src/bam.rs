@@ -785,4 +785,46 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(res.is_err(), "truncated BAM must return Err under -t 4");
     }
+
+    #[test]
+    fn default_min_id_is_fixed_97_independent_of_read_order() {
+        assert_eq!(DepthConfig::default().min_id, MinIdPolicy::Fixed(0.97));
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path_a = std::env::temp_dir().join(format!("covdepth_default97_a_{}.bam", ts));
+        let path_b = std::env::temp_dir().join(format!("covdepth_default97_b_{}.bam", ts));
+
+        // 1 high-identity read (99%) and 2 divergent reads (90%):
+        // auto mode drops to 0.80, whereas default 97% retains only the 99% read regardless of order.
+        let r_hi = encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 1);
+        let r_lo1 = encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 10);
+        let r_lo2 = encode_bam_record(0, 150, 0, 60, &[(100, 0)], 100, 10);
+
+        fs::write(
+            &path_a,
+            build_synthetic_bam(&[("c1", 500)], &[r_hi.clone(), r_lo1.clone(), r_lo2.clone()]),
+        )
+        .unwrap();
+        fs::write(
+            &path_b,
+            build_synthetic_bam(&[("c1", 500)], &[r_lo1, r_lo2, r_hi]),
+        )
+        .unwrap();
+
+        let res_a = process_bam(&path_a, DepthConfig::default(), 1).unwrap();
+        let res_b = process_bam(&path_b, DepthConfig::default(), 1).unwrap();
+
+        assert!((res_a.chosen_min_id - 0.97).abs() < 1e-12);
+        assert!((res_b.chosen_min_id - 0.97).abs() < 1e-12);
+        assert_eq!(res_a.reads_passed, 1);
+        assert_eq!(res_b.reads_passed, 1);
+        assert!((res_a.stats[0].mean - res_b.stats[0].mean).abs() < 1e-12);
+        assert!((res_a.stats[0].mean - (100.0 / 350.0)).abs() < 1e-9);
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
 }

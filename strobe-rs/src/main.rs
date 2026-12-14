@@ -8,7 +8,7 @@ use std::time::Instant;
 use strobe_rs::align::AlignConfig;
 use strobe_rs::gz::open_writer;
 use strobe_rs::index::StrobeIndex;
-use strobe_rs::mapper::{run_mapping, MapConfig, ReadInput};
+use strobe_rs::mapper::{estimate_read_len_for_input, run_mapping, MapConfig, ReadInput};
 use strobe_rs::sam::ReadGroup;
 use strobe_rs::seq::load_fasta;
 use strobe_rs::strobe::StrobeParams;
@@ -76,9 +76,14 @@ fn print_usage() {
            -U                      Omit unmapped reads from SAM output\n\
            --rg-id <STR>           SAM @RG ID\n\
            --rg <TAG:VAL>          Additional SAM @RG tag (repeatable)\n\
+           -A <INT>                Match score (default: 2)\n\
+           -B <INT>                Mismatch penalty (default: 8)\n\
+           -O <INT>                Gap open penalty (default: 12)\n\
+           -E <INT>                Gap extension penalty (default: 1)\n\
+           -L <INT>                End soft-clip penalty (default: 10)\n\
            -M, --max-seed-occ <N>  Hard cap on seed occurrences (default: 500)\n\
            --min-score <INT>       Minimum alignment score (default: 30)\n\
-           -r, --read-len <INT>    Read length hint when indexing on the fly (default: 150)\n\
+           -r, --read-len <INT>    Read length hint when indexing on the fly (default: auto from first 500 reads)\n\
            -t, --threads <INT>     Worker threads (default: 2)",
         env!("CARGO_PKG_VERSION")
     );
@@ -206,7 +211,7 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
         rg: ReadGroup::default(),
         cmdline: cmdline.to_string(),
     };
-    let mut read_len = 150usize;
+    let mut read_len: Option<usize> = None;
     let mut k_opt: Option<usize> = None;
     let mut s_opt: Option<usize> = None;
     let mut t_opt: Option<usize> = None;
@@ -256,6 +261,26 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
                 i += 1;
                 cfg.rg.tags.push(next_arg(args, i, a)?);
             }
+            "-A" => {
+                i += 1;
+                cfg.align.match_score = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+            }
+            "-B" => {
+                i += 1;
+                cfg.align.mismatch_pen = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+            }
+            "-O" => {
+                i += 1;
+                cfg.align.gap_open = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+            }
+            "-E" => {
+                i += 1;
+                cfg.align.gap_ext = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+            }
+            "-L" => {
+                i += 1;
+                cfg.align.clip_pen = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+            }
             "-M" | "--max-seed-occ" => {
                 i += 1;
                 cfg.align.max_seed_occ = parse_usize(&next_arg(args, i, a)?, a)?;
@@ -266,7 +291,7 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
             }
             "-r" | "--read-len" => {
                 i += 1;
-                read_len = parse_usize(&next_arg(args, i, a)?, a)?;
+                read_len = Some(parse_usize(&next_arg(args, i, a)?, a)?);
             }
             "-k" => {
                 i += 1;
@@ -356,7 +381,13 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
             return Err(format!("--use-index requested but {} does not exist", sidecar));
         }
     } else {
-        let mut params = StrobeParams::from_read_len(read_len);
+        let est_read_len = match read_len {
+            Some(r) => r,
+            None => estimate_read_len_for_input(&read_input, 500)
+                .map_err(|e| format!("failed to estimate read length: {}", e))?
+                .unwrap_or(150),
+        };
+        let mut params = StrobeParams::from_read_len(est_read_len);
         if let Some(k) = k_opt {
             params.k = k;
         }

@@ -70,7 +70,11 @@ pub fn format_paf_record(
 /// Formats an unmapped SAM alignment record (`FLAG = 4`).
 pub fn format_sam_unmapped(rec: &SeqRecord, out: &mut String) {
     let seq_upper = to_upper_dna(&rec.seq);
-    let seq_str = std::str::from_utf8(&seq_upper).unwrap_or("*");
+    let seq_str = if seq_upper.is_empty() {
+        "*"
+    } else {
+        std::str::from_utf8(&seq_upper).unwrap_or("*")
+    };
     let qual_str = if rec.qual.len() == rec.seq.len() && !rec.qual.is_empty() {
         std::str::from_utf8(&rec.qual).unwrap_or("*")
     } else {
@@ -149,16 +153,25 @@ pub fn format_sam_record(
         if use_hard_clip {
             let s = aln.qs_oriented as usize;
             let e = aln.qe_oriented as usize;
-            let s_str = String::from_utf8_lossy(&oriented_seq[s..e]).into_owned();
-            let q_str = if has_qual {
+            let slice = &oriented_seq[s..e];
+            let s_str = if slice.is_empty() {
+                "*".to_string()
+            } else {
+                String::from_utf8_lossy(slice).into_owned()
+            };
+            let q_str = if has_qual && !slice.is_empty() {
                 String::from_utf8_lossy(&oriented_qual[s..e]).into_owned()
             } else {
                 "*".to_string()
             };
             (s_str, q_str)
         } else {
-            let s_str = String::from_utf8_lossy(&oriented_seq).into_owned();
-            let q_str = if has_qual {
+            let s_str = if oriented_seq.is_empty() {
+                "*".to_string()
+            } else {
+                String::from_utf8_lossy(&oriented_seq).into_owned()
+            };
+            let q_str = if has_qual && !oriented_seq.is_empty() {
                 String::from_utf8_lossy(&oriented_qual).into_owned()
             } else {
                 "*".to_string()

@@ -795,3 +795,198 @@ fn test_bgzf_threads_1_vs_2_byte_identical() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_parse_region_open_end_and_colon_contig_names() {
+    use samtools_rs::{parse_region, parse_region_with_lookup};
+
+    assert_eq!(parse_region("chr1:10").unwrap(), ("chr1".to_string(), Some(9), None));
+    assert_eq!(parse_region("chr1:10-20").unwrap(), ("chr1".to_string(), Some(9), Some(20)));
+    assert_eq!(parse_region("chr1").unwrap(), ("chr1".to_string(), None, None));
+
+    let has = |s: &str| matches!(s, "chr1" | "HLA:A:01:01" | "ctg:100");
+    assert_eq!(
+        parse_region_with_lookup("HLA:A:01:01", has).unwrap(),
+        ("HLA:A:01:01".to_string(), None, None)
+    );
+    assert_eq!(
+        parse_region_with_lookup("ctg:100", has).unwrap(),
+        ("ctg:100".to_string(), None, None)
+    );
+    assert_eq!(
+        parse_region_with_lookup("ctg:100:5", has).unwrap(),
+        ("ctg:100".to_string(), Some(4), None)
+    );
+    assert_eq!(
+        parse_region_with_lookup("ctg:100:5-12", has).unwrap(),
+        ("ctg:100".to_string(), Some(4), Some(12))
+    );
+
+    let dir = temp_dir("region_colon_open_end");
+
+    // Verify faidx with chr:POS (to contig end) and colon-containing contig names.
+    let fa_path = dir.join("ref.fa");
+    fs::write(&fa_path, ">chr1\nACGTACGTACGT\n>ctg:100\nGGGGTTTTAAAA\n").unwrap();
+    let fa_out = dir.join("fa_out.fa");
+    run_faidx_cli(&[
+        fa_path.to_string_lossy().into_owned(),
+        "chr1:5".to_string(),
+        "ctg:100".to_string(),
+        "ctg:100:5".to_string(),
+        "-o".to_string(),
+        fa_out.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    let fa_txt = fs::read_to_string(&fa_out).unwrap();
+    assert_eq!(
+        fa_txt,
+        ">chr1:5\nACGTACGT\n>ctg:100\nGGGGTTTTAAAA\n>ctg:100:5\nTTTTAAAA\n"
+    );
+
+    // Verify indexed view and coverage with chr:POS and colon contig names.
+    let sam_path = dir.join("in.sam");
+    let bam_path = dir.join("in.bam");
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:chr1\tLN:100\n\
+         @SQ\tSN:ctg:100\tLN:100\n\
+         r1\t0\tchr1\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         r2\t0\tchr1\t50\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         r3\t0\tctg:100\t15\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         r4\t0\tctg:100\t60\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n",
+    )
+    .unwrap();
+
+    let mut vc = ViewConfig::default();
+    vc.input = Some(sam_path.to_string_lossy().into_owned());
+    vc.output = Some(bam_path.to_string_lossy().into_owned());
+    vc.bam_out = true;
+    run_view(&vc).unwrap();
+    build_bai(&bam_path, &dir.join("in.bam.bai"), 1).unwrap();
+
+    // Indexed view chr1:25 must return r2 (pos 50), not just 1-bp slice [25, 25].
+    let view_cnt = dir.join("cnt1.txt");
+    let mut q = ViewConfig::default();
+    q.input = Some(bam_path.to_string_lossy().into_owned());
+    q.output = Some(view_cnt.to_string_lossy().into_owned());
+    q.count_only = true;
+    q.regions = vec!["chr1:25".to_string()];
+    run_view(&q).unwrap();
+    assert_eq!(fs::read_to_string(&view_cnt).unwrap().trim(), "1");
+
+    // Indexed view ctg:100 (whole contig) must return both r3 and r4.
+    let view_cnt2 = dir.join("cnt2.txt");
+    q.output = Some(view_cnt2.to_string_lossy().into_owned());
+    q.regions = vec!["ctg:100".to_string()];
+    run_view(&q).unwrap();
+    assert_eq!(fs::read_to_string(&view_cnt2).unwrap().trim(), "2");
+
+    // Indexed view ctg:100:30 must return only r4 (pos 60).
+    let view_cnt3 = dir.join("cnt3.txt");
+    q.output = Some(view_cnt3.to_string_lossy().into_owned());
+    q.regions = vec!["ctg:100:30".to_string()];
+    run_view(&q).unwrap();
+    assert_eq!(fs::read_to_string(&view_cnt3).unwrap().trim(), "1");
+
+    // Coverage with chr1:25 must span 25..100 and count r2.
+    let mut ccfg = CoverageConfig::default();
+    ccfg.inputs = vec![bam_path.to_string_lossy().into_owned()];
+    ccfg.region = Some("chr1:25".to_string());
+    let rows = compute_coverage(&ccfg).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].startpos, 25);
+    assert_eq!(rows[0].endpos, 100);
+    assert_eq!(rows[0].numreads, 1);
+
+    // Coverage with ctg:100 must span 1..100 and count r3 + r4.
+    ccfg.region = Some("ctg:100".to_string());
+    let rows2 = compute_coverage(&ccfg).unwrap();
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(rows2[0].rname, "ctg:100");
+    assert_eq!(rows2[0].startpos, 1);
+    assert_eq!(rows2[0].endpos, 100);
+    assert_eq!(rows2[0].numreads, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_indexed_view_unplaced_star_region() {
+    let dir = temp_dir("indexed_view_star");
+    let sam_path = dir.join("mixed.sam");
+    let bam_path = dir.join("mixed.bam");
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:chr1\tLN:200\n\
+         @SQ\tSN:chr2\tLN:200\n\
+         m1\t0\tchr1\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         p_unmap\t4\tchr1\t10\t0\t*\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         m2\t0\tchr2\t20\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         u1\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n\
+         u2\t4\t*\t0\t0\t*\t*\t0\t0\tTTTTGGGGAA\tIIIIIIIIII\n",
+    )
+    .unwrap();
+
+    let mut vc = ViewConfig::default();
+    vc.input = Some(sam_path.to_string_lossy().into_owned());
+    vc.output = Some(bam_path.to_string_lossy().into_owned());
+    vc.bam_out = true;
+    run_view(&vc).unwrap();
+    build_bai(&bam_path, &dir.join("mixed.bam.bai"), 1).unwrap();
+
+    // Indexed count of '*' must return 2 (only u1 and u2, not placed p_unmap).
+    let cnt_path = dir.join("star_cnt.txt");
+    let mut q = ViewConfig::default();
+    q.input = Some(bam_path.to_string_lossy().into_owned());
+    q.output = Some(cnt_path.to_string_lossy().into_owned());
+    q.count_only = true;
+    q.regions = vec!["*".to_string()];
+    run_view(&q).unwrap();
+    assert_eq!(fs::read_to_string(&cnt_path).unwrap().trim(), "2");
+
+    // Indexed SAM emission of '*' must emit u1 and u2.
+    let out_sam = dir.join("star_out.sam");
+    let mut q2 = ViewConfig::default();
+    q2.input = Some(bam_path.to_string_lossy().into_owned());
+    q2.output = Some(out_sam.to_string_lossy().into_owned());
+    q2.regions = vec!["*".to_string()];
+    run_view(&q2).unwrap();
+    let lines: Vec<String> = fs::read_to_string(&out_sam)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("u1\t4\t*\t0\t"));
+    assert!(lines[1].starts_with("u2\t4\t*\t0\t"));
+
+    // Also test a BAM containing ONLY unplaced reads (empty BAI ref chunks).
+    let only_sam = dir.join("only_unplaced.sam");
+    let only_bam = dir.join("only_unplaced.bam");
+    fs::write(
+        &only_sam,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:chr1\tLN:200\n\
+         u_only\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n",
+    )
+    .unwrap();
+    let mut vc_only = ViewConfig::default();
+    vc_only.input = Some(only_sam.to_string_lossy().into_owned());
+    vc_only.output = Some(only_bam.to_string_lossy().into_owned());
+    vc_only.bam_out = true;
+    run_view(&vc_only).unwrap();
+    build_bai(&only_bam, &dir.join("only_unplaced.bam.bai"), 1).unwrap();
+
+    let only_cnt = dir.join("only_star_cnt.txt");
+    let mut q3 = ViewConfig::default();
+    q3.input = Some(only_bam.to_string_lossy().into_owned());
+    q3.output = Some(only_cnt.to_string_lossy().into_owned());
+    q3.count_only = true;
+    q3.regions = vec!["*".to_string()];
+    run_view(&q3).unwrap();
+    assert_eq!(fs::read_to_string(&only_cnt).unwrap().trim(), "1");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -70,7 +70,7 @@ OPTIONS:
     -b, --bam <PATH>             Add an alignment input file (repeatable)
     -o, --output, --outputDepth <PATH>
                                  Output JGI MetaBAT2-compatible depths.txt (default: stdout)
-    --min-id <FLOAT|auto>        Minimum alignment identity in [0,1] (or 0..100%), or 'auto' [default: auto]
+    --min-id <FLOAT|auto>        Minimum alignment identity in [0,1] (or 0..100%), or 'auto' [default: 97]
                                  ('auto' inspects first 2000 aligned reads: selects 0.80 if median_len>=1000
                                  or median_id<0.95, else 0.97)
     --end-trim, --maxEdgeBases <N>

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use crate::bam::BamReader;
 use crate::io_util::open_output;
-use crate::record::{stream_feature_file, ChromTable};
+use crate::record::{effective_span, stream_feature_file, ChromTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -233,8 +233,9 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
             }
             if let Some(cid) = chroms.get_id(chrom) {
                 let idx = cid as usize;
-                if idx < per_chrom.len() && start < end {
-                    per_chrom[idx].push((start, end));
+                let (es, ee) = effective_span(start, end);
+                if idx < per_chrom.len() && es < ee {
+                    per_chrom[idx].push((es, ee));
                 }
             }
             Ok(())

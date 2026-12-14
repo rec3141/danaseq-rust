@@ -42,7 +42,9 @@ pub fn write_sam_header<W: Write>(
 }
 
 /// Computes MAPQ (0..=60) from best score `s1`, runner-up score `s2`, and number of tied/near-best hits.
-pub fn compute_mapq(s1: i32, s2: i32, n_sub: usize, max_possible: i32) -> u8 {
+/// Unique alignments (`s2 == 0`) are scored from their own alignment score margin rather than
+/// penalizing soft-clipped ends against the full-read `max_possible` score.
+pub fn compute_mapq(s1: i32, s2: i32, n_sub: usize, _max_possible: i32) -> u8 {
     if s1 <= 0 {
         return 0;
     }
@@ -51,8 +53,7 @@ pub fn compute_mapq(s1: i32, s2: i32, n_sub: usize, max_possible: i32) -> u8 {
     }
     let diff = (s1 - s2) as f64;
     let raw = if s2 == 0 {
-        let frac = (s1 as f64) / (max_possible.max(1) as f64);
-        (60.0 * (frac * 1.4).min(1.0)).round()
+        (diff * 2.0).round()
     } else {
         let sub_pen = 4.343 * (n_sub.max(1) as f64).ln();
         (diff * 2.8 - sub_pen).round()
@@ -124,6 +125,9 @@ pub fn format_pe_sam(
 ) {
     let m1 = aln1.is_some();
     let m2 = aln2.is_some();
+    if omit_unmapped && !m1 && !m2 {
+        return;
+    }
 
     let (tlen1, tlen2) = match (aln1, aln2) {
         (Some(a1), Some(a2)) if a1.ref_id == a2.ref_id => {
@@ -140,7 +144,7 @@ pub fn format_pe_sam(
     };
 
     // Mate 1
-    if m1 || !omit_unmapped {
+    {
         let mut flag1: u16 = 0x1 | 0x40;
         if proper_pair && m1 && m2 {
             flag1 |= 0x2;
@@ -209,7 +213,7 @@ pub fn format_pe_sam(
     }
 
     // Mate 2
-    if m2 || !omit_unmapped {
+    {
         let mut flag2: u16 = 0x1 | 0x80;
         if proper_pair && m1 && m2 {
             flag2 |= 0x2;

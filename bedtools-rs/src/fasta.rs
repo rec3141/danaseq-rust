@@ -70,6 +70,23 @@ pub fn revcomp_into(src: &[u8], dst: &mut Vec<u8>) {
     }
 }
 
+/// Reverse-complements `buf` in place; when `rna` is true, complements `A`/`a` to `U`/`u`.
+#[inline]
+pub fn revcomp_in_place(buf: &mut [u8], rna: bool) {
+    buf.reverse();
+    for b in buf.iter_mut() {
+        let mut c = COMP_LUT[*b as usize];
+        if rna {
+            if c == b'T' {
+                c = b'U';
+            } else if c == b't' {
+                c = b'u';
+            }
+        }
+        *b = c;
+    }
+}
+
 /// Builds a `.fai` index by scanning a FASTA file once.
 pub fn build_fai(fasta_path: &str) -> io::Result<Vec<FaiEntry>> {
     let f = File::open(fasta_path)?;
@@ -204,6 +221,12 @@ pub struct IndexedFasta {
 impl IndexedFasta {
     /// Opens a FASTA file, reusing `<fasta>.fai` when present or building it automatically.
     pub fn open(fasta_path: &str) -> io::Result<Self> {
+        Self::open_with_options(fasta_path, false)
+    }
+
+    /// Opens a FASTA file; when `full_header` is true, full header lines (without trailing newline)
+    /// are also indexed in addition to the short whitespace-delimited contig name.
+    pub fn open_with_options(fasta_path: &str, full_header: bool) -> io::Result<Self> {
         let fai_path = format!("{fasta_path}.fai");
         let entries = if Path::new(&fai_path).exists() {
             match load_fai(&fai_path) {
@@ -223,6 +246,30 @@ impl IndexedFasta {
         let mut index = HashMap::with_capacity(entries.len());
         for (i, e) in entries.iter().enumerate() {
             index.insert(e.name.clone(), i);
+        }
+        if full_header {
+            let f = File::open(fasta_path)?;
+            let mut reader = BufReader::with_capacity(256 * 1024, f);
+            let mut buf = Vec::with_capacity(512);
+            let mut entry_idx = 0usize;
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if buf[0] == b'>' {
+                    let mut end = buf.len();
+                    while end > 1 && (buf[end - 1] == b'\n' || buf[end - 1] == b'\r') {
+                        end -= 1;
+                    }
+                    let full = String::from_utf8_lossy(&buf[1..end]).into_owned();
+                    if entry_idx < entries.len() {
+                        index.entry(full).or_insert(entry_idx);
+                    }
+                    entry_idx += 1;
+                }
+            }
         }
         let file = File::open(fasta_path)?;
         Ok(Self {

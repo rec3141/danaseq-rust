@@ -743,3 +743,37 @@ fn test_truncated_gzip_query_returns_unexpected_eof() {
     let _ = std::fs::remove_file(&trunc_fa_gz);
     let _ = std::fs::remove_file(&out_paf);
 }
+
+#[test]
+fn test_zero_length_read_emits_star_seq_and_qual_in_sam() {
+    let rec = SeqRecord {
+        name: "z0".to_string(),
+        seq: Vec::new(),
+        qual: Vec::new(),
+    };
+    let mut sam = String::new();
+    lr_map_rs::output::format_sam_unmapped(&rec, &mut sam);
+    assert_eq!(sam, "z0\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\n");
+
+    let cols: Vec<&str> = sam.trim_end().split('\t').collect();
+    assert_eq!(cols.len(), 11);
+    assert_eq!(cols[9], "*");
+    assert_eq!(cols[10], "*");
+
+    // Validate end-to-end with samtools view if installed.
+    let tmp_dir = std::env::temp_dir();
+    let sam_path = tmp_dir.join("lr_map_rs_zero_len.sam");
+    let bam_path = tmp_dir.join("lr_map_rs_zero_len.bam");
+    std::fs::write(&sam_path, format!("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:r1\tLN:100\n{}", sam))
+        .unwrap();
+    if let Ok(status) = Command::new("samtools")
+        .args(["view", "-bS", "-o"])
+        .arg(&bam_path)
+        .arg(&sam_path)
+        .status()
+    {
+        assert!(status.success(), "samtools view must accept zero-length SAM record with '*' SEQ/QUAL");
+    }
+    let _ = std::fs::remove_file(&sam_path);
+    let _ = std::fs::remove_file(&bam_path);
+}

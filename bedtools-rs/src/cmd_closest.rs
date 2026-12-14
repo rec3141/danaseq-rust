@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use crate::io_util::open_output;
 use crate::record::{
-    intervals_overlap, load_feature_table, stream_feature_events, write_null_record, ChromTable,
-    FeatureTable, IndexedInterval, StreamEvent,
+    effective_span, intervals_overlap, load_feature_table, stream_feature_events,
+    write_null_record, ChromTable, FeatureTable, IndexedInterval, StreamEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,19 +59,12 @@ impl StrandBucket {
         if self.by_start.is_empty() {
             return;
         }
-        let hi = if a_s < a_e {
-            self.by_start.partition_point(|e| e.start < a_e)
-        } else {
-            self.by_start.partition_point(|e| e.start <= a_e)
-        };
+        let (ea_s, ea_e) = effective_span(a_s, a_e);
+        let hi = self.by_start.partition_point(|e| e.start <= ea_e);
         if hi == 0 {
             return;
         }
-        let lo = if a_s < a_e {
-            self.prefix_max_end[..hi].partition_point(|&m| m <= a_s)
-        } else {
-            self.prefix_max_end[..hi].partition_point(|&m| m < a_s)
-        };
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m < ea_s);
         for &e in &self.by_start[lo..hi] {
             if intervals_overlap(a_s, a_e, e.start, e.end).0 {
                 out.push(e);
@@ -120,19 +113,23 @@ struct ChromClosestIndex {
 }
 
 impl ChromClosestIndex {
-    fn build(table: &FeatureTable, num_chroms: usize, need_strand: bool) -> Vec<Self> {
-        let mut all_b: Vec<Vec<IndexedInterval>> = (0..num_chroms).map(|_| Vec::new()).collect();
-        let mut plus_b: Vec<Vec<IndexedInterval>> = if need_strand {
+    fn build(table: &FeatureTable, num_chroms: usize, build_all: bool, build_strands: bool) -> Vec<Self> {
+        let mut all_b: Vec<Vec<IndexedInterval>> = if build_all {
             (0..num_chroms).map(|_| Vec::new()).collect()
         } else {
             Vec::new()
         };
-        let mut minus_b: Vec<Vec<IndexedInterval>> = if need_strand {
+        let mut plus_b: Vec<Vec<IndexedInterval>> = if build_strands {
             (0..num_chroms).map(|_| Vec::new()).collect()
         } else {
             Vec::new()
         };
-        let mut dot_b: Vec<Vec<IndexedInterval>> = if need_strand {
+        let mut minus_b: Vec<Vec<IndexedInterval>> = if build_strands {
+            (0..num_chroms).map(|_| Vec::new()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut dot_b: Vec<Vec<IndexedInterval>> = if build_strands {
             (0..num_chroms).map(|_| Vec::new()).collect()
         } else {
             Vec::new()
@@ -146,9 +143,10 @@ impl ChromClosestIndex {
                 rec_idx: idx as u32,
             };
             let c = r.chrom_id as usize;
-            if !need_strand {
+            if build_all {
                 all_b[c].push(ent);
-            } else {
+            }
+            if build_strands {
                 match r.strand {
                     b'+' => plus_b[c].push(ent),
                     b'-' => minus_b[c].push(ent),
@@ -159,21 +157,28 @@ impl ChromClosestIndex {
 
         let mut res = Vec::with_capacity(num_chroms);
         for c in 0..num_chroms {
-            if !need_strand {
-                res.push(ChromClosestIndex {
-                    all: StrandBucket::build(std::mem::take(&mut all_b[c])),
-                    plus: StrandBucket::build(Vec::new()),
-                    minus: StrandBucket::build(Vec::new()),
-                    dot: StrandBucket::build(Vec::new()),
-                });
-            } else {
-                res.push(ChromClosestIndex {
-                    all: StrandBucket::build(Vec::new()),
-                    plus: StrandBucket::build(std::mem::take(&mut plus_b[c])),
-                    minus: StrandBucket::build(std::mem::take(&mut minus_b[c])),
-                    dot: StrandBucket::build(std::mem::take(&mut dot_b[c])),
-                });
-            }
+            res.push(ChromClosestIndex {
+                all: if build_all {
+                    StrandBucket::build(std::mem::take(&mut all_b[c]))
+                } else {
+                    StrandBucket::build(Vec::new())
+                },
+                plus: if build_strands {
+                    StrandBucket::build(std::mem::take(&mut plus_b[c]))
+                } else {
+                    StrandBucket::build(Vec::new())
+                },
+                minus: if build_strands {
+                    StrandBucket::build(std::mem::take(&mut minus_b[c]))
+                } else {
+                    StrandBucket::build(Vec::new())
+                },
+                dot: if build_strands {
+                    StrandBucket::build(std::mem::take(&mut dot_b[c]))
+                } else {
+                    StrandBucket::build(Vec::new())
+                },
+            });
         }
         res
     }
@@ -300,13 +305,17 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
     let mut chroms = ChromTable::new();
     let b_table = load_feature_table(&b_file, &mut chroms, false)?;
-    let need_strand = same_strand || opp_strand;
-    let index = ChromClosestIndex::build(&b_table, chroms.len(), need_strand);
+    let filter_by_b_strand =
+        dist_mode == DistMode::SignedB && (ignore_upstream || ignore_downstream);
+    let build_all = !same_strand && !opp_strand;
+    let build_strands = same_strand || opp_strand || filter_by_b_strand;
+    let index = ChromClosestIndex::build(&b_table, chroms.len(), build_all, build_strands);
 
     let mut out = open_output(None)?;
     let mut ov_hits: Vec<IndexedInterval> = Vec::with_capacity(8);
     let mut left_hits: Vec<IndexedInterval> = Vec::with_capacity(8);
     let mut right_hits: Vec<IndexedInterval> = Vec::with_capacity(8);
+    let mut tmp_hits: Vec<IndexedInterval> = Vec::with_capacity(8);
     let mut winners: Vec<(IndexedInterval, i64)> = Vec::with_capacity(8);
 
     stream_feature_events(&a_file, header, |ev| {
@@ -339,29 +348,97 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     }
 
                     if winners.is_empty() {
-                        // Upstream is left on '+'/'.' strand and right on '-' strand.
-                        let check_left = if a_strand == b'-' {
-                            !ignore_downstream
-                        } else {
-                            !ignore_upstream
-                        };
-                        let check_right = if a_strand == b'-' {
-                            !ignore_upstream
-                        } else {
-                            !ignore_downstream
-                        };
-
                         left_hits.clear();
                         right_hits.clear();
-                        let d_left = if check_left {
-                            bucket.closest_left(a_s, &mut left_hits)
-                        } else {
-                            None
+                        let side_allowed = |b_is_left: bool, b_strand: u8| -> bool {
+                            if !ignore_upstream && !ignore_downstream {
+                                return true;
+                            }
+                            let eff_mode = match dist_mode {
+                                DistMode::None | DistMode::Unsigned => DistMode::SignedA,
+                                other => other,
+                            };
+                            let is_upstream =
+                                compute_signed_dist(eff_mode, 1, b_is_left, a_strand, b_strand) < 0;
+                            !(ignore_upstream && is_upstream)
+                                && !(ignore_downstream && !is_upstream)
                         };
-                        let d_right = if check_right {
-                            bucket.closest_right(a_e, &mut right_hits)
+
+                        let (d_left, d_right) = if filter_by_b_strand {
+                            let ci = &index[cid as usize];
+                            let candidates: [(&StrandBucket, u8); 3] =
+                                [(&ci.plus, b'+'), (&ci.minus, b'-'), (&ci.dot, b'.')];
+                            let mut best_l: Option<u64> = None;
+                            let mut best_r: Option<u64> = None;
+                            for (sb, bs) in candidates {
+                                if sb.is_empty() {
+                                    continue;
+                                }
+                                if same_strand && bs != a_strand {
+                                    continue;
+                                }
+                                if opp_strand
+                                    && !((a_strand == b'+' && bs == b'-')
+                                        || (a_strand == b'-' && bs == b'+'))
+                                {
+                                    continue;
+                                }
+                                if side_allowed(true, bs) {
+                                    tmp_hits.clear();
+                                    if let Some(dl) = sb.closest_left(a_s, &mut tmp_hits) {
+                                        match best_l {
+                                            None => {
+                                                best_l = Some(dl);
+                                                left_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            Some(cur) if dl < cur => {
+                                                best_l = Some(dl);
+                                                left_hits.clear();
+                                                left_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            Some(cur) if dl == cur => {
+                                                left_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if side_allowed(false, bs) {
+                                    tmp_hits.clear();
+                                    if let Some(dr) = sb.closest_right(a_e, &mut tmp_hits) {
+                                        match best_r {
+                                            None => {
+                                                best_r = Some(dr);
+                                                right_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            Some(cur) if dr < cur => {
+                                                best_r = Some(dr);
+                                                right_hits.clear();
+                                                right_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            Some(cur) if dr == cur => {
+                                                right_hits.extend_from_slice(&tmp_hits);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            (best_l, best_r)
                         } else {
-                            None
+                            let check_left = side_allowed(true, b'+');
+                            let check_right = side_allowed(false, b'+');
+                            let dl = if check_left {
+                                bucket.closest_left(a_s, &mut left_hits)
+                            } else {
+                                None
+                            };
+                            let dr = if check_right {
+                                bucket.closest_right(a_e, &mut right_hits)
+                            } else {
+                                None
+                            };
+                            (dl, dr)
                         };
 
                         match (d_left, d_right) {

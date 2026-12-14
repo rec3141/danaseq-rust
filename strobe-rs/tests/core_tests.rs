@@ -726,3 +726,383 @@ fn test_truncated_gzip_returns_unexpected_eof() {
         );
     }
 }
+
+#[test]
+fn test_omit_unmapped_retains_half_mapped_pair_and_drops_both_unmapped() {
+    use strobe_rs::sam::format_pe_sam;
+
+    let mut rng = XorShift64(0x9090_1234_5678_9abc);
+    let ref_seq = rng.random_dna(4000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "chr1".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+    let cfg = AlignConfig::default();
+    let mut scratch = AlignScratch::new();
+
+    let r1_mapped = FastqRecord {
+        name: b"half1".to_vec(),
+        seq: ref_seq[1000..1150].to_vec(),
+        qual: vec![b'I'; 150],
+    };
+    let r2_unmapped = FastqRecord {
+        name: b"half1".to_vec(),
+        seq: vec![b'N'; 150],
+        qual: vec![b'I'; 150],
+    };
+    let aln1 = map_single_read(&r1_mapped, &idx, &cfg, &mut scratch)
+        .aln
+        .expect("r1 should map");
+
+    // Half-mapped pair with omit_unmapped = true MUST emit BOTH mates.
+    let mut buf = Vec::new();
+    format_pe_sam(
+        &mut buf,
+        &r1_mapped,
+        &r2_unmapped,
+        Some(&aln1),
+        None,
+        60,
+        0,
+        false,
+        &idx,
+        None,
+        true,
+    );
+    let txt = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = txt.lines().collect();
+    assert_eq!(lines.len(), 2, "half-mapped pair under -U must keep both mates");
+    let c1: Vec<&str> = lines[0].split('\t').collect();
+    let c2: Vec<&str> = lines[1].split('\t').collect();
+    let f1: u16 = c1[1].parse().unwrap();
+    let f2: u16 = c2[1].parse().unwrap();
+    assert_eq!(f1 & 0x4, 0, "mate 1 should be mapped");
+    assert_ne!(f1 & 0x8, 0, "mate 1 should mark mate unmapped");
+    assert_ne!(f2 & 0x4, 0, "mate 2 should be unmapped");
+    assert_eq!(f2 & 0x8, 0, "mate 2 should mark mate mapped");
+    assert_eq!(c2[2], "chr1", "unmapped mate placed at mapped mate's RNAME");
+
+    // Both-unmapped pair with omit_unmapped = true MUST emit 0 records.
+    let mut buf_both = Vec::new();
+    format_pe_sam(
+        &mut buf_both,
+        &r2_unmapped,
+        &r2_unmapped,
+        None,
+        None,
+        0,
+        0,
+        false,
+        &idx,
+        None,
+        true,
+    );
+    assert!(
+        buf_both.is_empty(),
+        "both-unmapped pair under -U must be omitted"
+    );
+}
+
+#[test]
+fn test_strobealign_default_scoring_and_unique_softclip_mapq() {
+    use strobe_rs::sam::compute_mapq;
+
+    let cfg = AlignConfig::default();
+    assert_eq!(cfg.match_score, 2);
+    assert_eq!(cfg.mismatch_pen, 8);
+    assert_eq!(cfg.gap_open, 12);
+    assert_eq!(cfg.gap_ext, 1);
+    assert_eq!(cfg.clip_pen, 10);
+
+    // Unique soft-clipped alignment (s1=150 out of max_possible=300, s2=0) must get MAPQ=60.
+    assert_eq!(compute_mapq(150, 0, 0, 300), 60);
+    // Competing equal hit still gets MAPQ=0.
+    assert_eq!(compute_mapq(200, 200, 1, 300), 0);
+    // Close suboptimal hit gets intermediate MAPQ.
+    let mq_sub = compute_mapq(200, 190, 1, 300);
+    assert!(mq_sub > 0 && mq_sub < 60, "expected intermediate MAPQ, got {}", mq_sub);
+
+    // Verify default alignment score with 2 SNPs reflects B=8 (148*2 - 2*8 = 280).
+    let mut rng = XorShift64(0x1357_2468_aaaa_bbbb);
+    let ref_seq = rng.random_dna(3000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "r".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+    let mut s = ref_seq[500..650].to_vec();
+    s[40] = if s[40] == b'A' { b'G' } else { b'A' };
+    s[100] = if s[100] == b'C' { b'T' } else { b'C' };
+    let rec = FastqRecord {
+        name: b"snp2".to_vec(),
+        seq: s,
+        qual: vec![b'I'; 150],
+    };
+    let mut scratch = AlignScratch::new();
+    let res = map_single_read(&rec, &idx, &cfg, &mut scratch);
+    let a = res.aln.expect("2-SNP read must map");
+    assert_eq!(a.score, 280);
+    assert_eq!(res.mapq, 60);
+}
+
+#[test]
+fn test_read_len_estimation_and_short_read_cli_auto_r() {
+    use std::process::Command;
+    use strobe_rs::mapper::estimate_read_len_for_input;
+
+    let mut rng = XorShift64(0x7777_8888_9999_aaaa);
+    let ref_seq = rng.random_dna(4000);
+    let ref_path = temp_path("short_r_ref.fa");
+    let fq_path = temp_path("short_r_50bp.fq");
+    let out_sam = temp_path("short_r_out.sam");
+
+    fs::write(
+        &ref_path,
+        format!(">chr1\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+    )
+    .unwrap();
+    {
+        let mut f = fs::File::create(&fq_path).unwrap();
+        for i in 0..40 {
+            let start = 200 + i * 70;
+            let seq = &ref_seq[start..start + 50];
+            writeln!(
+                f,
+                "@s{}\n{}\n+\n{}",
+                i,
+                std::str::from_utf8(seq).unwrap(),
+                "I".repeat(50)
+            )
+            .unwrap();
+        }
+    }
+
+    let est = estimate_read_len_for_input(
+        &ReadInput::SingleEnd(fq_path.to_string_lossy().into_owned()),
+        500,
+    )
+    .unwrap();
+    assert_eq!(est, Some(50));
+    let sp = StrobeParams::from_read_len(est.unwrap());
+    assert_eq!((sp.w_min, sp.w_max), (2, 6));
+
+    // Run CLI without -r: must auto-estimate r=50 -> (w_min=2, w_max=6) and map more
+    // 50 bp reads than forcing -r 150 -> (w_min=3, w_max=9).
+    let out_sam_150 = temp_path("short_r_out_150.sam");
+    let status = Command::new(env!("CARGO_BIN_EXE_strobe-rs"))
+        .args([
+            "map",
+            "-t",
+            "1",
+            "-o",
+            out_sam.to_str().unwrap(),
+            ref_path.to_str().unwrap(),
+            fq_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "strobe-rs CLI map failed on 50 bp reads");
+
+    let status_150 = Command::new(env!("CARGO_BIN_EXE_strobe-rs"))
+        .args([
+            "map",
+            "-r",
+            "150",
+            "-t",
+            "1",
+            "-o",
+            out_sam_150.to_str().unwrap(),
+            ref_path.to_str().unwrap(),
+            fq_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status_150.success(), "strobe-rs CLI map -r 150 failed");
+
+    let count_mapped = |path: &std::path::Path| -> usize {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('@'))
+            .filter(|l| {
+                let flag: u16 = l.split('\t').nth(1).unwrap().parse().unwrap();
+                (flag & 0x4) == 0
+            })
+            .count()
+    };
+    let mapped_auto = count_mapped(&out_sam);
+    let mapped_150 = count_mapped(&out_sam_150);
+    assert!(
+        mapped_auto > mapped_150 && mapped_auto >= 30,
+        "auto -r should map more 50-bp reads than -r 150 (auto={}, r150={})",
+        mapped_auto,
+        mapped_150
+    );
+
+    let _ = fs::remove_file(&ref_path);
+    let _ = fs::remove_file(&fq_path);
+    let _ = fs::remove_file(&out_sam);
+    let _ = fs::remove_file(&out_sam_150);
+}
+
+#[test]
+fn test_wrong_length_fastq_quality_rejected_with_invalid_data() {
+    use std::io::Cursor;
+    use strobe_rs::seq::FastqReader;
+
+    let short_qual = b"@r1\nACGTACGT\n+\nIIII\n";
+    let mut r_short = FastqReader::from_bufread(Box::new(Cursor::new(&short_qual[..])));
+    let err1 = r_short
+        .next_record(false)
+        .expect_err("shorter quality line must return Err");
+    assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData);
+
+    let long_qual = b"@r2\nACGT\n+\nIIIIIIII\n";
+    let mut r_long = FastqReader::from_bufread(Box::new(Cursor::new(&long_qual[..])));
+    let err2 = r_long
+        .next_record(false)
+        .expect_err("longer quality line must return Err");
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn test_zero_length_read_emits_star_seq_and_qual_valid_sam() {
+    use std::process::Command;
+
+    let mut rng = XorShift64(0x5555_6666_7777_8888);
+    let ref_seq = rng.random_dna(2000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "chr1".to_string(),
+            seq: ref_seq,
+        }],
+        StrobeParams::default(),
+        1,
+    )
+    .unwrap();
+
+    let z_fq = temp_path("zero_len.fq");
+    fs::write(&z_fq, "@z0\n\n+\n\n").unwrap();
+
+    let cfg = MapConfig {
+        threads: 1,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map zero".to_string(),
+    };
+    let mut sam_out = Vec::new();
+    let stats = run_mapping(
+        &idx,
+        &ReadInput::SingleEnd(z_fq.to_string_lossy().into_owned()),
+        &cfg,
+        &mut sam_out,
+    )
+    .unwrap();
+    assert_eq!(stats.total_reads, 1);
+    assert_eq!(stats.mapped_reads, 0);
+
+    let sam_str = String::from_utf8(sam_out).unwrap();
+    let aln_line = sam_str.lines().find(|l| !l.starts_with('@')).unwrap();
+    assert_eq!(aln_line, "z0\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*");
+
+    let sam_path = temp_path("zero_len_check.sam");
+    let bam_path = temp_path("zero_len_check.bam");
+    fs::write(&sam_path, &sam_str).unwrap();
+    if let Ok(status) = Command::new("samtools")
+        .args(["view", "-bS", "-o"])
+        .arg(&bam_path)
+        .arg(&sam_path)
+        .status()
+    {
+        assert!(status.success(), "samtools view must accept zero-length SAM record");
+    }
+
+    let _ = fs::remove_file(&z_fq);
+    let _ = fs::remove_file(&sam_path);
+    let _ = fs::remove_file(&bam_path);
+}
+
+#[test]
+fn test_paired_end_detects_trailing_r2_and_mismatched_qnames() {
+    let mut rng = XorShift64(0xaaaa_bbbb_cccc_dddd);
+    let ref_seq = rng.random_dna(3000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "chr1".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+
+    let s1 = std::str::from_utf8(&ref_seq[200..350]).unwrap();
+    let s2 = std::str::from_utf8(&ref_seq[400..550]).unwrap();
+    let q = "I".repeat(150);
+
+    // Case 1: Extra trailing record in R2 after R1 EOF.
+    let r1_extra = temp_path("pe_r1_short.fq");
+    let r2_extra = temp_path("pe_r2_long.fq");
+    fs::write(&r1_extra, format!("@pair1/1\n{}\n+\n{}\n", s1, q)).unwrap();
+    fs::write(
+        &r2_extra,
+        format!("@pair1/2\n{}\n+\n{}\n@pair2/2\n{}\n+\n{}\n", s2, q, s2, q),
+    )
+    .unwrap();
+
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map pe".to_string(),
+    };
+    let mut out = Vec::new();
+    let err_extra = run_mapping(
+        &idx,
+        &ReadInput::PairedEnd(
+            r1_extra.to_string_lossy().into_owned(),
+            r2_extra.to_string_lossy().into_owned(),
+        ),
+        &cfg,
+        &mut out,
+    )
+    .expect_err("extra R2 record after R1 EOF must return Err");
+    assert_eq!(err_extra.kind(), std::io::ErrorKind::InvalidData);
+
+    // Case 2: Mismatched mate QNAMEs.
+    let r1_mis = temp_path("pe_r1_mis.fq");
+    let r2_mis = temp_path("pe_r2_mis.fq");
+    fs::write(&r1_mis, format!("@readA/1\n{}\n+\n{}\n", s1, q)).unwrap();
+    fs::write(&r2_mis, format!("@readB/2\n{}\n+\n{}\n", s2, q)).unwrap();
+
+    out.clear();
+    let err_mis = run_mapping(
+        &idx,
+        &ReadInput::PairedEnd(
+            r1_mis.to_string_lossy().into_owned(),
+            r2_mis.to_string_lossy().into_owned(),
+        ),
+        &cfg,
+        &mut out,
+    )
+    .expect_err("mismatched paired-end mate QNAMEs must return Err");
+    assert_eq!(err_mis.kind(), std::io::ErrorKind::InvalidData);
+
+    let _ = fs::remove_file(&r1_extra);
+    let _ = fs::remove_file(&r2_extra);
+    let _ = fs::remove_file(&r1_mis);
+    let _ = fs::remove_file(&r2_mis);
+}

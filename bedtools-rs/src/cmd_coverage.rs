@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use crate::bam::BamReader;
 use crate::io_util::{is_bam_path, open_output};
 use crate::record::{
-    fraction_passes, intervals_overlap, load_feature_table, strand_matches, stream_feature_file,
-    ChromTable,
+    effective_span, fraction_passes, intervals_overlap, load_feature_table, strand_matches,
+    stream_feature_file, ChromTable,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,12 +132,13 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
 
     for (idx, r) in a_table.records.iter().enumerate() {
         let c = r.chrom_id as usize;
+        let (es, ee) = effective_span(r.start, r.end);
         a_per_chrom[c].push(idx);
-        if r.start < a_min_start[c] {
-            a_min_start[c] = r.start;
+        if es < a_min_start[c] {
+            a_min_start[c] = es;
         }
-        if r.end > a_max_end[c] {
-            a_max_end[c] = r.end;
+        if ee > a_max_end[c] {
+            a_max_end[c] = ee;
         }
         if r.start == r.end {
             has_zero_len_a = true;
@@ -175,8 +176,9 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
             stream_feature_file(&b_file, None, |_fmt, _line, chrom, bs, be, _strand| {
                 if let Some(cid_u32) = chroms.get_id(chrom) {
                     let cid = cid_u32 as usize;
-                    if bs < be && be > a_min_start[cid] && bs < a_max_end[cid] {
-                        b_per_chrom[cid].push((bs, be));
+                    let (ebs, ebe) = effective_span(bs, be);
+                    if ebs < ebe && ebe > a_min_start[cid] && ebs < a_max_end[cid] {
+                        b_per_chrom[cid].push((ebs, ebe));
                     }
                 }
                 Ok(())
@@ -378,10 +380,11 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
         stream_feature_file(&b_file, None, |_fmt, _line, chrom, bs, be, strand| {
             if let Some(cid_u32) = chroms.get_id(chrom) {
                 let cid = cid_u32 as usize;
-                if be >= a_min_start[cid] && bs <= a_max_end[cid] {
+                let (ebs, ebe) = effective_span(bs, be);
+                if ebe > a_min_start[cid] && ebs < a_max_end[cid] {
                     b_per_chrom[cid].push(BFeature {
-                        start: bs,
-                        end: be,
+                        start: ebs,
+                        end: ebe,
                         strand,
                         blocks: Vec::new(),
                     });
@@ -420,7 +423,8 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
 
     for a in &a_table.records {
         let cid = a.chrom_id as usize;
-        let a_len = a.end.saturating_sub(a.start);
+        let (a_s, a_e) = effective_span(a.start, a.end);
+        let a_len = a_e.saturating_sub(a_s);
         total_a_bases += a_len;
         let line = a_table.line_bytes(a);
         let b_list = &b_per_chrom[cid];
@@ -430,22 +434,14 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
         let mut overlaps = 0u64;
 
         if !b_list.is_empty() {
-            let hi = if a.start < a.end {
-                b_list.partition_point(|b| b.start < a.end)
-            } else {
-                b_list.partition_point(|b| b.start <= a.end)
-            };
-            let lo = if a.start < a.end {
-                pmax[..hi].partition_point(|&m| m <= a.start)
-            } else {
-                pmax[..hi].partition_point(|&m| m < a.start)
-            };
+            let hi = b_list.partition_point(|b| b.start < a_e);
+            let lo = pmax[..hi].partition_point(|&m| m <= a_s);
             for b in &b_list[lo..hi] {
                 if !strand_matches(a.strand, b.strand, same_strand, opp_strand) {
                     continue;
                 }
                 if !split || b.blocks.is_empty() {
-                    let (ov, ov_len) = intervals_overlap(a.start, a.end, b.start, b.end);
+                    let (ov, ov_len) = intervals_overlap(a_s, a_e, b.start, b.end);
                     if !ov {
                         continue;
                     }
@@ -455,7 +451,7 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
                     }
                     overlaps += 1;
                     if ov_len > 0 {
-                        clipped.push((a.start.max(b.start), a.end.min(b.end)));
+                        clipped.push((a_s.max(b.start), a_e.min(b.end)));
                     }
                 } else {
                     let mut ov_len = 0u64;
@@ -463,7 +459,7 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
                     let mut hit_any = false;
                     for &(bs, be) in &b.blocks {
                         b_len += be.saturating_sub(bs);
-                        let (ov, len) = intervals_overlap(a.start, a.end, bs, be);
+                        let (ov, len) = intervals_overlap(a_s, a_e, bs, be);
                         if ov {
                             hit_any = true;
                             ov_len += len;
@@ -477,8 +473,8 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
                     }
                     overlaps += 1;
                     for &(bs, be) in &b.blocks {
-                        let cs = a.start.max(bs);
-                        let ce = a.end.min(be);
+                        let cs = a_s.max(bs);
+                        let ce = a_e.min(be);
                         if cs < ce {
                             clipped.push((cs, ce));
                         }
@@ -517,8 +513,8 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
                 depth_diff.clear();
                 depth_diff.resize(len_u + 1, 0);
                 for &(s, e) in &clipped {
-                    depth_diff[(s - a.start) as usize] += 1;
-                    depth_diff[(e - a.start) as usize] -= 1;
+                    depth_diff[(s - a_s) as usize] += 1;
+                    depth_diff[(e - a_s) as usize] -= 1;
                 }
                 let mut cur = 0i32;
                 let mut h: BTreeMap<u32, u64> = BTreeMap::new();
@@ -542,8 +538,8 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
                 depth_diff.clear();
                 depth_diff.resize(len_u + 1, 0);
                 for &(s, e) in &clipped {
-                    depth_diff[(s - a.start) as usize] += 1;
-                    depth_diff[(e - a.start) as usize] -= 1;
+                    depth_diff[(s - a_s) as usize] += 1;
+                    depth_diff[(e - a_s) as usize] -= 1;
                 }
                 let mut cur = 0i32;
                 for pos in 0..len_u {

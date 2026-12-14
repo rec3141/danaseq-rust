@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use crate::fasta::IndexedFasta;
+use crate::fasta::{revcomp_in_place, IndexedFasta};
 use crate::io_util::open_output;
 use crate::record::{get_col, stream_feature_file, Format};
 
@@ -14,6 +14,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut use_name = false;
     let mut name_only = false;
     let mut tab_out = false;
+    let mut full_header = false;
+    let mut split = false;
+    let mut rna = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -46,7 +49,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
             "-name" | "-name+" => use_name = true,
             "-nameOnly" => name_only = true,
             "-tab" => tab_out = true,
-            "-fullHeader" | "-split" | "-rna" => {}
+            "-fullHeader" => full_header = true,
+            "-split" => split = true,
+            "-rna" => rna = true,
             "--threads" => {
                 i += 1;
             }
@@ -74,13 +79,42 @@ pub fn run(args: &[String]) -> io::Result<()> {
         )
     })?;
 
-    let mut fasta = IndexedFasta::open(&fasta_file)?;
+    let mut fasta = IndexedFasta::open_with_options(&fasta_file, full_header)?;
     let mut out = open_output(fo_path.as_deref())?;
     let mut seq_buf = Vec::with_capacity(4096);
+    let mut block_buf = Vec::with_capacity(1024);
 
     stream_feature_file(&bed_file, None, |fmt, line, chrom, start, end, strand| {
         let revcomp = strand_rc && strand == b'-';
-        if !fasta.fetch(chrom, start, end, revcomp, &mut seq_buf)? {
+        let fetched = if split && fmt == Format::Bed {
+            if let Some(blocks) = parse_bed12_blocks(line, start)? {
+                seq_buf.clear();
+                let mut ok_any = false;
+                for (bs, be) in blocks {
+                    if fasta.fetch(chrom, bs, be, false, &mut block_buf)? {
+                        seq_buf.extend_from_slice(&block_buf);
+                        ok_any = true;
+                    }
+                }
+                if ok_any && revcomp {
+                    revcomp_in_place(&mut seq_buf, rna);
+                }
+                ok_any
+            } else {
+                let ok = fasta.fetch(chrom, start, end, false, &mut seq_buf)?;
+                if ok && revcomp {
+                    revcomp_in_place(&mut seq_buf, rna);
+                }
+                ok
+            }
+        } else {
+            let ok = fasta.fetch(chrom, start, end, false, &mut seq_buf)?;
+            if ok && revcomp {
+                revcomp_in_place(&mut seq_buf, rna);
+            }
+            ok
+        };
+        if !fetched {
             return Ok(());
         }
 
@@ -118,6 +152,61 @@ pub fn run(args: &[String]) -> io::Result<()> {
     })?;
 
     out.flush()
+}
+
+/// Parses BED12 exon blocks (columns 10, 11, 12) into absolute `[start, end)` genomic coordinates.
+/// Returns `Ok(None)` for BED records with fewer than 12 columns.
+fn parse_bed12_blocks(line: &[u8], chrom_start: u64) -> io::Result<Option<Vec<(u64, u64)>>> {
+    let (Some(cnt_b), Some(sizes_b), Some(starts_b)) =
+        (get_col(line, 10), get_col(line, 11), get_col(line, 12))
+    else {
+        return Ok(None);
+    };
+    let count: usize = std::str::from_utf8(cnt_b)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "getfasta -split: invalid BED12 blockCount")
+        })?;
+    let sizes_str = std::str::from_utf8(sizes_b).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "getfasta -split: invalid UTF-8 in blockSizes")
+    })?;
+    let starts_str = std::str::from_utf8(starts_b).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "getfasta -split: invalid UTF-8 in blockStarts")
+    })?;
+    let sizes: Vec<u64> = sizes_str
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u64>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "getfasta -split: invalid blockSize")
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let starts: Vec<u64> = starts_str
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u64>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "getfasta -split: invalid blockStart")
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if sizes.len() < count || starts.len() < count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "getfasta -split: BED12 blockSizes/blockStarts shorter than blockCount",
+        ));
+    }
+    let mut blocks = Vec::with_capacity(count);
+    for idx in 0..count {
+        let bs = chrom_start.saturating_add(starts[idx]);
+        let be = bs.saturating_add(sizes[idx]);
+        if bs < be {
+            blocks.push((bs, be));
+        }
+    }
+    Ok(Some(blocks))
 }
 
 #[inline]

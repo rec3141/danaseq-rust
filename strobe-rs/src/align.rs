@@ -5,7 +5,7 @@ use crate::index::StrobeIndex;
 use crate::seq::{revcomp_into, BASE_TO_2BIT};
 use crate::strobe::{extract_randstrobes, mix64, Randstrobe, Syncmer};
 
-/// Alignment scoring parameters (BWA-MEM / Strobealign short-read defaults).
+/// Alignment scoring parameters (Strobealign 0.17.0 short-read defaults: A=2, B=8, O=12, E=1, L=10).
 #[derive(Clone, Copy, Debug)]
 pub struct AlignConfig {
     pub match_score: i32,
@@ -24,10 +24,10 @@ impl Default for AlignConfig {
     fn default() -> Self {
         Self {
             match_score: 2,
-            mismatch_pen: 4,
-            gap_open: 6,
+            mismatch_pen: 8,
+            gap_open: 12,
             gap_ext: 1,
-            clip_pen: 5,
+            clip_pen: 10,
             min_score: 30,
             max_seed_occ: 500,
             soft_seed_occ: 50,

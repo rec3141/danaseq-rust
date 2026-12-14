@@ -4,8 +4,9 @@ use std::io::{self, Write};
 
 use crate::io_util::open_output;
 use crate::record::{
-    fraction_passes, intervals_overlap, load_feature_table, strand_matches, stream_feature_events,
-    write_null_record, write_with_coords, ChromTable, IndexedInterval, IntervalIndex, StreamEvent,
+    effective_span, fraction_passes, intervals_overlap, load_feature_table, strand_matches,
+    stream_feature_events, write_null_record, write_with_coords, ChromTable, IndexedInterval,
+    IntervalIndex, StreamEvent,
 };
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -136,11 +137,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 if !strand_matches(a_strand, b_ent.strand, same_strand, opp_strand) {
                     return;
                 }
-                let (ov, ov_len) = intervals_overlap(a_s, a_e, b_ent.start, b_ent.end);
+                let b_rec = &b_table.records[b_ent.rec_idx as usize];
+                let (ov, ov_len) = intervals_overlap(a_s, a_e, b_rec.start, b_rec.end);
                 if !ov {
                     return;
                 }
-                let b_len = b_ent.end.saturating_sub(b_ent.start);
+                let b_len = b_rec.end.saturating_sub(b_rec.start);
                 if !fraction_passes(a_len, b_len, ov_len, min_f_a, min_f_b, reciprocal, either) {
                     return;
                 }
@@ -215,9 +217,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
         for &(b_ent, _) in &hits {
             if write_a {
                 out.write_all(a_line)?;
+            } else if a_s == a_e {
+                write_with_coords(&mut out, a_line, a_fmt, a_s, a_e)?;
             } else {
-                let ov_s = a_s.max(b_ent.start);
-                let ov_e = a_e.min(b_ent.end);
+                let (ea_s, ea_e) = effective_span(a_s, a_e);
+                let ov_s = ea_s.max(b_ent.start);
+                let ov_e = ea_e.min(b_ent.end);
                 write_with_coords(&mut out, a_line, a_fmt, ov_s, ov_e)?;
             }
             if write_b {

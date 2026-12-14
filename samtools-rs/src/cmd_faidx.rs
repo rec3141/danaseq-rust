@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::parse_region;
+use crate::parse_region_with_lookup;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaiEntry {
@@ -338,7 +338,7 @@ pub fn run_faidx_cli(args: &[String]) -> io::Result<()> {
     let mut w = BufWriter::with_capacity(256 * 1024, raw_w);
 
     for reg in &regions {
-        let (rname, beg_opt, end_opt) = parse_region(reg)?;
+        let (rname, beg_opt, end_opt) = parse_region_with_lookup(reg, |name| map.contains_key(name))?;
         let entry = map.get(&rname).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
