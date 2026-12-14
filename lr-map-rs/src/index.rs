@@ -64,6 +64,21 @@ pub fn is_lridx_file<P: AsRef<Path>>(path: P) -> io::Result<bool> {
     Ok(n == 8 && &magic == LRIDX_MAGIC)
 }
 
+/// Validates that a reference contig length fits within `u32::MAX`.
+pub fn validate_contig_len(name: &str, len: usize) -> io::Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "reference contig '{}' length {} exceeds maximum supported length ({})",
+                name,
+                len,
+                u32::MAX
+            ),
+        )
+    })
+}
+
 impl MinimizerIndex {
     /// Builds a minimizer index from a FASTA/FASTQ reference file (plain or gzipped).
     pub fn build_from_fasta<P: AsRef<Path>>(
@@ -78,6 +93,7 @@ impl MinimizerIndex {
         let mut raw_seqs: Vec<(String, Vec<u8>)> = Vec::new();
         while let Some(rec) = seq_reader.next_record()? {
             if !rec.seq.is_empty() {
+                validate_contig_len(&rec.name, rec.seq.len())?;
                 raw_seqs.push((rec.name, rec.seq));
             }
         }
@@ -87,11 +103,43 @@ impl MinimizerIndex {
                 "reference contains 0 non-empty sequences",
             ));
         }
-        Ok(Self::build_from_records(&raw_seqs, k, w, max_occ_frac, threads))
+        Self::try_build_from_records(&raw_seqs, k, w, max_occ_frac, threads)
+    }
+
+    /// Builds a minimizer index from in-memory `(name, seq)` reference records,
+    /// returning an error if any contig exceeds `u32::MAX` bases.
+    pub fn try_build_from_records(
+        records: &[(String, Vec<u8>)],
+        k: usize,
+        w: usize,
+        max_occ_frac: f64,
+        threads: usize,
+    ) -> io::Result<Self> {
+        for (name, seq) in records {
+            validate_contig_len(name, seq.len())?;
+        }
+        Ok(Self::build_from_records_validated(
+            records,
+            k,
+            w,
+            max_occ_frac,
+            threads,
+        ))
     }
 
     /// Builds a minimizer index from in-memory `(name, seq)` reference records.
     pub fn build_from_records(
+        records: &[(String, Vec<u8>)],
+        k: usize,
+        w: usize,
+        max_occ_frac: f64,
+        threads: usize,
+    ) -> Self {
+        Self::try_build_from_records(records, k, w, max_occ_frac, threads)
+            .expect("reference contig length exceeds u32::MAX")
+    }
+
+    fn build_from_records_validated(
         records: &[(String, Vec<u8>)],
         k: usize,
         w: usize,
@@ -110,8 +158,8 @@ impl MinimizerIndex {
         let mut total_ref_bp: u64 = 0;
 
         for (name, seq) in records {
-            let len = seq.len().min(u32::MAX as usize) as u32;
-            let offset = pack_4bit(&seq[..len as usize], &mut ref_4bit, &mut total_ref_bp);
+            let len = seq.len() as u32;
+            let offset = pack_4bit(seq, &mut ref_4bit, &mut total_ref_bp);
             refs.push(RefSeq {
                 name: name.clone(),
                 len,
@@ -124,8 +172,7 @@ impl MinimizerIndex {
         let mut partitions: Vec<Vec<(u64, u64)>> = (0..n_parts).map(|_| Vec::new()).collect();
         let mut min_buf: Vec<Minimizer> = Vec::new();
         for (ref_id, (_, seq)) in records.iter().enumerate() {
-            let len = seq.len().min(u32::MAX as usize);
-            extract_minimizers(&seq[..len], k, w, &mut min_buf);
+            extract_minimizers(seq, k, w, &mut min_buf);
             let rid = ref_id as u32;
             for m in &min_buf {
                 let p_idx = (m.hash >> part_shift) as usize;

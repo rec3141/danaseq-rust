@@ -27,6 +27,8 @@ pub struct ViewConfig {
     pub min_mapq: u8,
     pub min_qlen: usize,
     pub threads: usize,
+    pub no_pg: bool,
+    pub pg_cl: Option<String>,
 }
 
 impl Default for ViewConfig {
@@ -49,6 +51,8 @@ impl Default for ViewConfig {
             min_mapq: 0,
             min_qlen: 0,
             threads: 1,
+            no_pg: false,
+            pg_cl: None,
         }
     }
 }
@@ -153,6 +157,7 @@ pub fn parse_view_args(args: &[String]) -> io::Result<ViewConfig> {
             "-h" | "--with-header" => cfg.with_header = true,
             "-H" | "--header-only" => cfg.header_only = true,
             "--no-header" => cfg.with_header = false,
+            "--no-PG" => cfg.no_pg = true,
             "-c" | "--count" => cfg.count_only = true,
             "-l" => {
                 i += 1;
@@ -305,7 +310,27 @@ pub fn parse_view_args(args: &[String]) -> io::Result<ViewConfig> {
         }
         i += 1;
     }
+    cfg.pg_cl = Some(if args.is_empty() {
+        "samtools-rs view".to_string()
+    } else {
+        format!("samtools-rs view {}", args.join(" "))
+    });
     Ok(cfg)
+}
+
+fn pg_command_line(cfg: &ViewConfig) -> &str {
+    cfg.pg_cl.as_deref().unwrap_or("samtools-rs view")
+}
+
+fn maybe_append_pg(cfg: &ViewConfig, header: &mut BamHeader) {
+    if !cfg.no_pg {
+        header.append_pg(
+            "samtools-rs",
+            "samtools-rs",
+            env!("CARGO_PKG_VERSION"),
+            pg_command_line(cfg),
+        );
+    }
 }
 
 pub fn run_view(cfg: &ViewConfig) -> io::Result<()> {
@@ -331,7 +356,16 @@ pub fn run_view(cfg: &ViewConfig) -> io::Result<()> {
                 if f.read(&mut magic)? == 2 && magic == [0x1f, 0x8b] {
                     f.seek(SeekFrom::Start(0))?;
                     let mut bgzf = BgzfReader::new(f, cfg.threads)?;
-                    let raw_hdr = BamHeader::read_raw_bgzf_header(&mut bgzf)?;
+                    let mut raw_hdr = BamHeader::read_raw_bgzf_header(&mut bgzf)?;
+                    if !cfg.no_pg {
+                        raw_hdr = BamHeader::append_pg_to_raw_bam_header(
+                            &raw_hdr,
+                            "samtools-rs",
+                            "samtools-rs",
+                            env!("CARGO_PKG_VERSION"),
+                            pg_command_line(cfg),
+                        )?;
+                    }
                     let raw_w: Box<dyn Write + Send> = match cfg.output.as_deref() {
                         None | Some("-") => Box::new(io::stdout()),
                         Some(p) => Box::new(File::create(p)?),
@@ -386,7 +420,8 @@ pub fn run_view(cfg: &ViewConfig) -> io::Result<()> {
     }
 
     let mut reader = AlignmentReader::open(cfg.input.as_deref(), cfg.threads, cfg.fai.as_deref())?;
-    let header = reader.header.clone();
+    let mut header = reader.header.clone();
+    maybe_append_pg(cfg, &mut header);
 
     if cfg.header_only {
         let mut out: Box<dyn Write> = match cfg.output.as_deref() {
@@ -513,7 +548,8 @@ fn record_in_regions(rec: BamRecordRef<'_>, regions: &[(i32, i32, i32)]) -> bool
 fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::Result<()> {
     let file = File::open(bam_path)?;
     let mut bgzf = BgzfReader::from_seekable_file(file)?;
-    let header = BamHeader::read_from(&mut bgzf)?;
+    let mut header = BamHeader::read_from(&mut bgzf)?;
+    maybe_append_pg(cfg, &mut header);
     let header_end_voff = bgzf.virtual_offset();
     let bai = BaiIndex::read_from_path(bai_path)?;
     let tmap = header.target_map();

@@ -145,7 +145,12 @@ pub fn finalize_diff_array(diff: &[i32], contig_len: usize, end_trim: usize) -> 
         return ContigStats::default();
     }
 
-    let trim = if end_trim > 0 && contig_len > 2 * end_trim {
+    let trim = if end_trim > 0
+        && end_trim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .is_some_and(|min_len| contig_len > min_len)
+    {
         end_trim
     } else {
         0
@@ -591,6 +596,35 @@ mod tests {
         assert!((st.mean - 10.0).abs() < 1e-10);
         assert!(st.var.abs() < 1e-10);
         assert!((st.breadth_10x - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn contig_len_151_does_not_collapse_to_single_base_window() {
+        // With end_trim = 75, contig_len = 151 (2 * 75 + 1) must fall back to full length
+        // rather than collapsing to a 1-base window with zero variance.
+        let mut diff = vec![0i32; 152];
+        diff[0] += 10;
+        diff[100] -= 10;
+        let st151 = finalize_diff_array(&diff, 151, 75);
+        let expected_mean: f64 = 1000.0 / 151.0;
+        let expected_var: f64 = (100.0 * (10.0 - expected_mean).powi(2)
+            + 51.0 * (0.0 - expected_mean).powi(2))
+            / 150.0;
+        assert!((st151.mean - expected_mean).abs() < 1e-10);
+        assert!((st151.var - expected_var).abs() < 1e-10);
+        assert!(st151.var > 20.0);
+
+        // At contig_len = 152 (> 2 * 75 + 1), interior is [75, 77) (2 bases).
+        let mut diff152 = vec![0i32; 153];
+        diff152[75] += 4;
+        diff152[76] -= 4;
+        let st152 = finalize_diff_array(&diff152, 152, 75);
+        assert!((st152.mean - 2.0).abs() < 1e-10);
+        assert!((st152.var - 8.0).abs() < 1e-10);
+
+        // Extreme end_trim values must not overflow 2 * end_trim + 1.
+        let st_huge = finalize_diff_array(&diff, 151, usize::MAX / 2);
+        assert!((st_huge.mean - expected_mean).abs() < 1e-10);
     }
 
     #[test]

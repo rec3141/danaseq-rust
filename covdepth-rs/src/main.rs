@@ -74,7 +74,9 @@ OPTIONS:
                                  ('auto' inspects first 2000 aligned reads: selects 0.80 if median_len>=1000
                                  or median_id<0.95, else 0.97)
     --end-trim, --maxEdgeBases <N>
-                                 Bases excluded from each contig end for mean/var [default: 75]
+                                 Fixed bases excluded from each contig end for mean/var [default: 75]
+                                 (classic MetaBAT2 jgi 2.12-2.15 behavior; falls back to full length
+                                 when contig_len <= 2 * end_trim + 1)
     --includeEdgeBases           Alias for --end-trim 0
     --min-mapq, --minMapQual <N> Minimum MAPQ threshold [default: 0]
     --min-contig-len <N>         Minimum contig length to emit [default: 0]
@@ -85,7 +87,12 @@ OPTIONS:
     --k5-out <PATH>              Write length, GC, and 512 canonical 5-mer frequencies (.tsv or .bin)
     -t, --threads <N>            Worker threads [default: 4]
     -h, --help                   Print help
-    -V, --version                Print version"
+    -V, --version                Print version
+
+COMPATIBILITY NOTES:
+    Targets classic MetaBAT2 jgi_summarize_bam_contig_depths (2.12-2.15) conventions:
+    fixed 75 bp contig edge trim, input-filename column headers (<file>, <file>-var),
+    97% default minimum alignment identity, and trimmed 6-decimal numeric formatting."
     );
 }
 

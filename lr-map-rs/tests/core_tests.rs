@@ -5,10 +5,12 @@ use std::process::Command;
 use lr_map_rs::align::{banded_gotoh_global, format_cigar, AlignParams};
 use lr_map_rs::chain::{compute_chain_mapq, ChainScratch};
 use lr_map_rs::cli::{parse_args, MapConfig, Preset};
-use lr_map_rs::index::MinimizerIndex;
+use lr_map_rs::index::{validate_contig_len, MinimizerIndex};
 use lr_map_rs::map_record;
 use lr_map_rs::minimizer::{extract_minimizers, Minimizer};
-use lr_map_rs::output::{format_paf_record, format_sam_record, write_sam_header};
+use lr_map_rs::output::{
+    format_paf_record, format_sam_alignments, format_sam_record, write_sam_header,
+};
 use lr_map_rs::seq::{revcomp, SeqRecord};
 
 struct Lcg(u64);
@@ -312,8 +314,9 @@ fn test_paf_12col_and_sam_cigar_validity_and_samtools_quickcheck() {
         },
     ];
 
-    // Check PAF 12-column format + tags.
+    // Check PAF 12-column format + tags (both with -c and without -c).
     let mut paf_buf = String::new();
+    let mut paf_noc_buf = String::new();
     let mut sam_bytes: Vec<u8> = Vec::new();
     write_sam_header(&mut sam_bytes, &idx, "lr-map-rs -a test").unwrap();
     let mut sam_text = String::from_utf8(sam_bytes).unwrap();
@@ -325,23 +328,84 @@ fn test_paf_12col_and_sam_cigar_validity_and_samtools_quickcheck() {
         } else {
             for aln in &alns {
                 format_paf_record(rec, aln, &idx, true, &mut paf_buf);
-                format_sam_record(rec, aln, &idx, &mut sam_text);
+                format_paf_record(rec, aln, &idx, false, &mut paf_noc_buf);
             }
+            format_sam_alignments(rec, &alns, &idx, &mut sam_text);
         }
     }
 
     let paf_lines: Vec<&str> = paf_buf.lines().collect();
     assert_eq!(paf_lines.len(), 2);
-    for line in &paf_lines {
+    for (idx_line, line) in paf_lines.iter().enumerate() {
         let cols: Vec<&str> = line.split('\t').collect();
-        assert!(cols.len() >= 17, "expected >=17 PAF fields, got {}", cols.len());
-        assert!(cols[4] == "+" || cols[4] == "-");
-        assert!(cols.iter().any(|c| c.starts_with("tp:A:")));
-        assert!(cols.iter().any(|c| c.starts_with("cm:i:")));
-        assert!(cols.iter().any(|c| c.starts_with("s1:i:")));
-        assert!(cols.iter().any(|c| c.starts_with("s2:i:")));
-        assert!(cols.iter().any(|c| c.starts_with("dv:f:")));
-        assert!(cols.iter().any(|c| c.starts_with("cg:Z:")));
+        assert!(cols.len() >= 23, "expected >=23 PAF -c fields, got {}", cols.len());
+        let qlen: u32 = cols[1].parse().unwrap();
+        let qs: u32 = cols[2].parse().unwrap();
+        let qe: u32 = cols[3].parse().unwrap();
+        let tlen: u32 = cols[6].parse().unwrap();
+        let rs: u32 = cols[7].parse().unwrap();
+        let re: u32 = cols[8].parse().unwrap();
+        let mlen: u32 = cols[9].parse().unwrap();
+        let blen: u32 = cols[10].parse().unwrap();
+        let mapq: u8 = cols[11].parse().unwrap();
+        assert_eq!(cols[5], "contig_test");
+        assert_eq!(tlen, 20_000);
+        assert!(qs < qe && qe <= qlen);
+        assert!(rs < re && re <= tlen);
+        assert!(mlen > 2000 && mlen <= blen);
+        assert_eq!(mapq, 60);
+        if idx_line == 0 {
+            assert_eq!(cols[0], "read_fwd");
+            assert_eq!(cols[4], "+");
+            assert!(qs >= 70 && qs <= 90, "expected ~80bp adapter clip, got qs={}", qs);
+            assert!(rs.abs_diff(3000) <= 30, "unexpected rs={}", rs);
+            assert!(re.abs_diff(6000) <= 50, "unexpected re={}", re);
+        } else {
+            assert_eq!(cols[0], "read_rc");
+            assert_eq!(cols[4], "-");
+            assert!(rs.abs_diff(10_000) <= 30, "unexpected rs={}", rs);
+            assert!(re.abs_diff(13_000) <= 50, "unexpected re={}", re);
+        }
+
+        let get_tag = |prefix: &str| -> &str {
+            cols[12..]
+                .iter()
+                .find_map(|c| c.strip_prefix(prefix))
+                .unwrap_or_else(|| panic!("missing PAF tag prefix {} in {}", prefix, line))
+        };
+        assert_eq!(get_tag("tp:A:"), "P");
+        assert!(get_tag("cm:i:").parse::<u32>().unwrap() > 10);
+        let s1: i32 = get_tag("s1:i:").parse().unwrap();
+        let s2: i32 = get_tag("s2:i:").parse().unwrap();
+        let ms: i32 = get_tag("ms:i:").parse().unwrap();
+        let as_sc: i32 = get_tag("AS:i:").parse().unwrap();
+        let nm: u32 = get_tag("NM:i:").parse().unwrap();
+        let nn: u32 = get_tag("nn:i:").parse().unwrap();
+        let rl: u32 = get_tag("rl:i:").parse().unwrap();
+        let dv: f32 = get_tag("dv:f:").parse().unwrap();
+        let de: f32 = get_tag("de:f:").parse().unwrap();
+        let cg = get_tag("cg:Z:");
+        assert!(s1 > 0);
+        assert_eq!(s2, 0);
+        assert!(ms >= as_sc && as_sc > 0);
+        assert_ne!(ms, s1, "ms:i must report max DP segment score, not chain score");
+        assert!(nm > 0 && nm < 600);
+        assert_eq!(nn, 0);
+        assert_eq!(rl, 0);
+        assert!((0.0..0.2).contains(&dv));
+        assert!((0.0..0.2).contains(&de));
+        assert!(!cg.is_empty());
+    }
+
+    // Without -c: PAF includes rl:i: and omits NM:i:, ms:i:, AS:i:, cg:Z:.
+    let paf_noc_lines: Vec<&str> = paf_noc_buf.lines().collect();
+    assert_eq!(paf_noc_lines.len(), 2);
+    for line in &paf_noc_lines {
+        assert!(line.contains("\trl:i:0"));
+        assert!(!line.contains("\tNM:i:"));
+        assert!(!line.contains("\tms:i:"));
+        assert!(!line.contains("\tAS:i:"));
+        assert!(!line.contains("\tcg:Z:"));
     }
 
     // Validate SAM via `samtools view -b` + `samtools quickcheck` when samtools is available.
@@ -521,16 +585,62 @@ fn test_supplementary_split_alignment_flags_and_samtools_check() {
     let mut sam_bytes = Vec::new();
     write_sam_header(&mut sam_bytes, &idx, "lr-map-rs -a split").unwrap();
     let mut sam_text = String::from_utf8(sam_bytes).unwrap();
-    for aln in &alns {
-        format_sam_record(&rec, aln, &idx, &mut sam_text);
-    }
+    format_sam_alignments(&rec, &alns, &idx, &mut sam_text);
 
     let data_lines: Vec<&str> = sam_text.lines().filter(|l| !l.starts_with('@')).collect();
     assert_eq!(data_lines.len(), 2);
-    let flag0: u16 = data_lines[0].split('\t').nth(1).unwrap().parse().unwrap();
-    let flag1: u16 = data_lines[1].split('\t').nth(1).unwrap().parse().unwrap();
+    let cols0: Vec<&str> = data_lines[0].split('\t').collect();
+    let cols1: Vec<&str> = data_lines[1].split('\t').collect();
+    let flag0: u16 = cols0[1].parse().unwrap();
+    let flag1: u16 = cols1[1].parse().unwrap();
     assert_eq!(flag0 & 0x900, 0, "primary must have neither 0x100 nor 0x800");
     assert_eq!(flag1 & 0x800, 0x800, "supplementary must carry 0x800 flag");
+
+    // Verify mutual SA:Z tags point to the partner alignment with exact rname,pos,strand,cigar,mapq,nm;.
+    let sa0 = cols0[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("SA:Z:"))
+        .expect("primary alignment missing SA:Z tag");
+    let sa1 = cols1[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("SA:Z:"))
+        .expect("supplementary alignment missing SA:Z tag");
+    let nm0 = cols0[11..].iter().find_map(|t| t.strip_prefix("NM:i:")).unwrap();
+    let nm1 = cols1[11..].iter().find_map(|t| t.strip_prefix("NM:i:")).unwrap();
+    assert_eq!(
+        sa0,
+        format!("{},{},+,{},{},{};", cols1[2], cols1[3], cols1[5], cols1[4], nm1)
+    );
+    assert_eq!(
+        sa1,
+        format!("{},{},+,{},{},{};", cols0[2], cols0[3], cols0[5], cols0[4], nm0)
+    );
+    // Verify ms:i reports max DP segment score (matching AS:i on exact matches) rather than chain score s1:i.
+    let ms0: i32 = cols0[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("ms:i:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let as0: i32 = cols0[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("AS:i:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let s1_0: i32 = cols0[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("s1:i:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ms0, as0);
+    assert_ne!(ms0, s1_0);
+
+    // Ensure format_sam_record standalone API still works cleanly.
+    let mut standalone = String::new();
+    format_sam_record(&rec, &alns[0], &idx, &mut standalone);
+    assert!(standalone.contains("\tms:i:"));
 
     let tmp_dir = std::env::temp_dir();
     let sam_path = tmp_dir.join("lr_map_rs_split_test.sam");
@@ -776,4 +886,178 @@ fn test_zero_length_read_emits_star_seq_and_qual_in_sam() {
     }
     let _ = std::fs::remove_file(&sam_path);
     let _ = std::fs::remove_file(&bam_path);
+}
+
+#[test]
+fn test_asm_presets_have_distinct_minimap2_scoring() {
+    let asm5 = MapConfig::from_preset(Preset::Asm5);
+    let asm10 = MapConfig::from_preset(Preset::Asm10);
+    let asm20 = MapConfig::from_preset(Preset::Asm20);
+
+    assert_eq!(
+        (asm5.align.match_sc, asm5.align.mismatch_pen, asm5.align.gap_open, asm5.align.gap_ext),
+        (1, 19, 39, 3)
+    );
+    assert_eq!(
+        (asm10.align.match_sc, asm10.align.mismatch_pen, asm10.align.gap_open, asm10.align.gap_ext),
+        (1, 9, 16, 2)
+    );
+    assert_eq!(
+        (asm20.align.match_sc, asm20.align.mismatch_pen, asm20.align.gap_open, asm20.align.gap_ext),
+        (1, 4, 6, 2)
+    );
+
+    // Align a ~2% diverged contig under all three presets: higher mismatch/gap penalties
+    // yield strictly lower alignment scores: AS(asm5) < AS(asm10) < AS(asm20).
+    let ref_seq = random_dna(12_000, 4242);
+    let idx = MinimizerIndex::build_from_records(
+        &[("ctg".to_string(), ref_seq.clone())],
+        19,
+        19,
+        0.0002,
+        2,
+    );
+    let q_seq = mutate_dna(&ref_seq[2000..8000], 0.015, 0.005, 4343);
+    let rec = SeqRecord {
+        name: "asm_q".to_string(),
+        seq: q_seq,
+        qual: Vec::new(),
+    };
+    let mut scratch = ChainScratch::default();
+    let mut scores = Vec::new();
+    for preset in [Preset::Asm5, Preset::Asm10, Preset::Asm20] {
+        let mut cfg = MapConfig::from_preset(preset);
+        cfg.output_cigar = true;
+        let alns = map_record(&idx, &rec, &cfg, &mut scratch);
+        assert!(!alns.is_empty());
+        scores.push(alns[0].aln_score);
+    }
+    assert!(
+        scores[0] < scores[1] && scores[1] < scores[2],
+        "expected AS(asm5) < AS(asm10) < AS(asm20), got {:?}",
+        scores
+    );
+}
+
+#[test]
+fn test_large_inter_anchor_gap_splits_chain_into_supplementary() {
+    // Case A: 2200 bp unrelated/diverged block (> 1500 bp) flanked by two 2000+ bp exact regions
+    // (same diagonal: gap_r == gap_q == 2200). Must split into primary + supplementary rather
+    // than bridging across the 2200 bp gap with a fabricated M block.
+    let flank_a = random_dna(2500, 1001);
+    let ref_mid = random_dna(2200, 2002);
+    let q_mid = random_dna(2200, 3003);
+    let flank_b = random_dna(2000, 4004);
+    let pad = random_dna(1000, 5005);
+
+    let mut ref_seq = pad.clone();
+    ref_seq.extend_from_slice(&flank_a);
+    ref_seq.extend_from_slice(&ref_mid);
+    ref_seq.extend_from_slice(&flank_b);
+    ref_seq.extend_from_slice(&pad);
+
+    let mut query_a = flank_a.clone();
+    query_a.extend_from_slice(&q_mid);
+    query_a.extend_from_slice(&flank_b);
+
+    let idx = MinimizerIndex::build_from_records(
+        &[("ref_gap".to_string(), ref_seq.clone())],
+        15,
+        10,
+        0.0002,
+        2,
+    );
+    let mut cfg = MapConfig::from_preset(Preset::MapOnt);
+    cfg.output_sam = true;
+    cfg.output_cigar = true;
+    let mut scratch = ChainScratch::default();
+    let rec_a = SeqRecord {
+        name: "large_div_gap".to_string(),
+        seq: query_a.clone(),
+        qual: vec![b'I'; query_a.len()],
+    };
+    let alns_a = map_record(&idx, &rec_a, &cfg, &mut scratch);
+    assert_eq!(
+        alns_a.len(),
+        2,
+        "expected >1500 bp inter-anchor gap to split into primary + supplementary, got {} alignments",
+        alns_a.len()
+    );
+    assert!(alns_a[0].is_primary && !alns_a[0].is_supplementary);
+    assert!(alns_a[1].is_primary && alns_a[1].is_supplementary);
+    assert!(
+        alns_a[0].de < 0.02 && alns_a[1].de < 0.02,
+        "split segments must have clean divergence without fabricated bridge: de0={}, de1={}",
+        alns_a[0].de,
+        alns_a[1].de
+    );
+
+    let mut sam_bytes = Vec::new();
+    write_sam_header(&mut sam_bytes, &idx, "lr-map-rs -a gap_split").unwrap();
+    let mut sam_text = String::from_utf8(sam_bytes).unwrap();
+    format_sam_alignments(&rec_a, &alns_a, &idx, &mut sam_text);
+    let lines: Vec<&str> = sam_text.lines().filter(|l| !l.starts_with('@')).collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("\tSA:Z:ref_gap,"));
+    assert!(lines[1].contains("\tSA:Z:ref_gap,"));
+
+    let tmp_dir = std::env::temp_dir();
+    let sam_path = tmp_dir.join("lr_map_rs_gap_split.sam");
+    let bam_path = tmp_dir.join("lr_map_rs_gap_split.bam");
+    std::fs::write(&sam_path, &sam_text).unwrap();
+    if let Ok(st) = Command::new("samtools")
+        .args(["view", "-bS", "-o"])
+        .arg(&bam_path)
+        .arg(&sam_path)
+        .status()
+    {
+        assert!(st.success(), "samtools view failed on gap-split SAM");
+        let qc = Command::new("samtools")
+            .args(["quickcheck", "-v"])
+            .arg(&bam_path)
+            .status()
+            .unwrap();
+        assert!(qc.success(), "samtools quickcheck failed on gap-split BAM");
+    }
+    let _ = std::fs::remove_file(&sam_path);
+    let _ = std::fs::remove_file(&bam_path);
+
+    // Case B: |gap_r - gap_q| > max_band (500) under asm20 (bw = 10000).
+    let idx_asm = MinimizerIndex::build_from_records(
+        &[("ref_sv".to_string(), ref_seq.clone())],
+        19,
+        19,
+        0.0002,
+        2,
+    );
+    let mut query_b = flank_a;
+    query_b.extend_from_slice(&random_dna(60, 6006));
+    query_b.extend_from_slice(&flank_b);
+    let mut cfg_asm = MapConfig::from_preset(Preset::Asm20);
+    cfg_asm.output_sam = true;
+    cfg_asm.output_cigar = true;
+    let rec_b = SeqRecord {
+        name: "large_sv_band".to_string(),
+        seq: query_b,
+        qual: Vec::new(),
+    };
+    let alns_b = map_record(&idx_asm, &rec_b, &cfg_asm, &mut scratch);
+    assert_eq!(
+        alns_b.len(),
+        2,
+        "expected |m-n|>500 gap under asm20 to split into primary + supplementary, got {}",
+        alns_b.len()
+    );
+    assert!(alns_b[0].de < 0.02 && alns_b[1].de < 0.02);
+}
+
+#[test]
+fn test_contig_len_over_u32_max_rejected() {
+    assert_eq!(
+        validate_contig_len("ok", u32::MAX as usize).unwrap(),
+        u32::MAX
+    );
+    let err = validate_contig_len("huge_chr", (u32::MAX as usize) + 1)
+        .expect_err("contig length > u32::MAX must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }

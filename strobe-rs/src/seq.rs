@@ -120,6 +120,12 @@ pub fn load_fasta(path: &str) -> io::Result<Vec<RefContig>> {
     if let Some(name) = cur_name {
         contigs.push(RefContig { name, seq: cur_seq });
     }
+    if contigs.is_empty() || contigs.iter().all(|c| c.seq.is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reference FASTA contains 0 non-empty sequences",
+        ));
+    }
     Ok(contigs)
 }
 

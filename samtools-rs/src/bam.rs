@@ -94,6 +94,85 @@ impl BamHeader {
         Self { text, targets }
     }
 
+    /// Appends a SAM `@PG` line to `text`, choosing a unique `ID:` and linking `PP:` to the
+    /// previous `@PG` entry when present.
+    pub fn append_pg_to_text(text: &mut Vec<u8>, base_id: &str, pn: &str, vn: &str, cl: &str) {
+        let mut existing_ids: Vec<String> = Vec::new();
+        let mut last_id: Option<String> = None;
+        for line in text.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(rest) = line.strip_prefix(b"@PG\t") {
+                for field in rest.split(|&b| b == b'\t') {
+                    if let Some(id_bytes) = field.strip_prefix(b"ID:") {
+                        let id = String::from_utf8_lossy(id_bytes).into_owned();
+                        last_id = Some(id.clone());
+                        existing_ids.push(id);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut pg_id = base_id.to_string();
+        let mut suffix = 1usize;
+        while existing_ids.iter().any(|id| id == &pg_id) {
+            pg_id = format!("{}.{}", base_id, suffix);
+            suffix += 1;
+        }
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            text.push(b'\n');
+        }
+        let mut pg_line = format!("@PG\tID:{}\tPN:{}\tVN:{}", pg_id, pn, vn);
+        if let Some(pp) = last_id {
+            pg_line.push_str(&format!("\tPP:{}", pp));
+        }
+        if !cl.is_empty() {
+            let safe_cl = cl.replace(['\t', '\r', '\n'], " ");
+            pg_line.push_str(&format!("\tCL:{}", safe_cl));
+        }
+        pg_line.push('\n');
+        text.extend_from_slice(pg_line.as_bytes());
+    }
+
+    /// Appends a `@PG` record to this header's text section.
+    pub fn append_pg(&mut self, base_id: &str, pn: &str, vn: &str, cl: &str) {
+        Self::append_pg_to_text(&mut self.text, base_id, pn, vn, cl);
+    }
+
+    /// Appends a `@PG` record to a raw binary BAM header without decoding reference entries.
+    pub fn append_pg_to_raw_bam_header(
+        raw_hdr: &[u8],
+        base_id: &str,
+        pn: &str,
+        vn: &str,
+        cl: &str,
+    ) -> io::Result<Vec<u8>> {
+        if raw_hdr.len() < 8 || &raw_hdr[0..4] != BAM_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid raw BAM header",
+            ));
+        }
+        let l_text = u32::from_le_bytes(raw_hdr[4..8].try_into().unwrap()) as usize;
+        if raw_hdr.len() < 8 + l_text {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated raw BAM header text",
+            ));
+        }
+        let mut text = raw_hdr[8..8 + l_text].to_vec();
+        while text.last() == Some(&0) {
+            text.pop();
+        }
+        Self::append_pg_to_text(&mut text, base_id, pn, vn, cl);
+        let tail = &raw_hdr[8 + l_text..];
+        let mut out = Vec::with_capacity(8 + text.len() + tail.len());
+        out.extend_from_slice(BAM_MAGIC);
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&text);
+        out.extend_from_slice(tail);
+        Ok(out)
+    }
+
     pub fn target_map(&self) -> HashMap<String, i32> {
         let mut m = HashMap::with_capacity(self.targets.len());
         for (i, (name, _)) in self.targets.iter().enumerate() {

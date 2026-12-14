@@ -504,6 +504,14 @@ fn test_closest_iu_id_honors_d_ref_a_and_b() {
          chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_plus\t0\t+\t41\n\
          chr1\t100\t110\ta_plus\t0\t+\tchr1\t150\t160\tb_right_minus\t0\t-\t41\n"
     );
+    // -D a -id flips downstream for '-' strand A (ignores left, keeps right with -41).
+    assert_eq!(
+        run_cli(&["closest", "-a", &a, "-b", &b, "-D", "a", "-id"]),
+        "chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_plus\t0\t+\t-41\n\
+         chr1\t100\t110\ta_minus\t0\t-\tchr1\t150\t160\tb_right_minus\t0\t-\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_plus\t0\t+\t-41\n\
+         chr1\t100\t110\ta_plus\t0\t+\tchr1\t50\t60\tb_left_minus\t0\t-\t-41\n"
+    );
     // -D b -iu uses each candidate B's strand: keeps left '+' (+41) and right '-' (+41).
     assert_eq!(
         run_cli(&["closest", "-a", &a, "-b", &b, "-D", "b", "-iu"]),
@@ -657,6 +665,147 @@ fn test_getfasta_rna_split_and_maskfasta_full_header() {
     let fo_z = d.join("m_z.fa").to_string_lossy().into_owned();
     run_cli(&["maskfasta", "-fi", &fa, "-bed", &zbed, "-fo", &fo_z]);
     assert_eq!(fs::read_to_string(&fo_z).unwrap(), ">chr1\nAAAANNCCGGGGTTTT\n");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_merge_strand_output_strictly_position_sorted() {
+    let d = temp_dir("merge_s_sorted");
+    // A long '+' cluster [0, 100) spans two separate '-' clusters [10, 20) and [40, 50),
+    // and ties at start=120 test (start, end, strand) tie-breaking.
+    let bed = write_text(
+        &d,
+        "in.bed",
+        "chr1\t0\t100\ta1\t1\t+\n\
+         chr1\t10\t20\ta2\t2\t-\n\
+         chr1\t40\t50\ta3\t3\t-\n\
+         chr1\t80\t110\ta4\t4\t+\n\
+         chr1\t120\t130\ta5\t5\t-\n\
+         chr1\t120\t130\ta6\t6\t+\n\
+         chr1\t120\t125\ta7\t7\t.\n\
+         chr2\t0\t50\tb1\t1\t+\n\
+         chr2\t5\t10\tb2\t2\t-\n\
+         chr2\t30\t60\tb3\t3\t+\n",
+    );
+
+    // Lightweight path (no -c/-o).
+    let out_light = run_cli(&["merge", "-i", &bed, "-s"]);
+    assert_eq!(
+        out_light,
+        "chr1\t0\t110\n\
+         chr1\t10\t20\n\
+         chr1\t40\t50\n\
+         chr1\t120\t125\n\
+         chr1\t120\t130\n\
+         chr1\t120\t130\n\
+         chr2\t0\t60\n\
+         chr2\t5\t10\n"
+    );
+
+    // Aggregated path (with -c/-o): '+' (43) < '-' (45) when (start, end) are equal.
+    let out_agg = run_cli(&[
+        "merge", "-i", &bed, "-s", "-c", "4,6", "-o", "collapse,distinct",
+    ]);
+    assert_eq!(
+        out_agg,
+        "chr1\t0\t110\ta1,a4\t+\n\
+         chr1\t10\t20\ta2\t-\n\
+         chr1\t40\t50\ta3\t-\n\
+         chr1\t120\t125\ta7\t.\n\
+         chr1\t120\t130\ta6\t+\n\
+         chr1\t120\t130\ta5\t-\n\
+         chr2\t0\t60\tb1,b3\t+\n\
+         chr2\t5\t10\tb2\t-\n"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_malformed_start_gt_end_rejected() {
+    use bedtools_rs::record::{parse_interval_line, Format};
+    use std::io::ErrorKind;
+
+    let err_bed = parse_interval_line(b"chr1\t50\t20\ta\t0\t+", Format::Bed).unwrap_err();
+    assert_eq!(err_bed.kind(), ErrorKind::InvalidData);
+
+    let err_gff =
+        parse_interval_line(b"chr1\tSrc\tCDS\t50\t20\t.\t+\t0\tID=x", Format::Gff).unwrap_err();
+    assert_eq!(err_gff.kind(), ErrorKind::InvalidData);
+
+    let d = temp_dir("bad_interval");
+    let bad = write_text(&d, "bad.bed", "chr1\t100\t50\tbad\t0\t+\n");
+    let ok = write_text(&d, "ok.bed", "chr1\t10\t20\tok\t0\t+\n");
+
+    for args in [
+        vec!["merge", "-i", &bad],
+        vec!["sort", "-i", &bad],
+        vec!["intersect", "-a", &bad, "-b", &ok],
+    ] {
+        let out = Command::new(bin_path()).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected bedtools-rs {:?} to reject start > end",
+            args
+        );
+    }
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_genomecov_g_formatting_and_coverage_hist_precision() {
+    use bedtools_rs::cmd_genomecov::format_g6;
+
+    assert_eq!(format_g6(0.0), "0");
+    assert_eq!(format_g6(1.0), "1");
+    assert_eq!(format_g6(0.5), "0.5");
+    assert_eq!(format_g6(1.0 / 3.0), "0.333333");
+    assert_eq!(format_g6(2.0 / 3.0), "0.666667");
+    assert_eq!(format_g6(1e-4), "0.0001");
+    assert_eq!(format_g6(1e-5), "1e-05");
+    assert_eq!(format_g6(9.0 / 1_110_013.0), "8.10801e-06");
+
+    let d = temp_dir("genomecov_g");
+    let genome = write_text(
+        &d,
+        "g.fai",
+        "c1\t3\nc2\t10\nc3\t10000\nc4\t100000\nc5\t1000000\n",
+    );
+    let bed = write_text(
+        &d,
+        "a.bed",
+        "c1\t0\t1\nc2\t0\t5\nc3\t0\t1\nc4\t0\t1\nc5\t0\t1\n",
+    );
+    let out = run_cli(&["genomecov", "-i", &bed, "-g", &genome]);
+    assert_eq!(
+        out,
+        "c1\t0\t2\t3\t0.666667\n\
+         c1\t1\t1\t3\t0.333333\n\
+         c2\t0\t5\t10\t0.5\n\
+         c2\t1\t5\t10\t0.5\n\
+         c3\t0\t9999\t10000\t0.9999\n\
+         c3\t1\t1\t10000\t0.0001\n\
+         c4\t0\t99999\t100000\t0.99999\n\
+         c4\t1\t1\t100000\t1e-05\n\
+         c5\t0\t999999\t1000000\t0.999999\n\
+         c5\t1\t1\t1000000\t1e-06\n\
+         genome\t0\t1110004\t1110013\t0.999992\n\
+         genome\t1\t9\t1110013\t8.10801e-06\n"
+    );
+
+    // Verify coverage -hist retains f64 precision for exact fraction formatting.
+    let a = write_text(&d, "cov_a.bed", "c1\t0\t3\n");
+    let b = write_text(&d, "cov_b.bed", "c1\t0\t1\n");
+    let hist = run_cli(&["coverage", "-a", &a, "-b", &b, "-hist"]);
+    assert_eq!(
+        hist,
+        "c1\t0\t3\t0\t2\t3\t0.6666667\n\
+         c1\t0\t3\t1\t1\t3\t0.3333333\n\
+         all\t0\t2\t3\t0.6666667\n\
+         all\t1\t1\t3\t0.3333333\n"
+    );
 
     let _ = fs::remove_dir_all(&d);
 }

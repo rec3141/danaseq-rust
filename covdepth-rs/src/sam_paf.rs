@@ -664,4 +664,72 @@ mod tests {
         let _ = fs::remove_file(&sam_path);
         let _ = fs::remove_file(&paf_path);
     }
+
+    #[test]
+    fn swapped_order_multi_paf_without_fasta_aligns_by_contig_name() {
+        use crate::depth::{write_breadth_tsv, write_jgi_depths};
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let paf1_path = std::env::temp_dir().join(format!("covdepth_swap_paf1_{}.paf", ts));
+        let paf2_path = std::env::temp_dir().join(format!("covdepth_swap_paf2_{}.paf", ts));
+        let depth_path = std::env::temp_dir().join(format!("covdepth_swap_paf_d_{}.tsv", ts));
+        let breadth_path = std::env::temp_dir().join(format!("covdepth_swap_paf_b_{}.tsv", ts));
+
+        // PAF 1 encounters ctgA first (1 read), then ctgB (2 reads).
+        let paf1 = concat!(
+            "r1\t100\t0\t100\t+\tctgA\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r2\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r3\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+        );
+        // PAF 2 encounters ctgB first (4 reads), then ctgA (3 reads) — swapped order!
+        let paf2 = concat!(
+            "r1\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r2\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r3\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r4\t100\t0\t100\t+\tctgB\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r5\t100\t0\t100\t+\tctgA\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r6\t100\t0\t100\t+\tctgA\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+            "r7\t100\t0\t100\t+\tctgA\t500\t150\t250\t99\t100\t60\ttp:A:P\n",
+        );
+        fs::write(&paf1_path, paf1).unwrap();
+        fs::write(&paf2_path, paf2).unwrap();
+
+        let cfg = DepthConfig::default();
+        let res1 = process_paf(&paf1_path, cfg, None).unwrap();
+        let res2 = process_paf(&paf2_path, cfg, None).unwrap();
+
+        write_jgi_depths(&[res1.clone(), res2.clone()], 0, Some(&depth_path)).unwrap();
+        write_breadth_tsv(&[res1, res2], 0, &breadth_path).unwrap();
+
+        // Interior window [75, 425) = 350 bp; each read covers 100 bp.
+        // ctgA: paf1 = 100/350, paf2 = 300/350, total = 400/350
+        // ctgB: paf1 = 200/350, paf2 = 400/350, total = 600/350
+        let dtxt = fs::read_to_string(&depth_path).unwrap();
+        let dlines: Vec<&str> = dtxt.lines().collect();
+        assert_eq!(dlines.len(), 3);
+        let a_cols: Vec<&str> = dlines[1].split('\t').collect();
+        let b_cols: Vec<&str> = dlines[2].split('\t').collect();
+        assert_eq!(a_cols[0], "ctgA");
+        assert_eq!(b_cols[0], "ctgB");
+        assert!((a_cols[3].parse::<f64>().unwrap() - 100.0 / 350.0).abs() < 1e-5);
+        assert!((a_cols[5].parse::<f64>().unwrap() - 300.0 / 350.0).abs() < 1e-5);
+        assert!((a_cols[2].parse::<f64>().unwrap() - 400.0 / 350.0).abs() < 1e-5);
+        assert!((b_cols[3].parse::<f64>().unwrap() - 200.0 / 350.0).abs() < 1e-5);
+        assert!((b_cols[5].parse::<f64>().unwrap() - 400.0 / 350.0).abs() < 1e-5);
+        assert!((b_cols[2].parse::<f64>().unwrap() - 600.0 / 350.0).abs() < 1e-5);
+
+        let btxt = fs::read_to_string(&breadth_path).unwrap();
+        let blines: Vec<&str> = btxt.lines().collect();
+        assert_eq!(blines.len(), 3);
+        assert!(blines[1].starts_with("ctgA\t500\t0.200000\t0.000000\t0.000000\t0.200000\t0.000000\t0.000000"));
+        assert!(blines[2].starts_with("ctgB\t500\t0.200000\t0.000000\t0.000000\t0.200000\t0.000000\t0.000000"));
+
+        let _ = fs::remove_file(&paf1_path);
+        let _ = fs::remove_file(&paf2_path);
+        let _ = fs::remove_file(&depth_path);
+        let _ = fs::remove_file(&breadth_path);
+    }
 }

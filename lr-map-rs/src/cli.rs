@@ -1,4 +1,4 @@
-//! Presets (`map-ont`, `map-hifi`, `asm20`) and minimap2-compatible CLI parsing.
+//! Presets (`map-ont`, `map-hifi`, `asm5`, `asm10`, `asm20`) and minimap2-compatible CLI parsing.
 
 use std::path::PathBuf;
 
@@ -146,7 +146,89 @@ impl MapConfig {
                 index_only: false,
                 cmdline: String::new(),
             },
-            Preset::Asm20 | Preset::Asm10 | Preset::Asm5 => Self {
+            Preset::Asm5 => Self {
+                preset,
+                k: 19,
+                w: 19,
+                max_occ_frac: 0.0002,
+                threads: 1,
+                output_sam: false,
+                output_cigar: false,
+                chain: ChainParams {
+                    k: 19,
+                    bw: 10000,
+                    max_dist_x: 10000,
+                    max_dist_y: 10000,
+                    min_cnt: 3,
+                    min_score: 40,
+                    lookback_h: 50,
+                    max_iter: 500,
+                    max_skip: 25,
+                    mask_level: 0.5,
+                    pri_ratio: 0.8,
+                    best_n: 5,
+                    emit_secondary: true,
+                    chn_pen_gap: 1.0,
+                    chn_pen_skip: 0.0,
+                },
+                align: AlignParams {
+                    match_sc: 1,
+                    mismatch_pen: 19,
+                    gap_open: 39,
+                    gap_ext: 3,
+                    zdrop: 200,
+                    max_band: 500,
+                    max_ext_len: 512,
+                },
+                target: PathBuf::new(),
+                queries: Vec::new(),
+                output: None,
+                dump_index: None,
+                index_only: false,
+                cmdline: String::new(),
+            },
+            Preset::Asm10 => Self {
+                preset,
+                k: 19,
+                w: 19,
+                max_occ_frac: 0.0002,
+                threads: 1,
+                output_sam: false,
+                output_cigar: false,
+                chain: ChainParams {
+                    k: 19,
+                    bw: 10000,
+                    max_dist_x: 10000,
+                    max_dist_y: 10000,
+                    min_cnt: 3,
+                    min_score: 40,
+                    lookback_h: 50,
+                    max_iter: 500,
+                    max_skip: 25,
+                    mask_level: 0.5,
+                    pri_ratio: 0.8,
+                    best_n: 5,
+                    emit_secondary: true,
+                    chn_pen_gap: 1.0,
+                    chn_pen_skip: 0.0,
+                },
+                align: AlignParams {
+                    match_sc: 1,
+                    mismatch_pen: 9,
+                    gap_open: 16,
+                    gap_ext: 2,
+                    zdrop: 200,
+                    max_band: 500,
+                    max_ext_len: 512,
+                },
+                target: PathBuf::new(),
+                queries: Vec::new(),
+                output: None,
+                dump_index: None,
+                index_only: false,
+                cmdline: String::new(),
+            },
+            Preset::Asm20 => Self {
                 preset,
                 k: 19,
                 w: 19,
@@ -176,7 +258,7 @@ impl MapConfig {
                     mismatch_pen: 4,
                     gap_open: 6,
                     gap_ext: 2,
-                    zdrop: 400,
+                    zdrop: 200,
                     max_band: 500,
                     max_ext_len: 512,
                 },
@@ -200,9 +282,14 @@ pub fn print_usage() {
            lr-map-rs index [OPTIONS] -d <out.lridx> <target.fa[.gz]>\n\
          \n\
          OPTIONS:\n\
-           -x <STR>            Preset: map-ont (default), map-hifi, asm20, asm10, asm5\n\
+           -x <STR>            Preset: map-ont (default), map-hifi, asm5, asm10, asm20\n\
+                                 map-ont : k=15 w=10 A=2 B=4  O=4  E=2 z=400\n\
+                                 map-hifi: k=19 w=19 A=1 B=4  O=6  E=2 z=400\n\
+                                 asm5    : k=19 w=19 A=1 B=19 O=39 E=3 z=200\n\
+                                 asm10   : k=19 w=19 A=1 B=9  O=16 E=2 z=200\n\
+                                 asm20   : k=19 w=19 A=1 B=4  O=6  E=2 z=200\n\
            -a                  Output SAM format (with CIGAR and @HD/@SQ/@PG headers)\n\
-           -c, --cigar         Compute base-level CIGAR and NM/de tags in PAF output\n\
+           -c, --cigar         Compute base-level CIGAR and NM/ms/AS/nn/de/rl tags in PAF output\n\
            -t, --threads <INT> Number of worker threads [1]\n\
            -d <FILE>           Save built minimizer index to .lridx file\n\
            -o <FILE>           Write alignments to FILE [stdout]\n\

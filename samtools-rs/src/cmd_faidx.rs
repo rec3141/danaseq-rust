@@ -3,7 +3,87 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::parse_region_with_lookup;
+/// Parses a `faidx` region string against the `.fai` map, rejecting `start == 0`
+/// (or negative) and `end < start` with `io::ErrorKind::InvalidInput`.
+fn parse_faidx_region<F>(reg: &str, has_contig: F) -> io::Result<(String, Option<u64>, Option<u64>)>
+where
+    F: Fn(&str) -> bool,
+{
+    if has_contig(reg) {
+        return Ok((reg.to_string(), None, None));
+    }
+    if let Some(colon) = reg.rfind(':') {
+        let rname = &reg[..colon];
+        let coords = &reg[colon + 1..];
+        if coords.is_empty() {
+            return Ok((rname.to_string(), None, None));
+        }
+        if let Some(dash) = coords.find('-') {
+            let s_str = coords[..dash].replace(',', "");
+            let e_str = coords[dash + 1..].replace(',', "");
+            let start: i64 = if s_str.is_empty() {
+                1
+            } else {
+                s_str.parse::<i64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid faidx region '{}'", reg),
+                    )
+                })?
+            };
+            if start <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid faidx region '{}': 1-based start must be >= 1",
+                        reg
+                    ),
+                ));
+            }
+            let end = if e_str.is_empty() {
+                None
+            } else {
+                let e = e_str.parse::<i64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid faidx region '{}'", reg),
+                    )
+                })?;
+                if e < start {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid faidx region '{}': end ({}) < start ({})",
+                            reg, e, start
+                        ),
+                    ));
+                }
+                Some(e as u64)
+            };
+            Ok((rname.to_string(), Some((start - 1) as u64), end))
+        } else {
+            let s_str = coords.replace(',', "");
+            let pos: i64 = s_str.parse::<i64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid faidx region '{}'", reg),
+                )
+            })?;
+            if pos <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid faidx region '{}': 1-based start must be >= 1",
+                        reg
+                    ),
+                ));
+            }
+            Ok((rname.to_string(), Some((pos - 1) as u64), None))
+        }
+    } else {
+        Ok((reg.to_string(), None, None))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaiEntry {
@@ -338,15 +418,15 @@ pub fn run_faidx_cli(args: &[String]) -> io::Result<()> {
     let mut w = BufWriter::with_capacity(256 * 1024, raw_w);
 
     for reg in &regions {
-        let (rname, beg_opt, end_opt) = parse_region_with_lookup(reg, |name| map.contains_key(name))?;
+        let (rname, beg_opt, end_opt) = parse_faidx_region(reg, |name| map.contains_key(name))?;
         let entry = map.get(&rname).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("sequence '{}' not found in .fai", rname),
             )
         })?;
-        let beg = beg_opt.unwrap_or(0).max(0) as u64;
-        let end = end_opt.map(|e| e.max(0) as u64).unwrap_or(entry.length);
+        let beg = beg_opt.unwrap_or(0);
+        let end = end_opt.unwrap_or(entry.length);
         let mut seq = fetch_fasta_slice(&mut file, entry, beg, end)?;
         if revcomp {
             reverse_complement_in_place(&mut seq);

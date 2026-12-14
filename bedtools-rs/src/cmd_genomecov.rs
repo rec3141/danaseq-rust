@@ -284,7 +284,11 @@ pub fn run(args: &[String], default_threads: usize) -> io::Result<()> {
     if mode == OutputMode::Histogram && total_genome_len > 0 {
         for (depth, count) in genome_hist {
             let frac = (count as f64) / (total_genome_len as f64);
-            writeln!(out, "genome\t{depth}\t{count}\t{total_genome_len}\t{frac:.6}")?;
+            writeln!(
+                out,
+                "genome\t{depth}\t{count}\t{total_genome_len}\t{}",
+                format_g6(frac)
+            )?;
         }
     }
 
@@ -389,10 +393,55 @@ fn emit_chrom_coverage(
             for (depth, count) in chrom_hist {
                 *genome_hist.entry(depth).or_insert(0) += count;
                 let frac = (count as f64) / (clen as f64);
-                writeln!(out, "{chrom}\t{depth}\t{count}\t{clen}\t{frac:.6}")?;
+                writeln!(out, "{chrom}\t{depth}\t{count}\t{clen}\t{}", format_g6(frac))?;
             }
             Ok(())
         }
+    }
+}
+
+/// Formats a floating-point value using C `%.6g` (6 significant digits) matching `bedtools genomecov`.
+pub fn format_g6(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-inf" } else { "inf" }.to_owned();
+    }
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let abs = v.abs();
+    let sci = format!("{abs:.5e}");
+    let (mantissa_raw, exp_raw) = sci.split_once('e').unwrap();
+    let exp: i32 = exp_raw.parse().unwrap();
+
+    if (-4..6).contains(&exp) {
+        let frac_digits = (5 - exp).max(0) as usize;
+        let mut s = format!("{abs:.frac_digits$}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        format!("{sign}{s}")
+    } else {
+        let mut mantissa = mantissa_raw.to_owned();
+        if mantissa.contains('.') {
+            while mantissa.ends_with('0') {
+                mantissa.pop();
+            }
+            if mantissa.ends_with('.') {
+                mantissa.pop();
+            }
+        }
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        let exp_abs = exp.unsigned_abs();
+        format!("{sign}{mantissa}e{exp_sign}{exp_abs:02}")
     }
 }
 

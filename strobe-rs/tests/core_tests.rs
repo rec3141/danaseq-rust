@@ -1106,3 +1106,272 @@ fn test_paired_end_detects_trailing_r2_and_mismatched_qnames() {
     let _ = fs::remove_file(&r1_mis);
     let _ = fs::remove_file(&r2_mis);
 }
+
+#[test]
+fn test_pe_sam_field_level_validation_and_samtools_check() {
+    use std::process::Command;
+
+    let mut rng = XorShift64(0x1234_9876_5555_aaaa);
+    let ref_seq = rng.random_dna(8000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "chr_val".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+
+    // Pair 1: concordant FR pair: R1 at 1000..1150 (+), R2 at 1250..1400 (-) -> TLEN = +400 / -400.
+    // Pair 2: half-mapped pair (R1 mapped at 3000..3150 (+), R2 unmapped) -> retained under -U.
+    // Pair 3: both-unmapped pair -> omitted under -U.
+    let r1_path = temp_path("sam_val_r1.fq");
+    let r2_path = temp_path("sam_val_r2.fq");
+    let q150 = "I".repeat(150);
+    let p1_r1 = std::str::from_utf8(&ref_seq[1000..1150]).unwrap();
+    let p1_r2_rc = revcomp(&ref_seq[1250..1400]);
+    let p1_r2 = std::str::from_utf8(&p1_r2_rc).unwrap();
+    let p2_r1 = std::str::from_utf8(&ref_seq[3000..3150]).unwrap();
+    let unmap_seq = "N".repeat(150);
+
+    fs::write(
+        &r1_path,
+        format!(
+            "@pair_ok/1\n{p1_r1}\n+\n{q150}\n\
+             @pair_half/1\n{p2_r1}\n+\n{q150}\n\
+             @pair_none/1\n{unmap_seq}\n+\n{q150}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &r2_path,
+        format!(
+            "@pair_ok/2\n{p1_r2}\n+\n{q150}\n\
+             @pair_half/2\n{unmap_seq}\n+\n{q150}\n\
+             @pair_none/2\n{unmap_seq}\n+\n{q150}\n"
+        ),
+    )
+    .unwrap();
+
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: true,
+        rg: ReadGroup {
+            id: Some("rg1".to_string()),
+            tags: vec!["SM:s1".to_string()],
+        },
+        cmdline: "strobe-rs map -U".to_string(),
+    };
+    let mut sam_out = Vec::new();
+    run_mapping(
+        &idx,
+        &ReadInput::PairedEnd(
+            r1_path.to_string_lossy().into_owned(),
+            r2_path.to_string_lossy().into_owned(),
+        ),
+        &cfg,
+        &mut sam_out,
+    )
+    .unwrap();
+
+    let sam_str = String::from_utf8(sam_out).unwrap();
+    let alns: Vec<Vec<&str>> = sam_str
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    // pair_ok (2 records) + pair_half (2 records); pair_none omitted by -U.
+    assert_eq!(alns.len(), 4, "expected 4 SAM records, got:\n{}", sam_str);
+
+    // Pair 1 R1: flag=99 (0x1|0x2|0x20|0x40), pos=1001, cigar=150M, rnext==, pnext=1251, tlen=400.
+    assert_eq!(alns[0][0], "pair_ok");
+    assert_eq!(alns[0][1].parse::<u16>().unwrap(), 99);
+    assert_eq!(alns[0][2], "chr_val");
+    assert_eq!(alns[0][3], "1001");
+    assert_eq!(alns[0][4].parse::<u8>().unwrap(), 60);
+    assert_eq!(alns[0][5], "150M");
+    assert_eq!(alns[0][6], "=");
+    assert_eq!(alns[0][7], "1251");
+    assert_eq!(alns[0][8], "400");
+    assert!(alns[0][11..].contains(&"NM:i:0"));
+    assert!(alns[0][11..].contains(&"AS:i:300"));
+    assert!(alns[0][11..].contains(&"RG:Z:rg1"));
+
+    // Pair 1 R2: flag=147 (0x1|0x2|0x10|0x80), pos=1251, cigar=150M, rnext==, pnext=1001, tlen=-400.
+    assert_eq!(alns[1][0], "pair_ok");
+    assert_eq!(alns[1][1].parse::<u16>().unwrap(), 147);
+    assert_eq!(alns[1][2], "chr_val");
+    assert_eq!(alns[1][3], "1251");
+    assert_eq!(alns[1][4].parse::<u8>().unwrap(), 60);
+    assert_eq!(alns[1][5], "150M");
+    assert_eq!(alns[1][6], "=");
+    assert_eq!(alns[1][7], "1001");
+    assert_eq!(alns[1][8], "-400");
+
+    // Pair 2 R1 (mapped) & R2 (unmapped mate kept under -U, placed at R1's coordinate).
+    assert_eq!(alns[2][0], "pair_half");
+    assert_eq!(alns[2][1].parse::<u16>().unwrap(), 0x1 | 0x8 | 0x40);
+    assert_eq!(alns[2][2], "chr_val");
+    assert_eq!(alns[2][3], "3001");
+    assert_eq!(alns[2][5], "150M");
+    assert_eq!(alns[2][6], "=");
+    assert_eq!(alns[2][7], "3001");
+    assert_eq!(alns[2][8], "0");
+
+    assert_eq!(alns[3][0], "pair_half");
+    assert_eq!(alns[3][1].parse::<u16>().unwrap(), 0x1 | 0x4 | 0x80);
+    assert_eq!(alns[3][2], "chr_val");
+    assert_eq!(alns[3][3], "3001");
+    assert_eq!(alns[3][5], "*");
+    assert_eq!(alns[3][6], "=");
+    assert_eq!(alns[3][7], "3001");
+    assert_eq!(alns[3][8], "0");
+
+    // Validate SAM via upstream samtools view & quickcheck when available.
+    let sam_path = temp_path("sam_val_out.sam");
+    let bam_path = temp_path("sam_val_out.bam");
+    fs::write(&sam_path, &sam_str).unwrap();
+    if let Ok(st) = Command::new("samtools")
+        .args(["view", "-bS", "-o"])
+        .arg(&bam_path)
+        .arg(&sam_path)
+        .status()
+    {
+        assert!(st.success(), "samtools view failed on paired-end SAM");
+        let qc = Command::new("samtools")
+            .args(["quickcheck", "-v"])
+            .arg(&bam_path)
+            .status()
+            .unwrap();
+        assert!(qc.success(), "samtools quickcheck failed on paired-end BAM");
+    }
+
+    let _ = fs::remove_file(&r1_path);
+    let _ = fs::remove_file(&r2_path);
+    let _ = fs::remove_file(&sam_path);
+    let _ = fs::remove_file(&bam_path);
+}
+
+#[test]
+fn test_multithread_sam_and_aemb_determinism() {
+    let mut rng = XorShift64(0x3141_5926_5358_9793);
+    let contigs: Vec<RefContig> = (0..4)
+        .map(|i| RefContig {
+            name: format!("det_ctg_{}", i),
+            seq: rng.random_dna(5000),
+        })
+        .collect();
+    let idx = StrobeIndex::build(contigs.clone(), StrobeParams::default(), 2).unwrap();
+
+    let r1_path = temp_path("det_r1.fq");
+    let r2_path = temp_path("det_r2.fq");
+    {
+        let mut f1 = fs::File::create(&r1_path).unwrap();
+        let mut f2 = fs::File::create(&r2_path).unwrap();
+        let q = "I".repeat(150);
+        for i in 0..400usize {
+            let cid = i % contigs.len();
+            let start = (i * 37) % 4400;
+            let s1 = &contigs[cid].seq[start..start + 150];
+            let s2 = revcomp(&contigs[cid].seq[start + 200..start + 350]);
+            writeln!(f1, "@d{}/1\n{}\n+\n{}", i, std::str::from_utf8(s1).unwrap(), q).unwrap();
+            writeln!(f2, "@d{}/2\n{}\n+\n{}", i, std::str::from_utf8(&s2).unwrap(), q).unwrap();
+        }
+    }
+
+    let input = ReadInput::PairedEnd(
+        r1_path.to_string_lossy().into_owned(),
+        r2_path.to_string_lossy().into_owned(),
+    );
+
+    // 1. SAM determinism: -t 1 vs -t 4 must be byte-for-byte identical.
+    let mut sam_t1 = Vec::new();
+    let mut sam_t4 = Vec::new();
+    let cfg_sam_1 = MapConfig {
+        threads: 1,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map det".to_string(),
+    };
+    let mut cfg_sam_4 = cfg_sam_1.clone();
+    cfg_sam_4.threads = 4;
+    run_mapping(&idx, &input, &cfg_sam_1, &mut sam_t1).unwrap();
+    run_mapping(&idx, &input, &cfg_sam_4, &mut sam_t4).unwrap();
+    assert_eq!(sam_t1, sam_t4, "SAM output must be identical across -t 1 and -t 4");
+
+    // 2. --aemb determinism: -t 1 vs -t 4 must be byte-for-byte identical.
+    let mut aemb_t1 = Vec::new();
+    let mut aemb_t4 = Vec::new();
+    let cfg_aemb_1 = MapConfig {
+        threads: 1,
+        align: AlignConfig::default(),
+        aemb: true,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map --aemb det".to_string(),
+    };
+    let mut cfg_aemb_4 = cfg_aemb_1.clone();
+    cfg_aemb_4.threads = 4;
+    run_mapping(&idx, &input, &cfg_aemb_1, &mut aemb_t1).unwrap();
+    run_mapping(&idx, &input, &cfg_aemb_4, &mut aemb_t4).unwrap();
+    assert_eq!(aemb_t1, aemb_t4, "--aemb output must be identical across -t 1 and -t 4");
+
+    let _ = fs::remove_file(&r1_path);
+    let _ = fs::remove_file(&r2_path);
+}
+
+#[test]
+fn test_empty_reference_and_u32_max_contig_rejected() {
+    use strobe_rs::index::validate_contig_len;
+    use strobe_rs::seq::load_fasta;
+
+    // Contig > u32::MAX must fail with InvalidData.
+    assert_eq!(
+        validate_contig_len("ok", u32::MAX as usize).unwrap(),
+        u32::MAX
+    );
+    let err_len = validate_contig_len("too_big", (u32::MAX as usize) + 1)
+        .expect_err("contig > u32::MAX must be rejected");
+    assert_eq!(err_len.kind(), std::io::ErrorKind::InvalidData);
+
+    // Empty contig list and 0-length-only contigs must fail in StrobeIndex::build.
+    let err_empty = StrobeIndex::build(Vec::new(), StrobeParams::default(), 1)
+        .err()
+        .expect("empty contig vec must fail");
+    assert_eq!(err_empty.kind(), std::io::ErrorKind::InvalidData);
+
+    let err_zero = StrobeIndex::build(
+        vec![RefContig {
+            name: "empty".to_string(),
+            seq: Vec::new(),
+        }],
+        StrobeParams::default(),
+        1,
+    )
+    .err()
+    .expect("0-length-only reference must fail");
+    assert_eq!(err_zero.kind(), std::io::ErrorKind::InvalidData);
+
+    // Empty FASTA file must fail in load_fasta and CLI.
+    let empty_fa = temp_path("empty_ref.fa");
+    fs::write(&empty_fa, "").unwrap();
+    let err_fa = load_fasta(empty_fa.to_str().unwrap())
+        .expect_err("empty reference FASTA must fail in load_fasta");
+    assert_eq!(err_fa.kind(), std::io::ErrorKind::InvalidData);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_strobe-rs"))
+        .args(["index", empty_fa.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success(),
+        "strobe-rs index must fail on empty reference FASTA"
+    );
+
+    let _ = fs::remove_file(&empty_fa);
+}

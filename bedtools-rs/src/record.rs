@@ -235,6 +235,12 @@ pub fn parse_interval_line(line: &[u8], fmt: Format) -> io::Result<(&str, u64, u
             let end = parse_u64_bytes(e_b).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid BED end coordinate")
             })?;
+            if start > end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BED interval start ({start}) > end ({end})"),
+                ));
+            }
             let _name = parts.next();
             let _score = parts.next();
             let strand = match parts.next() {
@@ -259,6 +265,12 @@ pub fn parse_interval_line(line: &[u8], fmt: Format) -> io::Result<(&str, u64, u
             let end = parse_u64_bytes(e_b).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid GFF end coordinate")
             })?;
+            if start_1 > end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("GFF interval start ({start_1}) > end ({end})"),
+                ));
+            }
             let _score = parts.next();
             let strand = match parts.next() {
                 Some(b"+") => b'+',

@@ -14,13 +14,15 @@ use std::io::{self, BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use align::{align_chain_cigar, refine_chain_ends, AlignScratch, Alignment};
+use align::{
+    align_chain_cigar, refine_chain_ends, split_chain_on_large_gaps, AlignScratch, Alignment,
+};
 use chain::{chain_anchors, collect_anchors, ChainScratch};
 use cli::MapConfig;
 use gz::open_buf_read;
 use index::{is_lridx_file, MinimizerIndex};
 use minimizer::extract_minimizers;
-use output::{format_paf_record, format_sam_record, format_sam_unmapped, write_sam_header};
+use output::{format_paf_record, format_sam_alignments, format_sam_unmapped, write_sam_header};
 use seq::{SeqReader, SeqRecord};
 
 /// Summary counters returned by a mapping run.
@@ -63,9 +65,34 @@ pub fn map_record_with_scratch(
     collect_anchors(index, &scratch.q_mins, qlen as u32, &mut scratch.anchors);
     let mut chain_params = cfg.chain.clone();
     chain_params.k = index.k;
-    let chains = chain_anchors(index, qlen as u32, &chain_params, scratch);
-    if chains.is_empty() {
+    let raw_chains = chain_anchors(index, qlen as u32, &chain_params, scratch);
+    if raw_chains.is_empty() {
         return Vec::new();
+    }
+
+    let mut chains = Vec::with_capacity(raw_chains.len());
+    for ch in raw_chains {
+        chains.extend(split_chain_on_large_gaps(
+            ch,
+            index,
+            qlen as u32,
+            &cfg.align,
+            chain_params.min_cnt,
+        ));
+    }
+
+    if let Some(best_pri_idx) = chains
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_primary)
+        .max_by_key(|(_, c)| (c.score, c.seed_mlen))
+        .map(|(i, _)| i)
+    {
+        for (i, ch) in chains.iter_mut().enumerate() {
+            if ch.is_primary {
+                ch.is_supplementary = i != best_pri_idx;
+            }
+        }
     }
 
     let need_cigar = cfg.output_sam || cfg.output_cigar;
@@ -249,9 +276,7 @@ fn map_and_format(
 
     let n_alns = alns.len() as u64;
     if cfg.output_sam {
-        for aln in &alns {
-            format_sam_record(rec, aln, index, &mut buf);
-        }
+        format_sam_alignments(rec, &alns, index, &mut buf);
     } else {
         for aln in &alns {
             format_paf_record(rec, aln, index, cfg.output_cigar, &mut buf);

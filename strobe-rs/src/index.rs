@@ -85,6 +85,21 @@ pub struct StrobeIndex {
     pub seq_data: Vec<u8>,
 }
 
+/// Validates that a reference contig length fits within `u32::MAX`.
+pub fn validate_contig_len(name: &str, len: usize) -> io::Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "reference contig '{}' length {} exceeds maximum supported length ({})",
+                name,
+                len,
+                u32::MAX
+            ),
+        )
+    })
+}
+
 impl StrobeIndex {
     /// Builds a `StrobeIndex` in parallel across `threads` worker threads.
     pub fn build(
@@ -95,6 +110,12 @@ impl StrobeIndex {
         params
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if contigs.is_empty() || contigs.iter().all(|c| c.seq.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reference contains 0 non-empty sequences",
+            ));
+        }
         if contigs.len() > MAX_REF_CONTIGS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -107,14 +128,20 @@ impl StrobeIndex {
         }
 
         let threads = threads.max(1);
-        let total_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
+        let mut total_bp: usize = 0;
+        for c in &contigs {
+            validate_contig_len(&c.name, c.seq.len())?;
+            total_bp = total_bp.checked_add(c.seq.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "total reference length overflow")
+            })?;
+        }
 
         // Build contiguous reference buffer and metadata.
         let mut refs = Vec::with_capacity(contigs.len());
         let mut seq_data = Vec::with_capacity(total_bp);
         for c in contigs {
             let seq_offset = seq_data.len();
-            let len = c.seq.len() as u32;
+            let len = validate_contig_len(&c.name, c.seq.len())?;
             seq_data.extend_from_slice(&c.seq);
             refs.push(RefMeta {
                 name: c.name,

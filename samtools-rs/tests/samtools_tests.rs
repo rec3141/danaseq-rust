@@ -35,11 +35,22 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn has_upstream_samtools() -> bool {
-    Command::new("samtools")
+    let available = Command::new("samtools")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !available
+        && std::env::var("REQUIRE_UPSTREAM_SAMTOOLS")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| v != "0" && !v.is_empty())
+    {
+        panic!(
+            "REQUIRE_UPSTREAM_SAMTOOLS is set, but upstream `samtools` is not available on PATH"
+        );
+    }
+    available
 }
 
 #[test]
@@ -124,11 +135,12 @@ fn test_sam_bam_all_aux_tags_and_long_cigar_roundtrip() {
     );
     fs::write(&sam_in, &sam_text).unwrap();
 
-    // SAM -> BAM
+    // SAM -> BAM (suppress @PG for exact byte-for-byte header roundtrip check)
     let mut cfg_to_bam = ViewConfig::default();
     cfg_to_bam.input = Some(sam_in.to_string_lossy().into_owned());
     cfg_to_bam.output = Some(bam_out.to_string_lossy().into_owned());
     cfg_to_bam.bam_out = true;
+    cfg_to_bam.no_pg = true;
     cfg_to_bam.threads = 2;
     run_view(&cfg_to_bam).unwrap();
 
@@ -139,6 +151,7 @@ fn test_sam_bam_all_aux_tags_and_long_cigar_roundtrip() {
     cfg_to_sam.input = Some(bam_out.to_string_lossy().into_owned());
     cfg_to_sam.output = Some(sam_out.to_string_lossy().into_owned());
     cfg_to_sam.with_header = true;
+    cfg_to_sam.no_pg = true;
     cfg_to_sam.threads = 2;
     run_view(&cfg_to_sam).unwrap();
 
@@ -908,6 +921,29 @@ fn test_parse_region_open_end_and_colon_contig_names() {
     assert_eq!(rows2[0].endpos, 100);
     assert_eq!(rows2[0].numreads, 2);
 
+    if has_upstream_samtools() {
+        let up_v1 = Command::new("samtools")
+            .args(["view", "-c", bam_path.to_str().unwrap(), "chr1:25"])
+            .output()
+            .unwrap();
+        assert!(up_v1.status.success());
+        assert_eq!(String::from_utf8(up_v1.stdout).unwrap().trim(), "1");
+
+        let up_v2 = Command::new("samtools")
+            .args(["view", "-c", bam_path.to_str().unwrap(), "ctg:100"])
+            .output()
+            .unwrap();
+        assert!(up_v2.status.success());
+        assert_eq!(String::from_utf8(up_v2.stdout).unwrap().trim(), "2");
+
+        let up_fa = Command::new("samtools")
+            .args(["faidx", fa_path.to_str().unwrap(), "chr1:5", "ctg:100", "ctg:100:5"])
+            .output()
+            .unwrap();
+        assert!(up_fa.status.success());
+        assert_eq!(fa_txt, String::from_utf8(up_fa.stdout).unwrap());
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -987,6 +1023,163 @@ fn test_indexed_view_unplaced_star_region() {
     q3.regions = vec!["*".to_string()];
     run_view(&q3).unwrap();
     assert_eq!(fs::read_to_string(&only_cnt).unwrap().trim(), "1");
+
+    if has_upstream_samtools() {
+        let up_star = Command::new("samtools")
+            .args(["view", "-c", bam_path.to_str().unwrap(), "*"])
+            .output()
+            .unwrap();
+        assert!(up_star.status.success());
+        assert_eq!(String::from_utf8(up_star.stdout).unwrap().trim(), "2");
+
+        let up_only = Command::new("samtools")
+            .args(["view", "-c", only_bam.to_str().unwrap(), "*"])
+            .output()
+            .unwrap();
+        assert!(up_only.status.success());
+        assert_eq!(String::from_utf8(up_only.stdout).unwrap().trim(), "1");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_faidx_rejects_zero_start_and_inverted_end() {
+    use std::io::ErrorKind;
+
+    let dir = temp_dir("faidx_bad_regions");
+    let fa_path = dir.join("ref.fa");
+    fs::write(&fa_path, ">chr1\nACGTACGTACGT\n").unwrap();
+    let fa_str = fa_path.to_string_lossy().into_owned();
+
+    for bad_reg in ["chr1:0-5", "chr1:0", "chr1:10-5", "chr1:5-0", "chr1:-0"] {
+        let out_path = dir.join("out.fa");
+        let err = run_faidx_cli(&[
+            fa_str.clone(),
+            bad_reg.to_string(),
+            "-o".to_string(),
+            out_path.to_string_lossy().into_owned(),
+        ])
+        .expect_err(&format!("expected faidx to reject '{}'", bad_reg));
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidInput,
+            "expected InvalidInput for '{}', got {:?}",
+            bad_reg,
+            err
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_view_pg_header_emission_and_no_pg() {
+    use samtools_rs::cmd_view::parse_view_args;
+
+    let dir = temp_dir("view_pg");
+    let sam_in = dir.join("in.sam");
+    let bam_1 = dir.join("b1.bam");
+    let bam_2 = dir.join("b2.bam");
+    let hdr_default = dir.join("hdr_default.sam");
+    let hdr_no_pg = dir.join("hdr_no_pg.sam");
+    let sam_indexed = dir.join("idx_view.sam");
+
+    fs::write(
+        &sam_in,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:chr1\tLN:100\n\
+         r1\t0\tchr1\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n",
+    )
+    .unwrap();
+
+    // 1. -H emits @PG by default.
+    let cfg_h = parse_view_args(&[
+        "-H".to_string(),
+        "-o".to_string(),
+        hdr_default.to_string_lossy().into_owned(),
+        sam_in.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    assert!(!cfg_h.no_pg);
+    run_view(&cfg_h).unwrap();
+    let h_txt = fs::read_to_string(&hdr_default).unwrap();
+    assert!(
+        h_txt.lines().any(|l| l.starts_with("@PG\tID:samtools-rs\tPN:samtools-rs\t")),
+        "expected @PG in default view -H header: {}",
+        h_txt
+    );
+
+    // 2. -H --no-PG omits @PG.
+    let cfg_nopg = parse_view_args(&[
+        "-H".to_string(),
+        "--no-PG".to_string(),
+        "-o".to_string(),
+        hdr_no_pg.to_string_lossy().into_owned(),
+        sam_in.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    assert!(cfg_nopg.no_pg);
+    run_view(&cfg_nopg).unwrap();
+    let nopg_txt = fs::read_to_string(&hdr_no_pg).unwrap();
+    assert!(
+        !nopg_txt.contains("@PG"),
+        "expected no @PG when --no-PG is set: {}",
+        nopg_txt
+    );
+
+    // 3. SAM -> BAM -> BAM (fast path) chains @PG IDs with PP:.
+    let cfg_b1 = parse_view_args(&[
+        "-b".to_string(),
+        "-o".to_string(),
+        bam_1.to_string_lossy().into_owned(),
+        sam_in.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    run_view(&cfg_b1).unwrap();
+
+    let cfg_b2 = parse_view_args(&[
+        "-b".to_string(),
+        "-o".to_string(),
+        bam_2.to_string_lossy().into_owned(),
+        bam_1.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    run_view(&cfg_b2).unwrap();
+
+    let mut r = BgzfReader::new(File::open(&bam_2).unwrap(), 1).unwrap();
+    let hdr2 = BamHeader::read_from(&mut r).unwrap();
+    let hdr2_str = String::from_utf8_lossy(&hdr2.text);
+    let pg_lines: Vec<&str> = hdr2_str.lines().filter(|l| l.starts_with("@PG\t")).collect();
+    assert_eq!(pg_lines.len(), 2, "expected 2 chained @PG lines, got {:?}", pg_lines);
+    assert!(pg_lines[0].contains("ID:samtools-rs\t"));
+    assert!(pg_lines[1].contains("ID:samtools-rs.1\t"));
+    assert!(pg_lines[1].contains("\tPP:samtools-rs\t"));
+
+    // 4. Indexed view -h also emits @PG (chaining a 3rd entry).
+    build_bai(&bam_2, &dir.join("b2.bam.bai"), 1).unwrap();
+    let cfg_idx = parse_view_args(&[
+        "-h".to_string(),
+        "-o".to_string(),
+        sam_indexed.to_string_lossy().into_owned(),
+        bam_2.to_string_lossy().into_owned(),
+        "chr1:1-50".to_string(),
+    ])
+    .unwrap();
+    run_view(&cfg_idx).unwrap();
+    let idx_txt = fs::read_to_string(&sam_indexed).unwrap();
+    let idx_pgs: Vec<&str> = idx_txt.lines().filter(|l| l.starts_with("@PG\t")).collect();
+    assert_eq!(idx_pgs.len(), 3, "expected 3 chained @PG lines, got {:?}", idx_pgs);
+    assert!(idx_pgs[2].contains("ID:samtools-rs.2\t"));
+    assert!(idx_pgs[2].contains("\tPP:samtools-rs.1\t"));
+
+    if has_upstream_samtools() {
+        let qc = Command::new("samtools")
+            .args(["quickcheck", bam_2.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(qc.success(), "samtools quickcheck rejected BAM with @PG");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

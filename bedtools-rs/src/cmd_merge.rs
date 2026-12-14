@@ -302,37 +302,34 @@ pub fn run(args: &[String]) -> io::Result<()> {
             emit_cluster(&mut out, &chroms, &table, &c, &cols, &ops, &delim)?;
         }
     } else {
-        // Track active strand clusters per chromosome and flush in start-coordinate order.
+        // Track active strand clusters per chromosome and buffer closed clusters in `pending`
+        // until no active cluster has an earlier or equal start, guaranteeing strict
+        // (start, end, strand) output order per chromosome.
         let mut active: Vec<ActiveCluster> = Vec::new();
+        let mut pending: Vec<ActiveCluster> = Vec::new();
         let mut cur_chrom: Option<u32> = None;
 
         for idx in order {
             let r = &table.records[idx];
             if cur_chrom != Some(r.chrom_id) {
-                active.sort_by_key(|c| (c.start, c.end));
-                for c in active.drain(..) {
+                pending.append(&mut active);
+                pending.sort_by_key(|c| (c.start, c.end, c.strand));
+                for c in pending.drain(..) {
                     emit_cluster(&mut out, &chroms, &table, &c, &cols, &ops, &delim)?;
                 }
                 cur_chrom = Some(r.chrom_id);
             }
 
-            // Flush any active cluster that can no longer merge with future records on this chrom.
-            let mut flushed: Vec<ActiveCluster> = Vec::new();
+            // Move closed clusters into `pending` instead of emitting immediately.
             let mut kept: Vec<ActiveCluster> = Vec::with_capacity(active.len());
             for c in active.drain(..) {
                 if !can_merge_intervals(c.end, r.start, max_dist) {
-                    flushed.push(c);
+                    pending.push(c);
                 } else {
                     kept.push(c);
                 }
             }
             active = kept;
-            if !flushed.is_empty() {
-                flushed.sort_by_key(|c| (c.start, c.end));
-                for c in flushed {
-                    emit_cluster(&mut out, &chroms, &table, &c, &cols, &ops, &delim)?;
-                }
-            }
 
             if let Some(c) = active.iter_mut().find(|c| c.strand == r.strand) {
                 if r.end > c.end {
@@ -354,9 +351,30 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     members,
                 });
             }
+
+            if !pending.is_empty() {
+                let min_active_start = active.iter().map(|a| a.start).min().unwrap_or(u64::MAX);
+                let mut ready: Vec<ActiveCluster> = Vec::new();
+                let mut hold: Vec<ActiveCluster> = Vec::new();
+                for c in pending.drain(..) {
+                    if c.start < min_active_start {
+                        ready.push(c);
+                    } else {
+                        hold.push(c);
+                    }
+                }
+                pending = hold;
+                if !ready.is_empty() {
+                    ready.sort_by_key(|c| (c.start, c.end, c.strand));
+                    for c in ready {
+                        emit_cluster(&mut out, &chroms, &table, &c, &cols, &ops, &delim)?;
+                    }
+                }
+            }
         }
-        active.sort_by_key(|c| (c.start, c.end));
-        for c in active {
+        pending.append(&mut active);
+        pending.sort_by_key(|c| (c.start, c.end, c.strand));
+        for c in pending {
             emit_cluster(&mut out, &chroms, &table, &c, &cols, &ops, &delim)?;
         }
     }
@@ -462,31 +480,26 @@ fn run_lightweight_merge(
         }
     } else {
         let mut active: Vec<(u32, u64, u64, u8)> = Vec::new();
+        let mut pending: Vec<(u32, u64, u64, u8)> = Vec::new();
         let mut cur_chrom: Option<u32> = None;
         for (cid, s, e, strand) in recs {
             if cur_chrom != Some(cid) {
-                active.sort_by_key(|c| (c.1, c.2));
-                for (cc, cs, ce, _) in active.drain(..) {
+                pending.append(&mut active);
+                pending.sort_by_key(|c| (c.1, c.2, c.3));
+                for (cc, cs, ce, _) in pending.drain(..) {
                     writeln!(out, "{}\t{cs}\t{ce}", chroms.name(cc))?;
                 }
                 cur_chrom = Some(cid);
             }
-            let mut flushed = Vec::new();
             let mut kept = Vec::with_capacity(active.len());
             for c in active.drain(..) {
                 if !can_merge_intervals(c.2, s, max_dist) {
-                    flushed.push(c);
+                    pending.push(c);
                 } else {
                     kept.push(c);
                 }
             }
             active = kept;
-            if !flushed.is_empty() {
-                flushed.sort_by_key(|c| (c.1, c.2));
-                for (cc, cs, ce, _) in flushed {
-                    writeln!(out, "{}\t{cs}\t{ce}", chroms.name(cc))?;
-                }
-            }
             if let Some(c) = active.iter_mut().find(|c| c.3 == strand) {
                 if e > c.2 {
                     c.2 = e;
@@ -494,9 +507,29 @@ fn run_lightweight_merge(
             } else {
                 active.push((cid, s, e, strand));
             }
+            if !pending.is_empty() {
+                let min_active_start = active.iter().map(|a| a.1).min().unwrap_or(u64::MAX);
+                let mut ready = Vec::new();
+                let mut hold = Vec::new();
+                for c in pending.drain(..) {
+                    if c.1 < min_active_start {
+                        ready.push(c);
+                    } else {
+                        hold.push(c);
+                    }
+                }
+                pending = hold;
+                if !ready.is_empty() {
+                    ready.sort_by_key(|c| (c.1, c.2, c.3));
+                    for (cc, cs, ce, _) in ready {
+                        writeln!(out, "{}\t{cs}\t{ce}", chroms.name(cc))?;
+                    }
+                }
+            }
         }
-        active.sort_by_key(|c| (c.1, c.2));
-        for (cc, cs, ce, _) in active {
+        pending.append(&mut active);
+        pending.sort_by_key(|c| (c.1, c.2, c.3));
+        for (cc, cs, ce, _) in pending {
             writeln!(out, "{}\t{cs}\t{ce}", chroms.name(cc))?;
         }
     }

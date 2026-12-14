@@ -11,6 +11,7 @@ pub const CIGAR_S: u8 = 4;
 pub const CIGAR_H: u8 = 5;
 
 const NEG_INF: i32 = i32::MIN / 4;
+pub const MAX_GAP_ALIGN_LEN: usize = 1500;
 
 /// Affine-gap alignment scoring parameters.
 #[derive(Clone, Copy, Debug)]
@@ -59,17 +60,184 @@ pub struct Alignment {
     pub chain_score: i32,
     pub sub_score: i32,
     pub aln_score: i32,
+    pub max_dp_score: i32,
     pub n_anchors: u32,
     pub mapq: u8,
     pub mlen: u32,
     pub blen: u32,
     pub nm: u32,
+    pub nn: u32,
+    pub rl: u32,
     pub de: f32,
     pub dv: f32,
     pub is_primary: bool,
     pub is_supplementary: bool,
     /// Packed CIGAR operations `(len << 4) | op` covering `[rs, re)` vs `[qs_oriented, qe_oriented)` (no terminal clips).
     pub cigar: Vec<u32>,
+}
+
+/// Splits a chain into sub-chains at any inter-anchor gap exceeding `MAX_GAP_ALIGN_LEN`
+/// or `params.max_band`, preventing fabricated unaligned bridge CIGARs and turning
+/// large structural/divergent breaks into proper supplementary alignments.
+pub fn split_chain_on_large_gaps(
+    chain: Chain,
+    index: &MinimizerIndex,
+    qlen: u32,
+    params: &AlignParams,
+    min_cnt: usize,
+) -> Vec<Chain> {
+    if chain.anchors.len() <= 1 {
+        return vec![chain];
+    }
+    let k = index.k as u32;
+    let rlen = index.refs[chain.ref_id as usize].len;
+
+    let mut split_points: Vec<usize> = Vec::new();
+    let (a0_r_end, a0_q_end) = chain.anchors[0];
+    let a0_rs = (a0_r_end + 1).saturating_sub(k);
+    let a0_qs = (a0_q_end + 1).saturating_sub(k);
+    let a0_re = (a0_r_end + 1).min(rlen);
+    let a0_qe = (a0_q_end + 1).min(qlen);
+    let a0_len = (a0_re - a0_rs).min(a0_qe - a0_qs);
+    let mut cur_r = a0_rs + a0_len;
+    let mut cur_q = a0_qs + a0_len;
+
+    for (idx, &(next_r_end, next_q_end)) in chain.anchors.iter().enumerate().skip(1) {
+        let next_rs = (next_r_end + 1).saturating_sub(k);
+        let next_qs = (next_q_end + 1).saturating_sub(k);
+        let next_re = (next_r_end + 1).min(rlen);
+        let next_qe = (next_q_end + 1).min(qlen);
+        let next_len = (next_re - next_rs).min(next_qe - next_qs);
+        let next_re = next_rs + next_len;
+        let next_qe = next_qs + next_len;
+
+        if next_re <= cur_r && next_qe <= cur_q {
+            continue;
+        }
+        let mut trim = 0u32;
+        if next_rs < cur_r {
+            trim = trim.max(cur_r - next_rs);
+        }
+        if next_qs < cur_q {
+            trim = trim.max(cur_q - next_qs);
+        }
+        if trim >= next_len {
+            continue;
+        }
+        let adj_rs = next_rs + trim;
+        let adj_qs = next_qs + trim;
+        let adj_len = next_len - trim;
+        let gap_r = (adj_rs - cur_r) as usize;
+        let gap_q = (adj_qs - cur_q) as usize;
+
+        if gap_r.max(gap_q) > MAX_GAP_ALIGN_LEN || gap_r.abs_diff(gap_q) > params.max_band {
+            split_points.push(idx);
+        }
+
+        cur_r = adj_rs + adj_len;
+        cur_q = adj_qs + adj_len;
+    }
+
+    if split_points.is_empty() {
+        return vec![chain];
+    }
+
+    let total_seed_mlen = chain.seed_mlen.max(1) as i64;
+    let mut seg_bounds: Vec<(usize, usize)> = Vec::with_capacity(split_points.len() + 1);
+    let mut seg_start = 0usize;
+    for sp in split_points {
+        seg_bounds.push((seg_start, sp));
+        seg_start = sp;
+    }
+    seg_bounds.push((seg_start, chain.anchors.len()));
+
+    let mut sub_chains: Vec<Chain> = Vec::with_capacity(seg_bounds.len());
+    for (lo, hi) in seg_bounds {
+        let slice = &chain.anchors[lo..hi];
+        if slice.is_empty() {
+            continue;
+        }
+        let first = slice[0];
+        let last = *slice.last().unwrap();
+        let rs = (first.0 + 1).saturating_sub(k);
+        let re = (last.0 + 1).min(rlen);
+        let qs_oriented = (first.1 + 1).saturating_sub(k);
+        let qe_oriented = (last.1 + 1).min(qlen);
+        let (qs, qe) = if chain.strand == 0 {
+            (qs_oriented, qe_oriented)
+        } else {
+            (
+                qlen.saturating_sub(qe_oriented),
+                qlen.saturating_sub(qs_oriented),
+            )
+        };
+
+        let mut seed_mlen: u32 = k;
+        let mut prev_r = first.0;
+        let mut prev_q = first.1;
+        for &(r_pos, q_pos) in &slice[1..] {
+            let dr = r_pos.saturating_sub(prev_r);
+            let dq = q_pos.saturating_sub(prev_q);
+            seed_mlen += dr.min(dq).min(k);
+            prev_r = r_pos;
+            prev_q = q_pos;
+        }
+        let seed_blen = re.saturating_sub(rs).max(qe.saturating_sub(qs)).max(seed_mlen);
+        let score = (((chain.score as i64) * (seed_mlen as i64)) / total_seed_mlen).max(1) as i32;
+
+        sub_chains.push(Chain {
+            ref_id: chain.ref_id,
+            strand: chain.strand,
+            qs,
+            qe,
+            qs_oriented,
+            qe_oriented,
+            rs,
+            re,
+            score,
+            sub_score: chain.sub_score,
+            n_sub: chain.n_sub,
+            n_anchors: slice.len() as u32,
+            seed_mlen,
+            seed_blen,
+            mapq: chain.mapq,
+            dv: chain.dv,
+            is_primary: chain.is_primary,
+            is_supplementary: chain.is_supplementary,
+            anchors: slice.to_vec(),
+        });
+    }
+
+    let min_keep = min_cnt.max(1);
+    let has_valid = sub_chains.iter().any(|c| c.anchors.len() >= min_keep);
+    if has_valid {
+        sub_chains.retain(|c| c.anchors.len() >= min_keep);
+    } else if let Some(best_idx) = sub_chains
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| (c.seed_mlen, c.anchors.len()))
+        .map(|(i, _)| i)
+    {
+        let best = sub_chains.swap_remove(best_idx);
+        sub_chains.clear();
+        sub_chains.push(best);
+    }
+
+    sub_chains.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.seed_mlen.cmp(&a.seed_mlen))
+            .then_with(|| a.rs.cmp(&b.rs))
+    });
+
+    if chain.is_primary && !chain.is_supplementary {
+        for (i, c) in sub_chains.iter_mut().enumerate() {
+            c.is_primary = true;
+            c.is_supplementary = i > 0;
+        }
+    }
+
+    sub_chains
 }
 
 /// Appends `(len, op)` to a packed CIGAR vector, merging consecutive identical ops.
@@ -205,11 +373,14 @@ pub fn refine_chain_ends(
         chain_score: chain.score,
         sub_score: chain.sub_score,
         aln_score: chain.score,
+        max_dp_score: chain.score,
         n_anchors: chain.n_anchors,
         mapq: chain.mapq,
         mlen,
         blen,
         nm: blen.saturating_sub(mlen),
+        nn: 0,
+        rl: 0,
         de: chain.dv,
         dv: chain.dv,
         is_primary: chain.is_primary,
@@ -373,15 +544,18 @@ pub fn align_chain_cigar(
         qe_o += ext_q as u32;
     }
 
-    // 4. Walk final CIGAR to compute exact `mlen`, `blen`, `nm`, `de`, and `aln_score`.
+    // 4. Walk final CIGAR to compute exact `mlen`, `blen`, `nm`, `nn`, `de`, `aln_score`, and `max_dp_score`.
     let mut ri = rs as usize;
     let mut qi = qs_o as usize;
     let mut mlen = 0u32;
     let mut mismatches = 0u32;
     let mut blen = 0u32;
     let mut nm = 0u32;
+    let mut nn = 0u32;
     let mut gap_events = 0u32;
     let mut aln_score = 0i32;
+    let mut cur_seg_score = 0i32;
+    let mut max_dp_score = 0i32;
 
     for &word in &cigar {
         let len = (word >> 4) as usize;
@@ -391,17 +565,23 @@ pub fn align_chain_cigar(
                 for _ in 0..len {
                     let rc = get_4bit_code(&index.ref_4bit, rinfo.offset + ri as u64);
                     let qc = scratch.q_codes[qi];
-                    if rc < 4 && rc == qc {
+                    let delta = if rc < 4 && rc == qc {
                         mlen += 1;
-                        aln_score += params.match_sc;
+                        params.match_sc
                     } else {
                         mismatches += 1;
                         nm += 1;
-                        aln_score -= if rc >= 4 || qc >= 4 {
-                            1
+                        if rc >= 4 || qc >= 4 {
+                            nn += 1;
+                            -1
                         } else {
-                            params.mismatch_pen
-                        };
+                            -params.mismatch_pen
+                        }
+                    };
+                    aln_score += delta;
+                    cur_seg_score = (cur_seg_score + delta).max(0);
+                    if cur_seg_score > max_dp_score {
+                        max_dp_score = cur_seg_score;
                     }
                     ri += 1;
                     qi += 1;
@@ -413,18 +593,23 @@ pub fn align_chain_cigar(
                 nm += len as u32;
                 blen += len as u32;
                 gap_events += 1;
-                aln_score -= params.gap_open + (len as i32) * params.gap_ext;
+                let pen = params.gap_open + (len as i32) * params.gap_ext;
+                aln_score -= pen;
+                cur_seg_score = (cur_seg_score - pen).max(0);
             }
             CIGAR_D => {
                 ri += len;
                 nm += len as u32;
                 blen += len as u32;
                 gap_events += 1;
-                aln_score -= params.gap_open + (len as i32) * params.gap_ext;
+                let pen = params.gap_open + (len as i32) * params.gap_ext;
+                aln_score -= pen;
+                cur_seg_score = (cur_seg_score - pen).max(0);
             }
             _ => {}
         }
     }
+    max_dp_score = max_dp_score.max(aln_score);
 
     debug_assert_eq!(ri, re as usize);
     debug_assert_eq!(qi, qe_o as usize);
@@ -450,11 +635,14 @@ pub fn align_chain_cigar(
         chain_score: chain.score,
         sub_score: chain.sub_score,
         aln_score,
+        max_dp_score,
         n_anchors: chain.n_anchors,
         mapq: chain.mapq,
         mlen,
         blen: blen.max(1),
         nm,
+        nn,
+        rl: 0,
         de,
         dv: chain.dv,
         is_primary: chain.is_primary,
