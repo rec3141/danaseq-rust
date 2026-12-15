@@ -177,8 +177,21 @@ fn query_barcode_rollup(disc: &DiscoveredDb, rank_filter: &BTreeSet<String>) -> 
         ..Default::default()
     };
 
-    // Total reads, bases, mean length, mean Q
-    if db.table_exists("stats") {
+    // Total reads, bases, mean length, mean Q: prefer per-chunk reconciled `chunks`
+    // totals so disjoint chunks with lengths-only vs annotation-only files all contribute.
+    if db.table_exists("chunks") {
+        let mut st = db.prepare("SELECT COALESCE(SUM(n_reads), 0), COALESCE(SUM(total_bases), 0) FROM chunks")?;
+        if st.step_row()? {
+            let c_reads = st.col_i64(0);
+            let c_bases = st.col_i64(1);
+            if c_reads > 0 {
+                r.total_reads = c_reads;
+                r.total_bases = c_bases;
+                r.mean_length = (c_bases as f64) / (c_reads as f64);
+            }
+        }
+    }
+    if r.total_reads == 0 && db.table_exists("stats") {
         let mut st = db.prepare("SELECT COUNT(*), COALESCE(SUM(length), 0), COALESCE(AVG(length), 0.0) FROM stats")?;
         if st.step_row()? {
             r.total_reads = st.col_i64(0);
@@ -190,7 +203,7 @@ fn query_barcode_rollup(disc: &DiscoveredDb, rank_filter: &BTreeSet<String>) -> 
         let mut st = db.prepare("SELECT COUNT(*), COALESCE(SUM(length), 0), COALESCE(AVG(length), 0.0), AVG(mean_q) FROM read_lengths")?;
         if st.step_row()? {
             let n = st.col_i64(0);
-            if n > r.total_reads {
+            if r.total_reads == 0 || (!db.table_exists("chunks") && n > r.total_reads) {
                 r.total_reads = n;
                 r.total_bases = st.col_i64(1);
                 r.mean_length = st.col_f64(2);

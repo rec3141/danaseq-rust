@@ -668,3 +668,23 @@ fn test_calibrated_multi_evidence_and_prebinning_eval() {
     let tsv_str = String::from_utf8(tsv_buf).unwrap();
     assert!(tsv_str.contains("MAG_0\t2\t25000\t10.000\t1\t5000\t1\t1\t0\t0\t6000"));
 }
+
+#[test]
+fn test_writers_flush_and_propagate_dev_full_errors() {
+    use crate::scorer::write_links_tsv;
+    use std::io::BufWriter;
+    use std::path::Path;
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    // Header-only links TSV written via BufWriter to /dev/full must error on flush.
+    let mut lw = BufWriter::new(File::create("/dev/full").unwrap());
+    let res_links = write_links_tsv(&mut lw, &[]);
+    assert!(res_links.is_err(), "write_links_tsv to /dev/full must fail");
+
+    // Header-only pre-binning eval TSV written via BufWriter to /dev/full must error on flush.
+    let mut ew = BufWriter::new(File::create("/dev/full").unwrap());
+    let empty_map: HashMap<String, usize> = HashMap::new();
+    let res_eval = evaluate_prebinning(Some(&mut ew), &[], &[], &[], &empty_map, &[]);
+    assert!(res_eval.is_err(), "evaluate_prebinning to /dev/full must fail");
+}

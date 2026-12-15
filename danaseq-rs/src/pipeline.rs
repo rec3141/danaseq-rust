@@ -304,133 +304,340 @@ fn prepare_stage_files(
     Ok(())
 }
 
-/// Validates every stage-owned output path and log file against declared inputs before
-/// any file is removed or written.
+const BINNER_NAMES: [&str; 5] = [
+    "metabat_rs",
+    "semibin_rs",
+    "comebin_rs",
+    "maxbin_rs",
+    "vamb_rs",
+];
+
+const BGC_OUTPUT_NAMES: [&str; 9] = [
+    "defense_systems.tsv",
+    "defense_genes.tsv",
+    "macsy_systems.tsv",
+    "macsy_summary.tsv",
+    "bgc_regions.tsv",
+    "bgc_regions.gff3",
+    "bgc_regions.gbk",
+    "mag_systems_detail.tsv",
+    "mag_summary.tsv",
+];
+
+const VIZ_OUTPUT_NAMES: [&str; 5] = [
+    "summary.json",
+    "bins.json",
+    "contigs.json",
+    "taxonomy.json",
+    "star_metrics.json",
+];
+
+const STAGE_LOG_NAMES: [&str; 21] = [
+    "00_covdepth.log",
+    "01_eukscreen.log",
+    "02_orfcall.log",
+    "03_hmmscan.log",
+    "04a_metabat_rs.log",
+    "04b_semibin_rs.log",
+    "04c_comebin_rs.log",
+    "04d_maxbin_rs.log",
+    "04d_vamb_rs.log",
+    "05_peel_metabat_rs.log",
+    "05_peel_semibin_rs.log",
+    "05_peel_comebin_rs.log",
+    "05_peel_maxbin_rs.log",
+    "05_peel_vamb_rs.log",
+    "06a_binette_rs.log",
+    "06b_magscot_rs.log",
+    "07a_checkm_rs.log",
+    "07b_rrna_sort_rs.log",
+    "08a_mge_scan_rs.log",
+    "08b_bgc_defense_rs.log",
+    "08c_vizprep_rs.log",
+];
+
+/// Single source of truth for all stage directories, logs, and owned output files.
+/// Shared by preflight input-collision validation and stage execution.
+struct PlannedOutputs {
+    trace_path: PathBuf,
+    logs_dir: PathBuf,
+    log_files: Vec<PathBuf>,
+    s0_dir: PathBuf,
+    depths_out: Option<PathBuf>,
+    s1_dir: PathBuf,
+    s1_split: PathBuf,
+    tiara_tsv: PathBuf,
+    prok_fa: PathBuf,
+    euk_org_fa: PathBuf,
+    s2_dir: PathBuf,
+    contigs_1kb: PathBuf,
+    proteins_faa: PathBuf,
+    genes_gff: PathBuf,
+    s3_dir: PathBuf,
+    marker_sets_path: PathBuf,
+    markers_tbl: PathBuf,
+    markers_json: PathBuf,
+    hmm_stats_json: PathBuf,
+    s4_dir: PathBuf,
+    metabat_tsv: PathBuf,
+    semibin_tsv: PathBuf,
+    comebin_tsv: PathBuf,
+    maxbin_tsv: PathBuf,
+    vamb_tsv: PathBuf,
+    s5_dir: PathBuf,
+    s5_files: Vec<PathBuf>,
+    s6_dir: PathBuf,
+    binette_tsv: PathBuf,
+    binette_summary: PathBuf,
+    magscot_tsv: PathBuf,
+    magscot_summary: PathBuf,
+    binette_bins_dir: PathBuf,
+    magscot_bins_dir: PathBuf,
+    s7_dir: PathBuf,
+    checkm_out_dir: PathBuf,
+    checkm_report: PathBuf,
+    checkm_mimag: PathBuf,
+    mimag_gff: PathBuf,
+    rrna_scan_gff: PathBuf,
+    rrna_summary_json: PathBuf,
+    rrna_genes_tsv: PathBuf,
+    rrna_contigs_tsv: PathBuf,
+    s8_dir: PathBuf,
+    mge_classify: PathBuf,
+    mge_provirus: PathBuf,
+    bgc_dir: PathBuf,
+    bgc_files: Vec<PathBuf>,
+    viz_dir: PathBuf,
+    viz_files: Vec<PathBuf>,
+}
+
+impl PlannedOutputs {
+    fn from_config(cfg: &MagRunConfig) -> Self {
+        let trace_path = cfg.outdir.join("pipeline_trace.json");
+        let logs_dir = cfg.outdir.join("logs");
+        let log_files = STAGE_LOG_NAMES.iter().map(|f| logs_dir.join(f)).collect();
+
+        let s0_dir = cfg.outdir.join("00_depths");
+        let depths_out = if cfg.depths.is_none() && !cfg.bams.is_empty() {
+            Some(s0_dir.join("depths.txt"))
+        } else {
+            None
+        };
+
+        let s1_dir = cfg.outdir.join("01_eukscreen");
+        let s1_split = s1_dir.join("split");
+        let tiara_tsv = s1_dir.join("tiara_out.tsv");
+        let prok_fa = s1_split.join("prok.fa");
+        let euk_org_fa = s1_split.join("euk_org.fa");
+
+        let s2_dir = cfg.outdir.join("02_orfcall");
+        let contigs_1kb = s2_dir.join("contigs_1kb.fa");
+        let proteins_faa = s2_dir.join("proteins.faa");
+        let genes_gff = s2_dir.join("genes.gff3");
+
+        let s3_dir = cfg.outdir.join("03_hmmscan");
+        let marker_sets_path = s3_dir.join("marker_sets.json");
+        let markers_tbl = s3_dir.join("markers.tbl");
+        let markers_json = s3_dir.join("markers.json");
+        let hmm_stats_json = s3_dir.join("hmmscan_stats.json");
+
+        let s4_dir = cfg.outdir.join("04_binners");
+        let metabat_tsv = s4_dir.join("metabat_rs.tsv");
+        let semibin_tsv = s4_dir.join("semibin_rs.tsv");
+        let comebin_tsv = s4_dir.join("comebin_rs.tsv");
+        let maxbin_tsv = s4_dir.join("maxbin_rs.tsv");
+        let vamb_tsv = s4_dir.join("vamb_rs.tsv");
+
+        let s5_dir = cfg.outdir.join("05_peel");
+        let s5_files = BINNER_NAMES
+            .iter()
+            .flat_map(|b| {
+                [
+                    s5_dir.join(format!("{}_peeled.tsv", b)),
+                    s5_dir.join(format!("{}_report.json", b)),
+                ]
+            })
+            .collect();
+
+        let s6_dir = cfg.outdir.join("06_consensus");
+        let binette_tsv = s6_dir.join("binette_rs.tsv");
+        let binette_summary = s6_dir.join("binette_rs_summary.tsv");
+        let magscot_tsv = s6_dir.join("magscot_rs.tsv");
+        let magscot_summary = s6_dir.join("magscot_rs_summary.tsv");
+        let binette_bins_dir = s6_dir.join("binette_rs_bins");
+        let magscot_bins_dir = s6_dir.join("magscot_rs_bins");
+
+        let s7_dir = cfg.outdir.join("07_qc");
+        let checkm_out_dir = s7_dir.join("checkm_rs");
+        let checkm_report = checkm_out_dir.join("quality_report.tsv");
+        let checkm_mimag = checkm_out_dir.join("mimag_report.tsv");
+        let mimag_gff = s7_dir.join("mimag_rna.gff3");
+        let rrna_scan_gff = s7_dir.join("rrna_scan.gff3");
+        let rrna_summary_json = s7_dir.join("rrna_summary.json");
+        let rrna_genes_tsv = s7_dir.join("rrna_genes.tsv");
+        let rrna_contigs_tsv = s7_dir.join("rrna_contigs.tsv");
+
+        let s8_dir = cfg.outdir.join("08_downstream");
+        let mge_classify = s8_dir.join("mge_classify.tsv");
+        let mge_provirus = s8_dir.join("mge_provirus.tsv");
+        let bgc_dir = s8_dir.join("bgc_defense");
+        let bgc_files = BGC_OUTPUT_NAMES.iter().map(|f| bgc_dir.join(f)).collect();
+        let viz_dir = s8_dir.join("viz");
+        let viz_files = VIZ_OUTPUT_NAMES.iter().map(|f| viz_dir.join(f)).collect();
+
+        Self {
+            trace_path,
+            logs_dir,
+            log_files,
+            s0_dir,
+            depths_out,
+            s1_dir,
+            s1_split,
+            tiara_tsv,
+            prok_fa,
+            euk_org_fa,
+            s2_dir,
+            contigs_1kb,
+            proteins_faa,
+            genes_gff,
+            s3_dir,
+            marker_sets_path,
+            markers_tbl,
+            markers_json,
+            hmm_stats_json,
+            s4_dir,
+            metabat_tsv,
+            semibin_tsv,
+            comebin_tsv,
+            maxbin_tsv,
+            vamb_tsv,
+            s5_dir,
+            s5_files,
+            s6_dir,
+            binette_tsv,
+            binette_summary,
+            magscot_tsv,
+            magscot_summary,
+            binette_bins_dir,
+            magscot_bins_dir,
+            s7_dir,
+            checkm_out_dir,
+            checkm_report,
+            checkm_mimag,
+            mimag_gff,
+            rrna_scan_gff,
+            rrna_summary_json,
+            rrna_genes_tsv,
+            rrna_contigs_tsv,
+            s8_dir,
+            mge_classify,
+            mge_provirus,
+            bgc_dir,
+            bgc_files,
+            viz_dir,
+            viz_files,
+        }
+    }
+
+    fn all_stage_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![
+            self.logs_dir.as_path(),
+            self.s1_dir.as_path(),
+            self.s1_split.as_path(),
+            self.s2_dir.as_path(),
+            self.s3_dir.as_path(),
+            self.s4_dir.as_path(),
+            self.s5_dir.as_path(),
+            self.s6_dir.as_path(),
+            self.binette_bins_dir.as_path(),
+            self.magscot_bins_dir.as_path(),
+            self.s7_dir.as_path(),
+            self.checkm_out_dir.as_path(),
+            self.s8_dir.as_path(),
+            self.bgc_dir.as_path(),
+            self.viz_dir.as_path(),
+        ];
+        if self.depths_out.is_some() {
+            dirs.push(self.s0_dir.as_path());
+        }
+        dirs
+    }
+
+    fn all_non_marker_files(&self) -> Vec<&Path> {
+        let mut out: Vec<&Path> = self.log_files.iter().map(PathBuf::as_path).collect();
+        if let Some(ref d) = self.depths_out {
+            out.push(d.as_path());
+        }
+        out.extend([
+            self.tiara_tsv.as_path(),
+            self.prok_fa.as_path(),
+            self.euk_org_fa.as_path(),
+            self.contigs_1kb.as_path(),
+            self.proteins_faa.as_path(),
+            self.genes_gff.as_path(),
+            self.marker_sets_path.as_path(),
+            self.markers_tbl.as_path(),
+            self.hmm_stats_json.as_path(),
+            self.metabat_tsv.as_path(),
+            self.semibin_tsv.as_path(),
+            self.comebin_tsv.as_path(),
+            self.maxbin_tsv.as_path(),
+            self.vamb_tsv.as_path(),
+            self.binette_tsv.as_path(),
+            self.binette_summary.as_path(),
+            self.magscot_tsv.as_path(),
+            self.magscot_summary.as_path(),
+            self.checkm_report.as_path(),
+            self.checkm_mimag.as_path(),
+            self.mimag_gff.as_path(),
+            self.rrna_scan_gff.as_path(),
+            self.rrna_summary_json.as_path(),
+            self.rrna_genes_tsv.as_path(),
+            self.rrna_contigs_tsv.as_path(),
+            self.mge_classify.as_path(),
+            self.mge_provirus.as_path(),
+        ]);
+        out.extend(self.s5_files.iter().map(PathBuf::as_path));
+        out.extend(self.bgc_files.iter().map(PathBuf::as_path));
+        out.extend(self.viz_files.iter().map(PathBuf::as_path));
+        out
+    }
+}
+
+/// Validates every planned stage directory, log file, and stage-owned output path
+/// (including visualization outputs written by `vizprep-rs`) against declared inputs
+/// before any file is removed or written.
 fn validate_all_owned_outputs(
     cfg: &MagRunConfig,
-    logs_dir: &Path,
+    plan: &PlannedOutputs,
     protected: &ProtectedInputs,
 ) -> Result<(), String> {
-    let mut check_paths: Vec<PathBuf> = Vec::new();
-
-    // Log directory and stage log files.
-    for log_name in [
-        "00_covdepth.log",
-        "01_eukscreen.log",
-        "02_orfcall.log",
-        "03_hmmscan.log",
-        "04a_metabat_rs.log",
-        "04b_semibin_rs.log",
-        "04c_comebin_rs.log",
-        "04d_maxbin_rs.log",
-        "04d_vamb_rs.log",
-        "05_peel_metabat_rs.log",
-        "05_peel_semibin_rs.log",
-        "05_peel_comebin_rs.log",
-        "05_peel_maxbin_rs.log",
-        "05_peel_vamb_rs.log",
-        "06a_binette_rs.log",
-        "06b_magscot_rs.log",
-        "07a_checkm_rs.log",
-        "07b_rrna_sort_rs.log",
-        "08a_mge_scan_rs.log",
-        "08b_bgc_defense_rs.log",
-        "08c_vizprep_rs.log",
-    ] {
-        check_paths.push(logs_dir.join(log_name));
+    for dir in plan.all_stage_dirs() {
+        if let Some((label, inp)) = protected.collides_with(dir, false) {
+            return Err(format!(
+                "declared input {} ({}) overlaps pipeline output directory {}",
+                label,
+                inp.display(),
+                dir.display()
+            ));
+        }
     }
 
-    if cfg.depths.is_none() && !cfg.bams.is_empty() {
-        check_paths.push(cfg.outdir.join("00_depths/depths.txt"));
-    }
-
-    let s1 = cfg.outdir.join("01_eukscreen");
-    check_paths.push(s1.join("tiara_out.tsv"));
-    check_paths.push(s1.join("split/prok.fa"));
-    check_paths.push(s1.join("split/euk_org.fa"));
-
-    let s2 = cfg.outdir.join("02_orfcall");
-    check_paths.push(s2.join("contigs_1kb.fa"));
-    check_paths.push(s2.join("proteins.faa"));
-    check_paths.push(s2.join("genes.gff3"));
-
-    let s3 = cfg.outdir.join("03_hmmscan");
-    let markers_json = s3.join("markers.json");
     let markers_in_place = cfg
         .precomputed_markers
         .as_deref()
-        .map(|p| paths_refer_to_same_file(p, &markers_json))
+        .map(|p| paths_refer_to_same_file(p, &plan.markers_json))
         .unwrap_or(false);
-    check_paths.push(s3.join("marker_sets.json"));
-    check_paths.push(s3.join("markers.tbl"));
-    check_paths.push(s3.join("hmmscan_stats.json"));
-    if let Some((label, inp)) = protected.collides_with(&markers_json, markers_in_place) {
+    if let Some((label, inp)) = protected.collides_with(&plan.markers_json, markers_in_place) {
         return Err(format!(
             "declared input {} ({}) overlaps pipeline output path {}",
             label,
             inp.display(),
-            markers_json.display()
+            plan.markers_json.display()
         ));
     }
 
-    let s4 = cfg.outdir.join("04_binners");
-    for name in [
-        "metabat_rs.tsv",
-        "semibin_rs.tsv",
-        "comebin_rs.tsv",
-        "maxbin_rs.tsv",
-        "vamb_rs.tsv",
-    ] {
-        check_paths.push(s4.join(name));
-    }
-
-    let s5 = cfg.outdir.join("05_peel");
-    for bname in ["metabat_rs", "semibin_rs", "comebin_rs", "maxbin_rs", "vamb_rs"] {
-        check_paths.push(s5.join(format!("{}_peeled.tsv", bname)));
-        check_paths.push(s5.join(format!("{}_report.json", bname)));
-    }
-
-    let s6 = cfg.outdir.join("06_consensus");
-    for name in [
-        "binette_rs.tsv",
-        "binette_rs_summary.tsv",
-        "magscot_rs.tsv",
-        "magscot_rs_summary.tsv",
-    ] {
-        check_paths.push(s6.join(name));
-    }
-
-    let s7 = cfg.outdir.join("07_qc");
-    for rel in [
-        "checkm_rs/quality_report.tsv",
-        "checkm_rs/mimag_report.tsv",
-        "mimag_rna.gff3",
-        "rrna_scan.gff3",
-        "rrna_summary.json",
-        "rrna_genes.tsv",
-        "rrna_contigs.tsv",
-    ] {
-        check_paths.push(s7.join(rel));
-    }
-
-    let s8 = cfg.outdir.join("08_downstream");
-    for rel in [
-        "mge_classify.tsv",
-        "mge_provirus.tsv",
-        "bgc_defense/defense_systems.tsv",
-        "bgc_defense/defense_genes.tsv",
-        "bgc_defense/macsy_systems.tsv",
-        "bgc_defense/macsy_summary.tsv",
-        "bgc_defense/bgc_regions.tsv",
-        "bgc_defense/bgc_regions.gff3",
-        "bgc_defense/bgc_regions.gbk",
-        "bgc_defense/mag_systems_detail.tsv",
-        "bgc_defense/mag_summary.tsv",
-    ] {
-        check_paths.push(s8.join(rel));
-    }
-
-    for p in &check_paths {
+    for p in plan.all_non_marker_files() {
         if let Some((label, inp)) = protected.collides_with(p, false) {
             return Err(format!(
                 "declared input {} ({}) overlaps pipeline output path {}",
@@ -664,8 +871,9 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         .map_err(|e| format!("failed to create {}: {}", cfg.outdir.display(), e))?;
 
     let protected = ProtectedInputs::from_config(cfg);
-    let trace_path = cfg.outdir.join("pipeline_trace.json");
-    if let Some((label, inp)) = protected.collides_with(&trace_path, false) {
+    let plan = PlannedOutputs::from_config(cfg);
+    let trace_path = &plan.trace_path;
+    if let Some((label, inp)) = protected.collides_with(trace_path, false) {
         return Err(format!(
             "declared input {} ({}) overlaps pipeline trace output {}",
             label,
@@ -674,7 +882,7 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         ));
     }
     if trace_path.exists() || trace_path.symlink_metadata().is_ok() {
-        fs::remove_file(&trace_path)
+        fs::remove_file(trace_path)
             .map_err(|e| format!("failed to remove stale {}: {}", trace_path.display(), e))?;
     }
 
@@ -683,22 +891,13 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
         ..TraceState::default()
     };
 
-    let logs_dir = cfg.outdir.join("logs");
     let run_res = (|| -> Result<(), String> {
         state.failed_stage = Some("setup".to_string());
-        validate_all_owned_outputs(cfg, &logs_dir, &protected)?;
-        if let Some((label, inp)) = protected.collides_with(&logs_dir, false) {
-            return Err(format!(
-                "declared input {} ({}) overlaps log directory {}",
-                label,
-                inp.display(),
-                logs_dir.display()
-            ));
-        }
-        fs::create_dir_all(&logs_dir)
-            .map_err(|e| format!("failed to create {}: {}", logs_dir.display(), e))?;
+        validate_all_owned_outputs(cfg, &plan, &protected)?;
+        fs::create_dir_all(&plan.logs_dir)
+            .map_err(|e| format!("failed to create {}: {}", plan.logs_dir.display(), e))?;
         state.failed_stage = None;
-        run_mag_pipeline_stages(cfg, &logs_dir, &protected, &mut state)
+        run_mag_pipeline_stages(cfg, &plan, &protected, &mut state)
     })();
     let total_wall_sec = t_total.elapsed().as_secs_f64();
 
@@ -764,10 +963,11 @@ pub fn run_mag_pipeline(cfg: &MagRunConfig) -> Result<(), String> {
 
 fn run_mag_pipeline_stages(
     cfg: &MagRunConfig,
-    logs_dir: &Path,
+    plan: &PlannedOutputs,
     protected: &ProtectedInputs,
     state: &mut TraceState,
 ) -> Result<(), String> {
+    let logs_dir = &plan.logs_dir;
     state.failed_stage = Some("preflight".to_string());
     let bins = discover_binaries(&cfg.root);
     let eukscreen_bin = require_bin(&bins, "eukscreen-rs")?;
@@ -809,9 +1009,11 @@ fn run_mag_pipeline_stages(
     } else if !cfg.bams.is_empty() {
         state.failed_stage = Some("00_covdepth".to_string());
         let covdepth_bin = require_bin(&bins, "covdepth-rs")?;
-        let s0_dir = cfg.outdir.join("00_depths");
-        let d_out = s0_dir.join("depths.txt");
-        prepare_stage_files(&s0_dir, &[&d_out], protected)?;
+        let d_out = plan
+            .depths_out
+            .clone()
+            .expect("depths_out planned when BAMs provided without --depths");
+        prepare_stage_files(&plan.s0_dir, &[&d_out], protected)?;
         let mut args = vec![
             "-o".to_string(),
             d_out.display().to_string(),
@@ -839,12 +1041,12 @@ fn run_mag_pipeline_stages(
 
     // Stage 1: Eukaryotic & organelle contig triage (eukscreen-rs).
     state.failed_stage = Some("01_eukscreen".to_string());
-    let s1_dir = cfg.outdir.join("01_eukscreen");
-    let s1_split = s1_dir.join("split");
-    let tiara_tsv = s1_dir.join("tiara_out.tsv");
-    let prok_fa = s1_split.join("prok.fa");
-    let euk_org_fa = s1_split.join("euk_org.fa");
-    prepare_stage_files(&s1_dir, &[&tiara_tsv, &prok_fa, &euk_org_fa], protected)?;
+    let s1_dir = &plan.s1_dir;
+    let s1_split = &plan.s1_split;
+    let tiara_tsv = &plan.tiara_tsv;
+    let prok_fa = &plan.prok_fa;
+    let euk_org_fa = &plan.euk_org_fa;
+    prepare_stage_files(s1_dir, &[tiara_tsv, prok_fa, euk_org_fa], protected)?;
     let s1_args = vec![
         "-i".to_string(),
         cfg.fasta.display().to_string(),
@@ -872,23 +1074,23 @@ fn run_mag_pipeline_stages(
     // Select downstream prokaryotic assembly only when this run's Stage 1 produced prok.fa.
     let eukscreen_produced_prok = prok_fa.is_file();
     let active_fasta = if cfg.filter_euk && eukscreen_produced_prok {
-        prok_fa
+        prok_fa.clone()
     } else {
         cfg.fasta.clone()
     };
 
     // Stage 2: Prokaryotic gene calling on >=1kb contigs (orfcall-rs).
     state.failed_stage = Some("02a_filter_1kb".to_string());
-    let s2_dir = cfg.outdir.join("02_orfcall");
-    let contigs_1kb = s2_dir.join("contigs_1kb.fa");
-    let proteins_faa = s2_dir.join("proteins.faa");
-    let genes_gff = s2_dir.join("genes.gff3");
-    prepare_stage_files(&s2_dir, &[&contigs_1kb, &proteins_faa, &genes_gff], protected)?;
+    let s2_dir = &plan.s2_dir;
+    let contigs_1kb = &plan.contigs_1kb;
+    let proteins_faa = &plan.proteins_faa;
+    let genes_gff = &plan.genes_gff;
+    prepare_stage_files(s2_dir, &[contigs_1kb, proteins_faa, genes_gff], protected)?;
     let t_filt = InProcessTimer::start();
     let (kept_n, kept_bp, tot_n, _tot_bp) =
-        filter_fasta_min_len(&active_fasta, &contigs_1kb, cfg.min_contig_len)?;
+        filter_fasta_min_len(&active_fasta, contigs_1kb, cfg.min_contig_len)?;
     let orf_input = if kept_n == tot_n {
-        let _ = fs::remove_file(&contigs_1kb);
+        let _ = fs::remove_file(contigs_1kb);
         active_fasta.clone()
     } else {
         let rec = t_filt.finish(
@@ -900,7 +1102,7 @@ fn run_mag_pipeline_stages(
             )),
         );
         record_stage_or_fail(&mut state.stages, rec, true)?;
-        contigs_1kb
+        contigs_1kb.clone()
     };
     state.failed_stage = None;
 
@@ -930,31 +1132,31 @@ fn run_mag_pipeline_stages(
 
     // Stage 3: CheckM1 207-marker Profile HMM search (hmmscan-rs) + markers.json export.
     state.failed_stage = Some("03_hmmscan".to_string());
-    let s3_dir = cfg.outdir.join("03_hmmscan");
-    let marker_sets_path = s3_dir.join("marker_sets.json");
-    let markers_tbl = s3_dir.join("markers.tbl");
-    let markers_json = s3_dir.join("markers.json");
-    let hmm_stats_json = s3_dir.join("hmmscan_stats.json");
+    let s3_dir = &plan.s3_dir;
+    let marker_sets_path = &plan.marker_sets_path;
+    let markers_tbl = &plan.markers_tbl;
+    let markers_json = &plan.markers_json;
+    let hmm_stats_json = &plan.hmm_stats_json;
     let markers_in_place = cfg
         .precomputed_markers
         .as_deref()
-        .map(|p| paths_refer_to_same_file(p, &markers_json))
+        .map(|p| paths_refer_to_same_file(p, markers_json))
         .unwrap_or(false);
 
     if markers_in_place {
         prepare_stage_files(
-            &s3_dir,
-            &[&marker_sets_path, &markers_tbl, &hmm_stats_json],
+            s3_dir,
+            &[marker_sets_path, markers_tbl, hmm_stats_json],
             protected,
         )?;
     } else {
         prepare_stage_files(
-            &s3_dir,
-            &[&marker_sets_path, &markers_tbl, &markers_json, &hmm_stats_json],
+            s3_dir,
+            &[marker_sets_path, markers_tbl, markers_json, hmm_stats_json],
             protected,
         )?;
     }
-    write_embedded_marker_sets(&marker_sets_path)?;
+    write_embedded_marker_sets(marker_sets_path)?;
 
     let hmmscan_produced_tbl: bool;
 
@@ -1028,14 +1230,13 @@ fn run_mag_pipeline_stages(
     // Stage 4: Pure-Rust multi-binner suite (`--fast4`: metabat + semibin + comebin + maxbin --markers;
     // default: metabat + semibin + comebin + vamb).
     state.failed_stage = Some("04_binners".to_string());
-    let s4_dir = cfg.outdir.join("04_binners");
-    let metabat_tsv = s4_dir.join("metabat_rs.tsv");
-    let semibin_tsv = s4_dir.join("semibin_rs.tsv");
-    let comebin_tsv = s4_dir.join("comebin_rs.tsv");
-    let maxbin_tsv = s4_dir.join("maxbin_rs.tsv");
-    let vamb_tsv = s4_dir.join("vamb_rs.tsv");
+    let metabat_tsv = plan.metabat_tsv.clone();
+    let semibin_tsv = plan.semibin_tsv.clone();
+    let comebin_tsv = plan.comebin_tsv.clone();
+    let maxbin_tsv = plan.maxbin_tsv.clone();
+    let vamb_tsv = plan.vamb_tsv.clone();
     prepare_stage_files(
-        &s4_dir,
+        &plan.s4_dir,
         &[&metabat_tsv, &semibin_tsv, &comebin_tsv, &maxbin_tsv, &vamb_tsv],
         protected,
     )?;
@@ -1194,24 +1395,9 @@ fn run_mag_pipeline_stages(
 
     // Stage 5: Pre-ensemble chimera peeling (nclb-peel-rs --mode full) on each binner.
     state.failed_stage = Some("05_peel".to_string());
-    let s5_dir = cfg.outdir.join("05_peel");
-    let s5_owned_bufs: Vec<PathBuf> = [
-        "metabat_rs",
-        "semibin_rs",
-        "comebin_rs",
-        "maxbin_rs",
-        "vamb_rs",
-    ]
-    .iter()
-    .flat_map(|b| {
-        [
-            s5_dir.join(format!("{}_peeled.tsv", b)),
-            s5_dir.join(format!("{}_report.json", b)),
-        ]
-    })
-    .collect();
-    let s5_owned_refs: Vec<&Path> = s5_owned_bufs.iter().map(|p| p.as_path()).collect();
-    prepare_stage_files(&s5_dir, &s5_owned_refs, protected)?;
+    let s5_dir = &plan.s5_dir;
+    let s5_owned_refs: Vec<&Path> = plan.s5_files.iter().map(PathBuf::as_path).collect();
+    prepare_stage_files(s5_dir, &s5_owned_refs, protected)?;
     state.failed_stage = None;
     let mut peeled_outputs: Vec<(String, PathBuf)> = Vec::new();
 
@@ -1271,14 +1457,13 @@ fn run_mag_pipeline_stages(
 
     // Stage 6: Consensus synthesis (binette-rs AND magscot-rs).
     state.failed_stage = Some("06_consensus".to_string());
-    let s6_dir = cfg.outdir.join("06_consensus");
-    let binette_tsv = s6_dir.join("binette_rs.tsv");
-    let binette_summary = s6_dir.join("binette_rs_summary.tsv");
-    let magscot_tsv = s6_dir.join("magscot_rs.tsv");
-    let magscot_summary = s6_dir.join("magscot_rs_summary.tsv");
+    let binette_tsv = &plan.binette_tsv;
+    let binette_summary = &plan.binette_summary;
+    let magscot_tsv = &plan.magscot_tsv;
+    let magscot_summary = &plan.magscot_summary;
     prepare_stage_files(
-        &s6_dir,
-        &[&binette_tsv, &binette_summary, &magscot_tsv, &magscot_summary],
+        &plan.s6_dir,
+        &[binette_tsv, binette_summary, magscot_tsv, magscot_summary],
         protected,
     )?;
 
@@ -1353,13 +1538,13 @@ fn run_mag_pipeline_stages(
     // 6c. Extract per-bin FASTA files for binette_rs and magscot_rs.
     state.failed_stage = Some("06c_extract_bins".to_string());
     let t_ext = InProcessTimer::start();
-    let binette_bins_dir = s6_dir.join("binette_rs_bins");
-    let magscot_bins_dir = s6_dir.join("magscot_rs_bins");
+    let binette_bins_dir = &plan.binette_bins_dir;
+    let magscot_bins_dir = &plan.magscot_bins_dir;
     let prot_paths = protected.raw_paths();
     let (n_bin_b, n_ctg_b, bp_b) =
-        extract_bins_fasta_protected(&cfg.fasta, &binette_tsv, &binette_bins_dir, &prot_paths)?;
+        extract_bins_fasta_protected(&cfg.fasta, binette_tsv, binette_bins_dir, &prot_paths)?;
     let (n_bin_m, n_ctg_m, bp_m) =
-        extract_bins_fasta_protected(&cfg.fasta, &magscot_tsv, &magscot_bins_dir, &prot_paths)?;
+        extract_bins_fasta_protected(&cfg.fasta, magscot_tsv, magscot_bins_dir, &prot_paths)?;
     let rec = t_ext.finish(
         "06c_extract_bins",
         "danaseq-rs",
@@ -1373,25 +1558,24 @@ fn run_mag_pipeline_stages(
 
     // Stage 7: Fast QC + MIMAG rRNA/tRNA (checkm-rs --mimag + rrna-sort-rs scan).
     state.failed_stage = Some("07_qc".to_string());
-    let s7_dir = cfg.outdir.join("07_qc");
-    let checkm_out_dir = s7_dir.join("checkm_rs");
-    let checkm_report = checkm_out_dir.join("quality_report.tsv");
-    let checkm_mimag = checkm_out_dir.join("mimag_report.tsv");
-    let mimag_gff = s7_dir.join("mimag_rna.gff3");
-    let rrna_scan_gff = s7_dir.join("rrna_scan.gff3");
-    let rrna_summary_json = s7_dir.join("rrna_summary.json");
-    let rrna_genes_tsv = s7_dir.join("rrna_genes.tsv");
-    let rrna_contigs_tsv = s7_dir.join("rrna_contigs.tsv");
+    let checkm_out_dir = &plan.checkm_out_dir;
+    let checkm_report = &plan.checkm_report;
+    let checkm_mimag = &plan.checkm_mimag;
+    let mimag_gff = &plan.mimag_gff;
+    let rrna_scan_gff = &plan.rrna_scan_gff;
+    let rrna_summary_json = &plan.rrna_summary_json;
+    let rrna_genes_tsv = &plan.rrna_genes_tsv;
+    let rrna_contigs_tsv = &plan.rrna_contigs_tsv;
     prepare_stage_files(
-        &s7_dir,
+        &plan.s7_dir,
         &[
-            &checkm_report,
-            &checkm_mimag,
-            &mimag_gff,
-            &rrna_scan_gff,
-            &rrna_summary_json,
-            &rrna_genes_tsv,
-            &rrna_contigs_tsv,
+            checkm_report,
+            checkm_mimag,
+            mimag_gff,
+            rrna_scan_gff,
+            rrna_summary_json,
+            rrna_genes_tsv,
+            rrna_contigs_tsv,
         ],
         protected,
     )?;
@@ -1454,27 +1638,16 @@ fn run_mag_pipeline_stages(
 
     // Stage 8: MGE + BGC/Defense + Viz JSON (mge-scan-rs, bgc-defense-rs, vizprep-rs).
     state.failed_stage = Some("08_downstream".to_string());
-    let s8_dir = cfg.outdir.join("08_downstream");
-    let mge_classify = s8_dir.join("mge_classify.tsv");
-    let mge_provirus = s8_dir.join("mge_provirus.tsv");
-    let bgc_dir = s8_dir.join("bgc_defense");
-    let bgc_owned_bufs: Vec<PathBuf> = [
-        "defense_systems.tsv",
-        "defense_genes.tsv",
-        "macsy_systems.tsv",
-        "macsy_summary.tsv",
-        "bgc_regions.tsv",
-        "bgc_regions.gff3",
-        "bgc_regions.gbk",
-        "mag_systems_detail.tsv",
-        "mag_summary.tsv",
-    ]
-    .iter()
-    .map(|f| bgc_dir.join(f))
-    .collect();
-    let mut s8_owned_refs: Vec<&Path> = vec![&mge_classify, &mge_provirus];
-    s8_owned_refs.extend(bgc_owned_bufs.iter().map(|p| p.as_path()));
-    prepare_stage_files(&s8_dir, &s8_owned_refs, protected)?;
+    let mge_classify = &plan.mge_classify;
+    let mge_provirus = &plan.mge_provirus;
+    let bgc_dir = &plan.bgc_dir;
+    let viz_out_dir = &plan.viz_dir;
+    let mut s8_owned_refs: Vec<&Path> = vec![mge_classify, mge_provirus];
+    s8_owned_refs.extend(plan.bgc_files.iter().map(PathBuf::as_path));
+    s8_owned_refs.extend(plan.viz_files.iter().map(PathBuf::as_path));
+    prepare_stage_files(&plan.s8_dir, &s8_owned_refs, protected)?;
+    let viz_refs: Vec<&Path> = plan.viz_files.iter().map(PathBuf::as_path).collect();
+    prepare_stage_files(viz_out_dir, &viz_refs, protected)?;
     state.failed_stage = None;
 
     // 8a. mge-scan-rs classify
@@ -1532,7 +1705,6 @@ fn run_mag_pipeline_stages(
 
     // 8c. vizprep-rs mag-viz
     state.failed_stage = Some("08c_vizprep_rs".to_string());
-    let viz_out_dir = s8_dir.join("viz");
     let mut viz_args = vec![
         "mag-viz".to_string(),
         "--results".to_string(),
@@ -1544,9 +1716,9 @@ fn run_mag_pipeline_stages(
         "--depths".to_string(),
         depths_path.display().to_string(),
         "--bins".to_string(),
-        format_bin_spec("binette_rs", &binette_tsv, true)?,
+        format_bin_spec("binette_rs", binette_tsv, true)?,
         "--bins".to_string(),
-        format_bin_spec("magscot_rs", &magscot_tsv, true)?,
+        format_bin_spec("magscot_rs", magscot_tsv, true)?,
         "--primary-binner".to_string(),
         "binette_rs".to_string(),
         "-t".to_string(),
@@ -1568,10 +1740,10 @@ fn run_mag_pipeline_stages(
 
     // Compute unbinned star-metrics over the original >=1kb assembly + depths.txt.
     state.binette_stars =
-        compute_star_metrics(&cfg.fasta, Some(&depths_path), &binette_tsv, cfg.min_contig_len as u64)
+        compute_star_metrics(&cfg.fasta, Some(&depths_path), binette_tsv, cfg.min_contig_len as u64)
             .ok();
     state.magscot_stars =
-        compute_star_metrics(&cfg.fasta, Some(&depths_path), &magscot_tsv, cfg.min_contig_len as u64)
+        compute_star_metrics(&cfg.fasta, Some(&depths_path), magscot_tsv, cfg.min_contig_len as u64)
             .ok();
 
     Ok(())
@@ -1651,5 +1823,94 @@ mod tests {
         assert!(format_bin_spec("", Path::new("a.tsv"), true).is_err());
         assert!(format_bin_spec("bad=name", Path::new("a.tsv"), true).is_err());
         assert!(format_bin_spec("bad,name", Path::new("a.tsv"), true).is_err());
+    }
+
+    #[test]
+    fn preflight_rejects_viz_output_direct_hardlink_and_symlink_collisions() {
+        let root = std::env::temp_dir().join(format!("danaseq-viz-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let outdir = root.join("out");
+        let viz_dir = outdir.join("08_downstream/viz");
+        let hmm_dir = outdir.join("03_hmmscan");
+        fs::create_dir_all(&viz_dir).unwrap();
+        fs::create_dir_all(&hmm_dir).unwrap();
+
+        let fasta = root.join("input.fa");
+        let depths = root.join("depths.tsv");
+        fs::write(&fasta, ">c1\nACGTACGT\n").unwrap();
+        fs::write(&depths, "contigName\tcontigLen\ttotalAvgDepth\n").unwrap();
+
+        let make_cfg = |markers: PathBuf| MagRunConfig {
+            fasta: fasta.clone(),
+            depths: Some(depths.clone()),
+            bams: vec![],
+            outdir: outdir.clone(),
+            threads: 1,
+            root: root.clone(),
+            hmm_db: None,
+            precomputed_markers: Some(markers),
+            min_contig_len: 1,
+            auto_code: false,
+            filter_euk: false,
+            euk_threshold: 0.5,
+            fast4: false,
+            seed: 42,
+        };
+
+        // Non-owned file in 03_hmmscan passes preflight.
+        let explicit = hmm_dir.join("explicit.json");
+        fs::write(&explicit, b"{}\n").unwrap();
+        let cfg_ok = make_cfg(explicit.clone());
+        let plan_ok = PlannedOutputs::from_config(&cfg_ok);
+        let prot_ok = ProtectedInputs::from_config(&cfg_ok);
+        assert!(validate_all_owned_outputs(&cfg_ok, &plan_ok, &prot_ok).is_ok());
+
+        // Every vizprep-rs output file is rejected directly, via hardlink, and via symlink.
+        for name in VIZ_OUTPUT_NAMES {
+            let dst = viz_dir.join(name);
+            fs::write(&dst, b"{}\n").unwrap();
+            let cfg_direct = make_cfg(dst.clone());
+            let err = validate_all_owned_outputs(
+                &cfg_direct,
+                &PlannedOutputs::from_config(&cfg_direct),
+                &ProtectedInputs::from_config(&cfg_direct),
+            )
+            .unwrap_err();
+            assert!(err.contains(name), "expected {name} in error: {err}");
+            assert_eq!(fs::read(&dst).unwrap(), b"{}\n");
+            fs::remove_file(&dst).unwrap();
+
+            // Hardlink alias outside outdir.
+            let ext_hard = root.join(format!("hard_{name}"));
+            fs::write(&ext_hard, b"{}\n").unwrap();
+            fs::hard_link(&ext_hard, &dst).unwrap();
+            let cfg_hard = make_cfg(ext_hard.clone());
+            let err_h = validate_all_owned_outputs(
+                &cfg_hard,
+                &PlannedOutputs::from_config(&cfg_hard),
+                &ProtectedInputs::from_config(&cfg_hard),
+            )
+            .unwrap_err();
+            assert!(err_h.contains(name), "expected {name} in hardlink error: {err_h}");
+            assert_eq!(fs::read(&ext_hard).unwrap(), b"{}\n");
+            fs::remove_file(&dst).unwrap();
+
+            // Symlink alias from viz destination to external input.
+            let ext_sym = root.join(format!("sym_{name}"));
+            fs::write(&ext_sym, b"{}\n").unwrap();
+            std::os::unix::fs::symlink(&ext_sym, &dst).unwrap();
+            let cfg_sym = make_cfg(ext_sym.clone());
+            let err_s = validate_all_owned_outputs(
+                &cfg_sym,
+                &PlannedOutputs::from_config(&cfg_sym),
+                &ProtectedInputs::from_config(&cfg_sym),
+            )
+            .unwrap_err();
+            assert!(err_s.contains(name), "expected {name} in symlink error: {err_s}");
+            assert_eq!(fs::read(&ext_sym).unwrap(), b"{}\n");
+            fs::remove_file(&dst).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

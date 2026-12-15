@@ -5,11 +5,14 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
 
-use crate::io::{open_reader, open_writer, trim_line_end, write_json_file};
+use crate::io::{
+    open_reader, open_writer, trim_line_end, validate_non_aliasing_outputs, write_json_file,
+    OutputWriter,
+};
 use crate::json::{JsonBuf, SplitMix64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1266,6 +1269,30 @@ pub fn run_tetramer(cfg: &TetramerConfig) -> Result<(), String> {
     let need_project = cfg.project != ProjectionMode::None;
     let need_freqs = cfg.output_lrn.is_some();
 
+    let mut owned_outputs: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(ref p) = cfg.output_lrn {
+        owned_outputs.push(("--output", p.clone()));
+    }
+    if let Some(ref p) = cfg.lengths_out {
+        owned_outputs.push(("--lengths-out", p.clone()));
+    }
+    if need_project {
+        if let Some(ref p) = cfg.coords_tsv {
+            owned_outputs.push(("--coords-tsv", p.clone()));
+        }
+        if let Some(ref p) = cfg.coords_json {
+            owned_outputs.push(("--coords-json", p.clone()));
+            if cfg.gzip {
+                owned_outputs.push(("--coords-json.gz", PathBuf::from(format!("{}.gz", p.display()))));
+            }
+        }
+    }
+    let output_refs: Vec<(&str, &Path)> = owned_outputs
+        .iter()
+        .map(|(lbl, p)| (*lbl, p.as_path()))
+        .collect();
+    validate_non_aliasing_outputs(&[("--fasta", cfg.fasta.as_path())], &output_refs)?;
+
     let mut lrn_writer = match &cfg.output_lrn {
         Some(p) => {
             let mut w = open_writer(p)?;
@@ -1304,8 +1331,8 @@ pub fn run_tetramer(cfg: &TetramerConfig) -> Result<(), String> {
 
     let flush_batch = |batch: &mut Vec<(String, Vec<u8>)>,
                        batch_bytes: &mut usize,
-                       lrn_writer: &mut Option<Box<dyn Write>>,
-                       len_writer: &mut Option<Box<dyn Write>>,
+                       lrn_writer: &mut Option<OutputWriter>,
+                       len_writer: &mut Option<OutputWriter>,
                        ids: &mut Vec<String>,
                        lengths: &mut Vec<u64>,
                        gcs: &mut Vec<f64>,
@@ -1400,11 +1427,11 @@ pub fn run_tetramer(cfg: &TetramerConfig) -> Result<(), String> {
         &mut n_written,
     )?;
 
-    if let Some(mut w) = lrn_writer {
-        w.flush().map_err(|e| e.to_string())?;
+    if let Some(w) = lrn_writer {
+        w.finish().map_err(|e| e.to_string())?;
     }
-    if let Some(mut w) = len_writer {
-        w.flush().map_err(|e| e.to_string())?;
+    if let Some(w) = len_writer {
+        w.finish().map_err(|e| e.to_string())?;
     }
 
     let t_extract = t0.elapsed().as_secs_f64();
@@ -1448,7 +1475,7 @@ pub fn run_tetramer(cfg: &TetramerConfig) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            w.flush().map_err(|e| e.to_string())?;
+            w.finish().map_err(|e| e.to_string())?;
         }
 
         if let Some(ref p) = cfg.coords_json {

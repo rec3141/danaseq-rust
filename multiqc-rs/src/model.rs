@@ -1347,13 +1347,43 @@ impl ReportData {
     }
 }
 
+fn normalize_lexical(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_context_path(p: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    normalize_lexical(&abs)
+}
+
 /// Derive a stable `(context_key, display_label)` identifying which sample produced a MAG report file.
 /// Tool-named subdirectories (`checkm2`, `checkm_rs`, `bgc`, `kegg`, etc.) are stripped so reports
 /// from different tools for the same sample share one context while reports from distinct sample
 /// directories stay separate.
 fn mag_sample_context(source_file: &str) -> (String, String) {
-    let p = Path::new(source_file);
-    let fname = p
+    let resolved = resolve_context_path(Path::new(source_file));
+    let fname = resolved
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1370,14 +1400,9 @@ fn mag_sample_context(source_file: &str) -> (String, String) {
     ] {
         if lower.ends_with(suf) && base.len() > suf.len() {
             let stem = &base[..base.len() - suf.len()];
-            let parent = p
+            let parent = resolved
                 .parent()
-                .map(|d| {
-                    std::fs::canonicalize(d)
-                        .unwrap_or_else(|_| d.to_path_buf())
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default();
             return (format!("{parent}::{stem}"), stem.to_string());
         }
@@ -1401,14 +1426,14 @@ fn mag_sample_context(source_file: &str) -> (String, String) {
         "results",
     ];
 
-    let mut cur = p.parent();
+    let mut cur = resolved.parent();
     while let Some(dir) = cur {
         let leaf = dir
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         if leaf.is_empty() {
-            break;
+            return (dir.to_string_lossy().into_owned(), String::new());
         }
         if tool_dirs.contains(&leaf.to_ascii_lowercase().as_str()) {
             cur = dir.parent();
@@ -1421,5 +1446,5 @@ fn mag_sample_context(source_file: &str) -> (String, String) {
         return (canon, leaf);
     }
 
-    (source_file.to_string(), String::new())
+    (resolved.to_string_lossy().into_owned(), String::new())
 }

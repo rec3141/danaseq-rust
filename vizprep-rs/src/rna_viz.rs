@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::io::{open_reader, trim_line_end, write_json_file};
+use crate::io::{open_reader, trim_line_end, validate_non_aliasing_outputs, write_json_file};
 use crate::json::JsonBuf;
 
 const RRNA_RANKS: [&str; 6] = ["domain", "phylum", "class", "order", "family", "genus"];
@@ -932,6 +932,50 @@ fn load_rrna_tax(dir: &Path, samples: &[String], top_taxa: usize) -> Result<Opti
 
 pub fn run_rna_viz(cfg: &RnaVizConfig) -> Result<(), String> {
     let t0 = Instant::now();
+    let mut in_refs: Vec<(&str, &Path)> = vec![("--counts", cfg.counts.as_path())];
+    if let Some(ref p) = cfg.tpm {
+        in_refs.push(("--tpm", p.as_path()));
+    }
+    if let Some(ref p) = cfg.metadata {
+        in_refs.push(("--metadata", p.as_path()));
+    }
+    if let Some(ref p) = cfg.annotation {
+        in_refs.push(("--annotation", p.as_path()));
+    }
+    if let Some(ref p) = cfg.kegg {
+        in_refs.push(("--kegg", p.as_path()));
+    }
+    if let Some(ref p) = cfg.ko_names {
+        in_refs.push(("--ko-names", p.as_path()));
+    }
+    if let Some(ref p) = cfg.bins {
+        in_refs.push(("--bins", p.as_path()));
+    }
+    if let Some(ref p) = cfg.checkm2 {
+        in_refs.push(("--checkm2", p.as_path()));
+    }
+    if let Some(ref p) = cfg.gtdbtk {
+        in_refs.push(("--gtdbtk", p.as_path()));
+    }
+    let mut out_owned: Vec<(&str, PathBuf)> = Vec::new();
+    for name in [
+        "expression_summary.json",
+        "samples.json",
+        "bins.json",
+        "top_genes.json",
+        "functions.json",
+        "metadata.json",
+        "index.json",
+    ] {
+        let p = cfg.output_dir.join(name);
+        if cfg.gzip {
+            out_owned.push((name, PathBuf::from(format!("{}.gz", p.display()))));
+        }
+        out_owned.push((name, p));
+    }
+    let out_refs: Vec<(&str, &Path)> = out_owned.iter().map(|(l, p)| (*l, p.as_path())).collect();
+    validate_non_aliasing_outputs(&in_refs, &out_refs)?;
+
     fs::create_dir_all(&cfg.output_dir)
         .map_err(|e| format!("failed to create output dir {}: {e}", cfg.output_dir.display()))?;
 

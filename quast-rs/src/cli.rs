@@ -25,6 +25,21 @@ pub struct Config {
     pub w: usize,
 }
 
+impl Config {
+    /// Returns the runtime minimum identity threshold: explicit `--min-identity` always wins,
+    /// otherwise metaQUAST multi-species mode defaults to `90.0` and single-reference mode uses
+    /// `self.min_identity` (`95.0`).
+    pub fn effective_min_identity(&self, is_metaquast: bool) -> f64 {
+        if self.min_identity_explicit {
+            self.min_identity
+        } else if is_metaquast {
+            90.0
+        } else {
+            self.min_identity
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

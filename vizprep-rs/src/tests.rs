@@ -512,3 +512,95 @@ fn test_rna_tpm_and_bin_rollup_math() {
     let _ = write_json_file(root.join("smoke.json"), "{}", false);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_tetramer_rejects_aliased_outputs_preserving_input() {
+    let root = temp_dir("tetramer_alias");
+    let fasta = root.join("input.fa");
+    let original = b">c1\nACGTACGTACGT\n";
+    fs::write(&fasta, original).unwrap();
+
+    // Direct self-aliasing on --output must fail before opening/truncating.
+    let cfg_same = TetramerConfig {
+        fasta: fasta.clone(),
+        k: 4,
+        min_len: 1,
+        max_len: 0,
+        mask_ambig: 0,
+        output_lrn: Some(fasta.clone()),
+        header: true,
+        lengths_out: None,
+        project: ProjectionMode::None,
+        coords_tsv: None,
+        coords_json: None,
+        gzip: false,
+        seed: 42,
+        perplexity: 10.0,
+        tsne_iters: 10,
+        theta: 0.5,
+        threads: 1,
+    };
+    let err = run_tetramer(&cfg_same).unwrap_err();
+    assert!(err.contains("aliases input"), "unexpected error: {err}");
+    assert_eq!(fs::read(&fasta).unwrap(), original);
+
+    // Hardlink alias on --lengths-out must fail without modifying input.
+    let hard = root.join("hard_lengths.tsv");
+    fs::hard_link(&fasta, &hard).unwrap();
+    let mut cfg_hard = cfg_same.clone();
+    cfg_hard.output_lrn = None;
+    cfg_hard.lengths_out = Some(hard.clone());
+    let err_h = run_tetramer(&cfg_hard).unwrap_err();
+    assert!(err_h.contains("aliases input"), "unexpected error: {err_h}");
+    assert_eq!(fs::read(&fasta).unwrap(), original);
+
+    // Symlink alias on --output must fail without modifying input.
+    let sym = root.join("sym_out.lrn");
+    std::os::unix::fs::symlink(&fasta, &sym).unwrap();
+    let mut cfg_sym = cfg_same.clone();
+    cfg_sym.output_lrn = Some(sym);
+    let err_s = run_tetramer(&cfg_sym).unwrap_err();
+    assert!(err_s.contains("aliases input"), "unexpected error: {err_s}");
+    assert_eq!(fs::read(&fasta).unwrap(), original);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_gzip_writer_propagates_dev_full_error() {
+    use std::path::Path;
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let root = temp_dir("gz_full");
+    let fasta = root.join("in.fa");
+    fs::write(&fasta, ">c1\nACGTACGTACGTACGT\n").unwrap();
+    let full_gz = root.join("fail.gz");
+    std::os::unix::fs::symlink("/dev/full", &full_gz).unwrap();
+
+    let cfg = TetramerConfig {
+        fasta,
+        k: 4,
+        min_len: 1,
+        max_len: 0,
+        mask_ambig: 0,
+        output_lrn: Some(full_gz),
+        header: true,
+        lengths_out: None,
+        project: ProjectionMode::None,
+        coords_tsv: None,
+        coords_json: None,
+        gzip: false,
+        seed: 42,
+        perplexity: 10.0,
+        tsne_iters: 10,
+        theta: 0.5,
+        threads: 1,
+    };
+    assert!(
+        run_tetramer(&cfg).is_err(),
+        "gzip output to /dev/full must propagate an error"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,12 +1,12 @@
 //! Multi-threaded idempotent ingestion engine (`DB_INTEGRATION` / `import_all.py` replacement).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::io::write_string_file;
 use crate::json::JsonVal;
@@ -91,8 +91,11 @@ impl IngestStats {
 #[derive(Debug, Default)]
 struct ChunkAccum {
     flowcell: String,
-    n_reads: i64,
-    total_bases: i64,
+    lengths_reads: i64,
+    lengths_bases: i64,
+    annot_reads: i64,
+    annot_bases: i64,
+    lrn_reads: i64,
     n_classified: i64,
     n_sketch_classified: i64,
     n_genes: i64,
@@ -100,12 +103,64 @@ struct ChunkAccum {
     n_protein_hits: i64,
 }
 
-type FileStamp = (u64, SystemTime);
+impl ChunkAccum {
+    /// Resolves `(n_reads, total_bases)` with consistent source precedence:
+    /// `lengths` > `annotation` > `tetra_lrn`.
+    fn resolved_reads_bases(&self) -> (i64, i64) {
+        if self.lengths_reads > 0 {
+            (self.lengths_reads, self.lengths_bases)
+        } else if self.annot_reads > 0 {
+            (self.annot_reads, self.annot_bases)
+        } else {
+            (self.lrn_reads, 0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) len: u64,
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: i64,
+}
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
-    Some((meta.len(), mtime))
+    let (secs, nanos) = match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), -(d.subsec_nanos() as i64))
+        }
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        mtime_secs: secs,
+        mtime_nanos: nanos,
+    })
+}
+
+fn stamp_to_system_time(stamp: FileStamp) -> SystemTime {
+    if stamp.mtime_secs >= 0 && stamp.mtime_nanos >= 0 {
+        UNIX_EPOCH + Duration::new(stamp.mtime_secs as u64, stamp.mtime_nanos as u32)
+    } else {
+        let secs = stamp.mtime_secs.unsigned_abs();
+        let nanos = stamp.mtime_nanos.unsigned_abs() as u32;
+        UNIX_EPOCH.checked_sub(Duration::new(secs, nanos)).unwrap_or(UNIX_EPOCH)
+    }
+}
+
+fn is_already_imported(
+    imported: &HashMap<String, Option<FileStamp>>,
+    rel: &str,
+    path: &Path,
+) -> bool {
+    match imported.get(rel) {
+        None => false,
+        Some(None) => true,
+        Some(Some(logged)) => file_stamp(path) == Some(*logged),
+    }
 }
 
 fn is_temp_or_hidden(path: &Path) -> bool {
@@ -121,7 +176,8 @@ fn is_temp_or_hidden(path: &Path) -> bool {
 }
 
 /// Returns `Some(stamp)` if `path` is ready for ingestion under the configured settle policy
-/// (`min_file_age_secs` and watch-mode size/mtime stability), or `None` if it may still be written.
+/// (`min_file_age_secs` and watch-mode matching prior size/mtime observation), or `None` if it
+/// may still be written.
 fn check_file_settled(
     path: &Path,
     min_age_secs: u64,
@@ -129,27 +185,26 @@ fn check_file_settled(
     watch_next: Option<&mut HashMap<PathBuf, FileStamp>>,
 ) -> Option<FileStamp> {
     let stamp = file_stamp(path)?;
-    let (len, mtime) = stamp;
     if let Some(next_map) = watch_next {
         next_map.insert(path.to_path_buf(), stamp);
     }
     if min_age_secs > 0 || watch_prev.is_some() {
-        if len == 0 {
+        if stamp.len == 0 {
             return None;
         }
     }
     if min_age_secs > 0 {
         let now = SystemTime::now();
+        let mtime = stamp_to_system_time(stamp);
         match now.duration_since(mtime) {
             Ok(age) if age >= Duration::from_secs(min_age_secs) => {}
             _ => return None,
         }
     }
     if let Some(prev_map) = watch_prev {
-        if let Some(&prev_stamp) = prev_map.get(path) {
-            if prev_stamp != stamp {
-                return None;
-            }
+        match prev_map.get(path) {
+            Some(&prev_stamp) if prev_stamp == stamp => {}
+            _ => return None,
         }
     }
     Some(stamp)
@@ -181,22 +236,24 @@ enum ParseJob {
 }
 
 enum ParsedPayload {
-    KrakenTsv { rel: String, chunk: String, rows: Vec<KrakenRow> },
-    KrakenReport { rel: String, rows: Vec<KrakenReportRow> },
-    Sketch { rel: String, chunk: String, rows: Vec<SketchRow> },
-    TetraLrn { rel: String, chunk: String, rows: Vec<TetraRow> },
-    TetraLengths { rel: String, chunk: String, rows: Vec<ReadLengthRow> },
+    KrakenTsv { rel: String, chunk: String, stamp: FileStamp, rows: Vec<KrakenRow> },
+    KrakenReport { rel: String, stamp: FileStamp, rows: Vec<KrakenReportRow> },
+    Sketch { rel: String, chunk: String, stamp: FileStamp, rows: Vec<SketchRow> },
+    TetraLrn { rel: String, chunk: String, stamp: FileStamp, rows: Vec<TetraRow> },
+    TetraLengths { rel: String, chunk: String, stamp: FileStamp, rows: Vec<ReadLengthRow> },
     Annotation {
         rel_tsv: String,
         rel_gff: String,
         chunk: String,
+        tsv_stamp: FileStamp,
+        gff_stamp: FileStamp,
         annots: Vec<AnnotRow>,
         stats: Vec<StatsRow>,
         locus: Vec<LocusRow>,
         rcm: Vec<ReadContigRow>,
     },
-    Mapping { rel: String, chunk: String, rows: Vec<MappingRow> },
-    Protein(ParsedProteinFile),
+    Mapping { rel: String, chunk: String, stamp: FileStamp, rows: Vec<MappingRow> },
+    Protein { pf: ParsedProteinFile, stamp: FileStamp },
 }
 
 fn is_barcode_dir(dir: &Path) -> bool {
@@ -302,7 +359,7 @@ fn read_or_default_tnfs(barcode_dir: &Path) -> Vec<String> {
 /// Collect all pending settled parse jobs for one barcode directory.
 fn collect_jobs(
     barcode_dir: &Path,
-    imported: &HashSet<String>,
+    imported: &HashMap<String, Option<FileStamp>>,
     tnfs: &[String],
     min_age_secs: u64,
     watch_prev: Option<&HashMap<PathBuf, FileStamp>>,
@@ -314,7 +371,7 @@ fn collect_jobs(
     for p in list_sorted_files(&barcode_dir.join("kraken")) {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_string(barcode_dir, &p);
-        if imported.contains(&rel) {
+        if is_already_imported(imported, &rel, &p) {
             continue;
         }
         if name.ends_with(".tsv") || name.ends_with(".tsv.gz") {
@@ -342,7 +399,7 @@ fn collect_jobs(
             continue;
         }
         let rel = rel_string(barcode_dir, &p);
-        if imported.contains(&rel) {
+        if is_already_imported(imported, &rel, &p) {
             continue;
         }
         let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
@@ -356,7 +413,7 @@ fn collect_jobs(
     for p in list_sorted_files(&barcode_dir.join("tetra")) {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_string(barcode_dir, &p);
-        if imported.contains(&rel) {
+        if is_already_imported(imported, &rel, &p) {
             continue;
         }
         if name.ends_with(".lrn") || name.ends_with(".lrn.gz") {
@@ -405,26 +462,25 @@ fn collect_jobs(
                 {
                     continue;
                 }
-                let rel_tsv = rel_string(barcode_dir, &tsv_path);
-                if imported.contains(&rel_tsv) {
-                    continue;
-                }
                 let gff_name = format!("{}{}", &name[..name.len() - 4], gff_ext);
                 let gff_path = bdir.join(&gff_name);
                 if !gff_path.exists() {
                     continue;
                 }
-                let Some(tsv_stamp) =
-                    check_file_settled(&tsv_path, min_age_secs, watch_prev, watch_next.as_deref_mut())
-                else {
-                    continue;
-                };
-                let Some(gff_stamp) =
-                    check_file_settled(&gff_path, min_age_secs, watch_prev, watch_next.as_deref_mut())
-                else {
-                    continue;
-                };
+                let rel_tsv = rel_string(barcode_dir, &tsv_path);
                 let rel_gff = rel_string(barcode_dir, &gff_path);
+                if is_already_imported(imported, &rel_tsv, &tsv_path)
+                    && is_already_imported(imported, &rel_gff, &gff_path)
+                {
+                    continue;
+                }
+                let tsv_opt =
+                    check_file_settled(&tsv_path, min_age_secs, watch_prev, watch_next.as_deref_mut());
+                let gff_opt =
+                    check_file_settled(&gff_path, min_age_secs, watch_prev, watch_next.as_deref_mut());
+                let (Some(tsv_stamp), Some(gff_stamp)) = (tsv_opt, gff_opt) else {
+                    continue;
+                };
                 let fa_plain = barcode_dir.join("fa").join(format!("{}.fa", fileid));
                 let fa_gz = barcode_dir.join("fa").join(format!("{}.fa.gz", fileid));
                 let fa_path = if fa_plain.exists() {
@@ -472,7 +528,7 @@ fn collect_jobs(
                     continue;
                 };
                 let rel = rel_string(barcode_dir, &p);
-                if imported.contains(&rel) {
+                if is_already_imported(imported, &rel, &p) {
                     continue;
                 }
                 let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
@@ -517,7 +573,7 @@ fn collect_jobs(
                 continue;
             }
             let rel = rel_string(barcode_dir, &p);
-            if imported.contains(&rel) {
+            if is_already_imported(imported, &rel, &p) {
                 continue;
             }
             let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
@@ -536,7 +592,7 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
     ingest_barcode_dir_with_watch(barcode_dir, cfg, None, None)
 }
 
-fn ingest_barcode_dir_with_watch(
+pub(crate) fn ingest_barcode_dir_with_watch(
     barcode_dir: &Path,
     cfg: &IngestConfig,
     watch_prev: Option<&HashMap<PathBuf, FileStamp>>,
@@ -564,12 +620,28 @@ fn ingest_barcode_dir_with_watch(
         Some(conn)
     };
 
-    let imported: HashSet<String> = if cfg.force_reparse {
-        HashSet::new()
+    let imported: HashMap<String, Option<FileStamp>> = if cfg.force_reparse {
+        HashMap::new()
     } else if let Some(conn) = db.as_ref() {
-        conn.query_string_set("SELECT filename FROM import_log")?
+        let mut map = HashMap::new();
+        let mut st = conn.prepare(
+            "SELECT filename, file_size, mtime_secs, mtime_nanos FROM import_log",
+        )?;
+        while st.step_row()? {
+            let fname = st.col_string(0);
+            let stamp = match (st.col_opt_i64(1), st.col_opt_i64(2), st.col_opt_i64(3)) {
+                (Some(sz), Some(sec), Some(ns)) if sz >= 0 => Some(FileStamp {
+                    len: sz as u64,
+                    mtime_secs: sec,
+                    mtime_nanos: ns,
+                }),
+                _ => None,
+            };
+            map.insert(fname, stamp);
+        }
+        map
     } else {
-        HashSet::new()
+        HashMap::new()
     };
 
     let tnfs = read_or_default_tnfs(barcode_dir);
@@ -581,7 +653,7 @@ fn ingest_barcode_dir_with_watch(
         watch_prev,
         watch_next,
     );
-    if jobs.is_empty() {
+    if jobs.is_empty() && !cfg.force_reparse {
         return Ok(IngestStats {
             barcodes: 1,
             elapsed_secs: t0.elapsed().as_secs_f64(),
@@ -591,7 +663,7 @@ fn ingest_barcode_dir_with_watch(
 
     // Parse all pending files in parallel across `cfg.threads` worker threads,
     // verifying each file's (size, mtime) did not change during parsing.
-    let n_threads = cfg.threads.max(1).min(jobs.len());
+    let n_threads = if jobs.is_empty() { 0 } else { cfg.threads.max(1).min(jobs.len()) };
     let next_idx = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<ParsedPayload>>> =
         Mutex::new((0..jobs.len()).map(|_| None).collect());
@@ -608,6 +680,7 @@ fn ingest_barcode_dir_with_watch(
                         Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::KrakenTsv {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
+                            stamp: *stamp,
                             rows,
                         }),
                         Ok(_) => {
@@ -623,6 +696,7 @@ fn ingest_barcode_dir_with_watch(
                         match parse_kraken_report(path, &flowcell, &barcode) {
                             Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::KrakenReport {
                                 rel: rel.clone(),
+                                stamp: *stamp,
                                 rows,
                             }),
                             Ok(_) => {
@@ -639,6 +713,7 @@ fn ingest_barcode_dir_with_watch(
                         Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Sketch {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
+                            stamp: *stamp,
                             rows,
                         }),
                         Ok(_) => {
@@ -660,6 +735,7 @@ fn ingest_barcode_dir_with_watch(
                         Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::TetraLrn {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
+                            stamp: *stamp,
                             rows,
                         }),
                         Ok(_) => {
@@ -675,6 +751,7 @@ fn ingest_barcode_dir_with_watch(
                         Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::TetraLengths {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
+                            stamp: *stamp,
                             rows,
                         }),
                         Ok(_) => {
@@ -720,6 +797,8 @@ fn ingest_barcode_dir_with_watch(
                                 rel_tsv: rel_tsv.clone(),
                                 rel_gff: rel_gff.clone(),
                                 chunk: fileid.clone(),
+                                tsv_stamp: *tsv_stamp,
+                                gff_stamp: *gff_stamp,
                                 annots,
                                 stats,
                                 locus,
@@ -756,6 +835,7 @@ fn ingest_barcode_dir_with_watch(
                         Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Mapping {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
+                            stamp: *stamp,
                             rows,
                         }),
                         Ok(_) => {
@@ -769,7 +849,10 @@ fn ingest_barcode_dir_with_watch(
                     },
                     ParseJob::Protein { rel, path, stamp } => {
                         match parse_protein_hits_file(barcode_dir, path, rel) {
-                            Ok(pf) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Protein(pf)),
+                            Ok(pf) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Protein {
+                                pf,
+                                stamp: *stamp,
+                            }),
                             Ok(_) => {
                                 eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
                                 None
@@ -817,15 +900,43 @@ fn ingest_barcode_dir_with_watch(
         }
         conn.begin()?;
         if cfg.force_reparse {
-            conn.exec("DELETE FROM krakenreport")?;
-            conn.exec("DELETE FROM chunks")?;
+            for tbl in [
+                "import_log",
+                "kraken",
+                "krakenreport",
+                "sendsketch",
+                "stats",
+                "read_lengths",
+                "sequence_index",
+                "locus_index",
+                "prokka_annotations",
+                "read_contig_map",
+                "mapping",
+                "protein_hits",
+                "protein_db_annot",
+                "protein_db_searches",
+                "chunks",
+                "chunk_file_stats",
+            ] {
+                conn.exec(&format!("DELETE FROM {tbl}"))?;
+            }
+            if conn.table_exists("tetra_data") {
+                conn.exec("DELETE FROM tetra_data")?;
+            }
         }
 
         let write_res = (|| -> Result<(), String> {
-            let mut stmt_log =
-                conn.prepare("INSERT OR IGNORE INTO import_log (filename) VALUES (?1)")?;
+            let mut stmt_log = conn.prepare(
+                "INSERT INTO import_log (filename, file_size, mtime_secs, mtime_nanos) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(filename) DO UPDATE SET \
+                 file_size = excluded.file_size, \
+                 mtime_secs = excluded.mtime_secs, \
+                 mtime_nanos = excluded.mtime_nanos, \
+                 imported_at = CURRENT_TIMESTAMP",
+            )?;
             let mut stmt_kraken = conn.prepare(
-                "INSERT OR IGNORE INTO kraken (seqid, taxid, taxa_name) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO kraken (seqid, taxid, taxa_name) VALUES (?1, ?2, ?3)",
             )?;
             let mut stmt_kr = conn.prepare(
                 "INSERT INTO krakenreport \
@@ -833,31 +944,31 @@ fn ingest_barcode_dir_with_watch(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             let mut stmt_sketch = conn.prepare(
-                "INSERT OR IGNORE INTO sendsketch (read_id, status, ani, ref_name, lineage) \
+                "INSERT OR REPLACE INTO sendsketch (read_id, status, ani, ref_name, lineage) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             let mut stmt_seq = conn.prepare(
-                "INSERT OR IGNORE INTO sequence_index (seqid, fileid) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO sequence_index (seqid, fileid) VALUES (?1, ?2)",
             )?;
             let mut stmt_len = conn.prepare(
-                "INSERT OR IGNORE INTO read_lengths (seqid, length, mean_q) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO read_lengths (seqid, length, mean_q) VALUES (?1, ?2, ?3)",
             )?;
             let mut stmt_stats =
-                conn.prepare("INSERT OR IGNORE INTO stats (seqid, length) VALUES (?1, ?2)")?;
+                conn.prepare("INSERT OR REPLACE INTO stats (seqid, length) VALUES (?1, ?2)")?;
             let mut stmt_annot = conn.prepare(
-                "INSERT OR IGNORE INTO prokka_annotations \
+                "INSERT OR REPLACE INTO prokka_annotations \
                  (locus_tag, ftype, length_bp, gene, ec_number, cog, product) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             let mut stmt_locus = conn.prepare(
-                "INSERT OR IGNORE INTO locus_index (seqid, locus_tag) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO locus_index (seqid, locus_tag) VALUES (?1, ?2)",
             )?;
             let mut stmt_rcm = conn.prepare(
-                "INSERT OR IGNORE INTO read_contig_map (read_id, contig_id, fileid) \
+                "INSERT OR REPLACE INTO read_contig_map (read_id, contig_id, fileid) \
                  VALUES (?1, ?2, ?3)",
             )?;
             let mut stmt_map = conn.prepare(
-                "INSERT OR IGNORE INTO mapping \
+                "INSERT OR REPLACE INTO mapping \
                  (reference, qname, flag, rname, pos, mapq, cigar, nm, as_score, de, identity_pct, aligned_len) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
@@ -881,11 +992,16 @@ fn ingest_barcode_dir_with_watch(
                  ON CONFLICT(db, chunk) DO UPDATE SET \
                  n_proteins = excluded.n_proteins, n_hits = excluded.n_hits, params = excluded.params",
             )?;
+            let mut stmt_cfs = conn.prepare(
+                "INSERT OR REPLACE INTO chunk_file_stats \
+                 (barcode, chunk_id, source_kind, filename, flowcell, n_reads, total_bases, n_classified, n_sketch_classified, n_genes, n_mappings) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
             let mut stmt_tetra = if has_tetra {
                 let placeholders: Vec<String> =
                     (1..=tnfs.len()).map(|i| format!("?{}", i)).collect();
                 let sql = format!(
-                    "INSERT OR IGNORE INTO tetra_data VALUES ({})",
+                    "INSERT OR REPLACE INTO tetra_data VALUES ({})",
                     placeholders.join(",")
                 );
                 Some(conn.prepare(&sql)?)
@@ -895,10 +1011,45 @@ fn ingest_barcode_dir_with_watch(
 
             let mut seen_kraken: HashSet<String> = HashSet::new();
             let mut seen_sketch: HashSet<String> = HashSet::new();
+            let mut touched_chunks: BTreeSet<String> = BTreeSet::new();
+
+            let mut record_log = |rel: &str, stamp: FileStamp| -> Result<(), String> {
+                stmt_log.reset();
+                stmt_log.bind_text(1, rel)?;
+                stmt_log.bind_i64(2, stamp.len as i64)?;
+                stmt_log.bind_i64(3, stamp.mtime_secs)?;
+                stmt_log.bind_i64(4, stamp.mtime_nanos)?;
+                stmt_log.step_done()
+            };
+
+            let mut record_cfs = |chunk_id: &str,
+                                  source_kind: &str,
+                                  filename: &str,
+                                  n_reads: i64,
+                                  total_bases: i64,
+                                  n_classified: i64,
+                                  n_sketch_classified: i64,
+                                  n_genes: i64,
+                                  n_mappings: i64|
+             -> Result<(), String> {
+                stmt_cfs.reset();
+                stmt_cfs.bind_text(1, &barcode)?;
+                stmt_cfs.bind_text(2, chunk_id)?;
+                stmt_cfs.bind_text(3, source_kind)?;
+                stmt_cfs.bind_text(4, filename)?;
+                stmt_cfs.bind_text(5, &flowcell)?;
+                stmt_cfs.bind_i64(6, n_reads)?;
+                stmt_cfs.bind_i64(7, total_bases)?;
+                stmt_cfs.bind_i64(8, n_classified)?;
+                stmt_cfs.bind_i64(9, n_sketch_classified)?;
+                stmt_cfs.bind_i64(10, n_genes)?;
+                stmt_cfs.bind_i64(11, n_mappings)?;
+                stmt_cfs.step_done()
+            };
 
             for payload in &payloads {
                 match payload {
-                    ParsedPayload::KrakenTsv { rel, chunk, rows } => {
+                    ParsedPayload::KrakenTsv { rel, chunk, stamp, rows } => {
                         let mut added = 0i64;
                         for r in rows {
                             if !seen_kraken.insert(r.seqid.clone()) {
@@ -915,12 +1066,12 @@ fn ingest_barcode_dir_with_watch(
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
                         entry.n_classified += added;
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        record_cfs(chunk, "kraken", rel, 0, 0, added, 0, 0, 0)?;
+                        touched_chunks.insert(chunk.clone());
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
-                    ParsedPayload::KrakenReport { rel, rows } => {
+                    ParsedPayload::KrakenReport { rel, stamp, rows } => {
                         for r in rows {
                             stmt_kr.reset();
                             stmt_kr.bind_f64(1, r.percent)?;
@@ -937,12 +1088,10 @@ fn ingest_barcode_dir_with_watch(
                             stmt_kr.step_done()?;
                         }
                         stats.krakenreport_rows += rows.len();
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
-                    ParsedPayload::Sketch { rel, chunk, rows } => {
+                    ParsedPayload::Sketch { rel, chunk, stamp, rows } => {
                         let mut added = 0i64;
                         let mut cls = 0i64;
                         for r in rows {
@@ -965,12 +1114,12 @@ fn ingest_barcode_dir_with_watch(
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
                         entry.n_sketch_classified += cls;
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        record_cfs(chunk, "sketch", rel, 0, 0, 0, cls, 0, 0)?;
+                        touched_chunks.insert(chunk.clone());
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
-                    ParsedPayload::TetraLrn { rel, chunk, rows } => {
+                    ParsedPayload::TetraLrn { rel, chunk, stamp, rows } => {
                         if let Some(st_t) = stmt_tetra.as_mut() {
                             for r in rows {
                                 stmt_seq.reset();
@@ -989,15 +1138,13 @@ fn ingest_barcode_dir_with_watch(
                         stats.tetra_rows += rows.len();
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
-                        if entry.n_reads == 0 {
-                            entry.n_reads = rows.len() as i64;
-                        }
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        entry.lrn_reads = rows.len() as i64;
+                        record_cfs(chunk, "tetra_lrn", rel, rows.len() as i64, 0, 0, 0, 0, 0)?;
+                        touched_chunks.insert(chunk.clone());
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
-                    ParsedPayload::TetraLengths { rel, chunk, rows } => {
+                    ParsedPayload::TetraLengths { rel, chunk, stamp, rows } => {
                         let mut bases = 0i64;
                         for r in rows {
                             stmt_len.reset();
@@ -1010,17 +1157,19 @@ fn ingest_barcode_dir_with_watch(
                         stats.length_rows += rows.len();
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
-                        entry.n_reads = rows.len() as i64;
-                        entry.total_bases = bases;
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        entry.lengths_reads = rows.len() as i64;
+                        entry.lengths_bases = bases;
+                        record_cfs(chunk, "lengths", rel, rows.len() as i64, bases, 0, 0, 0, 0)?;
+                        touched_chunks.insert(chunk.clone());
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
                     ParsedPayload::Annotation {
                         rel_tsv,
                         rel_gff,
                         chunk,
+                        tsv_stamp,
+                        gff_stamp,
                         annots,
                         stats: st_rows,
                         locus,
@@ -1065,19 +1214,27 @@ fn ingest_barcode_dir_with_watch(
 
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
-                        entry.n_reads = st_rows.len() as i64;
-                        entry.total_bases = bases;
+                        entry.annot_reads = st_rows.len() as i64;
+                        entry.annot_bases = bases;
                         entry.n_genes += annots.len() as i64;
+                        record_cfs(
+                            chunk,
+                            "annotation",
+                            rel_tsv,
+                            st_rows.len() as i64,
+                            bases,
+                            0,
+                            0,
+                            annots.len() as i64,
+                            0,
+                        )?;
+                        touched_chunks.insert(chunk.clone());
 
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel_tsv)?;
-                        stmt_log.step_done()?;
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel_gff)?;
-                        stmt_log.step_done()?;
+                        record_log(rel_tsv, *tsv_stamp)?;
+                        record_log(rel_gff, *gff_stamp)?;
                         stats.files_imported += 2;
                     }
-                    ParsedPayload::Mapping { rel, chunk, rows } => {
+                    ParsedPayload::Mapping { rel, chunk, stamp, rows } => {
                         for r in rows {
                             stmt_map.reset();
                             stmt_map.bind_text(1, &r.reference)?;
@@ -1098,13 +1255,13 @@ fn ingest_barcode_dir_with_watch(
                         let entry = chunk_map.entry(chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
                         entry.n_mappings += rows.len() as i64;
+                        record_cfs(chunk, "mapping", rel, 0, 0, 0, 0, 0, rows.len() as i64)?;
+                        touched_chunks.insert(chunk.clone());
 
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, rel)?;
-                        stmt_log.step_done()?;
+                        record_log(rel, *stamp)?;
                         stats.files_imported += 1;
                     }
-                    ParsedPayload::Protein(pf) => {
+                    ParsedPayload::Protein { pf, stamp } => {
                         stmt_ph_del.reset();
                         stmt_ph_del.bind_text(1, &pf.db)?;
                         stmt_ph_del.bind_text(2, &pf.chunk)?;
@@ -1148,42 +1305,83 @@ fn ingest_barcode_dir_with_watch(
                         let entry = chunk_map.entry(pf.chunk.clone()).or_default();
                         entry.flowcell = flowcell.clone();
                         entry.n_protein_hits += pf.hits.len() as i64;
+                        touched_chunks.insert(pf.chunk.clone());
 
-                        stmt_log.reset();
-                        stmt_log.bind_text(1, &pf.rel_path)?;
-                        stmt_log.step_done()?;
+                        record_log(&pf.rel_path, *stamp)?;
                         stats.files_imported += 1;
                     }
                 }
             }
 
-            // Upsert per-chunk summary rows: additive across incremental passes for multi-file
-            // counts (`n_classified`, `n_sketch_classified`, `n_genes`, `n_mappings`), exact
-            // table count for `n_protein_hits`, and MAX for whole-chunk `n_reads`/`total_bases`.
-            let mut stmt_chunk = conn.prepare(
-                "INSERT INTO chunks \
-                 (barcode, chunk_id, flowcell, n_reads, total_bases, n_classified, n_sketch_classified, n_genes, n_mappings, n_protein_hits) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COUNT(*) FROM protein_hits WHERE chunk = ?2)) \
-                 ON CONFLICT(barcode, chunk_id) DO UPDATE SET \
-                 n_reads = MAX(chunks.n_reads, excluded.n_reads), \
-                 total_bases = MAX(chunks.total_bases, excluded.total_bases), \
-                 n_classified = chunks.n_classified + excluded.n_classified, \
-                 n_sketch_classified = chunks.n_sketch_classified + excluded.n_sketch_classified, \
-                 n_genes = chunks.n_genes + excluded.n_genes, \
-                 n_mappings = chunks.n_mappings + excluded.n_mappings, \
-                 n_protein_hits = (SELECT COUNT(*) FROM protein_hits WHERE chunk = excluded.chunk_id)",
+            // Recompute per-chunk summary rows from `chunk_file_stats` with arrival-order-invariant
+            // read/base precedence (`lengths` > `annotation` > `tetra_lrn`) and per-file sums for
+            // multi-file counts so re-ingested or incremental passes produce identical totals.
+            let mut stmt_chunk_agg = conn.prepare(
+                "SELECT source_kind, COALESCE(SUM(n_reads), 0), COALESCE(SUM(total_bases), 0), \
+                 COALESCE(SUM(n_classified), 0), COALESCE(SUM(n_sketch_classified), 0), \
+                 COALESCE(SUM(n_genes), 0), COALESCE(SUM(n_mappings), 0) \
+                 FROM chunk_file_stats WHERE barcode = ?1 AND chunk_id = ?2 GROUP BY source_kind",
             )?;
-            for (chunk_id, acc) in &chunk_map {
+            let mut stmt_chunk = conn.prepare(
+                "INSERT OR REPLACE INTO chunks \
+                 (barcode, chunk_id, flowcell, n_reads, total_bases, n_classified, n_sketch_classified, n_genes, n_mappings, n_protein_hits) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COUNT(*) FROM protein_hits WHERE chunk = ?2))",
+            )?;
+            for chunk_id in &touched_chunks {
+                let mut len_reads = 0i64;
+                let mut len_bases = 0i64;
+                let mut ann_reads = 0i64;
+                let mut ann_bases = 0i64;
+                let mut lrn_reads = 0i64;
+                let mut n_classified = 0i64;
+                let mut n_sketch_classified = 0i64;
+                let mut n_genes = 0i64;
+                let mut n_mappings = 0i64;
+
+                stmt_chunk_agg.reset();
+                stmt_chunk_agg.bind_text(1, &barcode)?;
+                stmt_chunk_agg.bind_text(2, chunk_id)?;
+                while stmt_chunk_agg.step_row()? {
+                    let kind = stmt_chunk_agg.col_string(0);
+                    let nr = stmt_chunk_agg.col_i64(1);
+                    let tb = stmt_chunk_agg.col_i64(2);
+                    n_classified += stmt_chunk_agg.col_i64(3);
+                    n_sketch_classified += stmt_chunk_agg.col_i64(4);
+                    n_genes += stmt_chunk_agg.col_i64(5);
+                    n_mappings += stmt_chunk_agg.col_i64(6);
+                    match kind.as_str() {
+                        "lengths" => {
+                            len_reads += nr;
+                            len_bases += tb;
+                        }
+                        "annotation" => {
+                            ann_reads += nr;
+                            ann_bases += tb;
+                        }
+                        "tetra_lrn" => {
+                            lrn_reads += nr;
+                        }
+                        _ => {}
+                    }
+                }
+                let (n_reads, total_bases) = if len_reads > 0 {
+                    (len_reads, len_bases)
+                } else if ann_reads > 0 {
+                    (ann_reads, ann_bases)
+                } else {
+                    (lrn_reads, 0)
+                };
+
                 stmt_chunk.reset();
                 stmt_chunk.bind_text(1, &barcode)?;
                 stmt_chunk.bind_text(2, chunk_id)?;
-                stmt_chunk.bind_text(3, &acc.flowcell)?;
-                stmt_chunk.bind_i64(4, acc.n_reads)?;
-                stmt_chunk.bind_i64(5, acc.total_bases)?;
-                stmt_chunk.bind_i64(6, acc.n_classified)?;
-                stmt_chunk.bind_i64(7, acc.n_sketch_classified)?;
-                stmt_chunk.bind_i64(8, acc.n_genes)?;
-                stmt_chunk.bind_i64(9, acc.n_mappings)?;
+                stmt_chunk.bind_text(3, &flowcell)?;
+                stmt_chunk.bind_i64(4, n_reads)?;
+                stmt_chunk.bind_i64(5, total_bases)?;
+                stmt_chunk.bind_i64(6, n_classified)?;
+                stmt_chunk.bind_i64(7, n_sketch_classified)?;
+                stmt_chunk.bind_i64(8, n_genes)?;
+                stmt_chunk.bind_i64(9, n_mappings)?;
                 stmt_chunk.step_done()?;
                 stats.chunks_updated += 1;
             }
@@ -1224,17 +1422,15 @@ fn ingest_barcode_dir_with_watch(
                     stats.files_imported += 1;
                     let e = chunk_map.entry(chunk.clone()).or_default();
                     e.flowcell = flowcell.clone();
-                    if e.n_reads == 0 {
-                        e.n_reads = rows.len() as i64;
-                    }
+                    e.lrn_reads = rows.len() as i64;
                 }
                 ParsedPayload::TetraLengths { chunk, rows, .. } => {
                     stats.length_rows += rows.len();
                     stats.files_imported += 1;
                     let e = chunk_map.entry(chunk.clone()).or_default();
                     e.flowcell = flowcell.clone();
-                    e.n_reads = rows.len() as i64;
-                    e.total_bases = rows.iter().map(|r| r.length).sum();
+                    e.lengths_reads = rows.len() as i64;
+                    e.lengths_bases = rows.iter().map(|r| r.length).sum();
                 }
                 ParsedPayload::Annotation {
                     chunk,
@@ -1251,8 +1447,8 @@ fn ingest_barcode_dir_with_watch(
                     stats.files_imported += 2;
                     let e = chunk_map.entry(chunk.clone()).or_default();
                     e.flowcell = flowcell.clone();
-                    e.n_reads = st_rows.len() as i64;
-                    e.total_bases = st_rows.iter().map(|r| r.length).sum();
+                    e.annot_reads = st_rows.len() as i64;
+                    e.annot_bases = st_rows.iter().map(|r| r.length).sum();
                     e.n_genes += annots.len() as i64;
                 }
                 ParsedPayload::Mapping { chunk, rows, .. } => {
@@ -1262,7 +1458,7 @@ fn ingest_barcode_dir_with_watch(
                     e.flowcell = flowcell.clone();
                     e.n_mappings += rows.len() as i64;
                 }
-                ParsedPayload::Protein(pf) => {
+                ParsedPayload::Protein { pf, .. } => {
                     stats.protein_hit_rows += pf.hits.len();
                     stats.protein_annot_rows += pf.annots.len();
                     stats.protein_search_rows += 1;
@@ -1302,14 +1498,15 @@ fn write_snapshots(
     );
     for (cid, acc) in chunk_map {
         use std::fmt::Write;
+        let (n_reads, total_bases) = acc.resolved_reads_bases();
         let _ = writeln!(
             chunks_tsv,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             flowcell,
             barcode,
             cid,
-            acc.n_reads,
-            acc.total_bases,
+            n_reads,
+            total_bases,
             acc.n_classified,
             acc.n_sketch_classified,
             acc.n_genes,

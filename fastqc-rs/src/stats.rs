@@ -839,13 +839,12 @@ impl QcAccumulator {
         let mut pbq_status = ModuleStatus::Pass;
         for g in &base_groups {
             let mut mean_sum = 0.0f64;
-            let mut mean_n = 0usize;
             let mut med_sum = 0.0f64;
             let mut lq_sum = 0.0f64;
             let mut uq_sum = 0.0f64;
             let mut p10_sum = 0.0f64;
             let mut p90_sum = 0.0f64;
-            let mut pct_n = 0usize;
+            let mut weight_sum = 0.0f64;
 
             let exact_start = g.lower - 1;
             let exact_stop = if self.grouping == GroupingMode::Ungrouped {
@@ -857,41 +856,53 @@ impl QcAccumulator {
                 let st = compute_hist_quartiles(&self.pos_qual[i]);
                 if st.count > 0 {
                     mean_sum += st.mean;
-                    mean_n += 1;
                     med_sum += st.median;
                     lq_sum += st.lower_quartile;
                     uq_sum += st.upper_quartile;
                     p10_sum += st.p10;
                     p90_sum += st.p90;
-                    pct_n += 1;
+                    weight_sum += 1.0;
                 }
             }
-            if self.grouping != GroupingMode::Ungrouped && g.upper > EXACT_POS_LIMIT {
+            if self.grouping != GroupingMode::Ungrouped
+                && g.upper > EXACT_POS_LIMIT
+                && !self.coarse_qual.is_empty()
+            {
                 let c_lo = g.lower.saturating_sub(1).saturating_sub(EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
                 let c_hi = ((g.upper - 1) - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
-                for cb in c_lo..=c_hi.min(self.coarse_qual.len().saturating_sub(1)) {
-                    let st = compute_hist_quartiles(&self.coarse_qual[cb]);
-                    if st.count > 0 {
-                        mean_sum += st.mean;
-                        mean_n += 1;
-                        med_sum += st.median;
-                        lq_sum += st.lower_quartile;
-                        uq_sum += st.upper_quartile;
-                        p10_sum += st.p10;
-                        p90_sum += st.p90;
-                        pct_n += 1;
+                if c_lo < self.coarse_qual.len() {
+                    let c_end = c_hi.min(self.coarse_qual.len() - 1);
+                    for cb in c_lo..=c_end {
+                        let bucket_lo = EXACT_POS_LIMIT + 1 + cb * COARSE_BUCKET_WIDTH;
+                        let bucket_hi = bucket_lo + COARSE_BUCKET_WIDTH - 1;
+                        let ov_lo = bucket_lo.max(g.lower);
+                        let ov_hi = bucket_hi.min(g.upper).min(self.max_len);
+                        if ov_hi < ov_lo {
+                            continue;
+                        }
+                        let st = compute_hist_quartiles(&self.coarse_qual[cb]);
+                        if st.count > 0 {
+                            let w = (ov_hi - ov_lo + 1) as f64;
+                            mean_sum += st.mean * w;
+                            med_sum += st.median * w;
+                            lq_sum += st.lower_quartile * w;
+                            uq_sum += st.upper_quartile * w;
+                            p10_sum += st.p10 * w;
+                            p90_sum += st.p90 * w;
+                            weight_sum += w;
+                        }
                     }
                 }
             }
-            if mean_n == 0 {
+            if weight_sum <= 0.0 {
                 continue;
             }
-            let mean = mean_sum / (mean_n as f64);
-            let median = med_sum / (pct_n as f64);
-            let lower_quartile = lq_sum / (pct_n as f64);
-            let upper_quartile = uq_sum / (pct_n as f64);
-            let p10 = p10_sum / (pct_n as f64);
-            let p90 = p90_sum / (pct_n as f64);
+            let mean = mean_sum / weight_sum;
+            let median = med_sum / weight_sum;
+            let lower_quartile = lq_sum / weight_sum;
+            let upper_quartile = uq_sum / weight_sum;
+            let p10 = p10_sum / weight_sum;
+            let p90 = p90_sum / weight_sum;
 
             if lower_quartile < 5.0 || median < 20.0 {
                 pbq_status = ModuleStatus::Fail;
@@ -967,12 +978,18 @@ impl QcAccumulator {
                     b[k] += self.pos_bases[i][k];
                 }
             }
-            if self.grouping != GroupingMode::Ungrouped && g.upper > EXACT_POS_LIMIT {
+            if self.grouping != GroupingMode::Ungrouped
+                && g.upper > EXACT_POS_LIMIT
+                && !self.coarse_bases.is_empty()
+            {
                 let c_lo = g.lower.saturating_sub(1).saturating_sub(EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
                 let c_hi = ((g.upper - 1) - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
-                for cb in c_lo..=c_hi.min(self.coarse_bases.len().saturating_sub(1)) {
-                    for k in 0..5 {
-                        b[k] += self.coarse_bases[cb][k];
+                if c_lo < self.coarse_bases.len() {
+                    let c_end = c_hi.min(self.coarse_bases.len() - 1);
+                    for cb in c_lo..=c_end {
+                        for k in 0..5 {
+                            b[k] += self.coarse_bases[cb][k];
+                        }
                     }
                 }
             }
@@ -1043,8 +1060,8 @@ impl QcAccumulator {
             while cur <= pad_max {
                 let end = (cur + step - 1).min(pad_max);
                 let mut cnt = 0u64;
-                if cur <= LEN_HIST_DIRECT_LIMIT {
-                    let direct_end = end.min(LEN_HIST_DIRECT_LIMIT).min(self.len_hist.len().saturating_sub(1));
+                if !self.len_hist.is_empty() && cur < self.len_hist.len() {
+                    let direct_end = end.min(self.len_hist.len() - 1);
                     for l in cur..=direct_end {
                         cnt += self.len_hist[l];
                     }

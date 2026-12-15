@@ -686,3 +686,114 @@ fn test_fastqc_012_formatting_spec_parity() {
     assert!(txt.contains("#Duplication Level\tPercentage of total\n"));
     assert!(!txt.contains("Percentage of deduplicated"));
 }
+
+#[test]
+fn test_sparse_only_lengths_do_not_panic() {
+    // Both lengths exceed LEN_HIST_DIRECT_LIMIT so the dense length histogram stays empty.
+    let mut acc = QcAccumulator::new("huge.fq");
+    for len in [5_000usize, 300_000usize] {
+        let seq = vec![b'A'; len];
+        let qual = vec![b'I'; len];
+        acc.process_record(FastqRef {
+            header: b"@r",
+            seq: &seq,
+            qual: &qual,
+        });
+    }
+    let rep = acc.finalize();
+    assert_eq!(rep.basic_stats.total_sequences, 2);
+    assert_eq!(rep.basic_stats.min_length, 5_000);
+    assert_eq!(rep.basic_stats.max_length, 300_000);
+    let total_counted: u64 = rep.length_dist.rows.iter().map(|(_, c)| *c).sum();
+    assert_eq!(total_counted, 2);
+}
+
+#[test]
+fn test_coarse_bucket_position_weighting_and_json_labels() {
+    // 10 reads of 10,099 Q40 bases followed by a single Q0 final base (length 10,100).
+    let mut acc = QcAccumulator::new("tail.fq");
+    let seq = vec![b'A'; 10_100];
+    let mut qual = vec![b'I'; 10_100]; // 'I' = 73 -> Phred 40
+    qual[10_099] = b'!'; // '!' = 33 -> Phred 0
+    for _ in 0..10 {
+        acc.process_record(FastqRef {
+            header: b"@r",
+            seq: &seq,
+            qual: &qual,
+        });
+    }
+    let rep = acc.finalize();
+    let last = rep.per_base_quality.rows.last().unwrap();
+    assert_eq!(last.base, "10000-10100");
+    let expected = (100.0 * 40.0 + 1.0 * 0.0) / 101.0;
+    assert!(
+        (last.mean - expected).abs() < 1e-3,
+        "expected weighted mean {expected:.4}, got {:.4}",
+        last.mean
+    );
+    assert!(
+        (last.median - expected).abs() < 1e-3,
+        "expected weighted median {expected:.4}, got {:.4}",
+        last.median
+    );
+    assert_eq!(rep.per_base_quality.status, ModuleStatus::Pass);
+
+    // JSON summary includes per_base_labels aligned with per_base_mean_q.
+    let json = format_summary_json(&rep);
+    assert!(json.contains("\"per_base_labels\": [\"1\","));
+    assert!(json.contains("\"10000-10100\"]"));
+}
+
+#[test]
+fn test_validate_output_stems_rejects_same_stem_collision() {
+    use crate::{validate_output_stems, CliConfig};
+    use std::path::PathBuf;
+    let cfg = CliConfig {
+        inputs: vec![PathBuf::from("foo/reads.fq"), PathBuf::from("bar/reads.fq")],
+        outdir: PathBuf::from("collision"),
+        threads: 1,
+        interleaved: false,
+        prefix: None,
+        json_out: None,
+        extract: true,
+        write_zip: true,
+        grouping: GroupingMode::Linear,
+        max_reads: None,
+        quiet: true,
+    };
+    let err = validate_output_stems(&cfg).unwrap_err();
+    assert!(err.contains("reads"), "unexpected error: {err}");
+
+    // Interleaved mode with --prefix and two inputs collides on `<prefix>.r1`.
+    let cfg_inter = CliConfig {
+        inputs: vec![PathBuf::from("a.fq"), PathBuf::from("b.fq")],
+        outdir: PathBuf::from("collision"),
+        threads: 2,
+        interleaved: true,
+        prefix: Some("dup".to_string()),
+        json_out: None,
+        extract: true,
+        write_zip: true,
+        grouping: GroupingMode::Linear,
+        max_reads: None,
+        quiet: true,
+    };
+    let err_i = validate_output_stems(&cfg_inter).unwrap_err();
+    assert!(err_i.contains("dup.r1"), "unexpected error: {err_i}");
+
+    // Distinct stems pass cleanly.
+    let cfg_ok = CliConfig {
+        inputs: vec![PathBuf::from("foo/a.fq"), PathBuf::from("bar/b.fq")],
+        outdir: PathBuf::from("ok"),
+        threads: 2,
+        interleaved: false,
+        prefix: None,
+        json_out: None,
+        extract: true,
+        write_zip: true,
+        grouping: GroupingMode::Linear,
+        max_reads: None,
+        quiet: true,
+    };
+    assert!(validate_output_stems(&cfg_ok).is_ok());
+}

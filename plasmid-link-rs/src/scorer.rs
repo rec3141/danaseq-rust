@@ -516,6 +516,7 @@ pub fn write_links_tsv<W: Write>(w: &mut W, links: &[MgeHostLink]) -> io::Result
             l.markov5_z,
         )?;
     }
+    w.flush()?;
     Ok(())
 }
 
@@ -646,6 +647,7 @@ pub fn evaluate_prebinning<W: Write>(
                 mag_relinked_bp[i],
             )?;
         }
+        writer.flush()?;
     }
 
     Ok(summary)

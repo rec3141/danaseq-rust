@@ -307,7 +307,22 @@ fn query_sample_bundle(disc: &DiscoveredDb) -> Result<SampleBundle, String> {
         ..Default::default()
     };
 
-    // 1. Sample stats
+    // 1. Sample stats: prefer per-chunk reconciled `chunks` totals so disjoint chunks
+    // with lengths-only vs annotation-only files all contribute to run totals.
+    let has_chunks = db.table_exists("chunks");
+    if has_chunks {
+        if let Ok(mut st) = db.prepare("SELECT COALESCE(SUM(n_reads), 0), COALESCE(SUM(total_bases), 0) FROM chunks") {
+            if let Ok(true) = st.step_row() {
+                let c_reads = st.col_i64(0);
+                let c_bases = st.col_i64(1);
+                if c_reads > 0 {
+                    sb.read_count = c_reads;
+                    sb.total_bases = c_bases;
+                    sb.avg_length = (((c_bases as f64) / (c_reads as f64)) * 10.0).round() / 10.0;
+                }
+            }
+        }
+    }
     if db.table_exists("stats") {
         let cols = db.table_columns("stats");
         let has_gc = cols.iter().any(|c| c == "gc");
@@ -318,9 +333,11 @@ fn query_sample_bundle(disc: &DiscoveredDb) -> Result<SampleBundle, String> {
         };
         if let Ok(mut st) = db.prepare(sql) {
             if let Ok(true) = st.step_row() {
-                sb.read_count = st.col_i64(0);
-                sb.total_bases = st.col_i64(1);
-                sb.avg_length = (st.col_f64(2) * 10.0).round() / 10.0;
+                if sb.read_count == 0 {
+                    sb.read_count = st.col_i64(0);
+                    sb.total_bases = st.col_i64(1);
+                    sb.avg_length = (st.col_f64(2) * 10.0).round() / 10.0;
+                }
                 if has_gc {
                     if let Some(g) = st.col_opt_f64(3) {
                         sb.gc = (g * 10.0).round() / 10.0;
@@ -335,7 +352,7 @@ fn query_sample_bundle(disc: &DiscoveredDb) -> Result<SampleBundle, String> {
         ) {
             if let Ok(true) = st.step_row() {
                 let n = st.col_i64(0);
-                if n > sb.read_count {
+                if sb.read_count == 0 || (!has_chunks && n > sb.read_count) {
                     sb.read_count = n;
                     sb.total_bases = st.col_i64(1);
                     sb.avg_length = (st.col_f64(2) * 10.0).round() / 10.0;

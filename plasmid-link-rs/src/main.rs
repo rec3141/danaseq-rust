@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -480,6 +480,9 @@ fn run() -> Result<(), String> {
     );
     write_links_tsv(&mut links_writer, &links)
         .map_err(|e| format!("failed to write links TSV: {}", e))?;
+    links_writer
+        .flush()
+        .map_err(|e| format!("failed to flush {}: {}", links_path.display(), e))?;
 
     let eval_path = match (&cli.eval_out, &cli.out_dir) {
         (Some(p), _) => Some(p.clone()),
@@ -487,10 +490,16 @@ fn run() -> Result<(), String> {
         (None, None) => None,
     };
     let summary = if let Some(ep) = eval_path {
+        if let Some(parent) = ep.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create output directory: {}", e))?;
+            }
+        }
         let mut ew = BufWriter::new(
             File::create(&ep).map_err(|e| format!("failed to create {}: {}", ep.display(), e))?,
         );
-        evaluate_prebinning(
+        let summary = evaluate_prebinning(
             Some(&mut ew),
             &mge_contigs,
             &mge_profiles,
@@ -498,7 +507,10 @@ fn run() -> Result<(), String> {
             &contig_to_mag,
             &links,
         )
-        .map_err(|e| format!("failed to write pre-binning eval TSV: {}", e))?
+        .map_err(|e| format!("failed to write pre-binning eval TSV: {}", e))?;
+        ew.flush()
+            .map_err(|e| format!("failed to flush {}: {}", ep.display(), e))?;
+        summary
     } else {
         evaluate_prebinning::<Vec<u8>>(
             None,

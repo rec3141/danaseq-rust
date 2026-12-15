@@ -483,10 +483,13 @@ fn write_json(
     writeln!(w, "{{")?;
     writeln!(w, "  \"tool\": \"quast-rs\",")?;
     writeln!(w, "  \"version\": {},", json_escape(crate::cli::VERSION))?;
+    let is_metaquast = ref_index.map_or(false, |idx| idx.is_metaquast());
+    let effective_min_identity = cfg.effective_min_identity(is_metaquast);
     writeln!(w, "  \"config\": {{")?;
     writeln!(w, "    \"min_contig\": {},", cfg.min_contig)?;
     writeln!(w, "    \"min_alignment\": {},", cfg.min_alignment)?;
-    writeln!(w, "    \"min_identity\": {},", fmt_f64(cfg.min_identity, 2))?;
+    writeln!(w, "    \"min_identity\": {},", fmt_f64(effective_min_identity, 2))?;
+    writeln!(w, "    \"circular\": {},", cfg.circular)?;
     writeln!(w, "    \"extensive_mis_size\": {},", cfg.extensive_mis_size)?;
     writeln!(w, "    \"local_mis_size\": {},", cfg.local_mis_size)?;
     writeln!(w, "    \"threads\": {},", cfg.threads)?;

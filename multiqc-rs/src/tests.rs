@@ -806,3 +806,88 @@ fn test_fastqc_dedup_weighted_mean_q_bbtools_n50_multi_sample_mags_and_kraken_8c
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_independent_flat_fastqc_jsons_preserved_and_relative_dot_merges_mags() {
+    let dir = temp_dir("flat_and_rel");
+
+    // 1. Two independent FastQC JSON reports for inputs both named `reads.fq` in one folder.
+    write_fixture(
+        &dir,
+        "flat/A.fastqc_summary.json",
+        r#"{
+          "tool": "fastqc-rs",
+          "version": "0.1.0",
+          "basic_statistics": {
+            "filename": "reads.fq",
+            "total_sequences": 1,
+            "total_bases": 100,
+            "poor_quality_sequences": 0,
+            "min_length": 100,
+            "max_length": 100,
+            "gc_pct": 50.0,
+            "q20_pct": 100.0,
+            "q30_pct": 100.0,
+            "mean_q": 40.0
+          },
+          "module_statuses": {"Basic Statistics": "PASS"},
+          "per_base_mean_q": [40.0]
+        }"#,
+    );
+    write_fixture(
+        &dir,
+        "flat/B.fastqc_summary.json",
+        r#"{
+          "tool": "fastqc-rs",
+          "version": "0.1.0",
+          "basic_statistics": {
+            "filename": "reads.fq",
+            "total_sequences": 2,
+            "total_bases": 200,
+            "poor_quality_sequences": 0,
+            "min_length": 100,
+            "max_length": 100,
+            "gc_pct": 50.0,
+            "q20_pct": 100.0,
+            "q30_pct": 100.0,
+            "mean_q": 38.0
+          },
+          "module_statuses": {"Basic Statistics": "PASS"},
+          "per_base_mean_q": [38.0]
+        }"#,
+    );
+    let r_flat = scan_paths(&[dir.join("flat")], 2, 4, "Flat".to_string());
+    assert_eq!(r_flat.files_parsed, 2);
+    assert_eq!(r_flat.fastqc.len(), 2, "independent JSON reports must both be kept");
+    let funnel = r_flat.read_qc_funnel();
+    assert_eq!(funnel[0].count, 3, "raw count should sum 1 + 2 = 3");
+
+    // 2. Relative `./checkm2/quality_report.tsv` and `./checkm_rs/mimag_report.tsv` must merge
+    // into one executive MAG row matching the absolute path scan.
+    let sample_dir = dir.join("sample");
+    write_fixture(
+        &sample_dir,
+        "checkm2/quality_report.tsv",
+        "Name\tCompleteness\tContamination\tCompleteness_Model_Used\tGenome_Size\tGC_Content\tContig_N50\n\
+         x\t96\t1\tNN\t200\t0.5\t50\n",
+    );
+    write_fixture(
+        &sample_dir,
+        "checkm_rs/mimag_report.tsv",
+        "Name\tCompleteness\tContamination\tDomain\tCoding_Density\tGenome_Size\tContigs\tN50\tGC\tHas_16S\tHas_23S\tHas_5S\tUnique_tRNA_AA\tTotal_tRNA\tMIMAG_Tier\n\
+         x\t95\t2\tA\t0.9\t200\t4\t50\t0.5\ttrue\ttrue\ttrue\t20\t22\tHQ\n",
+    );
+    let abs_rep = scan_paths(&[sample_dir.clone()], 1, 4, "Abs".to_string());
+    let abs_mags: Vec<String> = abs_rep.executive_mags().into_iter().map(|r| r.mag_id).collect();
+    assert_eq!(abs_mags, vec!["x".to_string()]);
+
+    // Build an in-memory ReportData using relative `./checkm2/...` and `./checkm_rs/...` paths
+    // (avoiding process-wide `set_current_dir` races with parallel tests).
+    let mut rel_rep = abs_rep.clone();
+    rel_rep.checkm2[0].source_file = "./checkm2/quality_report.tsv".to_string();
+    rel_rep.mimag[0].source_file = "./checkm_rs/mimag_report.tsv".to_string();
+    let rel_mags: Vec<String> = rel_rep.executive_mags().into_iter().map(|r| r.mag_id).collect();
+    assert_eq!(rel_mags, vec!["x".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

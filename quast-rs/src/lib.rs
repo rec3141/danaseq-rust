@@ -49,13 +49,7 @@ pub fn run_pipeline(cfg: &Config) -> io::Result<(Vec<AssemblyResult>, Option<Ref
     };
 
     let results = if let Some(ref idx) = ref_index {
-        let effective_min_identity = if cfg.min_identity_explicit {
-            cfg.min_identity
-        } else if idx.is_metaquast() {
-            90.0
-        } else {
-            cfg.min_identity
-        };
+        let effective_min_identity = cfg.effective_min_identity(idx.is_metaquast());
         let params = AlignParams {
             min_alignment: cfg.min_alignment,
             min_identity: effective_min_identity,

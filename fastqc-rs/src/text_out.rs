@@ -307,6 +307,16 @@ pub fn format_summary_json(r: &FastqcReport) -> String {
     }
     s.push_str("  },\n");
 
+    // Per-base range labels matching per_base_mean_q and per_base_median_q
+    s.push_str("  \"per_base_labels\": [");
+    for (i, row) in r.per_base_quality.rows.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&json_escape(&row.base));
+    }
+    s.push_str("],\n");
+
     // Per-base mean Q vector for quick programmatic parity checks
     s.push_str("  \"per_base_mean_q\": [");
     for (i, row) in r.per_base_quality.rows.iter().enumerate() {

@@ -239,6 +239,7 @@ impl SqliteDb {
         }
     }
 
+    #[allow(dead_code)]
     pub fn query_string_set(&self, sql: &str) -> Result<std::collections::HashSet<String>, String> {
         let mut stmt = self.prepare(sql)?;
         let mut out = std::collections::HashSet::new();
@@ -477,7 +478,10 @@ pub fn ensure_schema(db: &SqliteDb) -> Result<(), String> {
     db.exec(
         "CREATE TABLE IF NOT EXISTS import_log (
             filename    TEXT PRIMARY KEY,
-            imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            file_size   INTEGER,
+            mtime_secs  INTEGER,
+            mtime_nanos INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS kraken (
@@ -610,8 +614,32 @@ pub fn ensure_schema(db: &SqliteDb) -> Result<(), String> {
             n_mappings          INTEGER,
             n_protein_hits      INTEGER,
             PRIMARY KEY (barcode, chunk_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chunk_file_stats (
+            barcode             TEXT,
+            chunk_id            TEXT,
+            source_kind         TEXT,
+            filename            TEXT,
+            flowcell            TEXT,
+            n_reads             INTEGER,
+            total_bases         INTEGER,
+            n_classified        INTEGER,
+            n_sketch_classified INTEGER,
+            n_genes             INTEGER,
+            n_mappings          INTEGER,
+            PRIMARY KEY (barcode, chunk_id, source_kind, filename)
         );",
-    )
+    )?;
+
+    // Ensure stamp columns exist on databases created with minimal import_log schemas.
+    let log_cols = db.table_columns("import_log");
+    for col in ["file_size", "mtime_secs", "mtime_nanos"] {
+        if !log_cols.iter().any(|c| c == col) {
+            db.exec(&format!("ALTER TABLE import_log ADD COLUMN {col} INTEGER"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_tetra_table(db: &SqliteDb, cols: &[String]) -> Result<(), String> {

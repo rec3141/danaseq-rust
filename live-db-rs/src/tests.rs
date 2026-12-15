@@ -903,3 +903,180 @@ fn test_split_pass_chunk_counts_lengths_before_gff_mapping_flags_and_file_settle
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_disjoint_chunks_arrival_order_watch_settlement_and_force_reparse() {
+    use crate::ingest::{ingest_barcode_dir_with_watch, FileStamp};
+    use std::collections::HashMap;
+
+    let dir = temp_dir("live_db_4a6_4a9");
+    let prokka_tsv = "locus_tag\tftype\tlength_bp\tgene\tEC_number\tCOG\tproduct\nL1\tCDS\t150\tgenA\t\t\tprot\n";
+    let prokka_gff_200 = "##gff-version 3\n\
+        ##sequence-region r2 1 200\n\
+        r2\tProdigal\tCDS\t1\t150\t.\t+\t0\tlocus_tag=L1\n";
+
+    // 4a.6: Disjoint chunks — chunk a has only lengths (100 bp), chunk b has only annotation (200 bp).
+    // Both merge-runs (barcode_summary.tsv) and viz-export (run_summary.json) must report 2 reads / 300 bases.
+    let bc_disjoint = dir.join("FC_DISJOINT").join("barcode01");
+    write_file(&bc_disjoint.join("tetra/a.lengths"), "r1\t100\t15.0\n");
+    write_file(&bc_disjoint.join("prokka/b/b.tsv"), prokka_tsv);
+    write_file(&bc_disjoint.join("prokka/b/b.gff"), prokka_gff_200);
+    let cfg_dis = IngestConfig {
+        input: bc_disjoint.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    };
+    run_ingest(&cfg_dis).unwrap();
+
+    let db_dis = SqliteDb::open_readonly(bc_disjoint.join("dana.sqlite")).unwrap();
+    assert_eq!(db_dis.query_i64("SELECT SUM(n_reads) FROM chunks").unwrap(), 2);
+    assert_eq!(db_dis.query_i64("SELECT SUM(total_bases) FROM chunks").unwrap(), 300);
+    drop(db_dis);
+
+    let m_out = dir.join("merge_disjoint");
+    run_merge_runs(&MergeRunsConfig {
+        inputs: vec![bc_disjoint.clone()],
+        output_dir: m_out.clone(),
+        db_name: "dana.sqlite".to_string(),
+        ranks: vec!["G".into()],
+        threads: 1,
+        filter_mode: "none".to_string(),
+        min_reads: 0,
+        min_rpm: 0.0,
+        min_prevalence: 0.0,
+        filter_contaminants: false,
+        merged_db: None,
+    })
+    .unwrap();
+    let bc_sum = fs::read_to_string(m_out.join("barcode_summary.tsv")).unwrap();
+    let data_line = bc_sum.lines().nth(1).unwrap();
+    let cols: Vec<&str> = data_line.split('\t').collect();
+    assert_eq!(cols[4], "2", "barcode_summary total_reads: {data_line}");
+    assert_eq!(cols[5], "300", "barcode_summary total_bases: {data_line}");
+
+    let v_out = dir.join("viz_disjoint");
+    run_viz_export(&VizExportConfig {
+        input: bc_disjoint.clone(),
+        output_dir: v_out.clone(),
+        db_name: "dana.sqlite".to_string(),
+        metadata_path: None,
+        sketch_distances_path: None,
+        mapping_refs_dir: None,
+        threads: 1,
+    })
+    .unwrap();
+    let run_json = parse_json(&fs::read_to_string(v_out.join("run_summary.json")).unwrap()).unwrap();
+    assert_eq!(run_json.get("total_reads").unwrap().as_i64(), Some(2));
+    assert_eq!(run_json.get("total_bases").unwrap().as_i64(), Some(300));
+
+    // 4a.7: Arrival-order invariance — chunk a has lengths (100 + 200) and annotation (200).
+    // All three arrival orders (together, lengths-first, annotation-first) must yield (2, 300).
+    let len_two = "r1\t100\t15.0\nr2\t200\t16.0\n";
+    let make_cfg = |p: PathBuf, force: bool| IngestConfig {
+        input: p,
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: force,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    };
+
+    // Together
+    let bc_tog = dir.join("FC_ORD").join("barcode_tog");
+    write_file(&bc_tog.join("tetra/a.lengths"), len_two);
+    write_file(&bc_tog.join("prokka/a/a.tsv"), prokka_tsv);
+    write_file(&bc_tog.join("prokka/a/a.gff"), prokka_gff_200);
+    run_ingest(&make_cfg(bc_tog.clone(), false)).unwrap();
+
+    // Lengths first, then annotation
+    let bc_lf = dir.join("FC_ORD").join("barcode_lf");
+    write_file(&bc_lf.join("tetra/a.lengths"), len_two);
+    run_ingest(&make_cfg(bc_lf.clone(), false)).unwrap();
+    write_file(&bc_lf.join("prokka/a/a.tsv"), prokka_tsv);
+    write_file(&bc_lf.join("prokka/a/a.gff"), prokka_gff_200);
+    run_ingest(&make_cfg(bc_lf.clone(), false)).unwrap();
+
+    // Annotation first, then lengths
+    let bc_af = dir.join("FC_ORD").join("barcode_af");
+    write_file(&bc_af.join("prokka/a/a.tsv"), prokka_tsv);
+    write_file(&bc_af.join("prokka/a/a.gff"), prokka_gff_200);
+    run_ingest(&make_cfg(bc_af.clone(), false)).unwrap();
+    write_file(&bc_af.join("tetra/a.lengths"), len_two);
+    run_ingest(&make_cfg(bc_af.clone(), false)).unwrap();
+
+    for bdir in [&bc_tog, &bc_lf, &bc_af] {
+        let db = SqliteDb::open_readonly(bdir.join("dana.sqlite")).unwrap();
+        assert_eq!(db.query_i64("SELECT n_reads FROM chunks WHERE chunk_id='a'").unwrap(), 2);
+        assert_eq!(db.query_i64("SELECT total_bases FROM chunks WHERE chunk_id='a'").unwrap(), 300);
+    }
+
+    // 4a.8: Watch mode must require a matching prior observation before committing and
+    // must re-ingest a logged file once its size/mtime changes and settles.
+    let bc_watch = dir.join("FC_WATCH").join("barcodeW");
+    let len_path = bc_watch.join("tetra/a.lengths");
+    write_file(&len_path, "r1\t100\t10.0\n");
+    let wcfg = make_cfg(bc_watch.clone(), false);
+    let mut prev: HashMap<PathBuf, FileStamp> = HashMap::new();
+    let mut next: HashMap<PathBuf, FileStamp> = HashMap::new();
+
+    // Scan 1: first observation is deferred even with min_file_age_secs=0.
+    let s1 = ingest_barcode_dir_with_watch(&bc_watch, &wcfg, Some(&prev), Some(&mut next)).unwrap();
+    assert_eq!(s1.files_imported, 0);
+    prev = std::mem::take(&mut next);
+
+    // Append row 2 before scan 2.
+    write_file(&len_path, "r1\t100\t10.0\nr2\t200\t12.0\n");
+    let s2 = ingest_barcode_dir_with_watch(&bc_watch, &wcfg, Some(&prev), Some(&mut next)).unwrap();
+    assert_eq!(s2.files_imported, 0, "changed file must not commit on scan 2");
+    prev = std::mem::take(&mut next);
+
+    // Scan 3: unchanged since scan 2 -> commits both rows!
+    let s3 = ingest_barcode_dir_with_watch(&bc_watch, &wcfg, Some(&prev), Some(&mut next)).unwrap();
+    assert_eq!(s3.files_imported, 1);
+    assert_eq!(s3.length_rows, 2);
+    prev = std::mem::take(&mut next);
+
+    let db_w = SqliteDb::open_readonly(bc_watch.join("dana.sqlite")).unwrap();
+    assert_eq!(db_w.query_i64("SELECT COUNT(*) FROM read_lengths").unwrap(), 2);
+    assert_eq!(db_w.query_i64("SELECT total_bases FROM chunks WHERE chunk_id='a'").unwrap(), 300);
+    drop(db_w);
+
+    // Later growth on already-logged file: scan 4 defers, scan 5 re-ingests cleanly.
+    write_file(&len_path, "r1\t100\t10.0\nr2\t200\t12.0\nr3\t400\t18.0\n");
+    let s4 = ingest_barcode_dir_with_watch(&bc_watch, &wcfg, Some(&prev), Some(&mut next)).unwrap();
+    assert_eq!(s4.files_imported, 0);
+    prev = std::mem::take(&mut next);
+    let s5 = ingest_barcode_dir_with_watch(&bc_watch, &wcfg, Some(&prev), Some(&mut next)).unwrap();
+    assert_eq!(s5.files_imported, 1);
+    let db_w2 = SqliteDb::open_readonly(bc_watch.join("dana.sqlite")).unwrap();
+    assert_eq!(db_w2.query_i64("SELECT COUNT(*) FROM read_lengths").unwrap(), 3);
+    assert_eq!(db_w2.query_i64("SELECT total_bases FROM chunks WHERE chunk_id='a'").unwrap(), 700);
+    drop(db_w2);
+
+    // 4a.9: --force-reparse replaces detail rows and summaries atomically without stale conflicts.
+    let bc_fp = dir.join("FC_FP").join("barcodeFP");
+    write_file(&bc_fp.join("tetra/a.lengths"), "r1\t100\t10.0\n");
+    run_ingest(&make_cfg(bc_fp.clone(), false)).unwrap();
+
+    // Update same read ID from 100/Q10 to 300/Q20 and run --force-reparse.
+    write_file(&bc_fp.join("tetra/a.lengths"), "r1\t300\t20.0\n");
+    run_ingest(&make_cfg(bc_fp.clone(), true)).unwrap();
+
+    let db_fp = SqliteDb::open_readonly(bc_fp.join("dana.sqlite")).unwrap();
+    assert_eq!(db_fp.query_i64("SELECT length FROM read_lengths WHERE seqid='r1'").unwrap(), 300);
+    let mut st_q = db_fp.prepare("SELECT mean_q FROM read_lengths WHERE seqid='r1'").unwrap();
+    assert!(st_q.step_row().unwrap());
+    assert!((st_q.col_f64(0) - 20.0).abs() < 1e-6);
+    drop(st_q);
+    assert_eq!(db_fp.query_i64("SELECT total_bases FROM chunks WHERE chunk_id='a'").unwrap(), 300);
+    drop(db_fp);
+
+    let _ = fs::remove_dir_all(&dir);
+}

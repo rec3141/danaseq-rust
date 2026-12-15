@@ -126,47 +126,91 @@ pub fn scan_paths(
     report
 }
 
-/// Deduplicates sibling `fastqc_data.txt` and `fastqc_summary.json` emitted for the same sample
-/// inside one `<stem>_fastqc/` directory, preferring the richer JSON summary.
+/// Extracts `(canonical_parent, pair_stem, is_json)` when `source_file` is a recognizable
+/// FastQC text or JSON report filename that can form a sibling text/JSON pair.
+fn fastqc_pair_key(source_file: &str) -> Option<(String, String, bool)> {
+    let p = Path::new(source_file);
+    let fname = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let base = fname.strip_suffix(".gz").unwrap_or(&fname);
+    let (prefix, is_json) = if base == "fastqc_data.txt" {
+        ("", false)
+    } else if let Some(stem) = base
+        .strip_suffix(".fastqc_data.txt")
+        .or_else(|| base.strip_suffix("_fastqc_data.txt"))
+    {
+        (stem, false)
+    } else if base == "fastqc_summary.json" {
+        ("", true)
+    } else if let Some(stem) = base
+        .strip_suffix(".fastqc_summary.json")
+        .or_else(|| base.strip_suffix("_fastqc_summary.json"))
+    {
+        (stem, true)
+    } else {
+        return None;
+    };
+    let parent_key = p
+        .parent()
+        .map(|d| {
+            let dir = if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            };
+            std::fs::canonicalize(dir)
+                .unwrap_or_else(|_| dir.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    Some((parent_key, prefix.to_string(), is_json))
+}
+
+/// Deduplicates only matching sibling FastQC text and JSON reports emitted for the same job
+/// (e.g. `fastqc_data.txt` + `fastqc_summary.json` in one directory, or matching `<stem>` pairs),
+/// preferring the richer JSON summary while preserving independent same-sample JSON or text reports.
 fn deduplicate_fastqc_entries(entries: &mut Vec<FastqcEntry>) {
     if entries.len() <= 1 {
         return;
     }
-    let mut by_key: BTreeMap<(String, String), FastqcEntry> = BTreeMap::new();
+    let mut pairs: BTreeMap<(String, String, String), (Option<FastqcEntry>, Option<FastqcEntry>)> =
+        BTreeMap::new();
+    let mut kept: Vec<FastqcEntry> = Vec::with_capacity(entries.len());
+
     for entry in entries.drain(..) {
-        let parent_key = Path::new(&entry.source_file)
-            .parent()
-            .map(|p| {
-                std::fs::canonicalize(p)
-                    .unwrap_or_else(|_| p.to_path_buf())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_default();
-        let key = (parent_key, entry.sample.clone());
-        match by_key.get_mut(&key) {
-            None => {
-                by_key.insert(key, entry);
+        let Some((parent_key, pair_stem, is_json)) = fastqc_pair_key(&entry.source_file) else {
+            kept.push(entry);
+            continue;
+        };
+        let key = (parent_key, pair_stem, entry.sample.clone());
+        let slot = pairs.entry(key).or_insert((None, None));
+        if is_json {
+            if slot.0.is_none() {
+                slot.0 = Some(entry);
+            } else {
+                kept.push(entry);
             }
-            Some(existing) => {
-                let existing_is_json = existing.source_file.to_ascii_lowercase().ends_with(".json")
-                    || existing.q30_pct.is_some();
-                let new_is_json = entry.source_file.to_ascii_lowercase().ends_with(".json")
-                    || entry.q30_pct.is_some();
-                if new_is_json && !existing_is_json {
-                    let fallback_pbq = existing.per_base_mean_q.clone();
-                    let mut merged = entry;
-                    if merged.per_base_mean_q.is_empty() {
-                        merged.per_base_mean_q = fallback_pbq;
-                    }
-                    *existing = merged;
-                } else if existing.per_base_mean_q.is_empty() && !entry.per_base_mean_q.is_empty() {
-                    existing.per_base_mean_q = entry.per_base_mean_q;
-                }
-            }
+        } else if slot.1.is_none() {
+            slot.1 = Some(entry);
+        } else {
+            kept.push(entry);
         }
     }
-    *entries = by_key.into_values().collect();
+
+    for (_, (json_opt, text_opt)) in pairs {
+        match (json_opt, text_opt) {
+            (Some(mut json_e), Some(text_e)) => {
+                if json_e.per_base_mean_q.is_empty() && !text_e.per_base_mean_q.is_empty() {
+                    json_e.per_base_mean_q = text_e.per_base_mean_q;
+                }
+                kept.push(json_e);
+            }
+            (Some(json_e), None) => kept.push(json_e),
+            (None, Some(text_e)) => kept.push(text_e),
+            (None, None) => {}
+        }
+    }
+    *entries = kept;
 }
 
 /// Derives a readable sample label from a file path when the file does not embed one.

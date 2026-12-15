@@ -732,21 +732,42 @@ fn test_default_min_identity_95_single_ref_vs_90_metaquast() {
     let (res_s, _) = run_pipeline(&cfg_single).expect("single ref 95%");
     let ev_s = res_s[0].ref_eval.as_ref().unwrap();
     assert_eq!(ev_s.fully_unaligned_contigs, 1);
+    let json_single = fs::read_to_string(cfg_single.output_dir.join("report.json")).unwrap();
+    assert!(json_single.contains("\"min_identity\": 95.00"));
+    assert!(json_single.contains("\"circular\": true"));
 
-    // Multi-species metaQUAST default (90%): 93%-identity contig aligns.
+    // Multi-species metaQUAST default (90%): 93%-identity contig aligns and report.json matches.
     let refs_dir = dir.join("refs");
     fs::create_dir_all(&refs_dir).unwrap();
     write_fasta(&refs_dir.join("SpA.fa"), &[("chrA", &ref_seq)]);
     write_fasta(&refs_dir.join("SpB.fa"), &[("chrB", &ref2_seq)]);
     let mut cfg_meta = Config::default();
-    cfg_meta.assemblies = vec![asm_path];
+    cfg_meta.assemblies = vec![asm_path.clone()];
     cfg_meta.labels = vec!["meta".into()];
-    cfg_meta.refs_dir = Some(refs_dir);
+    cfg_meta.refs_dir = Some(refs_dir.clone());
     cfg_meta.output_dir = dir.join("out_meta");
     let (res_m, _) = run_pipeline(&cfg_meta).expect("metaquast 90%");
     let ev_m = res_m[0].ref_eval.as_ref().unwrap();
     assert_eq!(ev_m.fully_unaligned_contigs, 0);
     assert!(ev_m.total_aligned_length > 18_000);
+    let json_meta = fs::read_to_string(cfg_meta.output_dir.join("report.json")).unwrap();
+    assert!(json_meta.contains("\"metaquast_mode\": true"));
+    assert!(json_meta.contains("\"min_identity\": 90.00"));
+    assert!(json_meta.contains("\"circular\": true"));
+
+    // Explicit --min-identity and --linear are reflected verbatim in report.json.
+    let mut cfg_exp = Config::default();
+    cfg_exp.assemblies = vec![asm_path];
+    cfg_exp.labels = vec!["meta_exp".into()];
+    cfg_exp.refs_dir = Some(refs_dir);
+    cfg_exp.min_identity = 97.5;
+    cfg_exp.min_identity_explicit = true;
+    cfg_exp.circular = false;
+    cfg_exp.output_dir = dir.join("out_meta_exp");
+    run_pipeline(&cfg_exp).expect("metaquast explicit 97.5% linear");
+    let json_exp = fs::read_to_string(cfg_exp.output_dir.join("report.json")).unwrap();
+    assert!(json_exp.contains("\"min_identity\": 97.50"));
+    assert!(json_exp.contains("\"circular\": false"));
 
     let _ = fs::remove_dir_all(&dir);
 }

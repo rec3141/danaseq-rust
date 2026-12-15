@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
 
-use crate::io::{open_reader, trim_line_end, write_json_file};
+use crate::io::{open_reader, trim_line_end, validate_non_aliasing_outputs, write_json_file};
 use crate::json::JsonBuf;
 
 pub const TAX_RANKS: [&str; 7] = [
@@ -1402,6 +1402,30 @@ impl SunburstNode {
 
 pub fn run_mag_viz(cfg: &MagVizConfig) -> Result<(), String> {
     let t0 = Instant::now();
+    let mut in_refs: Vec<(&str, &Path)> = Vec::new();
+    if let Some(ref p) = cfg.fasta_override {
+        in_refs.push(("--fasta", p.as_path()));
+    }
+    if let Some(ref p) = cfg.depths_override {
+        in_refs.push(("--depths", p.as_path()));
+    }
+    if let Some(ref p) = cfg.checkm2_override {
+        in_refs.push(("--checkm2", p.as_path()));
+    }
+    for (_, p) in &cfg.extra_bins {
+        in_refs.push(("--bins", p.as_path()));
+    }
+    let mut out_owned: Vec<(&str, PathBuf)> = Vec::new();
+    for name in ["star_metrics.json", "summary.json", "bins.json", "taxonomy.json", "contigs.json"] {
+        let p = cfg.output_dir.join(name);
+        if cfg.gzip {
+            out_owned.push((name, PathBuf::from(format!("{}.gz", p.display()))));
+        }
+        out_owned.push((name, p));
+    }
+    let out_refs: Vec<(&str, &Path)> = out_owned.iter().map(|(l, p)| (*l, p.as_path())).collect();
+    validate_non_aliasing_outputs(&in_refs, &out_refs)?;
+
     fs::create_dir_all(&cfg.output_dir)
         .map_err(|e| format!("failed to create output dir {}: {e}", cfg.output_dir.display()))?;
 

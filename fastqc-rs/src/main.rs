@@ -11,6 +11,7 @@ mod zip;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -369,6 +370,35 @@ pub fn write_report_outputs(
     Ok(())
 }
 
+/// Compute planned output stems for every input and reject any collision before writing.
+fn validate_output_stems(cfg: &CliConfig) -> Result<(), String> {
+    let mut seen: HashMap<String, &Path> = HashMap::new();
+    for input in &cfg.inputs {
+        let base_stem = derive_stem(input);
+        let stems: Vec<String> = if cfg.interleaved {
+            match &cfg.prefix {
+                Some(p) => vec![format!("{p}.r1"), format!("{p}.r2")],
+                None => vec![format!("{base_stem}_R1"), format!("{base_stem}_R2")],
+            }
+        } else {
+            let s = match &cfg.prefix {
+                Some(p) => format!("{p}.{base_stem}"),
+                None => base_stem,
+            };
+            vec![s]
+        };
+        for stem in stems {
+            if let Some(prev) = seen.insert(stem.clone(), input.as_path()) {
+                return Err(format!(
+                    "output stem collision '{stem}': inputs {:?} and {:?} map to the same report stem; use distinct filenames or separate --outdir directories",
+                    prev, input
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -377,6 +407,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if let Err(msg) = validate_output_stems(&cfg) {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
 
     if let Err(e) = fs::create_dir_all(&cfg.outdir) {
         eprintln!("error: cannot create output directory {:?}: {e}", cfg.outdir);
