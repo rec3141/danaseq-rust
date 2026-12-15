@@ -2,7 +2,7 @@
 
 use std::sync::{Condvar, Mutex};
 
-use crate::dp::{align_subalignments, BandConfig};
+use crate::dp::{align_subalignments_with_ws, BandConfig, DpWorkspace};
 use crate::scoring::ScoringParams;
 use crate::tree::GuideTree;
 
@@ -63,6 +63,7 @@ fn run_serial(
     mut slots: Vec<Option<SubAlignment>>,
 ) -> SubAlignment {
     let n = tree.n_seqs;
+    let mut ws = DpWorkspace::new();
     // Tree nodes are appended in topological child-before-parent order.
     for node_id in n..tree.nodes.len() {
         let left_id = tree.nodes[node_id].left.expect("internal node missing left");
@@ -70,12 +71,13 @@ fn run_serial(
         let left_sub = slots[left_id].take().expect("left child alignment missing");
         let right_sub = slots[right_id].take().expect("right child alignment missing");
 
-        let merged_cols = align_subalignments(
+        let merged_cols = align_subalignments_with_ws(
             &left_sub.cols,
             &right_sub.cols,
             scoring,
             tree.nodes[node_id].merge_dist,
             band_cfg,
+            &mut ws,
         );
         let mut merged_indices = left_sub.seq_indices;
         merged_indices.extend_from_slice(&right_sub.seq_indices);
@@ -107,6 +109,14 @@ fn run_parallel(
     let mut deps_remaining = vec![0u8; total];
     let mut ready = Vec::new();
 
+    // Compute distance to root so workers prioritize critical-path nodes farthest from the root.
+    let mut depth_to_root = vec![0usize; total];
+    for node_id in (0..total).rev() {
+        if let Some(p) = tree.nodes[node_id].parent {
+            depth_to_root[node_id] = depth_to_root[p] + 1;
+        }
+    }
+
     for node_id in n..total {
         let l = tree.nodes[node_id].left.expect("internal node missing left");
         let r = tree.nodes[node_id].right.expect("internal node missing right");
@@ -134,12 +144,14 @@ fn run_parallel(
         Condvar::new(),
     );
 
+    let depth_ref = &depth_to_root;
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             let shared_ref = &shared;
             handles.push(s.spawn(move || {
                 let (lock, cvar) = shared_ref;
+                let mut ws = DpWorkspace::new();
                 loop {
                     let task = {
                         let mut st = lock.lock().expect("dag mutex poisoned");
@@ -149,7 +161,17 @@ fn run_parallel(
                         if st.done {
                             break;
                         }
-                        let node_id = st.ready.pop().unwrap();
+                        // Pop the ready node with greatest depth to root (critical path first).
+                        let mut best_pos = 0usize;
+                        let mut best_depth = depth_ref[st.ready[0]];
+                        for (pos, &nid) in st.ready.iter().enumerate().skip(1) {
+                            let d = depth_ref[nid];
+                            if d > best_depth {
+                                best_depth = d;
+                                best_pos = pos;
+                            }
+                        }
+                        let node_id = st.ready.swap_remove(best_pos);
                         let l = tree.nodes[node_id].left.unwrap();
                         let r = tree.nodes[node_id].right.unwrap();
                         let left_sub = st.slots[l].take().expect("left alignment missing");
@@ -158,12 +180,13 @@ fn run_parallel(
                     };
 
                     let (node_id, left_sub, right_sub) = task;
-                    let merged_cols = align_subalignments(
+                    let merged_cols = align_subalignments_with_ws(
                         &left_sub.cols,
                         &right_sub.cols,
                         scoring,
                         tree.nodes[node_id].merge_dist,
                         band_cfg,
+                        &mut ws,
                     );
                     let mut merged_indices = left_sub.seq_indices;
                     merged_indices.extend_from_slice(&right_sub.seq_indices);

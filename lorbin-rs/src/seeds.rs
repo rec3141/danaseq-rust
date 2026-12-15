@@ -193,7 +193,8 @@ impl BinCentroid {
     pub fn centroid_comp_sim(&self, other: &BinCentroid, has_5mer: bool) -> f32 {
         let d2_4 = (self.c4_norm2 + other.c4_norm2 - 2.0 * dot_slice(&self.c4, &other.c4)).max(0.0);
         let msd4 = d2_4 * (1.0 / (TNF4_DIM as f32));
-        let tau4 = 0.055 + 0.85 * (self.c4_noise + other.c4_noise);
+        let var4 = 0.5 * (self.c4_norm2 + other.c4_norm2) * (1.0 / (TNF4_DIM as f32));
+        let tau4 = 0.055 + 0.85 * (self.c4_noise + other.c4_noise) + 0.45 * var4;
         let sim4 = (-msd4 / tau4).exp();
         if has_5mer && !self.c5.is_empty() && !other.c5.is_empty() {
             let w = self.w5_c.min(other.w5_c);
@@ -201,7 +202,8 @@ impl BinCentroid {
                 let d2_5 = (self.c5_norm2 + other.c5_norm2 - 2.0 * dot_slice(&self.c5, &other.c5))
                     .max(0.0);
                 let msd5 = d2_5 * (1.0 / (TNF5_DIM as f32));
-                let tau5 = 0.090 + 0.85 * (self.c5_noise + other.c5_noise);
+                let var5 = 0.5 * (self.c5_norm2 + other.c5_norm2) * (1.0 / (TNF5_DIM as f32));
+                let tau5 = 0.090 + 0.85 * (self.c5_noise + other.c5_noise) + 0.45 * var5;
                 let sim5 = (-msd5 / tau5).exp();
                 let alpha = 0.45 * w;
                 return (1.0 - alpha) * sim4 + alpha * sim5;

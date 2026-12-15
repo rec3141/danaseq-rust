@@ -713,3 +713,18 @@ fn test_write_gbff_handles_multibyte_utf8_contig_id_without_panicking() {
     assert!(text.contains("LOCUS       123456789012345 "));
     assert!(text.contains(&format!("ACCESSION   {}", "a".repeat(63))));
 }
+
+#[test]
+fn test_edge_truncated_5s_rrna_detected() {
+    // Canonical bacterial 5S rRNA truncated by 18 nt at the 5' contig edge (101 nt remaining).
+    let truncated_5s = "CATAGCGCGTCGGTACCACCCCTTCCCATCCCGAACAGGACCGTGAAACGACGTTGCGCCGATGATAGTGCGTCAACACGTGTGAAAGTAGGTCATCGTCA";
+    let dna = format!("A{}{}", truncated_5s, pseudo_random_dna(400, 999));
+    let contig = make_contig("edge_5s", &dna);
+    let rc = contig.revcomp();
+    let scanner = crate::rrna::RrnaScanner::new();
+    let calls = scanner.scan_contig(&contig, &rc);
+    assert_eq!(calls.len(), 1, "expected 1 edge-truncated 5S rRNA call, got {:?}", calls);
+    assert_eq!(calls[0].rrna_type, crate::rrna::RrnaType::R5S);
+    assert_eq!(calls[0].strand, 1);
+    assert!(calls[0].start <= 5 && calls[0].end >= 95);
+}

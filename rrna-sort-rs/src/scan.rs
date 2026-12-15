@@ -13,9 +13,9 @@ use crate::index::{unpack_posting, RrnaIndex};
 use crate::kmer::{for_each_contiguous_kmer, revcomp, BASE_TO_2BIT};
 use crate::motifs::{
     MotifBlock, ARC_16S_BLOCKS, ARC_16S_BLOCKS_LEN, ARC_23S_BLOCKS, ARC_23S_BLOCKS_LEN,
-    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, EUK_18S_BLOCKS,
-    EUK_18S_BLOCKS_LEN, EUK_28S_BLOCKS, EUK_28S_BLOCKS_LEN, RF00001_5S_CORES, RF00001_5S_LEN,
-    RF00001_5S_PWM,
+    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, BAC_5S_LEN, BAC_5S_PWM,
+    EUK_18S_BLOCKS, EUK_18S_BLOCKS_LEN, EUK_28S_BLOCKS, EUK_28S_BLOCKS_LEN, RF00001_5S_CORES,
+    RF00001_5S_LEN, RF00001_5S_PWM,
 };
 use crate::taxonomy::{Kingdom, RrnaType};
 
@@ -53,7 +53,7 @@ impl Default for ScanConfig {
             index_path: None,
             kingdom: ScanKingdom::All,
             builtin_5s: true,
-            min_completeness: 0.15,
+            min_completeness: 0.25,
             max_evalue: 1e-6,
             threads: 2,
             gff_out: None,
@@ -450,111 +450,166 @@ fn scan_blocks_on_strand(
     }
 }
 
-/// Score a 5S rRNA candidate with 3-segment indel-tolerant Rfam RF00001 PWM.
-/// Returns `(total_score, start_0, end_excl)` on `seq`.
-fn score_5s_segmented(seq: &[u8], s0: usize) -> (i32, usize, usize) {
-    let slen = seq.len();
-    // Segment 2 (middle, cols 32..68): anchor around s0 with small shift (-2..=2)
-    let mut best_s2 = i32::MIN;
-    let mut best_sh2 = 0isize;
-    for sh2 in -2isize..=2 {
-        let base = (s0 as isize) + sh2;
-        if base + 32 < 0 || (base + 68) as usize > slen {
+/// Local affine-gap Smith-Waterman alignment of `seq[win_start..win_end]` against a 5S rRNA
+/// log-odds PWM (`len <= 120`).
+///
+/// Tolerates both contig-edge 5'/3' truncations and internal Loop D / Helix IV indels.
+/// Returns `(best_score, start_0, end_excl)` in coordinates of `seq`.
+fn score_5s_local_sw(
+    seq: &[u8],
+    win_start: usize,
+    win_end: usize,
+    pwm: &[[i8; 4]],
+) -> (i32, usize, usize) {
+    const MAX_M: usize = 128;
+    const GAP_OPEN: i32 = 26;
+    const GAP_EXT: i32 = 6;
+    const NEG_INF: i32 = -1_000_000;
+
+    let m = pwm.len().min(MAX_M);
+    let sub = &seq[win_start..win_end];
+    if sub.len() < 40 || m == 0 {
+        return (0, win_start, win_start);
+    }
+
+    let mut h = [0i32; MAX_M + 1];
+    let mut e = [NEG_INF; MAX_M + 1];
+    let mut h_start = [0u16; MAX_M + 1];
+    let mut e_start = [0u16; MAX_M + 1];
+
+    let mut best_score = 0i32;
+    let mut best_start = 0usize;
+    let mut best_end = 0usize;
+
+    for (i0, &base_byte) in sub.iter().enumerate() {
+        let code = BASE_TO_2BIT[base_byte as usize];
+        let mut diag = 0i32;
+        let mut diag_st = i0 as u16;
+        let mut f = NEG_INF;
+        let mut f_st = i0 as u16;
+
+        for j in 1..=m {
+            let old_h = h[j];
+            let old_h_st = h_start[j];
+            let em = if code < 4 {
+                pwm[j - 1][code as usize] as i32
+            } else {
+                -4
+            };
+
+            // Insertion in sequence (advance seq i, stay at model col j).
+            let e_open = old_h - GAP_OPEN;
+            let e_ext = e[j] - GAP_EXT;
+            let (e_new, e_new_st) = if e_open >= e_ext {
+                (e_open, old_h_st)
+            } else {
+                (e_ext, e_start[j])
+            };
+            e[j] = e_new;
+            e_start[j] = e_new_st;
+
+            // Deletion in sequence (advance model col j, stay at seq i).
+            let f_open = h[j - 1] - GAP_OPEN;
+            let f_ext = f - GAP_EXT;
+            if f_open >= f_ext {
+                f = f_open;
+                f_st = h_start[j - 1];
+            } else {
+                f = f_ext;
+            }
+
+            // Match / start local alignment.
+            let mut best_v = 0i32;
+            let mut best_st = (i0 + 1) as u16;
+            let m_val = diag + em;
+            if m_val > best_v {
+                best_v = m_val;
+                best_st = if diag == 0 { i0 as u16 } else { diag_st };
+            }
+            if e_new > best_v {
+                best_v = e_new;
+                best_st = e_new_st;
+            }
+            if f > best_v {
+                best_v = f;
+                best_st = f_st;
+            }
+
+            diag = old_h;
+            diag_st = old_h_st;
+            h[j] = best_v;
+            h_start[j] = best_st;
+
+            if best_v > best_score {
+                best_score = best_v;
+                best_start = best_st as usize;
+                best_end = i0 + 1;
+            }
+        }
+    }
+
+    (best_score, win_start + best_start, win_start + best_end)
+}
+
+/// Fast 32-bp ungapped conserved-core prefilter (cols 30..62 of RF00001) rejecting >99.9% of
+/// random 6-mer core hits before running local affine-gap Smith-Waterman alignment.
+#[inline]
+fn pass_5s_middle_prefilter(seq: &[u8], s0: isize) -> bool {
+    let slen = seq.len() as isize;
+    for sh in -2isize..=2 {
+        let base = s0 + sh;
+        let lo = (base + 30).max(0);
+        let hi = (base + 62).min(slen);
+        if hi - lo < 20 {
             continue;
         }
         let mut sc = 0i32;
-        for c in 32..68 {
-            let b = BASE_TO_2BIT[seq[(base + c as isize) as usize] as usize];
-            sc += if b < 4 {
-                RF00001_5S_PWM[c][b as usize] as i32
+        for pos in lo..hi {
+            let col = (pos - base) as usize;
+            let code = BASE_TO_2BIT[seq[pos as usize] as usize];
+            sc += if code < 4 {
+                RF00001_5S_PWM[col][code as usize] as i32
             } else {
                 -4
             };
         }
-        if sc > best_s2 {
-            best_s2 = sc;
-            best_sh2 = sh2;
+        if sc >= 150 {
+            return true;
         }
     }
-    if best_s2 == i32::MIN {
-        return (i32::MIN, s0, s0);
-    }
-
-    // Segment 1 (5' arm, cols 0..32): allow shift relative to seg 2 in -5..=+5
-    let mut best_s1 = i32::MIN;
-    let mut best_sh1 = best_sh2;
-    for rel in -5isize..=5 {
-        let sh1 = best_sh2 + rel;
-        let base = (s0 as isize) + sh1;
-        if base < 0 || (base + 32) as usize > slen {
-            continue;
-        }
-        let mut sc = -((rel.abs() as i32) * 8);
-        for c in 0..32 {
-            let b = BASE_TO_2BIT[seq[(base + c as isize) as usize] as usize];
-            sc += if b < 4 {
-                RF00001_5S_PWM[c][b as usize] as i32
-            } else {
-                -4
-            };
-        }
-        if sc > best_s1 {
-            best_s1 = sc;
-            best_sh1 = sh1;
-        }
-    }
-
-    // Segment 3 (3' arm, cols 68..120): allow shift relative to seg 2 in -5..=+5
-    let mut best_s3 = i32::MIN;
-    let mut best_sh3 = best_sh2;
-    for rel in -5isize..=5 {
-        let sh3 = best_sh2 + rel;
-        let base = (s0 as isize) + sh3;
-        if base + 68 < 0 || (base + RF00001_5S_LEN as isize) as usize > slen {
-            continue;
-        }
-        let mut sc = -((rel.abs() as i32) * 8);
-        for c in 68..RF00001_5S_LEN {
-            let b = BASE_TO_2BIT[seq[(base + c as isize) as usize] as usize];
-            sc += if b < 4 {
-                RF00001_5S_PWM[c][b as usize] as i32
-            } else {
-                -4
-            };
-        }
-        if sc > best_s3 {
-            best_s3 = sc;
-            best_sh3 = sh3;
-        }
-    }
-
-    if best_s1 == i32::MIN || best_s3 == i32::MIN {
-        return (i32::MIN, s0, s0);
-    }
-    let start_0 = ((s0 as isize) + best_sh1).max(0) as usize;
-    let end_excl = (((s0 as isize) + best_sh3 + RF00001_5S_LEN as isize).max(0) as usize).min(slen);
-    (best_s1 + best_s2 + best_s3, start_0, end_excl)
+    false
 }
 
-/// Scan one strand of a contig for universal 5S rRNA (Rfam RF00001).
+/// Scan one strand of a contig for 5S rRNA (bacterial RF00001 PWM for Bac/All, universal RF00001 otherwise).
 #[allow(clippy::too_many_arguments)]
 fn scan_5s_on_strand(
     seq: &[u8],
     orig_len: usize,
+    mag_total_bp: u64,
     is_rev: bool,
     mag_id: &str,
     contig_id: &str,
     core_table: &[u8; 4096],
+    use_bac_5s: bool,
+    min_completeness: f64,
     max_evalue: f64,
     out: &mut Vec<RrnaCall>,
 ) {
-    if seq.len() < 95 {
+    if seq.len() < 60 {
         return;
     }
+    let pwm: &[[i8; 4]] = if use_bac_5s {
+        &BAC_5S_PWM
+    } else {
+        &RF00001_5S_PWM
+    };
+    let model_len = if use_bac_5s { BAC_5S_LEN } else { RF00001_5S_LEN };
+    let min_raw_score = if use_bac_5s { 380 } else { 500 };
+
     let mut candidates: Vec<(i32, usize, usize)> = Vec::new();
     let mut kmer6 = 0usize;
     let mut valid = 0usize;
-    let mut last_eval_s0 = usize::MAX;
+    let mut last_eval_s0: isize = isize::MIN / 2;
 
     for (i, &b) in seq.iter().enumerate() {
         let code = BASE_TO_2BIT[b as usize];
@@ -577,15 +632,23 @@ fn scan_5s_on_strand(
             let c_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let (coff, _) = RF00001_5S_CORES[c_idx];
-            if core_start >= coff && core_start - coff + 95 <= seq.len() {
-                let s0 = core_start - coff;
-                if s0 != last_eval_s0 {
-                    last_eval_s0 = s0;
-                    let (sc, st, en) = score_5s_segmented(seq, s0);
-                    if sc >= 360 && en > st + 80 {
-                        candidates.push((sc, st, en));
-                    }
-                }
+            let s0 = (core_start as isize) - (coff as isize);
+            // Allow contig-edge 5' truncation up to 40 bp into the model.
+            if s0 < -40 || s0 + (model_len as isize) - 40 > seq.len() as isize {
+                continue;
+            }
+            if (s0 - last_eval_s0).abs() <= 4 {
+                continue;
+            }
+            if !pass_5s_middle_prefilter(seq, s0) {
+                continue;
+            }
+            last_eval_s0 = s0;
+            let win_start = (s0 - 18).max(0) as usize;
+            let win_end = ((s0 + model_len as isize + 18).max(0) as usize).min(seq.len());
+            let (sc, st, en) = score_5s_local_sw(seq, win_start, win_end, pwm);
+            if sc >= min_raw_score && en > st + 50 {
+                candidates.push((sc, st, en));
             }
         }
     }
@@ -601,11 +664,19 @@ fn scan_5s_on_strand(
         }
     }
 
+    let db_bp = mag_total_bp.max(orig_len as u64).max(100_000) as f64;
     for (sc, st, en) in kept {
         let gene_len = en - st;
-        let completeness = ((gene_len as f64) / (RF00001_5S_LEN as f64)).min(1.0);
+        let completeness = ((gene_len as f64) / (model_len as f64)).min(1.0);
+        if completeness < min_completeness {
+            continue;
+        }
         let bit_score = (sc as f64) / 10.0;
-        let evalue = ((orig_len.max(1000) as f64) * 2.0_f64.powf(-bit_score * 0.85)).max(1e-180);
+        let evalue = if use_bac_5s {
+            (db_bp * 2.0_f64.powf(-(sc as f64) * 0.1036 + 12.6)).max(1e-180)
+        } else {
+            (db_bp * 2.0_f64.powf(-bit_score + 30.5)).max(1e-180)
+        };
         if evalue > max_evalue {
             continue;
         }
@@ -923,6 +994,7 @@ impl BuiltinTables {
 #[allow(clippy::too_many_arguments)]
 fn scan_one_contig(
     seq: &[u8],
+    mag_total_bp: u64,
     mag_id: &str,
     contig_id: &str,
     index: Option<&RrnaIndex>,
@@ -940,13 +1012,17 @@ fn scan_one_contig(
         // Supplement 5S rRNA when the index has no 5S reference sequences (e.g., SILVA SSU+LSU).
         let index_has_5s = (idx.rrna_type_present_mask & RrnaType::R5S.bit()) != 0;
         if builtin_5s && !index_has_5s {
+            let use_bac_5s = matches!(kingdom, ScanKingdom::All | ScanKingdom::Bac);
             scan_5s_on_strand(
                 seq,
                 orig_len,
+                mag_total_bp,
                 false,
                 mag_id,
                 contig_id,
                 &tables.s5,
+                use_bac_5s,
+                min_completeness,
                 max_evalue,
                 &mut calls,
             );
@@ -954,10 +1030,13 @@ fn scan_one_contig(
             scan_5s_on_strand(
                 &rc,
                 orig_len,
+                mag_total_bp,
                 true,
                 mag_id,
                 contig_id,
                 &tables.s5,
+                use_bac_5s,
+                min_completeness,
                 max_evalue,
                 &mut calls,
             );
@@ -1069,10 +1148,13 @@ fn scan_one_contig(
                 scan_5s_on_strand(
                     strand_seq,
                     orig_len,
+                    mag_total_bp,
                     is_rev,
                     mag_id,
                     contig_id,
                     &tables.s5,
+                    run_bac,
+                    min_completeness,
                     max_evalue,
                     &mut calls,
                 );
@@ -1163,6 +1245,7 @@ pub fn run_scan(cfg: &ScanConfig) -> io::Result<ScanReport> {
             for (cid, seq) in &contigs {
                 v.extend(scan_one_contig(
                     seq,
+                    total_bp,
                     &mag_id,
                     cid,
                     index.as_ref(),
@@ -1189,7 +1272,7 @@ pub fn run_scan(cfg: &ScanConfig) -> io::Result<ScanReport> {
                     s.spawn(move || {
                         for (cid, seq) in chunk {
                             slot.extend(scan_one_contig(
-                                seq, mag_ref, cid, idx_ref, tab_ref, king, b5s, mc, me,
+                                seq, total_bp, mag_ref, cid, idx_ref, tab_ref, king, b5s, mc, me,
                             ));
                         }
                     });

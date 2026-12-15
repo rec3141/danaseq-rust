@@ -510,13 +510,13 @@ fn scan_blocks_on_strand(
     }
 }
 
-fn score_5s_segmented(seq: &[u8], s0: usize) -> (i32, usize, usize) {
-    let slen = seq.len();
+fn score_5s_segmented(seq: &[u8], s0: isize) -> (i32, usize, usize, usize) {
+    let slen = seq.len() as isize;
     let mut best_s2 = i32::MIN;
     let mut best_sh2 = 0isize;
     for sh2 in -2isize..=2 {
-        let base = (s0 as isize) + sh2;
-        if base + 32 < 0 || (base + 68) as usize > slen {
+        let base = s0 + sh2;
+        if base + 32 < 0 || base + 68 > slen {
             continue;
         }
         let mut sc = 0i32;
@@ -534,19 +534,24 @@ fn score_5s_segmented(seq: &[u8], s0: usize) -> (i32, usize, usize) {
         }
     }
     if best_s2 == i32::MIN {
-        return (i32::MIN, s0, s0);
+        return (i32::MIN, 0, 0, 0);
     }
 
     let mut best_s1 = i32::MIN;
     let mut best_sh1 = best_sh2;
-    for rel in -5isize..=5 {
+    let mut best_n1 = 0usize;
+    for rel in -8isize..=8 {
         let sh1 = best_sh2 + rel;
-        let base = (s0 as isize) + sh1;
-        if base < 0 || (base + 32) as usize > slen {
+        let base = s0 + sh1;
+        if base + 32 > slen || base + 32 < 10 {
             continue;
         }
-        let mut sc = -((rel.abs() as i32) * 8);
-        for c in 0..32 {
+        let c_start = if base < 0 { (-base) as usize } else { 0 };
+        if c_start >= 32 || 32 - c_start < 10 {
+            continue;
+        }
+        let mut sc = -((rel.abs() as i32) * 5);
+        for c in c_start..32 {
             let b = seq[(base + c as isize) as usize];
             sc += if b < 4 {
                 RF00001_5S_PWM[c][b as usize] as i32
@@ -557,19 +562,25 @@ fn score_5s_segmented(seq: &[u8], s0: usize) -> (i32, usize, usize) {
         if sc > best_s1 {
             best_s1 = sc;
             best_sh1 = sh1;
+            best_n1 = 32 - c_start;
         }
     }
 
     let mut best_s3 = i32::MIN;
     let mut best_sh3 = best_sh2;
-    for rel in -5isize..=5 {
+    let mut best_n3 = 0usize;
+    for rel in -8isize..=8 {
         let sh3 = best_sh2 + rel;
-        let base = (s0 as isize) + sh3;
-        if base + 68 < 0 || (base + RF00001_5S_LEN as isize) as usize > slen {
+        let base = s0 + sh3;
+        if base + 68 < 0 || base + 68 + 10 > slen {
             continue;
         }
-        let mut sc = -((rel.abs() as i32) * 8);
-        for c in 68..RF00001_5S_LEN {
+        let c_end = ((slen - base) as usize).min(RF00001_5S_LEN);
+        if c_end <= 68 || c_end - 68 < 10 {
+            continue;
+        }
+        let mut sc = -((rel.abs() as i32) * 5);
+        for c in 68..c_end {
             let b = seq[(base + c as isize) as usize];
             sc += if b < 4 {
                 RF00001_5S_PWM[c][b as usize] as i32
@@ -580,15 +591,17 @@ fn score_5s_segmented(seq: &[u8], s0: usize) -> (i32, usize, usize) {
         if sc > best_s3 {
             best_s3 = sc;
             best_sh3 = sh3;
+            best_n3 = c_end - 68;
         }
     }
 
     if best_s1 == i32::MIN || best_s3 == i32::MIN {
-        return (i32::MIN, s0, s0);
+        return (i32::MIN, 0, 0, 0);
     }
-    let start_0 = ((s0 as isize) + best_sh1).max(0) as usize;
-    let end_excl = (((s0 as isize) + best_sh3 + RF00001_5S_LEN as isize).max(0) as usize).min(slen);
-    (best_s1 + best_s2 + best_s3, start_0, end_excl)
+    let start_0 = (s0 + best_sh1).max(0) as usize;
+    let end_excl = ((s0 + best_sh3 + RF00001_5S_LEN as isize).max(0) as usize).min(seq.len());
+    let n_scored = best_n1 + 36 + best_n3;
+    (best_s1 + best_s2 + best_s3, start_0, end_excl, n_scored)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,13 +614,13 @@ fn scan_5s_on_strand(
     max_evalue: f64,
     out: &mut Vec<RrnaCall>,
 ) {
-    if seq.len() < 95 {
+    if seq.len() < 85 {
         return;
     }
     let mut candidates: Vec<(i32, usize, usize)> = Vec::new();
     let mut kmer6 = 0usize;
     let mut valid = 0usize;
-    let mut last_eval_s0 = usize::MAX;
+    let mut last_eval_s0 = isize::MIN;
 
     for (i, &code) in seq.iter().enumerate() {
         if code > 3 {
@@ -624,17 +637,18 @@ fn scan_5s_on_strand(
         if mask == 0 {
             continue;
         }
-        let core_start = i + 1 - 6;
+        let core_start = (i + 1 - 6) as isize;
         while mask != 0 {
             let c_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let (coff, _) = RF00001_5S_CORES[c_idx];
-            if core_start >= coff && core_start - coff + 95 <= seq.len() {
-                let s0 = core_start - coff;
+            let s0 = core_start - (coff as isize);
+            if s0 >= -25 && s0 + 85 <= seq.len() as isize {
                 if s0 != last_eval_s0 {
                     last_eval_s0 = s0;
-                    let (sc, st, en) = score_5s_segmented(seq, s0);
-                    if sc >= 360 && en > st + 80 {
+                    let (sc, st, en, n_scored) = score_5s_segmented(seq, s0);
+                    let min_sc = (360.0 * (n_scored as f64 / RF00001_5S_LEN as f64)) as i32;
+                    if n_scored >= 85 && sc >= min_sc && en > st + 80 {
                         candidates.push((sc, st, en));
                     }
                 }

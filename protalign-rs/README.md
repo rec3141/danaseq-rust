@@ -27,19 +27,19 @@ Translated blastx searches, direct use of DIAMOND dmnd indexes, DAA archives and
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 proteins (first 500 queries vs first 2,000 targets) |
-| Size | 500 queries x 2,000 targets (607,987 aa) |
+| Input | Real Polar MAG proteins (first 10,000 queries vs first 50,000 targets from 70-MAG Polar atlas) |
+| Size | 10,000 queries (3.25M aa) x 50,000 targets (16.06M aa) |
 | Reference | diamond blastp (DIAMOND 2.1.11) |
-| Agreement | High agreement |
-| Top hit agreement | 0.9980 |
-| Rust wall time | 0.3 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.34 s |
-| Comparator time ÷ Rust time | 1.13× |
+| Agreement | High agreement on the reported metric |
+| Top hit agreement | 0.9999 |
+| Rust wall time | 1.6242 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 2.9359 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.81x |
 
-499 of 500 top hits agreed, while all-hit recall was 622 of 652. Index creation took 0.17 s in Rust and 0.03 s in DIAMOND.
+Combined Perf 1 AVX2 16-wide i16 banded Gotoh + PSHUFB BLOSUM62 + parallel radix CSR makedb (3.21x faster) with Parity-Fix 5 seed-only soft-masking, calibrated SEG (1.9% rate), and aligned-span CBS. Warm-cache n=3 interleaved at 4 threads on 10,000 x 50,000 real Polar proteins (-e 1e-5 -k 25): top-hit agreement 0.9999 (9,991/9,992), pident MAE 0.51%, bitscore MAE 16.2, non-self recall 0.8421 (all-pair 0.8623; --sensitive w9 reaches 0.8844 / 0.8992); median 1.6242s vs diamond blastp 2.1.11 2.9359s (1.81x faster).
 
-[Benchmark record 58 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1043)
+[Benchmark record 58](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1497)
 
 ## Dependencies: upstream vs Rust
 

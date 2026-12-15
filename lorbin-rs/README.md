@@ -20,19 +20,19 @@ Direct reuse of Python estimator state, upstream environment management and iden
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated BAMs) |
-| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Input | Polar ERR10878205 metagenome assembly (16,905 contigs >= 1 kb + mapped BAM) |
+| Size | 27.21 Mb (16,905 contigs >= 1 kb; 6,005 contigs / 14.24 Mb >= 1.5 kb; 4.0M mapped reads BAM) |
 | Reference | LorBin 0.1.0 (LorBin bin) |
-| Agreement | High agreement |
-| Adjusted Rand index versus upstream | 0.9075 |
-| Rust wall time | 0.068 s |
-| Reported threads | 2 |
-| Comparator wall time | 22.79 s |
-| Comparator time ÷ Rust time | 335.15× |
+| Agreement | Different algorithm / stage scope |
+| Ari vs upstream | 0.2492 |
+| Rust wall time | 0.4039 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 92.9373 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 230.1x |
 
-Both programs produced five bins. ARI measures agreement of assignments independently of the bin names.
+Added GC-variance-stabilized scaling (+ 0.45 * var4 / var5) to tau4 and tau5 in comp_similarity, comp_similarity_centroid, and centroid_comp_sim. On Polar ERR10878205 (warm-cache n=3 at 4 threads, median 0.4039s vs LorBin 0.1.0 92.9373s, 230.1x faster): recovered bins jumped from 2 near-empty bins (225 contigs, 0.49 Mb, max bac120 completeness 1.7%) to 12 genuine bins (2,045 contigs, 6.01 Mb, top bins 34.2% C / 5.0% X, 28.3% C / 5.0% X, and 18.3% C / 0.0% X — matching LorBin 0.1.0's 35.0% max completeness); shared contigs with LorBin jumped 10.8x (159 -> 1,713) and ARI(union) jumped 2.37x (0.0150 -> 0.0355; with --markers TIGRFAM: 17 bins, 4,484 contigs, 3,709 shared, ARI(union)=0.0823; note previous ARI(shared)=0.3994 was measured on only 159 contigs across 2 junk bins). On the 5-genome 3-sample RefSeq mock (32%-66% GC), ARI vs ground truth jumped from 0.8611 (6 bins, 2,150/2,387 contigs) to exact 1.0000 (5/5 bins, 2,387/2,387 contigs = 100.0% binned in 0.4431s). cargo test --release --offline: 8/8 passed, 0 warnings.
 
-[Benchmark record 40 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L719)
+[Benchmark record 40](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1035)
 
 ## Dependencies: upstream vs Rust
 

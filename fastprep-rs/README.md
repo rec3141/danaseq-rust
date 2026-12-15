@@ -30,16 +30,16 @@ A fastp-compatible HTML dashboard, JVM controls and a complete implementation of
 | Input | Real polar metagenome Illumina paired-end reads (ERR10878205, 500k pairs) |
 | Size | 500,000 PE pairs (1,000,000 reads, 338 MB FASTQ) |
 | Reference | fastp 1.4.0 |
-| Agreement | High agreement on the reported metric |
-| Surviving read id jaccard | 0.9570 |
-| Rust wall time | 3.7695 s (median of 3 warm-cache interleaved replicates) |
+| Agreement | Near-exact on the reported metric |
+| Surviving read id jaccard | 0.9977 |
+| Rust wall time | 1.5338 s (median of 3 warm-cache interleaved replicates) |
 | Reported threads | 4 |
-| Upstream wall time | 7.7576 s (median of 3 warm-cache interleaved replicates) |
-| Speedup | 2.06x |
+| Upstream wall time | 3.8160 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 2.49x |
 
-Matched PE adapter trimming + 5'/3' Q15 quality trimming + minlen 50 bp at 4 threads (fastprep-rs --no-dedupe --no-phix --no-entropy --qtrim 15 --qtrim-mode rl --minlen 50; fastp --detect_adapter_for_pe --cut_front --cut_tail -W 4 -M 15 -l 50 --disable_trim_poly_g). Surviving pairs: 497,953 (147.56 Mb) vs 476,643 (141.55 Mb); 476,596 shared pairs (99.99% of fastp surviving pairs retained by fastprep-rs; Jaccard 0.95702). On shared pairs: 99.97% R1 / 99.95% R2 substring-consistent trims, 74.6% R1 / 70.2% R2 exact match, mean length diff 0.34 bp R1 / 0.41 bp R2; extra ~21.3k pairs dropped by fastp come from fastp's default -u 40 unqualified-base filter and Mott vs 4-bp sliding-window trimming. 2.06x faster.
+Added fastp-compatible default per-read quality (-q 15 -u 40) and N-base (-n 5) filters. Warm-cache n=3 interleaved at 4 threads on 500k real Polar PE pairs (ERR10878205, 338 MB FASTQ): surviving read-ID Jaccard vs fastp 1.4.0 rose from 0.9570 to 0.9977 (476,509 shared; 477,461 vs 476,643 pairs; 141.51 Mb vs 141.55 Mb = 99.97% total bases; 99.97% R1 / 99.95% R2 substring-consistent trims); median 1.5338s vs 3.8160s (2.49x faster).
 
-[Benchmark record 27 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L515)
+[Benchmark record 27](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L697)
 
 ## Dependencies: upstream vs Rust
 

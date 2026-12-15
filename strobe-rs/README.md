@@ -27,19 +27,19 @@ Long-read splice alignment, a full SAM postprocessing suite and guaranteed compa
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 10,000 real paired reads mapped to 200 megahit contigs (ERR15799235.megahit.fasta) |
-| Size | 200 contigs (1,069,372 bp); 10,000 paired reads (20,000 mates) |
-| Reference | strobealign |
-| Agreement | High agreement |
-| Contig agreement among jointly mapped mates (%) | 97.77 |
-| Rust wall time | 0.2171 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.6703 s |
-| Comparator time ÷ Rust time | 3.09× |
+| Input | Real Polar ERR10878205 250,000 paired-end reads mapped to ERR10878205 >=1 kb assembly |
+| Size | 16,905 contigs (27.21 Mb); 250,000 paired reads (500,000 mates, 173 MB FASTQ) |
+| Reference | strobealign (0.16.1) |
+| Agreement | High agreement on the reported metric |
+| M50 recall pct | 94.81 |
+| Rust wall time | 2.4631 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 3.3754 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.37x |
 
-483 of 494 jointly mapped mates agreed on contig. Rust mapped 494 mates and strobealign mapped 1,565. Among upstream alignments with at least 50 matched bases, Rust recovered 490 of 654.
+Fixed randstrobe 48+16 bit partial strobe-1 fallback + upgraded 24-seed 9-mer Bloom mate rescue. Warm-cache n=3 interleaved at 4 threads on 250k real Polar PE pairs vs ERR10878205 (27.21 Mb): M>=50 recall vs strobealign 0.16.1 rose from 61.40% to 94.81% (34,473 vs 34,718 = 99.29% count), both-MAPQ>=20 contig agreement 97.06%, same-contig-or-equal/higher-AS 97.13%, shared contig 86.06% (71.1% of diffs are MAPQ==0 duplicate-contig ties); median 2.4631s vs 3.3754s (1.37x faster).
 
-[Benchmark record 68 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1223)
+[Benchmark record 68](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1776)
 
 ## Dependencies: upstream vs Rust
 

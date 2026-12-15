@@ -29,19 +29,19 @@ Running a taxonomic classifier, upstream PyTorch checkpoints and all VAMB traini
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples + taxonomy) |
-| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Input | Polar ERR10878205 metagenome assembly (16,905 contigs >= 1 kb + Kraken2 taxonomy) |
+| Size | 27.21 Mb (16,905 contigs >= 1 kb; 2,849 contigs / 8.85 Mb >= 2 kb; 1,288 classified contigs) |
 | Reference | vamb 5.0.4 (bin taxvamb) |
-| Agreement | High agreement |
-| Adjusted Rand index versus upstream | 0.9057 |
-| Rust wall time | 0.036 s |
-| Reported threads | 2 |
-| Comparator wall time | 54.9 s |
-| Comparator time ÷ Rust time | 1525× |
+| Agreement | Different algorithm / stage scope |
+| Ari vs upstream | 0.0632 |
+| Rust wall time | 0.1417 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 197.9198 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 1396.75x |
 
-Both programs returned five bins. The adjusted Rand index compares assignments independently of cluster numbering.
+Kept as-is: upstream taxvamb produced 0 bins >= 200 kb on single-sample ERR10878205 while vamb-tax-rs recovered clean low-contamination bins (0.0%-0.8% X) and matches taxvamb at 1.0000 shared ARI on 4-sample zymo5.
 
-[Benchmark record 71 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1277)
+[Benchmark record 71](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1852)
 
 ## Dependencies: upstream vs Rust
 

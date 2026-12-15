@@ -30,16 +30,16 @@ PyTorch checkpoint interchange, GPU dispatch and taxonomy-guided training within
 | Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples) |
 | Size | 7.50 Mb (542 contigs >= 4 kb) |
 | Reference | vamb 5.0.4 (bin default) |
-| Agreement | High agreement |
-| Adjusted Rand index versus upstream | 0.8287 |
-| Rust wall time | 0.295 s |
+| Agreement | High agreement on the reported metric |
+| Ari vs upstream | 0.8287 |
+| Rust wall time | 0.2950 s |
 | Reported threads | 2 |
-| Comparator wall time | 24.073 s |
-| Comparator time ÷ Rust time | 81.6× |
+| Upstream wall time | 24.0730 s |
+| Speedup | 81.6x |
 
-Both runs produced five bins. The adjusted Rand index measures agreement on contig assignments.
+Both run with -m 2000 --minfasta 200000 and 2 threads; both produced 5 bins. vamb binned 485/542 contigs (6.77 Mb, purity=0.9876, ARI_vs_truth=0.8330) in 24.073s vs vamb-rs 507/542 contigs (7.07 Mb, purity=0.9980, ARI_vs_truth=0.9074) in 0.295s (81.6x faster). 469 shared contigs (6.56 Mb, 96.8% of upstream bp), ARI(shared)=0.9738, ARI(all)=0.8287.
 
-[Benchmark record 70 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1259)
+[Benchmark record 70](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1834)
 
 ## Dependencies: upstream vs Rust
 

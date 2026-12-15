@@ -41,7 +41,7 @@ BUSCO auto-lineage orchestration, its full gene predictor toolchain and automati
 
 Head-to-head interleaved n=2 benchmark (8 threads, page-cache warmed, lineage pre-downloaded and timed strictly offline) comparing busco-euk-rs assess -m genome (built-in 72-marker eukaryota_core72 ODB) vs upstream BUSCO 6.1.0 -m genome --metaeuk --offline -l eukaryota_odb10 (255 markers, MetaEuk 7.bba0d80 + HMMER 3.4). Completeness agreed within 2.03 percentage points MAE despite the 72 vs 255 marker-set difference: Saccharomyces cerevisiae C:95.8% [S:95.8%, D:0.0%], F:4.2%, M:0.0% (n=72) vs BUSCO C:93.7% [S:92.9%, D:0.8%], F:0.8%, M:5.5% (n=255), deltaC=+2.13 pp; Ostreococcus tauri C:81.9% [S:80.6%, D:1.4%], F:5.6%, M:12.5% (n=72) vs BUSCO C:80.0% [S:79.2%, D:0.8%], F:5.9%, M:14.1% (n=255), deltaC=+1.94 pp. Median offline wall time: 18.131s vs 276.875s (15.27x speedup).
 
-[Benchmark record 17 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L306)
+[Benchmark record 17](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L434)
 
 ## Dependencies: upstream vs Rust
 

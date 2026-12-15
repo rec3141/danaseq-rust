@@ -27,19 +27,19 @@ CheckM’s full reference-tree lineage workflow, tree placement and interactive 
 
 | Measurement | Result |
 | --- | --- |
-| Input | 5 polar MAGs from polar41_bins (binette_rs_0001..0005) |
-| Size | 5 MAGs (2,094 contigs, 11.73 Mbp) |
+| Input | 10 real Polar MAGs (shared HMMER domtblout vs CheckM 1.2.3 qa) |
+| Size | 10 Polar MAGs (26.35 Mb) |
 | Reference | checkm (CheckM v1.2.3 taxonomy_wf domain Bacteria) |
-| Agreement | High agreement |
-| Completeness MAE (%) | 1.24 |
-| Rust wall time | 13.69 s |
-| Reported threads | 2 |
-| Comparator wall time | 71.69 s |
-| Comparator time ÷ Rust time | 5.24× |
+| Agreement | Exact on the reported metric |
+| Shared domtblout mae pct | 0.0000 (10/10 exact) |
+| Rust wall time | 0.1749 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 0.9591 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 5.48x |
 
-Scoring alone took 0.12 s. End-to-end mean absolute errors were 1.236 percentage points for completeness and 1.376 for contamination.
+Embedded CheckM1's 703 non-marker Pfam clan competitors across 36 shared clans and matched (full_evalue, i_evalue) clan filtering. Warm-cache n=3 interleaved at 4 threads on 10 real Polar MAGs with shared CheckM 1.2.3 domtblout: exact 0.0000% Completeness MAE and 0.0000% Contamination MAE (10/10 MAGs identical to 2 decimal places); median 0.1749s vs checkm qa 0.9591s (5.48x faster).
 
-[Benchmark record 18 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L323)
+[Benchmark record 18](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L461)
 
 ## Dependencies: upstream vs Rust
 

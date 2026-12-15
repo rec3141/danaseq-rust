@@ -73,7 +73,7 @@ SCAN OPTIONS:
   --index <PATH>          Optional .rrnaidx index (omitting uses built-in universal 16S/23S/5S profiles)
   --kingdom <all|bac|arc|euk> Built-in kingdom profiles [default: all]
   --no-builtin-5s         Disable built-in 5S PWM detection
-  --min-completeness <F>  Minimum gene completeness fraction [default: 0.15]
+  --min-completeness <F>  Minimum gene completeness fraction [default: 0.25]
   --evalue <FLOAT>        Maximum e-value threshold for built-in scan [default: 1e-6]
   --gff <PATH>            Write GFF3 coordinates (stdout if omitted and no other outputs)
   --summary <PATH>        Write per-MAG MIMAG rRNA completeness summary (TSV or .json)

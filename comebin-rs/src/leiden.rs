@@ -446,9 +446,8 @@ fn collect_bins(labels: &[usize], lengths: &[usize], min_bin_bp: usize) -> Vec<V
     out
 }
 
-/// Evaluates an unsupervised embedding-cohesion score for a single bin with a per-bin
-/// fragmentation penalty so clean genomes are not over-split while chimeric blobs are split.
-fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> f64 {
+/// Evaluates embedding cohesion (length-weighted mean cosine to centroid) for a bin.
+fn bin_embedding_cohesion(members: &[usize], lengths: &[usize], emb: &[f32]) -> (usize, f64) {
     let mut bp = 0usize;
     let mut centroid = [0.0f64; EMB_DIM];
     for &i in members {
@@ -464,7 +463,7 @@ fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> 
         sq += v * v;
     }
     if sq <= 1e-12 {
-        return 0.0;
+        return (bp, 0.0);
     }
     let inv = sq.sqrt().recip();
     let mut c32 = [0.0f32; EMB_DIM];
@@ -478,9 +477,15 @@ fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> 
         let cos = dot64(e, &c32).clamp(0.0, 1.0) as f64;
         w_cos += (lengths[i] as f64) * cos;
     }
-    let cohesion = w_cos / (bp.max(1) as f64);
+    (bp, w_cos / (bp.max(1) as f64))
+}
 
-    // Penalize implausibly large bacterial mega-bins (> 8 Mb) while penalizing fragmentation.
+/// Evaluates an unsupervised embedding-cohesion + biological size score for a single bin.
+fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> f64 {
+    let (bp, cohesion) = bin_embedding_cohesion(members, lengths, emb);
+    if cohesion <= 0.0 {
+        return 0.0;
+    }
     let size_penalty = if bp <= 8_000_000 {
         1.0
     } else {
@@ -491,9 +496,10 @@ fn unsupervised_bin_score(members: &[usize], lengths: &[usize], emb: &[f32]) -> 
 }
 
 /// Evaluates a candidate bin list either via single-copy marker quality (when markers are present)
-/// or via unsupervised embedding cohesion + biological size prior.
+/// or via size-penalized graph modularity + internal cohesion (when markers are absent).
 /// Returns `f64::NEG_INFINITY` for an empty bin list so empty partitions never beat non-empty ones.
 fn score_bins(
+    graph: &CsrGraph,
     bins: &[Vec<usize>],
     lengths: &[usize],
     emb: &[f32],
@@ -502,14 +508,70 @@ fn score_bins(
     if bins.is_empty() {
         return f64::NEG_INFINITY;
     }
+    // Compute size-penalized graph modularity Q over kept bins (used for unsupervised
+    // scoring and as a fragmentation regularizer when markers are present).
+    let graph_q = if graph.total_weight > 0.0 {
+        let mut node_bin = vec![usize::MAX; graph.n];
+        for (bi, b) in bins.iter().enumerate() {
+            for &u in b {
+                if u < graph.n {
+                    node_bin[u] = bi;
+                }
+            }
+        }
+        let two_m = graph.total_weight;
+        let mut q_sum = 0.0f64;
+        for (bi, b) in bins.iter().enumerate() {
+            let mut e_in_dir = 0.0f64;
+            let mut w_deg = 0.0f64;
+            for &u in b {
+                if u >= graph.n {
+                    continue;
+                }
+                w_deg += graph.degrees[u];
+                for idx in graph.offsets[u]..graph.offsets[u + 1] {
+                    let v = graph.nbrs[idx];
+                    if node_bin[v] == bi {
+                        e_in_dir += graph.weights[idx] as f64;
+                    }
+                }
+            }
+            let (bp, cohesion) = bin_embedding_cohesion(b, lengths, emb);
+            let q_b = (e_in_dir / two_m) - (w_deg / two_m).powi(2);
+            let internal_frac = if w_deg > 1e-12 {
+                (e_in_dir / w_deg).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let size_pen = if bp <= 8_000_000 {
+                1.0
+            } else {
+                (8_000_000.0 / (bp as f64)).powf(1.5)
+            };
+            let coh_term = 0.15 * (w_deg / two_m) * (internal_frac - 0.5) * cohesion;
+            q_sum += size_pen * (q_b + coh_term) - 0.002;
+        }
+        q_sum
+    } else {
+        0.0
+    };
+
     if !markers.is_empty() {
         let mut scratch = vec![0u16; markers.n_unique_markers];
         let mut total = 0.0f64;
+        let mut n_shards = 0usize;
         for b in bins {
             let st = markers.eval_bin(b, &mut scratch);
             total += MarkerIndex::bin_quality_score(&st);
+            if st.completeness < 0.35 {
+                n_shards += 1;
+            }
         }
-        total
+        // Regularize with graph modularity and penalize marker-poor orphan shards so
+        // resolutions that split ribosomal-operon cores away from the rest of a genome lose.
+        total + 4.0 * graph_q - 0.25 * (n_shards as f64)
+    } else if graph.total_weight > 0.0 {
+        graph_q
     } else {
         let mut total = 0.0f64;
         for b in bins {
@@ -584,7 +646,7 @@ pub fn cluster_with_resolution_selection(
                             rseed,
                         )
                     };
-                    let sc_val = score_bins(&refined_bins, lengths, emb, markers);
+                    let sc_val = score_bins(graph, &refined_bins, lengths, emb, markers);
                     sl[li] = (refined_bins, splits, sc_val);
                 }
             });
@@ -666,7 +728,7 @@ fn split_contaminated_bins_markers(
         let needs_split = depth < 4
             && total_bp >= 2 * min_bin_bp
             && members.len() >= 2
-            && (parent_stats.contamination > 0.05 && parent_stats.cross_contig_dups >= 3);
+            && (parent_stats.contamination > 0.15 && parent_stats.cross_contig_dups >= 5);
 
         if !needs_split {
             final_bins.push(members);
@@ -731,17 +793,61 @@ fn split_contaminated_bins_markers(
                     .filter(|(c, g)| g_bp[*c] >= min_bin_bp && !g.is_empty())
                     .map(|(_, g)| g)
                     .collect();
-                if kept.is_empty() {
+                if kept.len() < 2 {
                     continue;
                 }
-                if kept.len() == 1 && kept[0].len() == members.len() {
+                let retained_bp: usize = kept
+                    .iter()
+                    .flat_map(|ch| ch.iter())
+                    .map(|&cid| lengths[cid])
+                    .sum();
+                if retained_bp * 100 < total_bp * 65 {
                     continue;
                 }
 
-                let mut sc = -0.03 * (kept.len().saturating_sub(1) as f64);
+                // Require a genuine graph cut on the unsharpened induced subgraph so densely
+                // connected single genomes are not arbitrarily bisected by marker noise.
+                let mut cut_w = 0.0f64;
+                let mut sub_w = 0.0f64;
+                for lu in 0..sub_raw.n {
+                    let cu = labels[lu];
+                    for idx in sub_raw.offsets[lu]..sub_raw.offsets[lu + 1] {
+                        let lv = sub_raw.nbrs[idx];
+                        let w = sub_raw.weights[idx] as f64;
+                        sub_w += w;
+                        if labels[lv] != cu {
+                            cut_w += w;
+                        }
+                    }
+                }
+                let cut_limit = if parent_stats.contamination >= 0.40 {
+                    0.50
+                } else {
+                    0.35
+                };
+                if sub_w > 0.0 && (cut_w / sub_w) > cut_limit {
+                    continue;
+                }
+
+                let mut sc = -0.05 * (kept.len().saturating_sub(1) as f64);
+                let mut meaningful_children = 0usize;
+                let mut sum_child_comp = 0.0f64;
                 for child in &kept {
                     let cst = markers.eval_bin(child, scratch);
+                    if cst.completeness >= 0.25 {
+                        meaningful_children += 1;
+                    }
+                    sum_child_comp += cst.completeness;
                     sc += MarkerIndex::bin_quality_score(&cst);
+                }
+                if meaningful_children < 2 {
+                    continue;
+                }
+                // Splitting a chimeric merge must genuinely recover duplicated genome copies
+                // rather than chopping a single genome in half to shave off a few paralogs.
+                let min_comp_gain = (0.5 * parent_stats.contamination).clamp(0.10, 0.35);
+                if sum_child_comp < parent_stats.completeness + min_comp_gain {
+                    continue;
                 }
                 if sc > *best_score {
                     *best_score = sc;
@@ -1034,15 +1140,23 @@ mod tests {
         }
         let empty_markers = MarkerIndex::empty(n);
 
+        let mut edges = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                edges.push(Edge { u: i, v: j, w: 1.0 });
+            }
+        }
+        let g = CsrGraph::from_edges(n, &edges);
+
         // Empty partition must score NEG_INFINITY so it never beats a non-empty partition.
         assert_eq!(
-            score_bins(&[], &lengths, &emb, &empty_markers),
+            score_bins(&g, &[], &lengths, &emb, &empty_markers),
             f64::NEG_INFINITY
         );
 
         // A clean 0.5 Mb genome with high cohesion must score strictly positive.
         let clean_bin = vec![(0..n).collect::<Vec<usize>>()];
-        let clean_score = score_bins(&clean_bin, &lengths, &emb, &empty_markers);
+        let clean_score = score_bins(&g, &clean_bin, &lengths, &emb, &empty_markers);
         assert!(
             clean_score > 0.0,
             "expected positive unsupervised score for clean 0.5 Mb bin, got {}",
@@ -1051,7 +1165,7 @@ mod tests {
 
         // Splitting a clean homogeneous bin into two halves must score lower than keeping it whole.
         let split_bins = vec![(0..5).collect::<Vec<usize>>(), (5..10).collect::<Vec<usize>>()];
-        let split_score = score_bins(&split_bins, &lengths, &emb, &empty_markers);
+        let split_score = score_bins(&g, &split_bins, &lengths, &emb, &empty_markers);
         assert!(
             clean_score > split_score,
             "expected unsplit ({}) > over-split ({})",

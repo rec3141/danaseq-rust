@@ -726,14 +726,41 @@ impl Tree {
         }
     }
 
-    fn swap_nni_neighbors(&mut self, p: usize, v: usize, b_node: usize, c_node: usize) {
-        // Detach b_node from p, attach c_node to p.
+    pub(crate) fn swap_nni_neighbors(&mut self, p: usize, v: usize, b_node: usize, c_node: usize) {
+        let len_pb = self.nodes[p]
+            .neighbors
+            .iter()
+            .find(|e| e.to == b_node)
+            .map(|e| e.len)
+            .unwrap_or(0.0);
+        let sup_pb = self.nodes[p]
+            .neighbors
+            .iter()
+            .find(|e| e.to == b_node)
+            .and_then(|e| e.support);
+        let len_vc = self.nodes[v]
+            .neighbors
+            .iter()
+            .find(|e| e.to == c_node)
+            .map(|e| e.len)
+            .unwrap_or(0.0);
+        let sup_vc = self.nodes[v]
+            .neighbors
+            .iter()
+            .find(|e| e.to == c_node)
+            .and_then(|e| e.support);
+
+        // Detach b_node from p, attach c_node to p preserving c_node's edge length/support.
         if let Some(e) = self.nodes[p].neighbors.iter_mut().find(|e| e.to == b_node) {
             e.to = c_node;
+            e.len = len_vc;
+            e.support = sup_vc;
         }
-        // Detach c_node from v, attach b_node to v.
+        // Detach c_node from v, attach b_node to v preserving b_node's edge length/support.
         if let Some(e) = self.nodes[v].neighbors.iter_mut().find(|e| e.to == c_node) {
             e.to = b_node;
+            e.len = len_pb;
+            e.support = sup_pb;
         }
         // Update reverse pointers on b_node and c_node.
         if let Some(e) = self.nodes[b_node].neighbors.iter_mut().find(|e| e.to == p) {

@@ -74,7 +74,7 @@ impl Default for PredictConfig {
             min_length_aa: 20,
             min_intron: 30,
             max_intron: 10_000,
-            metaeuk_tcov: 0.6,
+            metaeuk_tcov: 0.5,
             metaeuk_eval: 1e-4,
             allow_gc_ag: true,
             threads: 1,

@@ -184,23 +184,41 @@ pub struct ClusterStats {
 /// cluster size and ascending representative index.
 pub fn summarize_clusters(db: &SeqDb, out: &ClusterOutput) -> ClusterStats {
     let n = db.len();
-    let mut by_rep: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (i, &r) in out.rep_of.iter().enumerate() {
-        by_rep.entry(r).or_default().push(i as u32);
+    let mut counts = vec![0u32; n];
+    let mut n_clusters = 0usize;
+    for &r in &out.rep_of {
+        let c = &mut counts[r as usize];
+        if *c == 0 {
+            n_clusters += 1;
+        }
+        *c += 1;
     }
 
-    let mut clusters: Vec<(u32, Vec<u32>)> = by_rep
-        .into_iter()
-        .map(|(rep, mut members)| {
-            // Put representative first, followed by members in ascending seq_id order.
-            members.sort_unstable();
-            if let Some(pos) = members.iter().position(|&x| x == rep) {
-                members.swap(0, pos);
-                members[1..].sort_unstable();
+    let mut rep_to_slot = vec![u32::MAX; n];
+    let mut clusters: Vec<(u32, Vec<u32>)> = Vec::with_capacity(n_clusters);
+    for (i, &r) in out.rep_of.iter().enumerate() {
+        let r_idx = r as usize;
+        let slot = rep_to_slot[r_idx];
+        let slot_idx = if slot == u32::MAX {
+            let s = clusters.len();
+            rep_to_slot[r_idx] = s as u32;
+            clusters.push((r, Vec::with_capacity(counts[r_idx] as usize)));
+            s
+        } else {
+            slot as usize
+        };
+        clusters[slot_idx].1.push(i as u32);
+    }
+
+    // Members arrive in ascending `seq_id` order; rotate the representative to index 0
+    // when it is not already the smallest member index.
+    for (rep, members) in &mut clusters {
+        if members.len() > 1 && members[0] != *rep {
+            if let Some(pos) = members.iter().position(|&x| x == *rep) {
+                members[..=pos].rotate_right(1);
             }
-            (rep, members)
-        })
-        .collect();
+        }
+    }
 
     clusters.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 

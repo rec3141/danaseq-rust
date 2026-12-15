@@ -39,17 +39,17 @@ The Java BBMap disk index and the complete JVM-based mapping and memory controls
 | --- | --- |
 | Input | ERR15799235 interleaved 10,000 read pairs binned against 5 polar MAGs (binette_rs_0001,0005,0006,0008,0009) |
 | Size | 20,000 reads (3.02 Mb) vs 5 MAGs (4.54 Mb) |
-| Reference | BBTools 39.91, bbsplit.sh |
-| Agreement | Near-exact agreement |
-| Read assignment exact match (%) | 99.88 |
-| Rust wall time | 0.576 s |
+| Reference | bbsplit.sh |
+| Agreement | Near-exact on the reported metric |
+| Read assignment exact match pct | 99.88 |
+| Rust wall time | 0.5760 s |
 | Reported threads | 2 |
-| Comparator wall time | 5.846 s |
-| Comparator time ÷ Rust time | 10.15× |
+| Upstream wall time | 5.8460 s |
+| Speedup | 10.15x |
 
-19,976 of 20,000 assignments agreed. Among 436 reads assigned by both tools, 428 went to the same bin.
+BBTools 39.91 (nodisk=t). 19,976/20,000 (99.88%) exact read-to-bin assignment; 428/436 (98.17%) identical bin among co-assigned reads; refstats assignedReads [176,18,40,144,58] vs [184,16,40,150,62] (Pearson r=0.999807). Also tested seal (0.409s vs 0.940s, mapped 444 vs 456).
 
-[Benchmark record 9 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L161)
+[Benchmark record 9](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L217)
 
 ## Dependencies: upstream vs Rust
 

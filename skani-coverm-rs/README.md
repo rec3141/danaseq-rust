@@ -28,19 +28,19 @@ Native skani sketch interchange, automatic mapping of raw reads and the complete
 
 | Measurement | Result |
 | --- | --- |
-| Input | 10 polar MAGs (polar41_bins/ binette_rs_0001..0005, err_binette_001..005) for skani; 10,000-read sorted BAM on 200 contigs for coverm |
-| Size | 10 polar MAGs (7 aligned pairs); 200 contigs / 10,000 mapped reads |
-| Reference | skani; coverm |
-| Agreement | Near-exact agreement |
-| Pearson correlation of mean coverage | 1.0000 |
-| Rust wall time | 0.1313 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.1074 s |
-| Comparator time ÷ Rust time | 0.82× |
+| Input | 50 real Polar MAGs (125.6 MB) for skani triangle -E; ERR10878205 >=1 kb assembly (16,905 contigs) + 500,000 mapped reads sorted BAM for coverm contig |
+| Size | 50 Polar MAGs (125.6 MB); 16,905 contigs (27.21 Mb) / 500,000 mapped reads (50 MB BAM) |
+| Reference | skani 0.3.0; coverm 0.7.0 |
+| Agreement | Near-exact on the reported metric |
+| Coverm mean pearson r | 0.9981 |
+| Rust wall time | 0.2851 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 0.4589 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.61x |
 
-The two times combine ANI and coverage tests. The ANI step took 0.1099 s versus 0.0859 s and had an ANI correlation of 0.997193. Coverage took 0.0214 s versus 0.0215 s.
+Optimized zero-dependency skani-coverm-rs (single-open zero-copy FASTA scanning, LPT parallel scheduling, AVX2+BMI2 2-bit DNA decoder + 8-wide fmix32 hashing with bit-identical scalar fallback, 256-bucket marker pre-screen). Warm-cache n=3 interleaved at 4 threads: skani triangle -E on 50 Polar MAGs (125.6 MB) median 0.0899s vs skani 0.3.0 0.1574s (1.75x faster; ANI Pearson r=0.999977); coverm contig on 16,905 contigs / 500k BAM median 0.1952s vs coverm 0.7.0 0.2739s (1.40x faster; mean depth r=1.000000, MAE=0.000000). Combined median 0.2851s vs 0.4589s (1.61x faster).
 
-[Benchmark record 66 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1187)
+[Benchmark record 66](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1718)
 
 ## Dependencies: upstream vs Rust
 

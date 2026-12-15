@@ -784,7 +784,7 @@ fn write_synthetic_hmmer3_profile(name: &str, consensus: &str) -> String {
 
 #[test]
 fn test_plan7_multidomain_and_biased_fusion_null2_scoring() {
-    use kofam_emapper_rs::dp::{evaluate_hit_full, DpWorkspace};
+    use kofam_emapper_rs::dp::{evaluate_hit_full, evaluate_hit_full_scalar, DpWorkspace};
     use kofam_emapper_rs::fasta::encode_aa;
     use kofam_emapper_rs::hmm::{parse_hmm_reader, Profile};
 
@@ -805,6 +805,40 @@ fn test_plan7_multidomain_and_biased_fusion_null2_scoring() {
     let ev_s = evaluate_hit_full(&prof, &single, 10, true, None, &mut ws);
     let ev_b = evaluate_hit_full(&prof, &fusion_biased, 10, true, None, &mut ws);
     let ev_t = evaluate_hit_full(&prof, &tandem, 10, true, None, &mut ws);
+
+    // Verify AVX2+FMA probability-space Forward/Backward matches scalar log-space reference tightly.
+    for (label, seq, fast) in [
+        ("single", &single, &ev_s),
+        ("biased", &fusion_biased, &ev_b),
+        ("tandem", &tandem, &ev_t),
+    ] {
+        let ref_ev = evaluate_hit_full_scalar(&prof, seq, 10, true, None, &mut ws);
+        assert_eq!(fast.env, ref_ev.env, "{label}: envelope count mismatch");
+        assert!(
+            (fast.raw_fwd_bits - ref_ev.raw_fwd_bits).abs() < 0.15,
+            "{label}: raw_fwd drift fast={:.4} vs scalar={:.4}",
+            fast.raw_fwd_bits,
+            ref_ev.raw_fwd_bits
+        );
+        assert!(
+            (fast.seq_score - ref_ev.seq_score).abs() < 0.15,
+            "{label}: seq_score drift fast={:.4} vs scalar={:.4}",
+            fast.seq_score,
+            ref_ev.seq_score
+        );
+        assert!(
+            (fast.dom_score - ref_ev.dom_score).abs() < 0.15,
+            "{label}: dom_score drift fast={:.4} vs scalar={:.4}",
+            fast.dom_score,
+            ref_ev.dom_score
+        );
+        assert!(
+            (fast.seq_bias - ref_ev.seq_bias).abs() < 0.15,
+            "{label}: seq_bias drift fast={:.4} vs scalar={:.4}",
+            fast.seq_bias,
+            ref_ev.seq_bias
+        );
+    }
 
     assert_eq!(ev_s.env, 1);
     assert_eq!(ev_b.env, 1);

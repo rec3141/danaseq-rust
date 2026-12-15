@@ -241,10 +241,29 @@ fn classify_from_features(
     };
     let min_sketch_hits: u32 = if q.dna_hashes.len() < 6 { 3 } else { 4 };
     if cfg.use_sketch && !q.dna_hashes.is_empty() {
-        for (i, &hits) in sketch_counts.iter().enumerate() {
+        for &hits in sketch_counts.iter() {
             if hits > best_sketch_hits {
                 best_sketch_hits = hits;
-                best_sketch_idx = Some(i);
+            }
+        }
+        if best_sketch_hits > 0 {
+            let mut best_comp = f32::INFINITY;
+            let mut best_len_diff = usize::MAX;
+            let q_len = q.dna_hashes.len();
+            for (i, &hits) in sketch_counts.iter().enumerate() {
+                if hits != best_sketch_hits {
+                    continue;
+                }
+                let cd = comp_distance(&q.spectrum, &db.refs[i].spectrum, q.valid_bp).total;
+                let len_diff = (db.refs[i].dna_sketch_len as usize).abs_diff(q_len);
+                if best_sketch_idx.is_none()
+                    || cd + 1e-6 < best_comp
+                    || ((cd - best_comp).abs() <= 1e-6 && len_diff < best_len_diff)
+                {
+                    best_sketch_idx = Some(i);
+                    best_comp = cd;
+                    best_len_diff = len_diff;
+                }
             }
         }
         if let Some(bi) = best_sketch_idx {
@@ -274,13 +293,30 @@ fn classify_from_features(
         vec![0u32; n_refs]
     };
     if cfg.use_ssu && q.ssu_kmers.len() >= 100 {
-        for (i, &hits) in ssu_counts.iter().enumerate() {
+        for &hits in ssu_counts.iter() {
             if hits > best_ssu_hits {
                 best_ssu_hits = hits;
-                best_ssu_idx = Some(i);
             }
         }
         if best_ssu_hits >= 15 {
+            let mut best_comp = f32::INFINITY;
+            let mut best_len_diff = usize::MAX;
+            let q_len = q.ssu_kmers.len();
+            for (i, &hits) in ssu_counts.iter().enumerate() {
+                if hits != best_ssu_hits {
+                    continue;
+                }
+                let cd = comp_distance(&q.spectrum, &db.refs[i].spectrum, q.valid_bp).total;
+                let len_diff = (db.refs[i].ssu_kmer_len as usize).abs_diff(q_len);
+                if best_ssu_idx.is_none()
+                    || cd + 1e-6 < best_comp
+                    || ((cd - best_comp).abs() <= 1e-6 && len_diff < best_len_diff)
+                {
+                    best_ssu_idx = Some(i);
+                    best_comp = cd;
+                    best_len_diff = len_diff;
+                }
+            }
             best_ssu_id = containment_to_ani(best_ssu_hits, q.ssu_kmers.len(), db.ssu_k as usize);
         } else {
             best_ssu_idx = None;

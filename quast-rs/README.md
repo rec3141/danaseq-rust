@@ -39,7 +39,7 @@ The entire QUAST external aligner pipeline, Icarus browser and all metaQUAST rep
 
 Bit-exact 22/22 (100.0%) agreement across all shared QUAST metrics at -m 500 -t 4: # contigs=16,905, Total length=27,209,580 bp, Largest contig=25,950 bp, N50=1,537, N90=1,067, auN=2,147.8, L50=5,589, L90=14,269, GC=62.90%, # N's per 100 kbp=0.00, and all length-threshold counts/totals (>=0 to >=50,000 bp). Upstream QUAST invoked with --no-plots --no-html --no-icarus (plus a distutils.version.LooseVersion shim for Python 3.13). 12.93x faster.
 
-[Benchmark record 59 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1175)
+[Benchmark record 59](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1526)
 
 ## Dependencies: upstream vs Rust
 

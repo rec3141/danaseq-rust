@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 use crate::fasta::ALPH_SIZE;
 use crate::hmm::{Align16U8, Align32F32, Align32U8, EvdStats, Profile, NEG_INF};
 
-const LN2: f64 = std::f64::consts::LN_2;
 const INV_LN2: f64 = std::f64::consts::LOG2_E;
 const INV_LN2_F32: f32 = std::f64::consts::LOG2_E as f32;
 
@@ -199,7 +198,19 @@ pub struct DpWorkspace {
     fb_fc: Vec<f32>,
     fb_be: Vec<f32>,
     p_align: Vec<f32>,
+    p_ins: Vec<f32>,
     p_j: Vec<f32>,
+
+    // Striped AVX2 probability-space Forward/Backward buffers (`(L+1) * q8` for FM/FI, `q8` for 1-row B).
+    fb_fm8: Vec<Align32F32>,
+    fb_fi8: Vec<Align32F32>,
+    fb_scales: Vec<f32>,
+    bwd_bm8: Vec<Align32F32>,
+    bwd_bi8: Vec<Align32F32>,
+    bwd_bd8: Vec<Align32F32>,
+    bwd_vm8: Vec<Align32F32>,
+    null2_pm8: Vec<Align32F32>,
+    null2_pm_scalar: Vec<f64>,
 }
 
 impl DpWorkspace {
@@ -241,7 +252,17 @@ impl DpWorkspace {
             fb_fc: Vec::new(),
             fb_be: Vec::new(),
             p_align: Vec::new(),
+            p_ins: Vec::new(),
             p_j: Vec::new(),
+            fb_fm8: Vec::new(),
+            fb_fi8: Vec::new(),
+            fb_scales: Vec::new(),
+            bwd_bm8: vec![Align32F32([0.0; 8]); q8.max(1)],
+            bwd_bi8: vec![Align32F32([0.0; 8]); q8.max(1)],
+            bwd_bd8: vec![Align32F32([0.0; 8]); q8.max(1)],
+            bwd_vm8: vec![Align32F32([0.0; 8]); q8.max(1)],
+            null2_pm8: vec![Align32F32([0.0; 8]); q8.max(1)],
+            null2_pm_scalar: vec![0.0_f64; m1],
         }
     }
 
@@ -264,6 +285,11 @@ impl DpWorkspace {
             self.vit_m8.resize(q8, Align32F32([NEG_INF; 8]));
             self.vit_i8.resize(q8, Align32F32([NEG_INF; 8]));
             self.vit_d8.resize(q8, Align32F32([NEG_INF; 8]));
+            self.bwd_bm8.resize(q8, Align32F32([0.0; 8]));
+            self.bwd_bi8.resize(q8, Align32F32([0.0; 8]));
+            self.bwd_bd8.resize(q8, Align32F32([0.0; 8]));
+            self.bwd_vm8.resize(q8, Align32F32([0.0; 8]));
+            self.null2_pm8.resize(q8, Align32F32([0.0; 8]));
         }
         if self.fwd_m_prev.len() < m1 {
             self.vit_m_prev.resize(m1, NEG_INF);
@@ -278,6 +304,7 @@ impl DpWorkspace {
             self.fwd_m_cur.resize(m1, NEG_INF);
             self.fwd_i_cur.resize(m1, NEG_INF);
             self.fwd_d_cur.resize(m1, NEG_INF);
+            self.null2_pm_scalar.resize(m1, 0.0);
         }
     }
 
@@ -299,6 +326,30 @@ impl DpWorkspace {
             self.fb_fc.resize(l + 1, NEG_INF);
             self.fb_be.resize(l + 1, NEG_INF);
             self.p_align.resize(l + 1, 0.0);
+            self.p_ins.resize(l + 1, 0.0);
+            self.p_j.resize(l + 1, 0.0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ensure_fb_avx2(&mut self, l: usize, q8: usize) {
+        let blocks = (l + 1) * q8;
+        if self.fb_fm8.len() < blocks {
+            self.fb_fm8.resize(blocks, Align32F32([0.0; 8]));
+            self.fb_fi8.resize(blocks, Align32F32([0.0; 8]));
+        }
+        if self.fb_scales.len() < l + 1 {
+            self.fb_scales.resize(l + 1, 1.0);
+        }
+        if self.fb_fn.len() < l + 1 {
+            self.fb_fn.resize(l + 1, 0.0);
+            self.fb_fb.resize(l + 1, 0.0);
+            self.fb_fe.resize(l + 1, 0.0);
+            self.fb_fj.resize(l + 1, 0.0);
+            self.fb_fc.resize(l + 1, 0.0);
+            self.fb_be.resize(l + 1, 0.0);
+            self.p_align.resize(l + 1, 0.0);
+            self.p_ins.resize(l + 1, 0.0);
             self.p_j.resize(l + 1, 0.0);
         }
     }
@@ -783,50 +834,40 @@ unsafe fn msv_sse2(
     MsvOutcome::Score(msv_bits)
 }
 
-/// Fast HMMER3-style composition bias filter score in bits (`p7_bg_FilterScore` essence).
-/// Uses a 2-state HMM comparing background `f` against model average composition `COMPO`.
+/// HMMER3 2-state composition bias filter score in bits (`p7_bg_FilterScore`).
+/// State 0 emits background `f` (log-odds `0.0`, exit `p01 = 1/L`);
+/// State 1 emits model average composition `COMPO` (`compo_lod`, exit `p10 = 8/(M+8)`).
+/// Shared geometric length factors `p1 = L/(L+1)` and exit `1 - p1` cancel against Null1.
 pub fn bias_filter_bits(prof: &Profile, seq: &[u8]) -> f64 {
     let l = seq.len();
-    if l == 0 {
+    if l == 0 || prof.length == 0 {
         return 0.0;
     }
     let lut = logsum_lut();
-    let lf = l as f64;
-    let t_loop = (lf / (lf + 3.0)).ln() as f32;
-    let t_move = (3.0 / (lf + 3.0)).ln() as f32;
-    let t_stay = (prof.length as f64 / (prof.length as f64 + 1.0)).ln() as f32;
-    let t_exit = (1.0 / (prof.length as f64 + 1.0)).ln() as f32;
-    let t_ej = (0.5_f64).ln() as f32;
+    let lf = (l as f64).max(2.0);
+    let mf = prof.length as f64;
+    let p01 = 1.0 / lf;
+    let p00 = 1.0 - p01;
+    let p10 = 8.0 / (mf + 8.0);
+    let p11 = 1.0 - p10;
 
-    let mut xn = 0.0_f32;
-    let mut xb = t_move;
-    let mut xm = NEG_INF;
-    let mut xj = NEG_INF;
-    let mut xc = NEG_INF;
+    let lp00 = p00.ln() as f32;
+    let lp01 = p01.ln() as f32;
+    let lp10 = p10.ln() as f32;
+    let lp11 = p11.ln() as f32;
 
+    // Start in background state 0 before residue 0 (equivalent to pi0 = 1 - 1/L, pi1 = 1/L).
+    let mut s0 = 0.0_f32;
+    let mut s1 = NEG_INF;
     for &a in seq {
         let sc = prof.compo_lod[a as usize];
-        let m_cur = logsumexp_fast(xb, xm + t_stay, lut) + sc;
-        let xe = m_cur + t_exit;
-        let j_cur = logsumexp_fast(xj + t_loop, xe + t_ej, lut);
-        let c_cur = logsumexp_fast(xc + t_loop, xe + t_ej, lut);
-        let n_cur = xn + t_loop;
-        let b_cur = logsumexp_fast(n_cur + t_move, j_cur + t_move, lut);
-        xm = m_cur;
-        xj = j_cur;
-        xc = c_cur;
-        xn = n_cur;
-        xb = b_cur;
+        let ns0 = logsumexp_fast(s0 + lp00, s1 + lp10, lut);
+        let ns1 = logsumexp_fast(s0 + lp01, s1 + lp11, lut) + sc;
+        s0 = ns0;
+        s1 = ns1;
     }
-    let tot = (xc + t_move) as f64;
-    let raw_bits = (tot - null1_nats(l)) * INV_LN2;
-    if raw_bits > 0.0 {
-        let omega = NULL2_OMEGA;
-        let corr = logsumexp_exact(0.0, omega.ln() + raw_bits * LN2) * INV_LN2;
-        corr.max(0.0)
-    } else {
-        0.0
-    }
+    let tot = logsumexp_exact(s0 as f64, s1 as f64);
+    (tot * INV_LN2).max(0.0)
 }
 
 /// Stage 2: Plan-7 Local Viterbi with AVX2 8-wide striped `f32` acceleration and exact scalar fallback.
@@ -981,7 +1022,6 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
     let tdd_ptr = prof.vit_tdd.as_ptr() as *const f32;
     let tbm_ptr = prof.vit_tbm.as_ptr() as *const f32;
     let em_base = prof.vit_em.as_ptr() as *const f32;
-    let ei_base = prof.vit_ei.as_ptr() as *const f32;
 
     #[inline(always)]
     unsafe fn shift_left_1_f32(v: __m256, neg: __m256) -> __m256 {
@@ -1009,7 +1049,6 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
 
     for &a in seq {
         let em_row = em_base.add((a as usize) * q8 * 8);
-        let ei_row = ei_base.add((a as usize) * q8 * 8);
         let xb_v = _mm256_set1_ps(x_b);
 
         let mut mp = shift_left_1_f32(_mm256_load_ps(m_ptr.add(q8 - 1) as *const f32), neg_v);
@@ -1034,14 +1073,12 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
             mv = _mm256_max_ps(mv, _mm256_add_ps(dp, _mm256_load_ps(tdm_ptr.add(off))));
             mv = _mm256_add_ps(mv, _mm256_load_ps(em_row.add(off)));
             _mm256_store_ps(m_ptr.add(q) as *mut f32, mv);
-            xe_v = _mm256_max_ps(xe_v, mv);
 
-            // I[i][k]
+            // I[i][k] (insert emission log-odds are hardwired to 0.0; node M & padding transitions are NEG_INF).
             let iv = _mm256_max_ps(
                 _mm256_add_ps(old_m, _mm256_load_ps(tmi_ptr.add(off))),
                 _mm256_add_ps(old_i, _mm256_load_ps(tii_ptr.add(off))),
             );
-            let iv = _mm256_add_ps(iv, _mm256_load_ps(ei_row.add(off)));
             _mm256_store_ps(i_ptr.add(q) as *mut f32, iv);
 
             // Initial pass for D[i][k] from M[i][k-1] and D[i][k-1].
@@ -1050,6 +1087,7 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
                 _mm256_add_ps(d_prev_d, _mm256_load_ps(tdd_ptr.add(off))),
             );
             _mm256_store_ps(d_ptr.add(q) as *mut f32, dv);
+            xe_v = _mm256_max_ps(xe_v, _mm256_max_ps(mv, dv));
             d_prev_m = mv;
             d_prev_d = dv;
 
@@ -1073,6 +1111,7 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
         while mask != 0 {
             let updated = _mm256_max_ps(cur_d, cand);
             _mm256_store_ps(d_ptr.add(q) as *mut f32, updated);
+            xe_v = _mm256_max_ps(xe_v, updated);
             q += 1;
             if q == q8 {
                 q = 0;
@@ -1083,11 +1122,6 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
             }
             cur_d = _mm256_load_ps(d_ptr.add(q) as *const f32);
             mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(cand, cur_d));
-        }
-
-        // Include final `D[i][k] -> E` transitions in `xe_v` (`t_DE = 1.0`, i.e., `+0.0`).
-        for q2 in 0..q8 {
-            xe_v = _mm256_max_ps(xe_v, _mm256_load_ps(d_ptr.add(q2) as *const f32));
         }
 
         let x_e = hmax_f32(xe_v);
@@ -1106,6 +1140,48 @@ unsafe fn viterbi_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
     (tot_nats - null1_nats(l)) * INV_LN2
 }
 
+/// Scoped per-thread MXCSR FTZ+DAZ guard that flushes `f32` subnormals to zero during
+/// probability-space AVX2 Forward/Backward DP, avoiding x86_64 microcode assist stalls
+/// while restoring the caller's exact MXCSR state on drop.
+#[cfg(target_arch = "x86_64")]
+struct FtzDazGuard {
+    saved: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl FtzDazGuard {
+    #[inline(never)]
+    unsafe fn enter() -> Self {
+        let mut saved: u32 = 0;
+        std::arch::asm!(
+            "stmxcsr [{}]",
+            in(reg) &mut saved,
+            options(nostack, preserves_flags),
+        );
+        let next = saved | 0x8040;
+        std::arch::asm!(
+            "ldmxcsr [{}]",
+            in(reg) &next,
+            options(nostack, preserves_flags),
+        );
+        Self { saved }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for FtzDazGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        unsafe {
+            std::arch::asm!(
+                "ldmxcsr [{}]",
+                in(reg) &self.saved,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// Stage 3a: Row-only Plan-7 Local Forward returning exact raw bitscore (`O(M)` memory).
 /// Uses AVX2+FMA probability-space 8-wide striped Forward when available, with exact scalar fallback.
 #[inline]
@@ -1118,6 +1194,7 @@ pub fn forward_score_fast(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let _ftz = unsafe { FtzDazGuard::enter() };
             let sc = unsafe { forward_avx2(prof, seq, ws) };
             if sc.is_finite() {
                 return sc;
@@ -1180,7 +1257,6 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
     let tdd_ptr = prof.fwd_tdd.as_ptr() as *const f32;
     let tbm_ptr = prof.fwd_tbm.as_ptr() as *const f32;
     let em_base = prof.fwd_em.as_ptr() as *const f32;
-    let ei_base = prof.fwd_ei.as_ptr() as *const f32;
 
     let mut x_n = 1.0_f32;
     let mut x_b = move_p;
@@ -1193,7 +1269,6 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
 
     for &a in seq {
         let em_row = em_base.add((a as usize) * q8 * 8);
-        let ei_row = ei_base.add((a as usize) * q8 * 8);
         let xb_v = _mm256_set1_ps(x_b);
 
         let mut mp = shift_l1_zero(_mm256_load_ps(m_ptr.add(q8 - 1) as *const f32), zero);
@@ -1216,14 +1291,13 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
             mv = _mm256_fmadd_ps(dp, _mm256_load_ps(tdm_ptr.add(off)), mv);
             mv = _mm256_mul_ps(mv, _mm256_load_ps(em_row.add(off)));
             _mm256_store_ps(m_ptr.add(q) as *mut f32, mv);
-            xe_v = _mm256_add_ps(xe_v, mv);
 
+            // Insert emissions are hardwired to background odds ratio 1.0 (0.0 at node M via tmi/tii = 0).
             let iv = _mm256_fmadd_ps(
                 old_m,
                 _mm256_load_ps(tmi_ptr.add(off)),
                 _mm256_mul_ps(old_i, _mm256_load_ps(tii_ptr.add(off))),
             );
-            let iv = _mm256_mul_ps(iv, _mm256_load_ps(ei_row.add(off)));
             _mm256_store_ps(i_ptr.add(q) as *mut f32, iv);
 
             let dv = _mm256_fmadd_ps(
@@ -1232,6 +1306,7 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
                 _mm256_mul_ps(d_prev_d, _mm256_load_ps(tdd_ptr.add(off))),
             );
             _mm256_store_ps(d_ptr.add(q) as *mut f32, dv);
+            xe_v = _mm256_add_ps(xe_v, _mm256_add_ps(mv, dv));
             d_prev_m = mv;
             d_prev_d = dv;
 
@@ -1257,6 +1332,7 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
             }
             let updated = _mm256_add_ps(cur_d, d_carry);
             _mm256_store_ps(d_ptr.add(q) as *mut f32, updated);
+            xe_v = _mm256_add_ps(xe_v, d_carry);
             q += 1;
             if q == q8 {
                 q = 0;
@@ -1264,10 +1340,6 @@ unsafe fn forward_avx2(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) -> f64 
             } else {
                 d_carry = _mm256_mul_ps(d_carry, _mm256_load_ps(tdd_ptr.add(q * 8)));
             }
-        }
-
-        for q2 in 0..q8 {
-            xe_v = _mm256_add_ps(xe_v, _mm256_load_ps(d_ptr.add(q2) as *const f32));
         }
 
         let x_e = hsum_ps(xe_v);
@@ -1398,6 +1470,213 @@ pub fn forward_score_scalar(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) ->
 /// Unihit (`nj = 0`, single-domain) Forward score in bits on an isolated domain envelope
 /// `subseq` within a full sequence of length `full_len`, using HMMER3's unihit
 /// length parameterization (`t_loop = ln(L/(L+2))`, `t_move = ln(2/(L+2))`, `E->C = 1.0`).
+#[inline]
+fn forward_unihit_fast(
+    prof: &Profile,
+    subseq: &[u8],
+    full_len: usize,
+    ws: &mut DpWorkspace,
+) -> f64 {
+    if subseq.is_empty() || prof.length == 0 {
+        return f64::NEG_INFINITY;
+    }
+    ws.ensure_m(prof.length);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let _ftz = unsafe { FtzDazGuard::enter() };
+            let sc = unsafe { forward_unihit_avx2(prof, subseq, full_len, ws) };
+            if sc.is_finite() {
+                return sc;
+            }
+        }
+    }
+
+    forward_unihit_bits(prof, subseq, full_len, ws)
+}
+
+/// Probability-space AVX2+FMA 8-wide striped unihit Plan-7 Local Forward for isolated domain envelopes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn forward_unihit_avx2(
+    prof: &Profile,
+    subseq: &[u8],
+    full_len: usize,
+    ws: &mut DpWorkspace,
+) -> f64 {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn shift_l1_zero(v: __m256, zero: __m256) -> __m256 {
+        let carry = _mm256_permute2f128_ps::<0x08>(v, zero);
+        _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+            _mm256_castps_si256(v),
+            _mm256_castps_si256(carry),
+        ))
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    let q8 = prof.q8;
+    let l = subseq.len();
+    let eff_len = full_len.max(l);
+    let lf = eff_len as f64;
+    let loop_p_f64 = lf / (lf + 2.0);
+    let loop_p = loop_p_f64 as f32;
+    let move_p = (2.0 / (lf + 2.0)) as f32;
+
+    let zero = _mm256_setzero_ps();
+    let m_ptr = ws.vit_m8.as_mut_ptr() as *mut __m256;
+    let i_ptr = ws.vit_i8.as_mut_ptr() as *mut __m256;
+    let d_ptr = ws.vit_d8.as_mut_ptr() as *mut __m256;
+
+    for q in 0..q8 {
+        _mm256_store_ps(m_ptr.add(q) as *mut f32, zero);
+        _mm256_store_ps(i_ptr.add(q) as *mut f32, zero);
+        _mm256_store_ps(d_ptr.add(q) as *mut f32, zero);
+    }
+
+    let tmm_ptr = prof.fwd_tmm.as_ptr() as *const f32;
+    let tmi_ptr = prof.fwd_tmi.as_ptr() as *const f32;
+    let tmd_ptr = prof.fwd_tmd.as_ptr() as *const f32;
+    let tim_ptr = prof.fwd_tim.as_ptr() as *const f32;
+    let tii_ptr = prof.fwd_tii.as_ptr() as *const f32;
+    let tdm_ptr = prof.fwd_tdm.as_ptr() as *const f32;
+    let tdd_ptr = prof.fwd_tdd.as_ptr() as *const f32;
+    let tbm_ptr = prof.fwd_tbm.as_ptr() as *const f32;
+    let em_base = prof.fwd_em.as_ptr() as *const f32;
+
+    let mut x_n = 1.0_f32;
+    let mut x_b = move_p;
+    let mut x_c = 0.0_f32;
+    let mut log_scale = 0.0_f64;
+
+    let rel_eps = _mm256_set1_ps(1e-6_f32);
+    let abs_eps = _mm256_set1_ps(1e-30_f32);
+
+    for &a in subseq {
+        let em_row = em_base.add((a as usize) * q8 * 8);
+        let xb_v = _mm256_set1_ps(x_b);
+
+        let mut mp = shift_l1_zero(_mm256_load_ps(m_ptr.add(q8 - 1) as *const f32), zero);
+        let mut ip = shift_l1_zero(_mm256_load_ps(i_ptr.add(q8 - 1) as *const f32), zero);
+        let mut dp = shift_l1_zero(_mm256_load_ps(d_ptr.add(q8 - 1) as *const f32), zero);
+
+        let mut xe_v = zero;
+        let mut d_prev_m = zero;
+        let mut d_prev_d = zero;
+
+        for q in 0..q8 {
+            let off = q * 8;
+            let old_m = _mm256_load_ps(m_ptr.add(q) as *const f32);
+            let old_i = _mm256_load_ps(i_ptr.add(q) as *const f32);
+            let old_d = _mm256_load_ps(d_ptr.add(q) as *const f32);
+
+            let mut mv = _mm256_mul_ps(xb_v, _mm256_load_ps(tbm_ptr.add(off)));
+            mv = _mm256_fmadd_ps(mp, _mm256_load_ps(tmm_ptr.add(off)), mv);
+            mv = _mm256_fmadd_ps(ip, _mm256_load_ps(tim_ptr.add(off)), mv);
+            mv = _mm256_fmadd_ps(dp, _mm256_load_ps(tdm_ptr.add(off)), mv);
+            mv = _mm256_mul_ps(mv, _mm256_load_ps(em_row.add(off)));
+            _mm256_store_ps(m_ptr.add(q) as *mut f32, mv);
+
+            let iv = _mm256_fmadd_ps(
+                old_m,
+                _mm256_load_ps(tmi_ptr.add(off)),
+                _mm256_mul_ps(old_i, _mm256_load_ps(tii_ptr.add(off))),
+            );
+            _mm256_store_ps(i_ptr.add(q) as *mut f32, iv);
+
+            let dv = _mm256_fmadd_ps(
+                d_prev_m,
+                _mm256_load_ps(tmd_ptr.add(off)),
+                _mm256_mul_ps(d_prev_d, _mm256_load_ps(tdd_ptr.add(off))),
+            );
+            _mm256_store_ps(d_ptr.add(q) as *mut f32, dv);
+            xe_v = _mm256_add_ps(xe_v, _mm256_add_ps(mv, dv));
+            d_prev_m = mv;
+            d_prev_d = dv;
+
+            mp = old_m;
+            ip = old_i;
+            dp = old_d;
+        }
+
+        let m_wrap = shift_l1_zero(d_prev_m, zero);
+        let d_wrap = shift_l1_zero(d_prev_d, zero);
+        let mut d_carry = _mm256_fmadd_ps(
+            m_wrap,
+            _mm256_load_ps(tmd_ptr),
+            _mm256_mul_ps(d_wrap, _mm256_load_ps(tdd_ptr)),
+        );
+        let mut q = 0usize;
+        for _iter in 0..(q8 * 8) {
+            let cur_d = _mm256_load_ps(d_ptr.add(q) as *const f32);
+            let thresh = _mm256_fmadd_ps(cur_d, rel_eps, abs_eps);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(d_carry, thresh)) == 0 {
+                break;
+            }
+            let updated = _mm256_add_ps(cur_d, d_carry);
+            _mm256_store_ps(d_ptr.add(q) as *mut f32, updated);
+            xe_v = _mm256_add_ps(xe_v, d_carry);
+            q += 1;
+            if q == q8 {
+                q = 0;
+                d_carry = _mm256_mul_ps(shift_l1_zero(d_carry, zero), _mm256_load_ps(tdd_ptr));
+            } else {
+                d_carry = _mm256_mul_ps(d_carry, _mm256_load_ps(tdd_ptr.add(q * 8)));
+            }
+        }
+
+        let x_e = hsum_ps(xe_v);
+        let c_cur = x_c * loop_p + x_e;
+        let n_cur = x_n * loop_p;
+        let b_cur = n_cur * move_p;
+
+        x_n = n_cur;
+        x_b = b_cur;
+        x_c = c_cur;
+
+        let scale = x_n + x_c + x_e;
+        if !(scale > 0.0) || !scale.is_finite() {
+            return f64::NAN;
+        }
+        if scale > 1e6_f32 || scale < 1e-6_f32 {
+            let inv = 1.0_f32 / scale;
+            let inv_v = _mm256_set1_ps(inv);
+            for q2 in 0..q8 {
+                let mq = _mm256_mul_ps(_mm256_load_ps(m_ptr.add(q2) as *const f32), inv_v);
+                let iq = _mm256_mul_ps(_mm256_load_ps(i_ptr.add(q2) as *const f32), inv_v);
+                let dq = _mm256_mul_ps(_mm256_load_ps(d_ptr.add(q2) as *const f32), inv_v);
+                _mm256_store_ps(m_ptr.add(q2) as *mut f32, mq);
+                _mm256_store_ps(i_ptr.add(q2) as *mut f32, iq);
+                _mm256_store_ps(d_ptr.add(q2) as *mut f32, dq);
+            }
+            x_n *= inv;
+            x_b *= inv;
+            x_c *= inv;
+            log_scale += (scale as f64).ln();
+        }
+    }
+
+    let end_p = (x_c as f64) * (move_p as f64);
+    if !(end_p > 0.0) || !end_p.is_finite() {
+        return f64::NAN;
+    }
+    let flank_loops = (full_len.saturating_sub(l) as f64) * loop_p_f64.ln();
+    let tot_nats = log_scale + end_p.ln() + flank_loops;
+    (tot_nats - null1_nats(eff_len)) * INV_LN2
+}
+
+/// Scalar log-space unihit Forward fallback on an isolated domain envelope `subseq`.
 fn forward_unihit_bits(prof: &Profile, subseq: &[u8], full_len: usize, ws: &mut DpWorkspace) -> f64 {
     let m = prof.length;
     let l = subseq.len();
@@ -1475,9 +1754,682 @@ fn forward_unihit_bits(prof: &Profile, subseq: &[u8], full_len: usize, ws: &mut 
     (tot_nats - null1_nats(full_len.max(l))) * INV_LN2
 }
 
+#[inline]
+fn compute_null2_ll(
+    seq: &[u8],
+    start: usize,
+    end: usize,
+    null2_vec: &[f64; ALPH_SIZE + 1],
+    z: f64,
+    p_aln: &[f32],
+    use_bias: bool,
+) -> f64 {
+    if !use_bias || z <= 1e-6 {
+        return 0.0;
+    }
+    let inv_z = 1.0 / z;
+    let mut ll = 0.0_f64;
+    for i in start..=end {
+        let a = seq[i - 1] as usize;
+        let pa = p_aln[i] as f64;
+        let ratio = if a < ALPH_SIZE { null2_vec[a] * inv_z } else { 1.0 };
+        let r = ((1.0 - pa) + pa * ratio).max(1e-30);
+        ll += r.ln();
+    }
+    ll
+}
+
+#[inline]
+fn ll_to_bias_bits(ll: f64, use_bias: bool) -> f64 {
+    if !use_bias || ll <= 0.0 {
+        return 0.0;
+    }
+    let bias_nats = logsumexp_exact(0.0, NULL2_OMEGA.ln() + ll);
+    (bias_nats * INV_LN2).max(0.0)
+}
+
+/// Segments domain envelopes from per-residue aligned posterior `p_align[1..=l]`
+/// and inter-domain J-state posterior `p_j[1..=l]`.
+fn segment_envelopes(p_align: &[f32], p_j: &[f32], l: usize, exp_dom: f64) -> Vec<(usize, usize)> {
+    let mut raw_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
+    let mut i = 1usize;
+    while i <= l {
+        if p_align[i] >= 0.02 && p_j[i] < 0.50 {
+            let start = i;
+            let mut peak = p_align[i];
+            let mut mass = p_align[i] as f64;
+            let mut end = i;
+            i += 1;
+            while i <= l {
+                if p_j[i] >= 0.50 {
+                    break;
+                }
+                if p_align[i] >= 0.02 {
+                    if p_align[i] > peak {
+                        peak = p_align[i];
+                    }
+                    mass += p_align[i] as f64;
+                    end = i;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            raw_segs.push((start, end, peak, mass));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut merged_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
+    for (s0, s1, peak, mass) in raw_segs {
+        if let Some(prev) = merged_segs.last_mut() {
+            let gap_start = prev.1 + 1;
+            let gap_end = s0.saturating_sub(1);
+            let gap_len = s0.saturating_sub(prev.1 + 1);
+            let has_j_boundary = (gap_start..=gap_end).any(|pos| p_j[pos] >= 0.50);
+            if !has_j_boundary && (gap_len <= 40 || exp_dom < 1.35) {
+                prev.1 = s1;
+                prev.2 = prev.2.max(peak);
+                prev.3 += mass;
+                continue;
+            }
+        }
+        merged_segs.push((s0, s1, peak, mass));
+    }
+
+    let mut envelopes: Vec<(usize, usize)> = merged_segs
+        .into_iter()
+        .filter(|&(_, _, peak, mass)| peak >= 0.25 && mass >= 2.0)
+        .map(|(s, e, _, _)| (s, e))
+        .collect();
+    if envelopes.is_empty() {
+        envelopes.push((1, l));
+    }
+    envelopes
+}
+
 /// Stage 3b: Full Forward + Backward + Null2 composition bias + domain envelope post-processing.
-/// Runs only on candidate hits surviving Stage 3a Forward.
+/// Uses AVX2+FMA scaled probability-space Forward/Backward with `BN[0]` self-verification and
+/// exact scalar log-space fallback on numerical edge cases or non-AVX2 hosts.
+#[inline]
 pub fn evaluate_hit_full(
+    prof: &Profile,
+    seq: &[u8],
+    n_seqs: usize,
+    use_bias: bool,
+    dom_inc_thresh: Option<f64>,
+    ws: &mut DpWorkspace,
+) -> HitEval {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !seq.is_empty()
+            && prof.length > 0
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            let _ftz = unsafe { FtzDazGuard::enter() };
+            if let Some(ev) =
+                unsafe { evaluate_hit_full_avx2(prof, seq, n_seqs, use_bias, dom_inc_thresh, ws) }
+            {
+                return ev;
+            }
+        }
+    }
+
+    evaluate_hit_full_scalar(prof, seq, n_seqs, use_bias, dom_inc_thresh, ws)
+}
+
+/// AVX2+FMA probability-space Forward + fused Backward/Posterior + Null2 + domain evaluation.
+/// Returns `None` if any row scale or the `BN[0] == 1` conservation invariant fails, triggering
+/// the exact scalar log-space fallback.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn evaluate_hit_full_avx2(
+    prof: &Profile,
+    seq: &[u8],
+    n_seqs: usize,
+    use_bias: bool,
+    dom_inc_thresh: Option<f64>,
+    ws: &mut DpWorkspace,
+) -> Option<HitEval> {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn shift_l1_zero(v: __m256, zero: __m256) -> __m256 {
+        let carry = _mm256_permute2f128_ps::<0x08>(v, zero);
+        _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+            _mm256_castps_si256(v),
+            _mm256_castps_si256(carry),
+        ))
+    }
+
+    #[inline(always)]
+    unsafe fn shift_r1_zero(v: __m256, zero: __m256) -> __m256 {
+        let carry = _mm256_permute2f128_ps::<0x81>(v, zero);
+        _mm256_castsi256_ps(_mm256_alignr_epi8::<4>(
+            _mm256_castps_si256(carry),
+            _mm256_castps_si256(v),
+        ))
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    let m = prof.length;
+    let q8 = prof.q8;
+    let l = seq.len();
+    let stride = m + 1;
+    ws.ensure_m(m);
+    ws.ensure_fb_avx2(l, q8);
+
+    let lf = l as f64;
+    let loop_p = (lf / (lf + 3.0)) as f32;
+    let move_p = (3.0 / (lf + 3.0)) as f32;
+
+    let zero = _mm256_setzero_ps();
+    let rel_eps = _mm256_set1_ps(1e-6_f32);
+    let abs_eps = _mm256_set1_ps(1e-30_f32);
+
+    let fm_base = ws.fb_fm8.as_mut_ptr() as *mut __m256;
+    let fi_base = ws.fb_fi8.as_mut_ptr() as *mut __m256;
+    let d_ptr = ws.vit_d8.as_mut_ptr() as *mut __m256;
+
+    // Row 0 initialization.
+    for q in 0..q8 {
+        _mm256_store_ps(fm_base.add(q) as *mut f32, zero);
+        _mm256_store_ps(fi_base.add(q) as *mut f32, zero);
+        _mm256_store_ps(d_ptr.add(q) as *mut f32, zero);
+    }
+    ws.fb_fn[0] = 1.0;
+    ws.fb_fb[0] = move_p;
+    ws.fb_fe[0] = 0.0;
+    ws.fb_fj[0] = 0.0;
+    ws.fb_fc[0] = 0.0;
+    ws.fb_scales[0] = 1.0;
+
+    let tmm_ptr = prof.fwd_tmm.as_ptr() as *const f32;
+    let tmi_ptr = prof.fwd_tmi.as_ptr() as *const f32;
+    let tmd_ptr = prof.fwd_tmd.as_ptr() as *const f32;
+    let tim_ptr = prof.fwd_tim.as_ptr() as *const f32;
+    let tii_ptr = prof.fwd_tii.as_ptr() as *const f32;
+    let tdm_ptr = prof.fwd_tdm.as_ptr() as *const f32;
+    let tdd_ptr = prof.fwd_tdd.as_ptr() as *const f32;
+    let tbm_ptr = prof.fwd_tbm.as_ptr() as *const f32;
+    let em_base = prof.fwd_em.as_ptr() as *const f32;
+
+    // Forward pass with per-row scaling so `F_hat[i] = F_true[i] / prod_{t=1..=i} scale[t]`.
+    let mut log_scale_sum = 0.0_f64;
+    for i in 1..=l {
+        let a = seq[i - 1] as usize;
+        let em_row = em_base.add(a * q8 * 8);
+        let prev_m = fm_base.add((i - 1) * q8);
+        let prev_i = fi_base.add((i - 1) * q8);
+        let cur_m = fm_base.add(i * q8);
+        let cur_i = fi_base.add(i * q8);
+        let xb_v = _mm256_set1_ps(ws.fb_fb[i - 1]);
+
+        let mut mp = shift_l1_zero(_mm256_load_ps(prev_m.add(q8 - 1) as *const f32), zero);
+        let mut ip = shift_l1_zero(_mm256_load_ps(prev_i.add(q8 - 1) as *const f32), zero);
+        let mut dp = shift_l1_zero(_mm256_load_ps(d_ptr.add(q8 - 1) as *const f32), zero);
+
+        let mut xe_v = zero;
+        let mut d_prev_m = zero;
+        let mut d_prev_d = zero;
+
+        for q in 0..q8 {
+            let off = q * 8;
+            let old_m = _mm256_load_ps(prev_m.add(q) as *const f32);
+            let old_i = _mm256_load_ps(prev_i.add(q) as *const f32);
+            let old_d = _mm256_load_ps(d_ptr.add(q) as *const f32);
+
+            let mut mv = _mm256_mul_ps(xb_v, _mm256_load_ps(tbm_ptr.add(off)));
+            mv = _mm256_fmadd_ps(mp, _mm256_load_ps(tmm_ptr.add(off)), mv);
+            mv = _mm256_fmadd_ps(ip, _mm256_load_ps(tim_ptr.add(off)), mv);
+            mv = _mm256_fmadd_ps(dp, _mm256_load_ps(tdm_ptr.add(off)), mv);
+            mv = _mm256_mul_ps(mv, _mm256_load_ps(em_row.add(off)));
+            _mm256_store_ps(cur_m.add(q) as *mut f32, mv);
+
+            let iv = _mm256_fmadd_ps(
+                old_m,
+                _mm256_load_ps(tmi_ptr.add(off)),
+                _mm256_mul_ps(old_i, _mm256_load_ps(tii_ptr.add(off))),
+            );
+            _mm256_store_ps(cur_i.add(q) as *mut f32, iv);
+
+            let dv = _mm256_fmadd_ps(
+                d_prev_m,
+                _mm256_load_ps(tmd_ptr.add(off)),
+                _mm256_mul_ps(d_prev_d, _mm256_load_ps(tdd_ptr.add(off))),
+            );
+            _mm256_store_ps(d_ptr.add(q) as *mut f32, dv);
+            xe_v = _mm256_add_ps(xe_v, _mm256_add_ps(mv, dv));
+            d_prev_m = mv;
+            d_prev_d = dv;
+
+            mp = old_m;
+            ip = old_i;
+            dp = old_d;
+        }
+
+        let m_wrap = shift_l1_zero(d_prev_m, zero);
+        let d_wrap = shift_l1_zero(d_prev_d, zero);
+        let mut d_carry = _mm256_fmadd_ps(
+            m_wrap,
+            _mm256_load_ps(tmd_ptr),
+            _mm256_mul_ps(d_wrap, _mm256_load_ps(tdd_ptr)),
+        );
+        let mut q = 0usize;
+        for _iter in 0..(q8 * 8) {
+            let cur_d = _mm256_load_ps(d_ptr.add(q) as *const f32);
+            let thresh = _mm256_fmadd_ps(cur_d, rel_eps, abs_eps);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(d_carry, thresh)) == 0 {
+                break;
+            }
+            let updated = _mm256_add_ps(cur_d, d_carry);
+            _mm256_store_ps(d_ptr.add(q) as *mut f32, updated);
+            xe_v = _mm256_add_ps(xe_v, d_carry);
+            q += 1;
+            if q == q8 {
+                q = 0;
+                d_carry = _mm256_mul_ps(shift_l1_zero(d_carry, zero), _mm256_load_ps(tdd_ptr));
+            } else {
+                d_carry = _mm256_mul_ps(d_carry, _mm256_load_ps(tdd_ptr.add(q * 8)));
+            }
+        }
+
+        let x_e = hsum_ps(xe_v);
+        let j_cur = ws.fb_fj[i - 1] * loop_p + x_e * 0.5_f32;
+        let c_cur = ws.fb_fc[i - 1] * loop_p + x_e * 0.5_f32;
+        let n_cur = ws.fb_fn[i - 1] * loop_p;
+        let b_cur = (n_cur + j_cur) * move_p;
+
+        let scale = n_cur + j_cur + c_cur + x_e;
+        if !(scale > 0.0) || !scale.is_finite() {
+            return None;
+        }
+        let inv = 1.0_f32 / scale;
+        let inv_v = _mm256_set1_ps(inv);
+        for q2 in 0..q8 {
+            let mq = _mm256_mul_ps(_mm256_load_ps(cur_m.add(q2) as *const f32), inv_v);
+            let iq = _mm256_mul_ps(_mm256_load_ps(cur_i.add(q2) as *const f32), inv_v);
+            let dq = _mm256_mul_ps(_mm256_load_ps(d_ptr.add(q2) as *const f32), inv_v);
+            _mm256_store_ps(cur_m.add(q2) as *mut f32, mq);
+            _mm256_store_ps(cur_i.add(q2) as *mut f32, iq);
+            _mm256_store_ps(d_ptr.add(q2) as *mut f32, dq);
+        }
+        ws.fb_fn[i] = n_cur * inv;
+        ws.fb_fb[i] = b_cur * inv;
+        ws.fb_fe[i] = x_e * inv;
+        ws.fb_fj[i] = j_cur * inv;
+        ws.fb_fc[i] = c_cur * inv;
+        ws.fb_scales[i] = scale;
+        log_scale_sum += (scale as f64).ln();
+    }
+
+    let end_p = (ws.fb_fc[l] as f64) * (move_p as f64);
+    if !(end_p > 0.0) || !end_p.is_finite() {
+        return None;
+    }
+    let tot_nats = log_scale_sum + end_p.ln();
+    let raw_fwd_bits = (tot_nats - null1_nats(l)) * INV_LN2;
+
+    // Fused Backward + Posterior pass.
+    // Scaling `B_hat[L]` by `1 / (FC_hat[L] * move_p)` and dividing by `scale[i + 1]` at each step
+    // guarantees `F_hat[X, i] * B_hat[X, i] == P(X at i | seq)` directly with zero `exp()` calls.
+    let bm_ptr = ws.bwd_bm8.as_mut_ptr() as *mut __m256;
+    let bi_ptr = ws.bwd_bi8.as_mut_ptr() as *mut __m256;
+    let bd_ptr = ws.bwd_bd8.as_mut_ptr() as *mut __m256;
+    let vm_ptr = ws.bwd_vm8.as_mut_ptr() as *mut __m256;
+
+    let btmm_ptr = prof.bwd_tmm.as_ptr() as *const f32;
+    let btmd_ptr = prof.bwd_tmd.as_ptr() as *const f32;
+    let btim_ptr = prof.bwd_tim.as_ptr() as *const f32;
+    let btdm_ptr = prof.bwd_tdm.as_ptr() as *const f32;
+    let btdd_ptr = prof.bwd_tdd.as_ptr() as *const f32;
+    let bval_ptr = prof.bwd_valid.as_ptr() as *const f32;
+    let bvald_ptr = prof.bwd_valid_d.as_ptr() as *const f32;
+
+    let mut b_c = 1.0_f32 / ws.fb_fc[l];
+    if !b_c.is_finite() {
+        return None;
+    }
+    let mut b_j = 0.0_f32;
+    let mut b_n = 0.0_f32;
+    let b_e_l = b_c * 0.5_f32;
+
+    // Row L Backward + Posterior.
+    {
+        let be_v = _mm256_set1_ps(b_e_l);
+        let mut bd_next = zero;
+        for q in (0..q8).rev() {
+            let off = q * 8;
+            let bd_cur = _mm256_fmadd_ps(
+                _mm256_load_ps(btdd_ptr.add(off)),
+                bd_next,
+                _mm256_mul_ps(be_v, _mm256_load_ps(bvald_ptr.add(off))),
+            );
+            _mm256_store_ps(bd_ptr.add(q) as *mut f32, bd_cur);
+            bd_next = bd_cur;
+        }
+        let mut d_carry = _mm256_mul_ps(
+            shift_r1_zero(bd_next, zero),
+            _mm256_load_ps(btdd_ptr.add((q8 - 1) * 8)),
+        );
+        let mut q = q8 - 1;
+        for _iter in 0..(q8 * 8) {
+            let cur_d = _mm256_load_ps(bd_ptr.add(q) as *const f32);
+            let thresh = _mm256_fmadd_ps(cur_d, rel_eps, abs_eps);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(d_carry, thresh)) == 0 {
+                break;
+            }
+            _mm256_store_ps(bd_ptr.add(q) as *mut f32, _mm256_add_ps(cur_d, d_carry));
+            if q == 0 {
+                q = q8 - 1;
+                d_carry = _mm256_mul_ps(
+                    shift_r1_zero(d_carry, zero),
+                    _mm256_load_ps(btdd_ptr.add((q8 - 1) * 8)),
+                );
+            } else {
+                q -= 1;
+                d_carry = _mm256_mul_ps(d_carry, _mm256_load_ps(btdd_ptr.add(q * 8)));
+            }
+        }
+
+        let bd0_shr1 = shift_r1_zero(_mm256_load_ps(bd_ptr as *const f32), zero);
+        let fm_row = fm_base.add(l * q8);
+        let mut sum_pm = zero;
+        for q in 0..q8 {
+            let off = q * 8;
+            let bd_nq = if q + 1 < q8 {
+                _mm256_load_ps(bd_ptr.add(q + 1) as *const f32)
+            } else {
+                bd0_shr1
+            };
+            let bm_cur = _mm256_fmadd_ps(
+                _mm256_load_ps(btmd_ptr.add(off)),
+                bd_nq,
+                _mm256_mul_ps(be_v, _mm256_load_ps(bval_ptr.add(off))),
+            );
+            _mm256_store_ps(bm_ptr.add(q) as *mut f32, bm_cur);
+            _mm256_store_ps(bi_ptr.add(q) as *mut f32, zero);
+
+            let pm_vec = _mm256_mul_ps(_mm256_load_ps(fm_row.add(q) as *const f32), bm_cur);
+            _mm256_store_ps(fm_row.add(q) as *mut f32, pm_vec);
+            sum_pm = _mm256_add_ps(sum_pm, pm_vec);
+        }
+        ws.p_ins[l] = 0.0;
+        ws.p_align[l] = hsum_ps(sum_pm).clamp(0.0, 1.0);
+        ws.p_j[l] = 0.0;
+    }
+
+    let mut exp_dom = (ws.fb_fe[l] * b_e_l) as f64;
+    let mut bn_zero = 0.0_f32;
+
+    for i in (0..l).rev() {
+        let a = seq[i] as usize;
+        let em_row = em_base.add(a * q8 * 8);
+        let inv_s = 1.0_f32 / ws.fb_scales[i + 1];
+        let inv_v = _mm256_set1_ps(inv_s);
+
+        let mut bb_v = zero;
+        for q in 0..q8 {
+            let off = q * 8;
+            let vm = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_load_ps(bm_ptr.add(q) as *const f32), inv_v),
+                _mm256_load_ps(em_row.add(off)),
+            );
+            _mm256_store_ps(vm_ptr.add(q) as *mut f32, vm);
+            bb_v = _mm256_fmadd_ps(_mm256_load_ps(tbm_ptr.add(off)), vm, bb_v);
+        }
+        let b_b = hsum_ps(bb_v);
+        let b_n_cur = (b_n * inv_s) * loop_p + b_b * move_p;
+        let b_j_cur = (b_j * inv_s) * loop_p + b_b * move_p;
+        let b_c_cur = (b_c * inv_s) * loop_p;
+        let b_e_cur = (b_c_cur + b_j_cur) * 0.5_f32;
+
+        if i == 0 {
+            bn_zero = b_n_cur;
+            break;
+        }
+
+        let be_v = _mm256_set1_ps(b_e_cur);
+        let vm0_shr1 = shift_r1_zero(_mm256_load_ps(vm_ptr as *const f32), zero);
+
+        // Pass 1 for BD[i] from q = q8 - 1 down to 0.
+        let mut bd_next = zero;
+        for q in (0..q8).rev() {
+            let off = q * 8;
+            let vm_nq = if q + 1 < q8 {
+                _mm256_load_ps(vm_ptr.add(q + 1) as *const f32)
+            } else {
+                vm0_shr1
+            };
+            let base = _mm256_fmadd_ps(
+                _mm256_load_ps(btdm_ptr.add(off)),
+                vm_nq,
+                _mm256_mul_ps(be_v, _mm256_load_ps(bvald_ptr.add(off))),
+            );
+            let bd_cur = _mm256_fmadd_ps(_mm256_load_ps(btdd_ptr.add(off)), bd_next, base);
+            _mm256_store_ps(bd_ptr.add(q) as *mut f32, bd_cur);
+            bd_next = bd_cur;
+        }
+
+        // Cross-stripe BD carry propagation.
+        let mut d_carry = _mm256_mul_ps(
+            shift_r1_zero(bd_next, zero),
+            _mm256_load_ps(btdd_ptr.add((q8 - 1) * 8)),
+        );
+        let mut q = q8 - 1;
+        for _iter in 0..(q8 * 8) {
+            let cur_d = _mm256_load_ps(bd_ptr.add(q) as *const f32);
+            let thresh = _mm256_fmadd_ps(cur_d, rel_eps, abs_eps);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(d_carry, thresh)) == 0 {
+                break;
+            }
+            _mm256_store_ps(bd_ptr.add(q) as *mut f32, _mm256_add_ps(cur_d, d_carry));
+            if q == 0 {
+                q = q8 - 1;
+                d_carry = _mm256_mul_ps(
+                    shift_r1_zero(d_carry, zero),
+                    _mm256_load_ps(btdd_ptr.add((q8 - 1) * 8)),
+                );
+            } else {
+                q -= 1;
+                d_carry = _mm256_mul_ps(d_carry, _mm256_load_ps(btdd_ptr.add(q * 8)));
+            }
+        }
+
+        // Compute BM[i], BI[i], overwrite FM[i] with posterior P(M_i), and sum P(M_i), P(I_i).
+        let bd0_shr1 = shift_r1_zero(_mm256_load_ps(bd_ptr as *const f32), zero);
+        let fm_row = fm_base.add(i * q8);
+        let fi_row = fi_base.add(i * q8);
+        let mut sum_pm = zero;
+        let mut sum_pi = zero;
+
+        for q in 0..q8 {
+            let off = q * 8;
+            let vm_nq = if q + 1 < q8 {
+                _mm256_load_ps(vm_ptr.add(q + 1) as *const f32)
+            } else {
+                vm0_shr1
+            };
+            let bd_nq = if q + 1 < q8 {
+                _mm256_load_ps(bd_ptr.add(q + 1) as *const f32)
+            } else {
+                bd0_shr1
+            };
+            let bi_ns = _mm256_mul_ps(_mm256_load_ps(bi_ptr.add(q) as *const f32), inv_v);
+
+            let mut bm_cur = _mm256_mul_ps(be_v, _mm256_load_ps(bval_ptr.add(off)));
+            bm_cur = _mm256_fmadd_ps(_mm256_load_ps(btmm_ptr.add(off)), vm_nq, bm_cur);
+            bm_cur = _mm256_fmadd_ps(_mm256_load_ps(tmi_ptr.add(off)), bi_ns, bm_cur);
+            bm_cur = _mm256_fmadd_ps(_mm256_load_ps(btmd_ptr.add(off)), bd_nq, bm_cur);
+
+            let bi_cur = _mm256_fmadd_ps(
+                _mm256_load_ps(tii_ptr.add(off)),
+                bi_ns,
+                _mm256_mul_ps(_mm256_load_ps(btim_ptr.add(off)), vm_nq),
+            );
+
+            _mm256_store_ps(bm_ptr.add(q) as *mut f32, bm_cur);
+            _mm256_store_ps(bi_ptr.add(q) as *mut f32, bi_cur);
+
+            let pm_vec = _mm256_mul_ps(_mm256_load_ps(fm_row.add(q) as *const f32), bm_cur);
+            let pi_vec = _mm256_mul_ps(_mm256_load_ps(fi_row.add(q) as *const f32), bi_cur);
+            _mm256_store_ps(fm_row.add(q) as *mut f32, pm_vec);
+            sum_pm = _mm256_add_ps(sum_pm, pm_vec);
+            sum_pi = _mm256_add_ps(sum_pi, pi_vec);
+        }
+
+        let p_m_i = hsum_ps(sum_pm);
+        let p_i_i = hsum_ps(sum_pi);
+        ws.p_ins[i] = p_i_i;
+        ws.p_align[i] = (p_m_i + p_i_i).clamp(0.0, 1.0);
+        ws.p_j[i] = (ws.fb_fj[i] * b_j_cur).clamp(0.0, 1.0);
+        exp_dom += (ws.fb_fe[i] * b_e_cur) as f64;
+
+        b_n = b_n_cur;
+        b_j = b_j_cur;
+        b_c = b_c_cur;
+    }
+
+    // Conservation check: `FN_hat[0] * BN_hat[0] == 1.0`. Any drift triggers exact scalar fallback.
+    if !bn_zero.is_finite() || (bn_zero - 1.0_f32).abs() > 0.05_f32 || !exp_dom.is_finite() {
+        return None;
+    }
+
+    let envelopes = segment_envelopes(&ws.p_align, &ws.p_j, l, exp_dom);
+    let n_env = envelopes.len() as u32;
+    let mut best_dom_score = f64::NEG_INFINITY;
+    let mut best_dom_bias = 0.0_f64;
+    let mut best_dom_evalue = f64::INFINITY;
+    let mut best_dom_ll = 0.0_f64;
+    let mut sum_pos_ll = 0.0_f64;
+    let mut n_pos_doms = 0u32;
+    let mut inc_count = 0u32;
+
+    for &(env_a, env_b) in &envelopes {
+        let env_raw = forward_unihit_fast(prof, &seq[env_a - 1..env_b], l, ws);
+
+        let env_ll = if !use_bias {
+            0.0
+        } else {
+            // Sum per-node match posteriors `P(M_k)` across `env_a..=env_b` in AVX2, then
+            // dot-product once against contiguous `em_ratio` (`O(L * q8 + 20 * M)`).
+            let pm_acc = ws.null2_pm8.as_mut_ptr() as *mut __m256;
+            for q in 0..q8 {
+                _mm256_store_ps(pm_acc.add(q) as *mut f32, zero);
+            }
+            let fm_ro = ws.fb_fm8.as_ptr() as *const __m256;
+            let mut z_ins = 0.0_f64;
+            for pos in env_a..=env_b {
+                z_ins += ws.p_ins[pos] as f64;
+                let row_ptr = fm_ro.add(pos * q8);
+                for q in 0..q8 {
+                    let s = _mm256_add_ps(
+                        _mm256_load_ps(pm_acc.add(q) as *const f32),
+                        _mm256_load_ps(row_ptr.add(q) as *const f32),
+                    );
+                    _mm256_store_ps(pm_acc.add(q) as *mut f32, s);
+                }
+            }
+
+            let pm_scalar = &mut ws.null2_pm_scalar;
+            let mut z_mat = 0.0_f64;
+            for q in 0..q8 {
+                let lanes = ws.null2_pm8[q].0;
+                for r in 0..8 {
+                    let k0 = r * q8 + q;
+                    if k0 < m {
+                        let v = lanes[r] as f64;
+                        pm_scalar[k0 + 1] = v;
+                        z_mat += v;
+                    }
+                }
+            }
+            let z_env = z_mat + z_ins;
+            let mut n2 = [0.0_f64; ALPH_SIZE + 1];
+            for a in 0..ALPH_SIZE {
+                let em_r = &prof.em_ratio[a * stride..];
+                // Insert odds ratio is hardwired to 1.0, contributing `z_ins` uniformly.
+                let mut acc = z_ins;
+                for k in 1..=m {
+                    acc += pm_scalar[k] * (em_r[k] as f64);
+                }
+                n2[a] = acc;
+            }
+            compute_null2_ll(seq, env_a, env_b, &n2, z_env, &ws.p_align, use_bias)
+        };
+        let env_bias = ll_to_bias_bits(env_ll, use_bias);
+
+        let d_score = env_raw - env_bias;
+        let d_eval = (n_seqs as f64) * exp_pvalue(d_score, prof.stats_fwd);
+
+        if d_score > 0.0 {
+            sum_pos_ll += env_ll.max(0.0);
+            n_pos_doms += 1;
+        }
+
+        if let Some(dt) = dom_inc_thresh {
+            if d_score >= dt {
+                inc_count += 1;
+            }
+        } else if d_eval <= 0.01 {
+            inc_count += 1;
+        }
+
+        if d_score > best_dom_score {
+            best_dom_score = d_score;
+            best_dom_bias = env_bias;
+            best_dom_evalue = d_eval;
+            best_dom_ll = env_ll;
+        }
+    }
+
+    let (mut seq_bias, mut seq_score) = if !use_bias {
+        (0.0, raw_fwd_bits)
+    } else if n_pos_doms <= 1 && envelopes.len() > 1 {
+        (best_dom_bias, best_dom_score)
+    } else {
+        let total_ll = if n_pos_doms > 0 { sum_pos_ll } else { best_dom_ll };
+        let b = ll_to_bias_bits(total_ll, use_bias);
+        (b, raw_fwd_bits - b)
+    };
+    if best_dom_score > seq_score {
+        seq_score = best_dom_score;
+        seq_bias = best_dom_bias;
+    }
+    let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
+
+    Some(HitEval {
+        raw_fwd_bits,
+        seq_score,
+        seq_bias,
+        seq_evalue,
+        dom_score: best_dom_score,
+        dom_bias: best_dom_bias,
+        dom_evalue: best_dom_evalue,
+        exp_dom,
+        reg: n_env,
+        clu: 0,
+        ov: 0,
+        env: n_env,
+        dom: n_env,
+        rep: n_env,
+        inc: inc_count,
+    })
+}
+
+/// Scalar log-space Stage 3b Forward + Backward + Null2 + domain evaluation (reference & fallback).
+pub fn evaluate_hit_full_scalar(
     prof: &Profile,
     seq: &[u8],
     n_seqs: usize,
@@ -1669,89 +2621,7 @@ pub fn evaluate_hit_full(
         ws.p_align[i] = pa.clamp(0.0, 1.0) as f32;
     }
 
-    // Compute raw Null2 log-likelihood ratio (nats) over an envelope `[start..=end]`.
-    let compute_null2_ll = |start: usize, end: usize, null2_vec: &[f64; ALPH_SIZE + 1], z: f64, p_aln: &[f32]| -> f64 {
-        if !use_bias || z <= 1e-6 {
-            return 0.0;
-        }
-        let inv_z = 1.0 / z;
-        let mut ll = 0.0_f64;
-        for i in start..=end {
-            let a = seq[i - 1] as usize;
-            let pa = p_aln[i] as f64;
-            let ratio = if a < ALPH_SIZE { null2_vec[a] * inv_z } else { 1.0 };
-            let r = ((1.0 - pa) + pa * ratio).max(1e-30);
-            ll += r.ln();
-        }
-        ll
-    };
-    let ll_to_bias_bits = |ll: f64| -> f64 {
-        if !use_bias || ll <= 0.0 {
-            return 0.0;
-        }
-        let bias_nats = logsumexp_exact(0.0, NULL2_OMEGA.ln() + ll);
-        (bias_nats * INV_LN2).max(0.0)
-    };
-
-    // Segment domain envelopes from posterior aligned probabilities `p_align[1..=l]` and
-    // inter-domain J-state posterior `p_j[1..=l]`. Bridging low-posterior interior loops when
-    // `p_j` stays low prevents splitting weak homologs into partial fragments.
-    let mut raw_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
-    let mut i = 1usize;
-    while i <= l {
-        if ws.p_align[i] >= 0.02 && ws.p_j[i] < 0.50 {
-            let start = i;
-            let mut peak = ws.p_align[i];
-            let mut mass = ws.p_align[i] as f64;
-            let mut end = i;
-            i += 1;
-            while i <= l {
-                if ws.p_j[i] >= 0.50 {
-                    break;
-                }
-                if ws.p_align[i] >= 0.02 {
-                    if ws.p_align[i] > peak {
-                        peak = ws.p_align[i];
-                    }
-                    mass += ws.p_align[i] as f64;
-                    end = i;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            raw_segs.push((start, end, peak, mass));
-        } else {
-            i += 1;
-        }
-    }
-
-    // Merge adjacent segments separated by a short interior gap without a J-state boundary.
-    let mut merged_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
-    for (s0, s1, peak, mass) in raw_segs {
-        if let Some(prev) = merged_segs.last_mut() {
-            let gap_start = prev.1 + 1;
-            let gap_end = s0.saturating_sub(1);
-            let gap_len = s0.saturating_sub(prev.1 + 1);
-            let has_j_boundary = (gap_start..=gap_end).any(|pos| ws.p_j[pos] >= 0.50);
-            if !has_j_boundary && (gap_len <= 40 || exp_dom < 1.35) {
-                prev.1 = s1;
-                prev.2 = prev.2.max(peak);
-                prev.3 += mass;
-                continue;
-            }
-        }
-        merged_segs.push((s0, s1, peak, mass));
-    }
-
-    let mut envelopes: Vec<(usize, usize)> = merged_segs
-        .into_iter()
-        .filter(|&(_, _, peak, mass)| peak >= 0.25 && mass >= 2.0)
-        .map(|(s, e, _, _)| (s, e))
-        .collect();
-    if envelopes.is_empty() {
-        envelopes.push((1, l));
-    }
+    let envelopes = segment_envelopes(&ws.p_align, &ws.p_j, l, exp_dom);
 
     // Evaluate each domain envelope with isolated unihit Forward + per-envelope Null2 bias,
     // and combine per-domain Null2 corrections for the full-sequence score.
@@ -1765,39 +2635,44 @@ pub fn evaluate_hit_full(
     let mut inc_count = 0u32;
 
     for &(env_a, env_b) in &envelopes {
-        let env_raw = forward_unihit_bits(prof, &seq[env_a - 1..env_b], l, ws);
+        let env_raw = forward_unihit_fast(prof, &seq[env_a - 1..env_b], l, ws);
 
         let env_ll = if !use_bias {
             0.0
         } else {
-            let mut n2 = [0.0_f64; ALPH_SIZE + 1];
-            let mut z_env = 0.0_f64;
+            ws.null2_pm_scalar[..=m].fill(0.0);
+            let mut z_mat = 0.0_f64;
+            let mut z_ins = 0.0_f64;
             for pos in env_a..=env_b {
                 let row = pos * stride;
                 for k in 1..=m {
                     let diff_m = (ws.fb_fm[row + k] as f64) + (ws.fb_bm[row + k] as f64) - tot;
                     if diff_m > -27.6 {
                         let pm = diff_m.exp();
-                        z_env += pm;
-                        for a in 0..ALPH_SIZE {
-                            n2[a] += pm * (prof.em_ratio[a * stride + k] as f64);
-                        }
+                        z_mat += pm;
+                        ws.null2_pm_scalar[k] += pm;
                     }
                     if k < m {
                         let diff_i = (ws.fb_fi[row + k] as f64) + (ws.fb_bi[row + k] as f64) - tot;
                         if diff_i > -27.6 {
-                            let pi = diff_i.exp();
-                            z_env += pi;
-                            for a in 0..ALPH_SIZE {
-                                n2[a] += pi * (prof.ei_ratio[a * stride + k] as f64);
-                            }
+                            z_ins += diff_i.exp();
                         }
                     }
                 }
             }
-            compute_null2_ll(env_a, env_b, &n2, z_env, &ws.p_align)
+            let z_env = z_mat + z_ins;
+            let mut n2 = [0.0_f64; ALPH_SIZE + 1];
+            for a in 0..ALPH_SIZE {
+                let em_r = &prof.em_ratio[a * stride..];
+                let mut acc = z_ins;
+                for k in 1..=m {
+                    acc += ws.null2_pm_scalar[k] * (em_r[k] as f64);
+                }
+                n2[a] = acc;
+            }
+            compute_null2_ll(seq, env_a, env_b, &n2, z_env, &ws.p_align, use_bias)
         };
-        let env_bias = ll_to_bias_bits(env_ll);
+        let env_bias = ll_to_bias_bits(env_ll, use_bias);
 
         let d_score = env_raw - env_bias;
         let d_eval = (n_seqs as f64) * exp_pvalue(d_score, prof.stats_fwd);
@@ -1831,7 +2706,7 @@ pub fn evaluate_hit_full(
         (best_dom_bias, best_dom_score)
     } else {
         let total_ll = if n_pos_doms > 0 { sum_pos_ll } else { best_dom_ll };
-        let b = ll_to_bias_bits(total_ll);
+        let b = ll_to_bias_bits(total_ll, use_bias);
         (b, raw_fwd_bits - b)
     };
     if best_dom_score > seq_score {

@@ -34,7 +34,7 @@ The full metaMDBG production pipeline, polishing stack and validation on complex
 
 Interleaved n=2 replicates (n=2 used because single upstream run exceeds 60s) after warm-up pass and OS page-cache warming at 4 threads; lr-asm-rs 2.47-2.59s (median 2.53s, 42.1x faster) vs metaMDBG 1.3.1 104.94-107.90s (median 106.42s). Both emitted 2 circular-tagged contigs matching both replicons: lr-asm-rs 1,499,828 bp (N50 999,827 bp, 99.87% truth coverage, 99.9991% identity vs truth, byte-identical across replicates) vs metaMDBG 1,493,271 bp (N50 997,808 bp, 99.55% truth coverage, 100.000% identity vs truth; ~6.7 kb trimmed at circular seams). Head-to-head alignment covered 99.87% of metaMDBG (1,491,316/1,493,271 bp) at 99.9991% base identity (99.43% of lr-asm-rs). lr-asm-rs uses a 3-step k' schedule (8,15,25) vs metaMDBG's 105 iterative multi-k passes.
 
-[Benchmark record 41 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L809)
+[Benchmark record 41](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1063)
 
 ## Dependencies: upstream vs Rust
 

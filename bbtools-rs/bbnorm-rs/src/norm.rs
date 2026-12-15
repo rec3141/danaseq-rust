@@ -42,14 +42,43 @@ impl NormStats {
     }
 }
 
+const ERROR_DETECT_RATIO: u32 = 125;
+const HIGH_PERCENTILE: f64 = 0.90;
+
+/// Compute `(depth_above_limit, true_depth)` for a single read's k-mer depth array.
+/// Matches BBNorm's descending-order percentile convention (`dp`, default 54%) and
+/// excludes k-mers below `max(min_depth, high_90 / 125)` when estimating `depth_above_limit`.
 #[inline]
-fn median_u16(depths: &mut [u16]) -> u32 {
+fn estimate_read_depth(
+    depths: &mut [u16],
+    min_depth: u32,
+    min_kmers: usize,
+    dp_frac: f64,
+) -> (Option<u32>, u32) {
     if depths.is_empty() {
-        return 0;
+        return (None, 0);
     }
-    let mid = depths.len() / 2;
-    let (_, &mut m, _) = depths.select_nth_unstable(mid);
-    m as u32
+    depths.sort_unstable();
+    let len = depths.len();
+    let last = len - 1;
+    // BBNorm sorts descending and indexes `(int)(last * (1 - p))`, which maps to
+    // `last - ((last as f64) * (1.0 - p)) as usize` in ascending order.
+    let high_idx = last - (((last as f64) * (1.0 - HIGH_PERCENTILE)) as usize);
+    let high = depths[high_idx] as u32;
+    let true_idx = last - (((last as f64) * (1.0 - dp_frac)) as usize);
+    let true_depth = depths[true_idx] as u32;
+
+    let eff_min = min_depth.max(high / ERROR_DETECT_RATIO);
+    let first_ge = depths.partition_point(|&d| (d as u32) < eff_min);
+    let n_good = len - first_ge;
+    let depth_al = if n_good >= min_kmers || (n_good > 0 && min_kmers > len) {
+        let glast = n_good - 1;
+        let al_off = glast - (((glast as f64) * (1.0 - dp_frac)) as usize);
+        Some(depths[first_ge + al_off] as u32)
+    } else {
+        None
+    };
+    (depth_al, true_depth)
 }
 
 #[inline]
@@ -203,6 +232,9 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
     let min_qual = cfg.min_qual;
     let target = cfg.target;
     let min_depth = cfg.min_depth;
+    let min_kmers = cfg.min_kmers;
+    let dp_frac = (cfg.percentile / 100.0).clamp(0.0, 1.0);
+    let use_lower_depth = cfg.use_lower_depth;
     let seed = cfg.seed;
     let do_ecc = cfg.ecc;
     let min_solid = cfg.min_solid;
@@ -227,7 +259,8 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
                 start_idx += chunk.len();
                 handles.push(s.spawn(move || {
                     let mut keeps = Vec::with_capacity(chunk.len());
-                    let mut depths = Vec::with_capacity(512);
+                    let mut depths1 = Vec::with_capacity(256);
+                    let mut depths2 = Vec::with_capacity(256);
                     let mut local_hist = if want_hist {
                         vec![0u64; HIST_LEN]
                     } else {
@@ -239,9 +272,10 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
                         let global_idx = chunk_base + local_i as u64;
                         st.units_in += 1;
 
-                        // Query input k-mer depths for histogram and pair coverage estimate
-                        depths.clear();
-                        let (n_reads, n_bases) = match unit {
+                        // Query input k-mer depths for histogram and read/pair coverage estimate
+                        depths1.clear();
+                        depths2.clear();
+                        let (n_reads, n_bases, depth_proxy, max_true_depth) = match unit {
                             ReadUnit::Single(r) => {
                                 for_each_canonical_kmer::<K, _>(
                                     &r.seq,
@@ -250,13 +284,15 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
                                     min_qual,
                                     |_, ck| {
                                         let d = sketch_ref.query(ck);
-                                        depths.push(d);
+                                        depths1.push(d);
                                         if want_hist {
                                             local_hist[d as usize] += 1;
                                         }
                                     },
                                 );
-                                (1u64, r.seq.len() as u64)
+                                let (d1, td1) =
+                                    estimate_read_depth(&mut depths1, min_depth, min_kmers, dp_frac);
+                                (1u64, r.seq.len() as u64, d1, td1)
                             }
                             ReadUnit::Pair(r1, r2) => {
                                 for_each_canonical_kmer::<K, _>(
@@ -266,7 +302,7 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
                                     min_qual,
                                     |_, ck| {
                                         let d = sketch_ref.query(ck);
-                                        depths.push(d);
+                                        depths1.push(d);
                                         if want_hist {
                                             local_hist[d as usize] += 1;
                                         }
@@ -279,32 +315,54 @@ pub fn run_norm<K: KmerWord>(cfg: &Config) -> io::Result<NormStats> {
                                     min_qual,
                                     |_, ck| {
                                         let d = sketch_ref.query(ck);
-                                        depths.push(d);
+                                        depths2.push(d);
                                         if want_hist {
                                             local_hist[d as usize] += 1;
                                         }
                                     },
                                 );
-                                (2u64, (r1.seq.len() + r2.seq.len()) as u64)
+                                let (d1, td1) =
+                                    estimate_read_depth(&mut depths1, min_depth, min_kmers, dp_frac);
+                                let (d2, td2) =
+                                    estimate_read_depth(&mut depths2, min_depth, min_kmers, dp_frac);
+                                let proxy = match (d1, d2) {
+                                    (Some(a), Some(b)) => {
+                                        Some(if use_lower_depth { a.min(b) } else { a.max(b) })
+                                    }
+                                    (Some(a), None) => Some(a),
+                                    (None, Some(b)) => Some(b),
+                                    (None, None) => None,
+                                };
+                                (
+                                    2u64,
+                                    (r1.seq.len() + r2.seq.len()) as u64,
+                                    proxy,
+                                    td1.max(td2),
+                                )
                             }
                         };
                         st.reads_in += n_reads;
                         st.bases_in += n_bases;
 
-                        let med_depth = median_u16(&mut depths);
-                        let keep = if med_depth < min_depth {
-                            st.dropped_low_depth += 1;
-                            false
-                        } else if target == 0 || med_depth <= target {
-                            true
-                        } else {
-                            let prob = (target as f64) / (med_depth as f64);
-                            let draw = deterministic_unit_f64(seed, global_idx);
-                            if draw < prob {
-                                true
-                            } else {
-                                st.dropped_high_depth += 1;
+                        let keep = match depth_proxy {
+                            None => {
+                                st.dropped_low_depth += 1;
                                 false
+                            }
+                            Some(_) if max_true_depth < min_depth => {
+                                st.dropped_low_depth += 1;
+                                false
+                            }
+                            Some(depth) if target == 0 || depth <= target => true,
+                            Some(depth) => {
+                                let prob = (target as f64) / (depth as f64);
+                                let draw = deterministic_unit_f64(seed, global_idx);
+                                if draw < prob {
+                                    true
+                                } else {
+                                    st.dropped_high_depth += 1;
+                                    false
+                                }
                             }
                         };
 

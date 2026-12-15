@@ -29,16 +29,17 @@ An end-to-end BUSCO gene prediction run, automatic lineage download or a standal
 | --- | --- |
 | Input | Synthetic 26.0 Mbp multi-sample eukaryotic assembly (20.0 Mbp chimera_euk + 6.0 Mbp clean_euk) |
 | Size | 104 contigs (26.0 Mbp, 2 depth samples) |
-| Reference | Labeled refinement fixture |
-| Agreement | Custom task or no direct upstream run |
-| Purity after refinement | 1.0000 |
-| Rust wall time | 0.11 s |
+| Reference | None |
+| Agreement | Custom tool / no standalone upstream binary |
+| Peeled contig purity | 1.0000 |
+| Rust wall time | 0.1100 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-The measure applies to the refinement stage. The underlying run reports 0.114 s and 28.9 MB peak memory.
+Custom eukaryotic binning/peeling tool (no upstream). nclb-euk-rs peel (2 threads, 0.114 s, 28.9 MB peak RSS) inspected chimera_euk (10 Mbp eukA GC=0.36 + 10 Mbp eukB GC=0.62) and peeled it cleanly via multimodal_scan into chimera_euk.euk1 (40 eukB contigs, 10.0 Mbp, 100.0% purity) and chimera_euk.euk2 (40 eukA contigs, 10.0 Mbp, 100.0% purity) with 0 bp remainder, while leaving clean_euk (24 eukC contigs, 6.0 Mbp) untouched (100.0% purity; overall 104/104 contigs pure).
 
-[Benchmark record 52 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L935)
+[Benchmark record 52](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1367)
 
 ## Dependencies: upstream vs Rust
 

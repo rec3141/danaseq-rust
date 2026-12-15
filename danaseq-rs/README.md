@@ -24,16 +24,17 @@ Nextflow’s scheduler, executor profiles, caching semantics and the complete se
 | --- | --- |
 | Input | 72-crate danaseq-rust staging workspace at commit 410a575 |
 | Size | 72 crates (72,841,904 bytes release binaries) |
-| Reference | Expected registry entries |
-| Agreement | Custom task or no direct upstream run |
-| Crates passing the installation check | 72 |
+| Reference | Nextflow danaSeq pipeline driver |
+| Agreement | Custom tool / no standalone upstream binary |
+| Crates verified ok | 72 |
 | Rust wall time | 0.5076 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-The shim installation took an additional 0.0102 s for 146 entries. In a separate 16-sample workflow run, median runtime was 112.8 s per sample on four cores, with a peak of 968 MB.
+doctor (0.5076 s): 72/72 registered crates found and verified OK across all 7 stages (total 72,841,904 bytes). install-shims (0.0102 s): created 146 symlinks/POSIX shims cleanly. mag-run preflight collision safety at commit 410a575: rejected hardlink (08_downstream/viz/summary.json) and symlink (08_downstream/viz/bins.json) input collisions (rc=1) with declared input preserved intact.
 
-[Benchmark record 22 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L395) · [16-sample workflow](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/polar16_410a575_summary.json)
+[Benchmark record 22](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L574)
 
 ## Dependencies: upstream vs Rust
 

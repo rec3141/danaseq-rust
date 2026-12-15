@@ -33,19 +33,19 @@ The full BBTools overlap-graph toolchain and a guarantee of identical representa
 
 | Measurement | Result |
 | --- | --- |
-| Input | polar_ERR15799235 200 contigs + 30 injected duplicates (10 exact, 10 revcomp, 10 contained) |
-| Size | 230 contigs (7.50 MB) |
-| Reference | BBTools 39.91, dedupe.sh |
+| Input | ERR10878205 >=1 kb assembly (16,905 contigs) + 500 injected duplicates (200 exact, 150 revcomp, 150 substrings) |
+| Size | 17,405 contigs (28.03 Mb) |
+| Reference | dedupe.sh (BBTools 40.07) |
 | Agreement | Exact on the reported metric |
-| Canonical contig set match (%) | 100.00 |
-| Rust wall time | 0.222 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.642 s |
-| Comparator time ÷ Rust time | 2.89× |
+| Canonical contig set match pct | 100.00 |
+| Rust wall time | 0.8445 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.2488 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.48x |
 
-The exact result covers the 200 canonical sequences at 100% identity.
+BBTools 40.07 (minidentity=100, t=4). Both absorbed all 500 duplicates (350 exact/revcomp + 150 contained substrings) and retained the exact same 16,905/16,905 canonical contigs (27,209,580 bp).
 
-[Benchmark record 11 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L197)
+[Benchmark record 11](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L264)
 
 ## Dependencies: upstream vs Rust
 

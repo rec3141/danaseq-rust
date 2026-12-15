@@ -163,6 +163,15 @@ pub struct Profile {
     pub fwd_tdm: Vec<Align32F32>,
     pub fwd_tdd: Vec<Align32F32>,
     pub fwd_tbm: Vec<Align32F32>,
+
+    // AVX2 striped `f32` probability-space Backward tables (`W = 8`, outgoing from node `k`).
+    pub bwd_tmm: Vec<Align32F32>,
+    pub bwd_tmd: Vec<Align32F32>,
+    pub bwd_tim: Vec<Align32F32>,
+    pub bwd_tdm: Vec<Align32F32>,
+    pub bwd_tdd: Vec<Align32F32>,
+    pub bwd_valid: Vec<Align32F32>,
+    pub bwd_valid_d: Vec<Align32F32>,
 }
 
 impl Profile {
@@ -183,9 +192,9 @@ impl Profile {
                 em_ratio[a * stride + k] = ratio_m as f32;
                 em_lod[a * stride + k] = ratio_m.ln() as f32;
 
-                let ratio_i = (model.ins_emit[k][a] / AA_BG[a]).max(1e-30);
-                ei_ratio[a * stride + k] = ratio_i as f32;
-                ei_lod[a * stride + k] = ratio_i.ln() as f32;
+                // HMMER3 hardwires insert emissions to background f (odds ratio 1.0, log-odds 0.0).
+                ei_ratio[a * stride + k] = 1.0;
+                ei_lod[a * stride + k] = 0.0;
             }
             // Degenerate residue index 20 gets neutral log-odds 0.0 (odds ratio 1.0).
             em_lod[(DEGEN_IDX as usize) * stride + k] = 0.0;
@@ -367,6 +376,14 @@ impl Profile {
         let mut fwd_tdd = vec![Align32F32([0.0; 8]); q8];
         let mut fwd_tbm = vec![Align32F32([0.0; 8]); q8];
 
+        let mut bwd_tmm = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tmd = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tim = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tdm = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tdd = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_valid = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_valid_d = vec![Align32F32([0.0; 8]); q8];
+
         let exp_or_zero = |lp: f32| -> f32 {
             if lp <= NEG_INF * 0.5 { 0.0 } else { lp.exp() }
         };
@@ -390,6 +407,14 @@ impl Profile {
             let mut p_dd = [0.0_f32; 8];
             let mut p_bm = [0.0_f32; 8];
 
+            let mut bw_mm = [0.0_f32; 8];
+            let mut bw_md = [0.0_f32; 8];
+            let mut bw_im = [0.0_f32; 8];
+            let mut bw_dm = [0.0_f32; 8];
+            let mut bw_dd = [0.0_f32; 8];
+            let mut bw_val = [0.0_f32; 8];
+            let mut bw_vald = [0.0_f32; 8];
+
             for r in 0..8 {
                 let k0 = r * q8 + q;
                 if k0 < m {
@@ -411,6 +436,20 @@ impl Profile {
                     p_mi[r] = exp_or_zero(t_mi[k]);
                     p_ii[r] = exp_or_zero(t_ii[k]);
                     p_bm[r] = exp_or_zero(t_bm[k]);
+
+                    bw_val[r] = 1.0;
+                    if k < m {
+                        bw_mm[r] = exp_or_zero(t_mm[k]);
+                        bw_md[r] = exp_or_zero(t_md[k]);
+                        bw_im[r] = exp_or_zero(t_im[k]);
+                    }
+                    if k >= 2 {
+                        bw_vald[r] = 1.0;
+                        if k < m {
+                            bw_dm[r] = exp_or_zero(t_dm[k]);
+                            bw_dd[r] = exp_or_zero(t_dd[k]);
+                        }
+                    }
                 }
             }
             vit_tmm[q] = Align32F32(b_mm);
@@ -430,6 +469,14 @@ impl Profile {
             fwd_tdm[q] = Align32F32(p_dm);
             fwd_tdd[q] = Align32F32(p_dd);
             fwd_tbm[q] = Align32F32(p_bm);
+
+            bwd_tmm[q] = Align32F32(bw_mm);
+            bwd_tmd[q] = Align32F32(bw_md);
+            bwd_tim[q] = Align32F32(bw_im);
+            bwd_tdm[q] = Align32F32(bw_dm);
+            bwd_tdd[q] = Align32F32(bw_dd);
+            bwd_valid[q] = Align32F32(bw_val);
+            bwd_valid_d[q] = Align32F32(bw_vald);
         }
 
         Self {
@@ -488,6 +535,13 @@ impl Profile {
             fwd_tdm,
             fwd_tdd,
             fwd_tbm,
+            bwd_tmm,
+            bwd_tmd,
+            bwd_tim,
+            bwd_tdm,
+            bwd_tdd,
+            bwd_valid,
+            bwd_valid_d,
         }
     }
 }

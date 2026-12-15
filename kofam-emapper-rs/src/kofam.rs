@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::dp::{
-    bias_filter_bits, evaluate_hit_full, forward_score_fast, gumbel_inv_pvalue, msv_score,
-    viterbi_score, DpWorkspace, MsvOutcome,
+    bias_filter_bits, evaluate_hit_full, exp_pvalue, forward_score_fast, gumbel_inv_pvalue,
+    msv_score, viterbi_score, DpWorkspace, MsvOutcome,
 };
 use crate::fasta::ProteinDb;
 use crate::hmm::{parse_hmm_file, Profile};
@@ -171,44 +171,57 @@ pub struct KofamStats {
 /// Parses a KOfam `ko_list` TSV file (plain or gzip-compressed).
 pub fn parse_ko_list(path: &Path) -> io::Result<HashMap<String, KoEntry>> {
     let reader = open_maybe_gzip(path)?;
-    let br = BufReader::with_capacity(256 * 1024, reader);
+    let mut br = BufReader::with_capacity(256 * 1024, reader);
     let mut map = HashMap::with_capacity(32_000);
+    let mut line = String::with_capacity(256);
+    let mut line_idx = 0usize;
 
-    for (line_idx, line_res) in br.lines().enumerate() {
-        let line = line_res?;
+    loop {
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let cur_idx = line_idx;
+        line_idx += 1;
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line_idx == 0 && trimmed.starts_with("knum\t") {
+        if cur_idx == 0 && trimmed.starts_with("knum\t") {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() < 3 {
+        let mut it = trimmed.split('\t');
+        let c0 = match it.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        let c1 = match it.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let c2 = match it.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if c0.is_empty() || c0 == "knum" {
             continue;
         }
-        let knum = cols[0].trim().to_string();
-        if knum.is_empty() || knum == "knum" {
-            continue;
-        }
-        let threshold = parse_opt_f64(cols.get(1).copied().unwrap_or("-"));
-        let score_type = match cols.get(2).map(|s| s.trim()).unwrap_or("-") {
+        let knum = c0.to_string();
+        let threshold = parse_opt_f64(c1);
+        let score_type = match c2.trim() {
             "full" => ScoreType::Full,
             "domain" => ScoreType::Domain,
             _ => ScoreType::None,
         };
-        let profile_type = cols.get(3).map(|s| s.trim()).unwrap_or("-").to_string();
-        let f_measure = parse_opt_f64(cols.get(4).copied().unwrap_or("-"));
-        let nseq = parse_opt_u32(cols.get(5).copied().unwrap_or("-"));
-        let nseq_used = parse_opt_u32(cols.get(6).copied().unwrap_or("-"));
-        let alen = parse_opt_u32(cols.get(7).copied().unwrap_or("-"));
-        let mlen = parse_opt_u32(cols.get(8).copied().unwrap_or("-"));
-        let eff_nseq = parse_opt_f64(cols.get(9).copied().unwrap_or("-"));
-        let re_pos = parse_opt_f64(cols.get(10).copied().unwrap_or("-"));
-        let definition = cols
-            .get(11)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let profile_type = it.next().map(|s| s.trim()).unwrap_or("-").to_string();
+        let f_measure = parse_opt_f64(it.next().unwrap_or("-"));
+        let nseq = parse_opt_u32(it.next().unwrap_or("-"));
+        let nseq_used = parse_opt_u32(it.next().unwrap_or("-"));
+        let alen = parse_opt_u32(it.next().unwrap_or("-"));
+        let mlen = parse_opt_u32(it.next().unwrap_or("-"));
+        let eff_nseq = parse_opt_f64(it.next().unwrap_or("-"));
+        let re_pos = parse_opt_f64(it.next().unwrap_or("-"));
+        let definition = it.next().map(|s| s.trim().to_string()).unwrap_or_default();
 
         map.insert(
             knum.clone(),
@@ -642,6 +655,9 @@ pub fn run_native_hmm_search(
                             if !fwd_bits.is_finite() {
                                 continue;
                             }
+                            if exp_pvalue(fwd_bits - bias_est, prof.stats_fwd) > cfg.f3 {
+                                continue;
+                            }
                             if let Some(floor) = sig_floor {
                                 // Raw Forward score upper-bounds both full-sequence and domain scores.
                                 if fwd_bits + 0.15 < floor {
@@ -694,23 +710,83 @@ pub fn run_native_hmm_search(
 }
 
 /// Loads all Plan-7 profiles from resolved profile paths, applying optional `ko_filter`.
+/// Parses multiple profile files in parallel across `threads` while preserving input order.
 fn load_profiles(
     paths: &[PathBuf],
     ko_filter: Option<&BTreeSet<String>>,
     max_profiles: Option<usize>,
+    threads: usize,
 ) -> io::Result<Vec<Profile>> {
-    let mut profiles = Vec::new();
-    for p in paths {
-        let models = parse_hmm_file(p)?;
-        for m in models {
-            let ko = normalize_ko_name(&m.name);
-            if let Some(filt) = ko_filter {
-                if !filt.contains(ko) {
-                    continue;
+    if paths.len() <= 1 || threads <= 1 {
+        let mut profiles = Vec::new();
+        for p in paths {
+            let models = parse_hmm_file(p)?;
+            for m in models {
+                let ko = normalize_ko_name(&m.name);
+                if let Some(filt) = ko_filter {
+                    if !filt.contains(ko) {
+                        continue;
+                    }
+                }
+                let idx = profiles.len();
+                profiles.push(Profile::from_model(&m, idx));
+                if let Some(limit) = max_profiles {
+                    if profiles.len() >= limit {
+                        return Ok(profiles);
+                    }
                 }
             }
-            let idx = profiles.len();
-            profiles.push(Profile::from_model(&m, idx));
+        }
+        return Ok(profiles);
+    }
+
+    let n_threads = threads.min(paths.len());
+    let next_idx = AtomicUsize::new(0);
+    let per_thread: Vec<io::Result<Vec<(usize, Vec<Profile>)>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || -> io::Result<Vec<(usize, Vec<Profile>)>> {
+                let mut out = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= paths.len() {
+                        break;
+                    }
+                    let models = parse_hmm_file(&paths[i])?;
+                    let mut built = Vec::with_capacity(models.len());
+                    for m in models {
+                        let ko = normalize_ko_name(&m.name);
+                        if let Some(filt) = ko_filter {
+                            if !filt.contains(ko) {
+                                continue;
+                            }
+                        }
+                        built.push(Profile::from_model(&m, 0));
+                    }
+                    out.push((i, built));
+                }
+                Ok(out)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("profile loader thread panicked"))
+            .collect()
+    });
+
+    let mut ordered: Vec<Vec<Profile>> = vec![Vec::new(); paths.len()];
+    for res in per_thread {
+        for (i, built) in res? {
+            ordered[i] = built;
+        }
+    }
+
+    let mut profiles = Vec::with_capacity(paths.len());
+    for batch in ordered {
+        for mut prof in batch {
+            prof.index = profiles.len();
+            profiles.push(prof);
             if let Some(limit) = max_profiles {
                 if profiles.len() >= limit {
                     return Ok(profiles);
@@ -1142,6 +1218,7 @@ pub fn execute_kofam(cfg: &KofamConfig) -> Result<KofamStats, String> {
                 &profile_paths,
                 cfg.ko_filter.as_ref(),
                 cfg.max_profiles,
+                cfg.threads,
             )
             .map_err(|e| format!("failed parsing HMM profiles: {}", e))?;
             stats.profiles_searched = profiles.len();

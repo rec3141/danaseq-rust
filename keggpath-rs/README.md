@@ -28,19 +28,19 @@ Redistribution of KEGG module definitions or pathway maps and the complete DRAM 
 
 | Measurement | Result |
 | --- | --- |
-| Input | polar_9mags_keggdecoder_input.tsv (5-MAG subset) |
-| Size | 5 MAGs, 770 KO calls, 452 KEGG pathways |
-| Reference | MinPath.py with GLPK |
-| Agreement | Exact on the reported metric |
-| Set cover cardinality match | 1.0000 |
-| Rust wall time | 0.02 s |
-| Reported threads | 2 |
-| Comparator wall time | 24.71 s |
-| Comparator time ÷ Rust time | 1235.5× |
+| Input | 50 real/derived Polar bacterial MAGs with KO calls across 452 KEGG pathways |
+| Size | 50 MAGs, 14,841 KO calls (3,596 unique KOs), 452 KEGG pathways |
+| Reference | MinPath.py (KEGG-mapping.txt + GLPK) |
+| Agreement | Near-exact on the reported metric |
+| Set cover cardinality match | 0.9600 |
+| Rust wall time | 0.0466 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 1 |
+| Upstream wall time | 186.5532 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 4003.29x |
 
-The minimum set sizes matched across all five bins. Tied optima shared 112 of 127 selected pathway IDs.
+Interleaved n=2 benchmark (1 thread matched, page-cache warmed; n=2 because upstream >60s/run) of keggpath-rs minpath vs MinPath.py + GLPK across 50 real/derived Polar bacterial MAGs (14,841 KO calls, 3,596 unique KOs, 452 KEGG pathways). Exact naive pathway counts matched 50/50 (14,353/14,353); exact minimum set-cover cardinality matched 48/50 MAGs (96.0%; total 1,958 vs 1,960 parsimonious pathways, 1,766/1,960 shared tied-optimum IDs). On the 2 remaining MAGs (POLAR_09, POLAR_61), keggpath-rs branch-and-bound found a strictly smaller valid full cover (41 vs 42 pathways, covering 250/250 and 277/277 mapped KOs with 0 uncovered). Median wall time: 0.0466s vs 186.5532s (4003.29x faster).
 
-[Benchmark record 36 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L647)
+[Benchmark record 36](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L932)
 
 ## Dependencies: upstream vs Rust
 

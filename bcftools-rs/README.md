@@ -50,19 +50,19 @@ Binary BCF input or output, the plugin ABI, mpileup and the upstream variant cal
 
 | Measurement | Result |
 | --- | --- |
-| Input | Synthetic multi-sample VCFs on contigs10.fasta (vcf_a: 3 samples, vcf_b: 2 samples) |
-| Size | 200 variants x 2 VCFs (SNPs, indels, multiallelics) |
+| Input | 50,000 realistic SNPs/indels/multiallelics across 2 multi-sample BGZF VCFs (view -v snps + filter + stats) |
+| Size | 50,000 variants (2 x 25,000 variants x 10 samples, BGZF .vcf.gz) |
 | Reference | bcftools (bcftools 1.22) |
-| Agreement | Near-exact agreement |
-| Subcommand exact or genotype match rate | 1.0000 |
-| Rust wall time | 0.01 s |
-| Reported threads | 1 |
-| Comparator wall time | 0.22 s |
-| Comparator time ÷ Rust time | 22× |
+| Agreement | Exact on the reported metric |
+| Subcommand exact or gt match rate | 1.0000 |
+| Rust wall time | 0.1547 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 0.8696 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 5.62x |
 
-Five of six command comparisons were byte-identical. The merge test agreed at all 280 genotypes but retained extra indel context before normalization.
+bcftools 1.22 at --threads 4 across both BGZF VCFs. All 3/3 subcommands exact: view -v snps (41,089 SNP records identical; 0.0469s vs 0.3455s), filter QUAL>=30 && INFO/DP>=20 (41,925 records identical; 0.0478s vs 0.3661s), stats (SN + TSTV exact on both VCFs; 0.0655s vs 0.1553s).
 
-[Benchmark record 13 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L233)
+[Benchmark record 13](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L322)
 
 ## Dependencies: upstream vs Rust
 

@@ -199,12 +199,12 @@ const WAG_LOWER: [f64; 190] = [
 
 /// Precomputed eigendecomposition of the reversible Whelan & Goldman (2001) WAG rate matrix.
 pub struct WagModel {
-    pi: [f64; 20],
-    sqrt_pi: [f64; 20],
-    inv_sqrt_pi: [f64; 20],
-    eigvals: [f64; 20],
-    eigvecs: [[f64; 20]; 20], // columns are orthonormal eigenvectors of Pi^{1/2} Q Pi^{-1/2}
-    rand_blosum: f64,
+    pub(crate) pi: [f64; 20],
+    pub(crate) sqrt_pi: [f64; 20],
+    pub(crate) inv_sqrt_pi: [f64; 20],
+    pub(crate) eigvals: [f64; 20],
+    pub(crate) eigvecs: [[f64; 20]; 20], // columns are orthonormal eigenvectors of Pi^{1/2} Q Pi^{-1/2}
+    pub(crate) rand_blosum: f64,
 }
 
 impl WagModel {

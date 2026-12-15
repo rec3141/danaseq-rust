@@ -30,16 +30,16 @@ MetaBAT2’s fitted Euclidean probability curves and exact graph construction or
 | Input | ERR10878205_paired |
 | Size | 27.7 Mb (16,905 contigs >= 1 kb) |
 | Reference | metabat2 2.12.1 |
-| Agreement | Different algorithm |
-| Adjusted Rand index shared contigs | 0.6745 |
-| Rust wall time | 0.297 s |
+| Agreement | Different algorithm / stage scope |
+| Ari shared contigs | 0.6745 |
+| Rust wall time | 0.2970 s |
 | Reported threads | 2 |
-| Comparator wall time | 14.595 s |
-| Comparator time ÷ Rust time | 49.14× |
+| Upstream wall time | 14.5950 s |
+| Speedup | 49.14x |
 
-At the same minimum length, Rust produced seven bins covering 1,273 contigs and MetaBAT2 produced five covering 1,154. ARI uses shared contigs only.
+Matched -m 2500 --seed 42: metabat2 produced 5 bins (1,154 contigs, 4.26 Mb) in 14.595s vs metabat-rs 7 bins (1,273 contigs, 4.61 Mb) in 0.297s (49x faster); 1,131 shared contigs (4.15 Mb, 97.4% of upstream binned bp), ARI(shared)=0.6745, ARI(>=2500bp)=0.6390. Default metabat-rs (-m 1500 --core-min-len 2500) binned 3,589 contigs (8.92 Mb, 7 bins) in 0.363s while metabat2 -m 1500 timed out (>60s). Uses Hellinger 4-mer + gated geometric-mean graph + weighted LPA.
 
-[Benchmark record 46 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L827)
+[Benchmark record 46](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1206)
 
 ## Dependencies: upstream vs Rust
 

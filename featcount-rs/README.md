@@ -31,15 +31,15 @@ The Rsubread API, transcript reconstruction, read mapping and differential testi
 | Size | 2,151 CDS genes, 2,000,000 aligned reads (16 MB sorted BAM) |
 | Reference | featureCounts v2.1.1 (Subread) |
 | Agreement | Exact on the reported metric |
-| Per gene exact match pct | 100.00 |
-| Rust wall time | 0.3411 s (median of 3 warm-cache interleaved replicates) |
+| Se and pe exact match pct | 100.00 (2,151/2,151 SE & PE) |
+| Rust wall time | 0.1560 s (median of 3 warm-cache interleaved replicates) |
 | Reported threads | 4 |
-| Upstream wall time | 1.0888 s (median of 3 warm-cache interleaved replicates) |
-| Speedup | 3.19x |
+| Upstream wall time | 0.5766 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 3.7x |
 
-Bit-exact 2,151/2,151 (100.0%) per-gene count agreement in both unstranded (-s 0: Pearson r=1.000000, MAE=0.0, 1,886,360 assigned reads, median 0.3411s vs 1.0888s, 3.19x faster) and forward-stranded (-s 1: 2,151/2,151 exact, 1,790,672 assigned reads, median 0.3699s vs 1.1626s, 3.14x faster) modes at 4 threads. Additional paired-end fragment check (-p --countReadPairs, 500k reads / 250k pairs): Pearson r=0.9730 default (featcount-rs flags fragments touching a second closely spaced prokaryotic CDS as Unassigned_Ambiguity: 34,325 vs 2,866) rising to r=0.9987 (MAE 1.48) with --largest-overlap.
+Added paired-end mate-level voting for multi-gene fragment overlaps. Warm-cache n=3 interleaved at 4 threads on 2,151 Prodigal CDS: bit-exact 2,151/2,151 (100.0%, r=1.0, MAE=0.0) in ALL 4 modes — SE 2M reads (-s 0: 0.1560s vs 0.5766s = 3.70x; -s 1: 0.1450s vs 0.5458s = 3.76x) and PE 250k pairs (-p --count-read-pairs -s 0: 0.0793s vs 0.2943s = 3.71x; -s 1: 0.0900s vs 0.3051s = 3.39x) vs featureCounts 2.1.1.
 
-[Benchmark record 30 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L580)
+[Benchmark record 30](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L784)
 
 ## Dependencies: upstream vs Rust
 

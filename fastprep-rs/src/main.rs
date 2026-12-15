@@ -33,7 +33,7 @@ use gzip::{read_fasta_sequences, validate_no_path_collisions, AutoWriter};
 use kmer::{AdapterIndex, FilterIndex};
 use merge::{detect_tbo_insert_size, merge_pair, MergeConfig};
 use qc::{QcStats, ReadMetrics};
-use trim::{quality_trim_record, QTrimMode};
+use trim::{check_quality_filter, quality_trim_record, QTrimMode, QualFilterOutcome};
 
 const BATCH_SIZE: usize = 8192;
 
@@ -86,10 +86,14 @@ struct Config {
     entropy_window: usize,
     entropy_k: usize,
 
-    // Stage 4: Quality trimming & minlen
+    // Stage 4: Quality trimming, minlen & quality/N-base filter
     qtrim: u8,
     qtrim_mode: QTrimMode,
     minlen: usize,
+    qual_filter: bool,
+    qualified_quality: u8,
+    unqualified_percent_limit: u8,
+    n_base_limit: usize,
 
     // Stage 5: Optional overlap merging
     merge: bool,
@@ -130,6 +134,10 @@ impl Default for Config {
             qtrim: 10,
             qtrim_mode: QTrimMode::Both,
             minlen: 50,
+            qual_filter: true,
+            qualified_quality: 15,
+            unqualified_percent_limit: 40,
+            n_base_limit: 5,
             merge: false,
             merge_cfg: MergeConfig::default(),
         }
@@ -146,6 +154,10 @@ struct SharedEngine {
     qtrim: u8,
     qtrim_mode: QTrimMode,
     minlen: usize,
+    qual_filter: bool,
+    qualified_quality: u8,
+    unqualified_percent_limit: u8,
+    n_base_limit: usize,
     merge: bool,
     merge_cfg: MergeConfig,
     want_interleaved: bool,
@@ -200,6 +212,10 @@ fn usage_text() -> &'static str {
        --no-qtrim                   Disable quality trimming\n\
        --qtrim-mode <rl|r|l|none>   Ends to quality-trim [default: rl]\n\
        --minlen <INT>               Pair-synchronized minimum read length [default: 50]\n\
+       -q, --qualified-quality <INT>   Phred threshold for a qualified base [default: 15]\n\
+       -u, --unqualified-percent-limit <INT> Max % of unqualified bases per read [default: 40]\n\
+       -n, --n-base-limit <INT>     Max ambiguous N bases per read [default: 5]\n\
+       -Q, --no-qual-filter         Disable per-read unqualified-% and N-base filters\n\
        --merge / --no-merge         Enable/disable paired-end overlap merging [default: off]\n\
        --merge-min-overlap <INT>    Minimum overlap length to merge [default: 12]\n\
        --merge-max-mm-rate <FLOAT>  Max overlap mismatch rate [default: 0.10]\n\
@@ -383,6 +399,28 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
                 let v = next_val(&mut iter, &arg)?;
                 cfg.minlen = v.parse().map_err(|_| format!("invalid --minlen: {v}"))?;
             }
+            "-q" | "--qualified-quality" => {
+                let v = next_val(&mut iter, &arg)?;
+                cfg.qualified_quality = v
+                    .parse()
+                    .map_err(|_| format!("invalid --qualified-quality: {v}"))?;
+            }
+            "-u" | "--unqualified-percent-limit" => {
+                let v = next_val(&mut iter, &arg)?;
+                cfg.unqualified_percent_limit = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --unqualified-percent-limit: {v}"))?
+                    .min(100);
+            }
+            "-n" | "--n-base-limit" => {
+                let v = next_val(&mut iter, &arg)?;
+                cfg.n_base_limit = v
+                    .parse()
+                    .map_err(|_| format!("invalid --n-base-limit: {v}"))?;
+            }
+            "-Q" | "--no-qual-filter" => {
+                cfg.qual_filter = false;
+            }
             "--merge" => cfg.merge = true,
             "--no-merge" => cfg.merge = false,
             "--merge-min-overlap" => {
@@ -502,6 +540,10 @@ fn build_engine(cfg: &Config) -> io::Result<SharedEngine> {
         qtrim: cfg.qtrim,
         qtrim_mode: cfg.qtrim_mode,
         minlen: cfg.minlen,
+        qual_filter: cfg.qual_filter,
+        qualified_quality: cfg.qualified_quality,
+        unqualified_percent_limit: cfg.unqualified_percent_limit,
+        n_base_limit: cfg.n_base_limit,
         merge: cfg.merge,
         merge_cfg: cfg.merge_cfg,
         want_interleaved: cfg.out_interleaved.is_some(),
@@ -620,6 +662,31 @@ fn process_batch(batch_id: usize, pairs: Vec<ReadPair>, eng: &SharedEngine) -> P
         if pair.r1.len() < eng.minlen || pair.r2.len() < eng.minlen {
             qc.minlen_pairs_removed += 1;
             continue;
+        }
+        if eng.qual_filter {
+            let f1 = check_quality_filter(
+                &pair.r1,
+                eng.qualified_quality,
+                eng.unqualified_percent_limit,
+                eng.n_base_limit,
+            );
+            let f2 = check_quality_filter(
+                &pair.r2,
+                eng.qualified_quality,
+                eng.unqualified_percent_limit,
+                eng.n_base_limit,
+            );
+            match (f1, f2) {
+                (QualFilterOutcome::Pass, QualFilterOutcome::Pass) => {}
+                (QualFilterOutcome::LowQuality, _) | (_, QualFilterOutcome::LowQuality) => {
+                    qc.low_quality_pairs_removed += 1;
+                    continue;
+                }
+                (QualFilterOutcome::TooManyN, _) | (_, QualFilterOutcome::TooManyN) => {
+                    qc.too_many_n_pairs_removed += 1;
+                    continue;
+                }
+            }
         }
         qc.pairs_after_qtrim += 1;
 
@@ -1110,7 +1177,7 @@ fn run_pipeline(cfg: &Config) -> io::Result<QcStats> {
         0.0
     };
     eprintln!(
-        "[fastprep-rs] done in {:.2}s ({:.3} M pairs/s, {} threads) | in={} -> dedupe={} (pcr={}, opt={}) -> filter={} (phix={}, low_ent={}) -> qtrim={} (minlen={}) | merged={} unmerged={} | pair_mismatches={}",
+        "[fastprep-rs] done in {:.2}s ({:.3} M pairs/s, {} threads) | in={} -> dedupe={} (pcr={}, opt={}) -> filter={} (phix={}, low_ent={}) -> qtrim={} (minlen={}, lowq={}, nbase={}) | merged={} unmerged={} | pair_mismatches={}",
         wall_secs,
         rate,
         cfg.threads,
@@ -1123,6 +1190,8 @@ fn run_pipeline(cfg: &Config) -> io::Result<QcStats> {
         total_qc.low_entropy_pairs_removed,
         total_qc.pairs_after_qtrim,
         total_qc.minlen_pairs_removed,
+        total_qc.low_quality_pairs_removed,
+        total_qc.too_many_n_pairs_removed,
         total_qc.merged_pairs,
         total_qc.unmerged_pairs,
         total_qc.pair_id_mismatches,
@@ -1698,5 +1767,40 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_quality_and_n_base_filters() {
+        let mk = |seq: Vec<u8>, qual: Vec<u8>| fastq::FastqRecord {
+            header: b"r".to_vec(),
+            seq,
+            qual,
+        };
+        // 40% unqualified (exactly at limit) passes; 41% fails.
+        let mut q40 = vec![b'E'; 60];
+        q40.extend_from_slice(&vec![b'#'; 40]);
+        assert_eq!(
+            check_quality_filter(&mk(vec![b'A'; 100], q40), 15, 40, 5),
+            QualFilterOutcome::Pass
+        );
+        let mut q41 = vec![b'E'; 59];
+        q41.extend_from_slice(&vec![b'#'; 41]);
+        assert_eq!(
+            check_quality_filter(&mk(vec![b'A'; 100], q41), 15, 40, 5),
+            QualFilterOutcome::LowQuality
+        );
+        // 5 Ns passes; 6 Ns fails.
+        let mut s5 = vec![b'A'; 95];
+        s5.extend_from_slice(b"NNNNN");
+        assert_eq!(
+            check_quality_filter(&mk(s5, vec![b'E'; 100]), 15, 40, 5),
+            QualFilterOutcome::Pass
+        );
+        let mut s6 = vec![b'A'; 94];
+        s6.extend_from_slice(b"NNNNNN");
+        assert_eq!(
+            check_quality_filter(&mk(s6, vec![b'E'; 100]), 15, 40, 5),
+            QualFilterOutcome::TooManyN
+        );
     }
 }

@@ -27,18 +27,19 @@ Loading Tiara weights or Whokaryote’s serialized scikit-learn model and exact 
 
 | Measurement | Result |
 | --- | --- |
-| Input | CAMI III gut Kraken2-labeled contigs >= 3 kb (500 Eukaryota + 500 Bacteria/Archaea) |
-| Size | 1,000 contigs >= 3 kb |
-| Reference | Kraken2 labels |
-| Agreement | Different algorithm |
-| F1 score | 0.9860 |
-| Rust wall time | 0.47 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | 5,000 contigs >= 3 kb (2,500 Eukaryota nuclear + 2,500 Bacteria/Archaea) sampled deterministically (seed=42) from a synthetic 10-eukaryote + 120-prokaryote metagenome (euk1) |
+| Size | 5,000 contigs >= 3 kb (42.69 Mb) |
+| Reference | tiara 1.0.2 |
+| Agreement | High agreement on the reported metric |
+| Truth accuracy pct | 93.26 |
+| Rust wall time | 0.4956 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 18.9335 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 38.2x |
 
-The test used 1,000 Kraken2-labeled contigs. Whokaryote could not load its model, and Tiara was unavailable.
+Replaced unbounded logit-scaled prok_structure penalty (which over-penalized high-GC Haptophyta/Chlorophyta) with bounded additive log-odds + GC-aware Shine-Dalgarno gate. Warm-cache n=3 interleaved on 5,000 mixed euk1 contigs >= 3 kb (42.69 Mb): truth accuracy rose 88.66%->93.26% (beating tiara 1.0.2 at 90.26% by +3.00 pp), sensitivity 0.7808->0.8740 (vs Tiara 0.8072), specificity 0.9912, H2H agreement 91.24%; median 0.4956s vs 18.9335s (38.20x faster).
 
-[Benchmark record 26 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L467)
+[Benchmark record 26](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L668)
 
 ## Dependencies: upstream vs Rust
 

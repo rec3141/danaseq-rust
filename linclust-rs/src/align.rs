@@ -2,8 +2,8 @@
 //! with exact sequence identity (`n_ident / aln_len`) and MMseqs2-style coverage modes.
 
 use crate::blosum::{
-    blosum62_score, nucl_score, revcomp_encoded, NUCL_GAP_EXTEND, NUCL_GAP_OPEN, PROT_GAP_EXTEND,
-    PROT_GAP_OPEN,
+    blosum62_score, nucl_score, revcomp_encoded, BLOSUM62_PADDED, NUCL_GAP_EXTEND, NUCL_GAP_OPEN,
+    PROT_GAP_EXTEND, PROT_GAP_OPEN,
 };
 use crate::fasta::SeqType;
 
@@ -153,8 +153,8 @@ pub fn verify_pair(
         unsafe { (*rc_buf_ptr).as_slice() }
     };
 
-    // Fast path 1: ungapped diagonal scan on `diag`.
-    let (ungap_score, fast_accept) = ungapped_diagonal_scan(
+    // Fast path 1: ungapped X-drop diagonal scan on `diag`.
+    let (ungap_score, seg_len, seg_ident, fast_accept) = ungapped_diagonal_scan(
         seq_t,
         seq_q,
         diag,
@@ -167,7 +167,7 @@ pub fn verify_pair(
         return Some(res);
     }
 
-    // Fast reject: length-scaled ungapped diagonal score rules out random k-mer collisions
+    // Fast reject 1: length-scaled ungapped diagonal score rules out random k-mer collisions
     // before invoking banded Gotoh DP.
     let min_len = t_len.min(q_len);
     let min_ungap = match seq_type {
@@ -186,6 +186,16 @@ pub fn verify_pair(
     };
     if ungap_score < min_ungap {
         return None;
+    }
+
+    // Fast reject 2: reject homologous pairs whose continuous X-drop ungapped segment on the
+    // seed diagonal already has identity far below `min_seq_id`.
+    if seg_len >= 20 {
+        let seg_id = seg_ident as f64 / seg_len as f64;
+        let margin = if seg_len >= 40 { 0.15 } else { 0.22 };
+        if seg_id + margin < min_seq_id {
+            return None;
+        }
     }
 
     // Banded local Gotoh verification with exact traceback.
@@ -210,10 +220,9 @@ pub fn verify_pair(
     }
 }
 
-/// Scans diagonal `diag = pos_t - pos_q` without gaps to obtain the Kadane optimal
-/// ungapped score. Immediately accepts only gapless alignments that span the entire
-/// overlap cleanly without consecutive mismatches (guaranteed optimal under Gotoh DP);
-/// all alignments with overhangs or mismatch clusters proceed to exact banded Gotoh.
+/// Scans diagonal `diag = pos_t - pos_q` without gaps using X-drop Kadane scoring to obtain
+/// `(best_score, seg_len, seg_ident)` and fast-accepts gapless full-overlap alignments with
+/// isolated mismatches only (guaranteed optimal under Gotoh DP).
 fn ungapped_diagonal_scan(
     seq_t: &[u8],
     seq_q: &[u8],
@@ -222,17 +231,17 @@ fn ungapped_diagonal_scan(
     min_seq_id: f64,
     min_cov: f64,
     cov_mode: CovMode,
-) -> (i32, Option<AlignResult>) {
+) -> (i32, usize, u32, Option<AlignResult>) {
     let t_len = seq_t.len();
     let q_len = seq_q.len();
     let t_start = diag.max(0) as usize;
     let q_start = (-diag).max(0) as usize;
     if t_start >= t_len || q_start >= q_len {
-        return (0, None);
+        return (0, 0, 0, None);
     }
     let ov_len = (t_len - t_start).min(q_len - q_start);
     if ov_len == 0 {
-        return (0, None);
+        return (0, 0, 0, None);
     }
 
     let ts = &seq_t[t_start..t_start + ov_len];
@@ -241,12 +250,16 @@ fn ungapped_diagonal_scan(
     let mut ov_ident: u32 = 0;
     let mut ov_score: i32 = 0;
     let mut cur_score: i32 = 0;
+    let mut cur_peak: i32 = 0;
     let mut cur_start: usize = 0;
+    let mut cur_ident: u32 = 0;
     let mut best_score: i32 = 0;
     let mut best_start: usize = 0;
     let mut best_end: usize = 0;
+    let mut best_ident: u32 = 0;
     let mut cur_mm_run: u32 = 0;
     let mut max_mm_run: u32 = 0;
+    const X_DROP: i32 = 40;
 
     match seq_type {
         SeqType::Protein => {
@@ -267,16 +280,25 @@ fn ungapped_diagonal_scan(
                 ov_score += s;
 
                 let next = cur_score + s;
-                if next > 0 {
+                if next > 0 && cur_peak - next <= X_DROP {
                     cur_score = next;
-                    if cur_score > best_score {
-                        best_score = cur_score;
-                        best_start = cur_start;
-                        best_end = i + 1;
+                    if is_id {
+                        cur_ident += 1;
+                    }
+                    if cur_score > cur_peak {
+                        cur_peak = cur_score;
+                        if cur_score > best_score {
+                            best_score = cur_score;
+                            best_start = cur_start;
+                            best_end = i + 1;
+                            best_ident = cur_ident;
+                        }
                     }
                 } else {
                     cur_score = 0;
+                    cur_peak = 0;
                     cur_start = i + 1;
+                    cur_ident = 0;
                 }
             }
         }
@@ -298,16 +320,25 @@ fn ungapped_diagonal_scan(
                 ov_score += s;
 
                 let next = cur_score + s;
-                if next > 0 {
+                if next > 0 && cur_peak - next <= X_DROP {
                     cur_score = next;
-                    if cur_score > best_score {
-                        best_score = cur_score;
-                        best_start = cur_start;
-                        best_end = i + 1;
+                    if is_id {
+                        cur_ident += 1;
+                    }
+                    if cur_score > cur_peak {
+                        cur_peak = cur_score;
+                        if cur_score > best_score {
+                            best_score = cur_score;
+                            best_start = cur_start;
+                            best_end = i + 1;
+                            best_ident = cur_ident;
+                        }
                     }
                 } else {
                     cur_score = 0;
+                    cur_peak = 0;
                     cur_start = i + 1;
+                    cur_ident = 0;
                 }
             }
         }
@@ -323,6 +354,8 @@ fn ungapped_diagonal_scan(
         if seq_id + EPS >= min_seq_id && cov_mode.check(ov_len, t_len, ov_len, q_len, min_cov) {
             return (
                 best_score,
+                seg_len,
+                best_ident,
                 Some(AlignResult {
                     score: best_score,
                     n_ident: ov_ident,
@@ -337,7 +370,7 @@ fn ungapped_diagonal_scan(
         }
     }
 
-    (best_score, None)
+    (best_score, seg_len, best_ident, None)
 }
 
 /// Banded local Gotoh alignment around anchor diagonal `diag = pos_t - pos_q` with
@@ -359,7 +392,9 @@ pub fn banded_gotoh_local(
 
     let half_band: usize = match seq_type {
         SeqType::Protein => {
-            if min_seq_id >= 0.80 {
+            if min_seq_id >= 0.90 {
+                (q_len / 16).clamp(16, 32)
+            } else if min_seq_id >= 0.80 {
                 (q_len / 12).clamp(16, 48)
             } else {
                 (q_len / 8).clamp(20, 64)
@@ -394,18 +429,25 @@ pub fn banded_gotoh_local(
         SeqType::Nucleotide => (NUCL_GAP_OPEN, NUCL_GAP_EXTEND),
     };
 
+    // Allocate one trailing sentinel (`NEG_INF`) at index `band_width` so `k + 1` reads in F
+    // require no boundary branch inside the inner DP loop.
     ws.h_prev.clear();
-    ws.h_prev.resize(band_width, 0);
+    ws.h_prev.resize(band_width + 1, 0);
+    ws.h_prev[band_width] = NEG_INF;
     ws.h_cur.clear();
-    ws.h_cur.resize(band_width, 0);
+    ws.h_cur.resize(band_width + 1, 0);
+    ws.h_cur[band_width] = NEG_INF;
     ws.f_prev.clear();
-    ws.f_prev.resize(band_width, NEG_INF);
+    ws.f_prev.resize(band_width + 1, NEG_INF);
     ws.f_cur.clear();
-    ws.f_cur.resize(band_width, NEG_INF);
+    ws.f_cur.resize(band_width + 1, NEG_INF);
 
+    // Traceback visits only cells written within `k_lo..k_hi` of rows `1..=best_i`, so
+    // growing `ws.tb` on demand avoids per-call zeroing.
     let tb_size = (q_len + 1) * band_width;
-    ws.tb.clear();
-    ws.tb.resize(tb_size, 0);
+    if ws.tb.len() < tb_size {
+        ws.tb.resize(tb_size, 0);
+    }
 
     let mut best_score: i32 = 0;
     let mut best_i: usize = 0;
@@ -426,83 +468,135 @@ pub fn banded_gotoh_local(
         for v in &mut ws.f_cur[..k_lo] {
             *v = NEG_INF;
         }
-        for v in &mut ws.h_cur[k_hi..] {
+        for v in &mut ws.h_cur[k_hi..band_width] {
             *v = 0;
         }
-        for v in &mut ws.f_cur[k_hi..] {
+        for v in &mut ws.f_cur[k_hi..band_width] {
             *v = NEG_INF;
         }
 
-        let row_tb = &mut ws.tb[i * band_width..(i + 1) * band_width];
-        let mut e_cur = NEG_INF;
+        let len = k_hi - k_lo;
         let mut row_max: i32 = 0;
 
-        for k in k_lo..k_hi {
-            let j = (j_base + k as i32) as usize; // 1..=t_sub_len
-            let t_res = t_sub[j - 1];
+        if len > 0 {
+            let t_off = (j_base + k_lo as i32 - 1) as usize;
+            let t_slice = &t_sub[t_off..t_off + len];
+            let h_prev_s = &ws.h_prev[k_lo..k_hi];
+            let h_prev_p1 = &ws.h_prev[k_lo + 1..k_hi + 1];
+            let f_prev_p1 = &ws.f_prev[k_lo + 1..k_hi + 1];
+            let h_cur_s = &mut ws.h_cur[k_lo..k_hi];
+            let f_cur_s = &mut ws.f_cur[k_lo..k_hi];
+            let tb_s = &mut ws.tb[i * band_width + k_lo..i * band_width + k_hi];
 
-            let sub = match seq_type {
-                SeqType::Protein => blosum62_score(t_res, q_res),
-                SeqType::Nucleotide => nucl_score(t_res, q_res),
-            };
-            let diag_val = ws.h_prev[k] + sub;
+            let mut e_cur = NEG_INF;
+            let mut h_left = NEG_INF;
 
-            let mut tb_code: u8 = 0;
+            match seq_type {
+                SeqType::Protein => {
+                    let row_scores = &BLOSUM62_PADDED[q_res as usize];
+                    for idx in 0..len {
+                        let sub = row_scores[(t_slice[idx] & 31) as usize] as i32;
+                        let diag_val = h_prev_s[idx] + sub;
 
-            // E(i, j): gap in query (comes from left: (i, k - 1)).
-            let e_val = if k > k_lo {
-                let e_open = ws.h_cur[k - 1] - gap_open;
-                let e_ext = e_cur - gap_extend;
-                if e_ext >= e_open {
-                    tb_code |= 0x04;
-                    e_ext
-                } else {
-                    e_open
+                        // E(i, j): gap in query (comes from left: `(i, k - 1)`).
+                        let e_open = h_left - gap_open;
+                        let e_ext = e_cur - gap_extend;
+                        let (e_val, e_tb) = if e_ext >= e_open {
+                            (e_ext, 0x04u8)
+                        } else {
+                            (e_open, 0u8)
+                        };
+                        e_cur = e_val;
+
+                        // F(i, j): gap in target (comes from up: `(i - 1, k + 1)`).
+                        let f_open = h_prev_p1[idx] - gap_open;
+                        let f_ext = f_prev_p1[idx] - gap_extend;
+                        let (f_val, f_tb) = if f_ext >= f_open {
+                            (f_ext, 0x08u8)
+                        } else {
+                            (f_open, 0u8)
+                        };
+                        f_cur_s[idx] = f_val;
+
+                        let mut h_val = 0;
+                        let mut h_dir: u8 = 0;
+                        if diag_val > h_val {
+                            h_val = diag_val;
+                            h_dir = 1;
+                        }
+                        if e_val > h_val {
+                            h_val = e_val;
+                            h_dir = 2;
+                        }
+                        if f_val > h_val {
+                            h_val = f_val;
+                            h_dir = 3;
+                        }
+                        h_cur_s[idx] = h_val;
+                        h_left = h_val;
+                        tb_s[idx] = e_tb | f_tb | h_dir;
+
+                        if h_val > row_max {
+                            row_max = h_val;
+                            if h_val > best_score {
+                                best_score = h_val;
+                                best_i = i;
+                                best_k = k_lo + idx;
+                            }
+                        }
+                    }
                 }
-            } else {
-                NEG_INF
-            };
-            e_cur = e_val;
+                SeqType::Nucleotide => {
+                    for idx in 0..len {
+                        let sub = nucl_score(t_slice[idx], q_res);
+                        let diag_val = h_prev_s[idx] + sub;
 
-            // F(i, j): gap in target (comes from up: (i - 1, k + 1)).
-            let f_val = if k + 1 < band_width {
-                let f_open = ws.h_prev[k + 1] - gap_open;
-                let f_ext = ws.f_prev[k + 1] - gap_extend;
-                if f_ext >= f_open {
-                    tb_code |= 0x08;
-                    f_ext
-                } else {
-                    f_open
+                        let e_open = h_left - gap_open;
+                        let e_ext = e_cur - gap_extend;
+                        let (e_val, e_tb) = if e_ext >= e_open {
+                            (e_ext, 0x04u8)
+                        } else {
+                            (e_open, 0u8)
+                        };
+                        e_cur = e_val;
+
+                        let f_open = h_prev_p1[idx] - gap_open;
+                        let f_ext = f_prev_p1[idx] - gap_extend;
+                        let (f_val, f_tb) = if f_ext >= f_open {
+                            (f_ext, 0x08u8)
+                        } else {
+                            (f_open, 0u8)
+                        };
+                        f_cur_s[idx] = f_val;
+
+                        let mut h_val = 0;
+                        let mut h_dir: u8 = 0;
+                        if diag_val > h_val {
+                            h_val = diag_val;
+                            h_dir = 1;
+                        }
+                        if e_val > h_val {
+                            h_val = e_val;
+                            h_dir = 2;
+                        }
+                        if f_val > h_val {
+                            h_val = f_val;
+                            h_dir = 3;
+                        }
+                        h_cur_s[idx] = h_val;
+                        h_left = h_val;
+                        tb_s[idx] = e_tb | f_tb | h_dir;
+
+                        if h_val > row_max {
+                            row_max = h_val;
+                            if h_val > best_score {
+                                best_score = h_val;
+                                best_i = i;
+                                best_k = k_lo + idx;
+                            }
+                        }
+                    }
                 }
-            } else {
-                NEG_INF
-            };
-            ws.f_cur[k] = f_val;
-
-            let mut h_val = 0;
-            let mut h_dir: u8 = 0;
-            if diag_val > h_val {
-                h_val = diag_val;
-                h_dir = 1;
-            }
-            if e_val > h_val {
-                h_val = e_val;
-                h_dir = 2;
-            }
-            if f_val > h_val {
-                h_val = f_val;
-                h_dir = 3;
-            }
-            ws.h_cur[k] = h_val;
-            row_tb[k] = tb_code | h_dir;
-
-            if h_val > row_max {
-                row_max = h_val;
-            }
-            if h_val > best_score {
-                best_score = h_val;
-                best_i = i;
-                best_k = k;
             }
         }
 

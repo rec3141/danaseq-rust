@@ -5,6 +5,12 @@ use crate::seq::BASE_TO_2BIT;
 /// Maximum base-pair span (`pos2 - pos1`) stored in a compact 8-bit strobe offset.
 pub const MAX_STROBE_SPAN: u32 = 255;
 
+/// Number of low bits reserved for the secondary strobe hash so strobe-1 (`main`) hits
+/// sit contiguously inside each sorted CSR bucket for single-lookup partial seed matching.
+pub const AUX_BITS: u32 = 16;
+pub const AUX_MASK: u32 = (1u32 << AUX_BITS) - 1;
+pub const MAIN_LO_MASK: u32 = !AUX_MASK;
+
 /// Parameters controlling open syncmer selection and randstrobe pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrobeParams {
@@ -94,9 +100,17 @@ pub fn mix64(mut x: u64) -> u64 {
 }
 
 /// Combines two ordered syncmer hashes into a non-commutative 64-bit randstrobe hash.
+///
+/// The upper `64 - AUX_BITS` (48) bits are preserved directly from `h1` (strobe 1) while the
+/// lower `AUX_BITS` (16) bits encode a mixed `(h1, h2)` auxiliary tag. This keeps all index
+/// entries sharing the same strobe 1 contiguous inside each sorted bucket, enabling zero-extra-memory
+/// partial (single-strobe) seed lookups alongside full 2-strobe exact lookups.
 #[inline(always)]
 pub fn combine_strobe_hash(h1: u64, h2: u64) -> u64 {
-    mix64(h1.rotate_left(19) ^ h2.wrapping_mul(0x9e3779b97f4a7c15))
+    const AUX_MASK_U64: u64 = (1u64 << AUX_BITS) - 1;
+    let main_part = h1 & !AUX_MASK_U64;
+    let aux_part = mix64(h1 ^ h2.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & AUX_MASK_U64;
+    main_part | aux_part
 }
 
 /// Extracts canonical open syncmers from `seq` into `out`.

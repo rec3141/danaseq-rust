@@ -132,13 +132,13 @@ struct CandidateOrf {
 }
 
 /// Gene initiation baseline penalties (calibrated on natural-log-odds coding scale).
-const GENE_INIT_PENALTY: f64 = 11.4;
+const GENE_INIT_PENALTY: f64 = 10.3;
 /// Start score assigned to a 5'-edge-truncated ORF (replaces absent ATG + RBS off the contig end).
-const EDGE_5P_START_SCORE: f64 = 5.4;
+const EDGE_5P_START_SCORE: f64 = 6.2;
 /// Bonus compensating for truncated length when a gene runs off the 3' contig boundary.
-const EDGE_3P_BONUS: f64 = 2.4;
-const MIN_CODING_SCORE: f64 = 4.2;
-const MIN_EDGE_CODING_SCORE: f64 = 2.5;
+const EDGE_3P_BONUS: f64 = 3.0;
+const MIN_CODING_SCORE: f64 = 3.5;
+const MIN_EDGE_CODING_SCORE: f64 = 1.8;
 const MAX_STARTS_PER_STOP: usize = 12;
 const OPERON_WINDOW_BP: usize = 60;
 const MAX_SAME_OVERLAP: usize = 180;

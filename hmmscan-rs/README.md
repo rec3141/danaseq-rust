@@ -29,19 +29,19 @@ The complete HMMER suite, profile construction with hmmbuild and interactive ali
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 full protein set (77,105 proteins) vs CheckM1 domain_207.hmm |
-| Size | 77,105 proteins x 207 HMMs |
+| Input | 10 real Polar MAGs (28,044 proteins) x 207 CheckM1 domain HMMs (--cut_tc) |
+| Size | 28,044 proteins x 207 HMMs (also 5k x 1,691 DefenseFinder GA HMMs) |
 | Reference | hmmsearch --cut_tc (HMMER 3.4) |
-| Agreement | Near-exact agreement |
-| Hit-pair Jaccard index | 0.99946 |
-| Rust wall time | 13.32 s |
+| Agreement | Near-exact on the reported metric |
+| Hit f1 vs hmmsearch | 0.9996 |
+| Rust wall time | 1.7800 s |
 | Reported threads | 4 |
-| Comparator wall time | 22.33 s |
-| Comparator time ÷ Rust time | 1.68× |
+| Upstream wall time | 5.6300 s |
+| Speedup | 3.16x |
 
-The two programs shared 1,839 of 1,840 hit pairs. The mean absolute bit-score difference was 0.116 bits.
+Optimized zero-dependency hmmscan-rs (AVX2+FMA Stage 3b Forward + fused Backward/Posterior with FtzDazGuard, 4-row wavefront register-tiled AVX2 MSV for large models q32>=9, cached MSV null-offset LUT, f64 2-state bias filter, parallel //-split HMM loading): byte-identical across t=1/t=4. On 28,044 real Polar proteins x domain_207.hmm --cut_tc (4 threads): 1.78s vs hmmsearch 3.4 5.63s (3.16x faster), F1=0.9996 (1,156/1,157 TP, 0 FP, med bitscore diff 0.00 bits). On 5,000 proteins x 1,691 DefenseFinder GA HMMs: 5.48s vs 17.82s (3.25x faster, F1=0.9912).
 
-[Benchmark record 34 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L611)
+[Benchmark record 34](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L885)
 
 ## Dependencies: upstream vs Rust
 

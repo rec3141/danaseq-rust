@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process;
 
 use hmmscan_rs::fasta::ProteinDb;
-use hmmscan_rs::hmm::{parse_hmm_file, Profile};
+use hmmscan_rs::hmm::{load_profiles_parallel, Profile};
 use hmmscan_rs::search::{
     run_search, validate_cutoffs, write_summary_json, write_tblout, CutoffMode, SearchConfig,
 };
@@ -196,14 +196,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hmm_path = PathBuf::from(&positional[0]);
     let faa_path = PathBuf::from(&positional[1]);
 
-    let profiles: Vec<Profile> = {
-        let models = parse_hmm_file(&hmm_path)?;
-        models
-            .iter()
-            .enumerate()
-            .map(|(i, m)| Profile::from_model(m, i))
-            .collect()
-    };
+    let profiles: Vec<Profile> = load_profiles_parallel(&hmm_path, cfg.threads)?;
 
     validate_cutoffs(&profiles, &cfg)?;
     let db = ProteinDb::from_path(&faa_path)?;

@@ -25,16 +25,16 @@ MEGAHIT’s succinct graph engine and production-scale metagenome assembly guara
 | Input | 50 kb synthetic bacterial chromosome + 20x 2x150bp PE reads (3,334 pairs, 1,000,200 bp, 0.1% SNP error) |
 | Size | 50 kb ref, 1.00 Mb reads |
 | Reference | SPAdes v4.0.0 (spades.py --isolate) |
-| Agreement | High agreement |
-| Ref recovery and identity (%) | 100.00 |
-| Rust wall time | 0.312 s |
+| Agreement | High agreement on the reported metric |
+| Ref recovery and identity pct | 100.00 |
+| Rust wall time | 0.3120 s |
 | Reported threads | 2 |
-| Comparator wall time | 3.751 s |
-| Comparator time ÷ Rust time | 12.02× |
+| Upstream wall time | 3.7510 s |
+| Speedup | 12.02x |
 
-The test recovered a 50 kb template as one contig. SPAdes ran in isolate mode.
+dbg-asm-rs assembled 1 contig of 50,000 bp (N50=50,000 bp, 100.000% ref recovery, 100.0000% identity via minimap2 -x asm5). SPAdes v4.0.0 (--isolate) assembled 1 contig of 50,077 bp (N50=50,077 bp, includes 77 bp terminal k-mer overlap, 100.000% ref recovery, 100.0000% identity).
 
-[Benchmark record 23 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L413)
+[Benchmark record 23](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L592)
 
 ## Dependencies: upstream vs Rust
 

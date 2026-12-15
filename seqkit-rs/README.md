@@ -42,19 +42,19 @@ The complete SeqKit suite, including locate, replace and bam, and an embedded re
 
 | Measurement | Result |
 | --- | --- |
-| Input | Polar ERR15799235 contigs_1kb.fasta (first 500 contigs; +10 dup contigs for rmdup) |
-| Size | 500 contigs (9,433,402 bp) |
+| Input | ERR15799235 Polar metagenome assembly >=1 kb (stats -a -T + seq -m 2000 + rmdup -s) |
+| Size | 33,064 contigs (69.00 Mb) |
 | Reference | seqkit (seqkit v2.3.0) |
 | Agreement | Exact on the reported metric |
 | Subcommand exact pass rate | 1.0000 |
-| Rust wall time | 0.05 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.25 s |
-| Comparator time ÷ Rust time | 5× |
+| Rust wall time | 0.1599 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.0897 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 6.81x |
 
-Five commands were compared. An exact test result for those invocations does not extend to the other subcommands.
+seqkit v2.3.0 at -j 4. All 3/3 subcommands matched identically: stats -a -T (15/15 shared fields exact: 33,064 seqs, 69,004,272 bp, N50=2,124, GC=50.99%; 0.0188s vs 0.1287s), seq -m 2000 (byte-identical; 0.0411s vs 0.0563s), rmdup -s (byte-identical; 0.1036s vs 0.9121s).
 
-[Benchmark record 65 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1169)
+[Benchmark record 65](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1689)
 
 ## Dependencies: upstream vs Rust
 

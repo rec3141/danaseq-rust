@@ -22,16 +22,17 @@ A hosted dashboard, HTTP service, sequencing controller or general database serv
 | --- | --- |
 | Input | 2 flowcells x 2 barcodes x 10 chunks (10,000 reads across kraken, sendsketch, tetra, bakta, mapping, hmm) |
 | Size | 40 chunks, 10,000 reads, 42,800 ingested SQLite rows |
-| Reference | SQLite, TSV and JSON reconciliation |
-| Agreement | Custom task or no direct upstream run |
-| SQLite count consistency (%) | 100.00 |
+| Reference | custom SQLite multi-run rollup backend (no upstream binary) |
+| Agreement | Custom tool / no standalone upstream binary |
+| Sqlite count consistency pct | 100.00 |
 | Rust wall time | 0.7461 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-Ingestion took 0.6377 s for 42,800 rows from 360 files. The table also includes aggregation and export.
+Ingested 4 barcodes (360 files, 42,800 rows) in 0.6377s (~67,100 rows/s), merged 2 runs into 24 wide matrices + merged.sqlite (21,960 rows) in 0.0928s, and exported 15 RFC 8259 dashboard JSONs in 0.0157s. Verified 100% SQLite row count consistency across barcode DBs, merged.sqlite (kraken=10000, krakenreport=320, sendsketch=10000, prokka_annotations=400, mapping=400, protein_hits=400, chunks=40), barcode_summary.tsv, and run_summary.json.
 
-[Benchmark record 39 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L701)
+[Benchmark record 39](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1017)
 
 ## Dependencies: upstream vs Rust
 

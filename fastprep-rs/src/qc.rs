@@ -153,9 +153,11 @@ pub struct QcStats {
     pub low_entropy_pairs_removed: u64,
     pub pairs_after_filter: u64,
 
-    // Stage 4: Quality trimming & minlen
+    // Stage 4: Quality trimming, minlen & quality/N-base filtering
     pub qtrim_bases_trimmed: u64,
     pub minlen_pairs_removed: u64,
+    pub low_quality_pairs_removed: u64,
+    pub too_many_n_pairs_removed: u64,
     pub pairs_after_qtrim: u64,
 
     // Stage 5: Optional overlap merging
@@ -191,6 +193,8 @@ impl Default for QcStats {
             pairs_after_filter: 0,
             qtrim_bases_trimmed: 0,
             minlen_pairs_removed: 0,
+            low_quality_pairs_removed: 0,
+            too_many_n_pairs_removed: 0,
             pairs_after_qtrim: 0,
             merged_pairs: 0,
             unmerged_pairs: 0,
@@ -229,6 +233,8 @@ impl QcStats {
         self.pairs_after_filter += other.pairs_after_filter;
         self.qtrim_bases_trimmed += other.qtrim_bases_trimmed;
         self.minlen_pairs_removed += other.minlen_pairs_removed;
+        self.low_quality_pairs_removed += other.low_quality_pairs_removed;
+        self.too_many_n_pairs_removed += other.too_many_n_pairs_removed;
         self.pairs_after_qtrim += other.pairs_after_qtrim;
         self.merged_pairs += other.merged_pairs;
         self.unmerged_pairs += other.unmerged_pairs;
@@ -361,6 +367,14 @@ impl QcStats {
         out.push_str(&format!(
             "    \"minlen_pairs_removed\": {},\n",
             self.minlen_pairs_removed
+        ));
+        out.push_str(&format!(
+            "    \"low_quality_pairs_removed\": {},\n",
+            self.low_quality_pairs_removed
+        ));
+        out.push_str(&format!(
+            "    \"too_many_n_pairs_removed\": {},\n",
+            self.too_many_n_pairs_removed
         ));
         out.push_str(&format!(
             "    \"pairs_after_qtrim\": {},\n",

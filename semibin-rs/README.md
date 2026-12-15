@@ -23,16 +23,16 @@ Pretrained SemiBin environment checkpoints, GPU execution and FASTA bin export i
 | Input | ERR10878205_paired |
 | Size | 27.7 Mb (16,905 contigs >= 1 kb) |
 | Reference | SemiBin2 2.2.0 |
-| Agreement | Different algorithm |
-| Adjusted Rand index shared contigs | 0.7486 |
-| Rust wall time | 0.576 s |
+| Agreement | Different algorithm / stage scope |
+| Ari shared contigs | 0.7486 |
+| Rust wall time | 0.5760 s |
 | Reported threads | 2 |
-| Comparator wall time | 12.128 s |
-| Comparator time ÷ Rust time | 21.06× |
+| Upstream wall time | 12.1280 s |
+| Speedup | 21.06x |
 
-The adjusted Rand index covers shared contigs only. Upstream used the global environment model.
+Matched min-len 2500 (SemiBin2 auto-selected min_len=2500 with --depth-metabat2 --environment global --random-seed 42, running on CUDA GPU): both produced 8 bins; SemiBin2 binned 1,398 contigs (5.10 Mb) in 12.128s vs semibin-rs (2 CPU threads) 1,467 contigs (5.52 Mb) in 0.576s (21x faster). 1,276 shared contigs (4.71 Mb, 92.5% of upstream bp), ARI(shared)=0.7486, ARI(>=2500bp)=0.6391. Default semibin-rs (--min-len 2000) binned 2,691 contigs (8.30 Mb, 10 bins) in 0.765s.
 
-[Benchmark record 64 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1151)
+[Benchmark record 64](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1671)
 
 ## Dependencies: upstream vs Rust
 

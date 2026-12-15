@@ -27,19 +27,19 @@ The MaxBin Perl wrapper’s external marker search, upstream model files and gua
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples) |
-| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Input | Polar ERR10878205 metagenome assembly (>= 1 kb input, -min_contig_length 2500) |
+| Size | 27.21 Mb (16,905 contigs >= 1 kb; 1,624 contigs / 6.14 Mb >= 2.5 kb) |
 | Reference | MaxBin 2.2.7 (run_MaxBin.pl) |
-| Agreement | Different algorithm |
-| Adjusted Rand index versus upstream | 0.3573 |
-| Rust wall time | 0.053 s |
-| Reported threads | 2 |
-| Comparator wall time | 4.642 s |
-| Comparator time ÷ Rust time | 87.58× |
+| Agreement | Different algorithm / stage scope |
+| Ari vs upstream | 0.5905 |
+| Rust wall time | 0.1243 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 3.6616 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 29.46x |
 
-MaxBin found two marker seeds in the partial chromosome fixture and returned two bins for five genomes. The low ARI reflects a real difference in partitions.
+Scaled unseeded seed Voronoi support floor as (total_bp / 40).clamp(25_000, 150_000) and aligned default -prob_threshold to upstream MaxBin 2.2.7 C++'s actual default of 0.50. On Polar ERR10878205 (-min_contig_length 2500, 4 threads, warm-cache n=3 interleaved writing per-bin FASTAs): maxbin-rs now converges cleanly (initial_K=8, 47 iters, 4 bins, 1,291 contigs / 4.78 Mb vs MaxBin 2.2.7's 3 bins, 1,624 contigs / 6.14 Mb), raising ARI(union) from 0.2319 to 0.5905 (ARI(shared)=0.5918; with --markers TIGRFAM: ARI(union)=0.6618, 1,528 contigs / 5.70 Mb in 0.07s) and accelerating runtime to 0.1243s vs 3.6616s (29.46x faster). On the 5-genome 3-sample RefSeq mock (unseeded), ARI vs truth improved from 0.7918 (15 bins) to 0.8789 (8 bins, 99.16% purity, 2,371/2,387 contigs). cargo test --release --offline: 13/13 passed, 0 warnings.
 
-[Benchmark record 45 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L809)
+[Benchmark record 45](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1177)
 
 ## Dependencies: upstream vs Rust
 

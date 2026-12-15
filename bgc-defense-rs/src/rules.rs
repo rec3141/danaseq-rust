@@ -38,6 +38,7 @@ impl SystemDomain {
 pub enum GeneRole {
     Mandatory,
     Accessory,
+    Neutral,
     Forbidden,
 }
 
@@ -46,6 +47,7 @@ impl GeneRole {
         match self {
             GeneRole::Mandatory => "mandatory",
             GeneRole::Accessory => "accessory",
+            GeneRole::Neutral => "neutral",
             GeneRole::Forbidden => "forbidden",
         }
     }
@@ -54,6 +56,7 @@ impl GeneRole {
         match s.trim().to_ascii_lowercase().as_str() {
             "mandatory" | "core" | "m" => Some(GeneRole::Mandatory),
             "accessory" | "additional" | "a" => Some(GeneRole::Accessory),
+            "neutral" | "n" => Some(GeneRole::Neutral),
             "forbidden" | "f" => Some(GeneRole::Forbidden),
             _ => None,
         }
@@ -74,9 +77,11 @@ pub enum SpaceMode {
 pub struct GeneMatcher {
     pub pfams: Vec<String>,
     pub hmms: Vec<String>,
+    pub hmm_min_aa: Vec<u32>,
     pub symbols: Vec<String>,
     pub products: Vec<String>,
     pub exclude_products: Vec<String>,
+    pub exact_hmm_only: bool,
 }
 
 /// Evidence returned when a gene matches a rule slot.
@@ -99,6 +104,8 @@ pub struct RuleGeneSlot {
     pub name: String,
     pub role: GeneRole,
     pub weight: f64,
+    pub inter_gene_max_space: Option<usize>,
+    pub multi_model: bool,
     pub matcher: GeneMatcher,
 }
 
@@ -115,6 +122,11 @@ pub struct SystemRule {
     pub max_bp_space: Option<u64>,
     pub space_mode: SpaceMode,
     pub flank_bp: u64,
+    pub max_nb_genes: Option<usize>,
+    pub arbitration_group: String,
+    pub max_evalue: Option<f64>,
+    pub min_profile_cov: Option<f64>,
+    pub single_slot_per_gene: bool,
     pub slots: Vec<RuleGeneSlot>,
 }
 
@@ -122,7 +134,7 @@ impl SystemRule {
     pub fn total_non_forbidden_slots(&self) -> usize {
         self.slots
             .iter()
-            .filter(|s| s.role != GeneRole::Forbidden)
+            .filter(|s| matches!(s.role, GeneRole::Mandatory | GeneRole::Accessory))
             .count()
             .max(1)
     }
@@ -131,9 +143,33 @@ impl SystemRule {
     pub fn match_gene(&self, gene: &Gene) -> Vec<SlotMatch> {
         let mut matches = Vec::new();
         for (slot_idx, slot) in self.slots.iter().enumerate() {
-            if let Some(m) = slot.matcher.eval(gene, slot_idx) {
+            if let Some(m) = slot.matcher.eval_filtered(
+                gene,
+                slot_idx,
+                self.max_evalue,
+                self.min_profile_cov,
+            ) {
                 matches.push(m);
             }
+        }
+        if self.single_slot_per_gene && matches.len() > 1 {
+            // MacSyFinder assigns each protein to its single highest-scoring gene hit per model.
+            let mut best_idx = 0usize;
+            for i in 1..matches.len() {
+                let a = &matches[best_idx];
+                let b = &matches[i];
+                let better = b.hmm_score > a.hmm_score
+                    || (b.hmm_score == a.hmm_score && b.hmm_evalue < a.hmm_evalue)
+                    || (b.hmm_score == a.hmm_score
+                        && b.hmm_evalue == a.hmm_evalue
+                        && b.evidence_tier > a.evidence_tier);
+                if better {
+                    best_idx = i;
+                }
+            }
+            let winner = matches.swap_remove(best_idx);
+            matches.clear();
+            matches.push(winner);
         }
         matches
     }
@@ -159,12 +195,15 @@ fn matches_compound_pattern(haystack_lc: &str, pat_lc: &str) -> bool {
 }
 
 #[inline]
-fn hmm_matches(hit: &HmmHit, pat_lc: &str) -> bool {
+fn hmm_matches(hit: &HmmHit, pat_lc: &str, exact_only: bool) -> bool {
     if hit.profile_name_lc == pat_lc {
         return true;
     }
     if !hit.profile_acc.is_empty() && hit.profile_acc.eq_ignore_ascii_case(pat_lc) {
         return true;
+    }
+    if exact_only {
+        return false;
     }
     // Match tokenized HMM profile names like `RM_Type_I__HsdR` or `T4SS_virb4`.
     hit.profile_name_lc
@@ -173,7 +212,13 @@ fn hmm_matches(hit: &HmmHit, pat_lc: &str) -> bool {
 }
 
 impl GeneMatcher {
-    pub fn eval(&self, gene: &Gene, slot_idx: usize) -> Option<SlotMatch> {
+    pub fn eval_filtered(
+        &self,
+        gene: &Gene,
+        slot_idx: usize,
+        max_evalue: Option<f64>,
+        min_profile_cov: Option<f64>,
+    ) -> Option<SlotMatch> {
         // Apply product/symbol exclusions across all evidence tiers (HMM, PFAM, gene symbol, product).
         if !self.exclude_products.is_empty()
             && self.exclude_products.iter().any(|ex| {
@@ -189,7 +234,33 @@ impl GeneMatcher {
         if !gene.hmms.is_empty() && (!self.hmms.is_empty() || !self.pfams.is_empty()) {
             let mut best: Option<&HmmHit> = None;
             for hit in &gene.hmms {
-                let matched = self.hmms.iter().any(|p| hmm_matches(hit, p))
+                if let Some(max_ev) = max_evalue {
+                    if hit.evalue > max_ev {
+                        continue;
+                    }
+                }
+                if let Some(min_cov) = min_profile_cov {
+                    if hit.profile_cov > 0.0 && hit.profile_cov < min_cov {
+                        continue;
+                    }
+                }
+                let matched = self
+                    .hmms
+                    .iter()
+                    .enumerate()
+                    .any(|(hi, p)| {
+                        if !hmm_matches(hit, p, self.exact_hmm_only) {
+                            return false;
+                        }
+                        if hit.profile_cov == 0.0 {
+                            if let Some(&min_aa) = self.hmm_min_aa.get(hi) {
+                                if min_aa > 0 && gene.aa_len() < min_aa {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })
                     || (!hit.profile_acc.is_empty()
                         && self.pfams.iter().any(|pf| {
                             hit.profile_acc
@@ -293,18 +364,22 @@ fn slot(
     let weight = match role {
         GeneRole::Mandatory => 1.0,
         GeneRole::Accessory => 0.5,
-        GeneRole::Forbidden => 0.0,
+        GeneRole::Neutral | GeneRole::Forbidden => 0.0,
     };
     RuleGeneSlot {
         name: name.to_string(),
         role,
         weight,
+        inter_gene_max_space: None,
+        multi_model: false,
         matcher: GeneMatcher {
             pfams: pfams.iter().map(|s| s.to_ascii_uppercase()).collect(),
             hmms: hmms.iter().map(|s| s.to_ascii_lowercase()).collect(),
+            hmm_min_aa: Vec::new(),
             symbols: symbols.iter().map(|s| s.to_ascii_lowercase()).collect(),
             products: products.iter().map(|s| s.to_ascii_lowercase()).collect(),
             exclude_products: exclude_products.iter().map(|s| s.to_ascii_lowercase()).collect(),
+            exact_hmm_only: false,
         },
     }
 }
@@ -383,6 +458,11 @@ pub fn load_custom_rules_tsv<P: AsRef<Path>>(path: P) -> io::Result<Vec<SystemRu
                     SpaceMode::GeneSteps
                 },
                 flank_bp,
+                max_nb_genes: None,
+                arbitration_group: String::new(),
+                max_evalue: None,
+                min_profile_cov: None,
+                single_slot_per_gene: false,
                 slots: Vec::new(),
             });
             idx
@@ -394,14 +474,18 @@ pub fn load_custom_rules_tsv<P: AsRef<Path>>(path: P) -> io::Result<Vec<SystemRu
             weight: match role {
                 GeneRole::Mandatory => 1.0,
                 GeneRole::Accessory => 0.5,
-                GeneRole::Forbidden => 0.0,
+                GeneRole::Neutral | GeneRole::Forbidden => 0.0,
             },
+            inter_gene_max_space: None,
+            multi_model: false,
             matcher: GeneMatcher {
                 pfams,
                 hmms,
+                hmm_min_aa: Vec::new(),
                 symbols,
                 products,
                 exclude_products,
+                exact_hmm_only: false,
             },
         });
     }
@@ -432,6 +516,11 @@ pub fn builtin_defense_rules() -> Vec<SystemRule> {
         max_bp_space: None,
         space_mode: SpaceMode::GeneSteps,
         flank_bp: 0,
+        max_nb_genes: None,
+        arbitration_group: String::new(),
+        max_evalue: None,
+        min_profile_cov: None,
+        single_slot_per_gene: false,
         slots,
     };
 
@@ -636,6 +725,11 @@ pub fn builtin_macsy_rules() -> Vec<SystemRule> {
         max_bp_space: None,
         space_mode: SpaceMode::GeneSteps,
         flank_bp: 0,
+        max_nb_genes: None,
+        arbitration_group: String::new(),
+        max_evalue: None,
+        min_profile_cov: None,
+        single_slot_per_gene: false,
         slots,
     };
 
@@ -778,6 +872,11 @@ pub fn builtin_bgc_rules() -> Vec<SystemRule> {
         max_bp_space: Some(max_bp),
         space_mode: SpaceMode::GeneOrBp,
         flank_bp: flank,
+        max_nb_genes: None,
+        arbitration_group: String::new(),
+        max_evalue: None,
+        min_profile_cov: None,
+        single_slot_per_gene: false,
         slots,
     };
 

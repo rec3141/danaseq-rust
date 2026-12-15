@@ -65,7 +65,7 @@ fn print_usage() {
          \t--bin-prefix <STR>              Bin ID prefix for .tsv output (default: maxbin_rs)\n\
          \t-min_contig_length, -m <INT>    Minimum contig length in bp (default: 1000)\n\
          \t-max_iteration <INT>            Maximum EM iterations (default: 50)\n\
-         \t-prob_threshold <FLOAT>         Posterior probability threshold for assignment (default: 0.9)\n\
+         \t-prob_threshold <FLOAT>         Posterior probability threshold for assignment (default: 0.5)\n\
          \t-thread, -t, --threads <INT>    Worker threads (default: 4)\n\
          \t-markerset <107|40>             Single-copy marker set size (default: 107)\n\
          \t--markers <PATH>                Precomputed marker hits (JSON, contig\\tmarker TSV, or HMMER tblout)\n\
@@ -115,7 +115,7 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         write_fasta: false,
         min_contig_length: 1000,
         max_iteration: 50,
-        prob_threshold: 0.9,
+        prob_threshold: 0.5,
         threads: 4,
         markerset: 107,
         min_bin_bp: 0,
@@ -587,7 +587,7 @@ mod tests {
         let (ds, truth) = build_synthetic_dataset(&genomes, 101, TnfMetric::Euclidean);
         let cfg = EmConfig {
             max_iterations: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             min_bin_bp: 0,
             min_depth: 1e-6,
             threads: 2,
@@ -613,7 +613,7 @@ mod tests {
         let (ds, truth) = build_synthetic_dataset(&genomes, 202, TnfMetric::Euclidean);
         let cfg = EmConfig {
             max_iterations: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             min_bin_bp: 0,
             min_depth: 1e-6,
             threads: 2,
@@ -652,7 +652,7 @@ mod tests {
 
         let cfg = EmConfig {
             max_iterations: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             min_bin_bp: 0,
             min_depth: 1e-6,
             threads: 2,
@@ -698,7 +698,7 @@ mod tests {
         let (ds, _) = build_synthetic_dataset(&genomes, 505, TnfMetric::Clr);
         let cfg1 = EmConfig {
             max_iterations: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             min_bin_bp: 0,
             min_depth: 1e-6,
             threads: 1,
@@ -834,7 +834,7 @@ mod tests {
             write_fasta: true,
             min_contig_length: 1000,
             max_iteration: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             threads: 2,
             markerset: 107,
             min_bin_bp: 0,
@@ -951,7 +951,7 @@ mod tests {
             write_fasta: false,
             min_contig_length: 1000,
             max_iteration: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             threads: 2,
             markerset: 107,
             min_bin_bp: 0,
@@ -985,7 +985,7 @@ mod tests {
         let (ds, _) = build_synthetic_dataset(&genomes, 910, TnfMetric::Euclidean);
         let em_cfg = EmConfig {
             max_iterations: 50,
-            prob_threshold: 0.9,
+            prob_threshold: 0.5,
             min_bin_bp: 0,
             min_depth: 1e-6,
             threads: 2,

@@ -46,19 +46,19 @@ The shuffle, random, fisher and multicov commands and the full BEDTools file-con
 
 | Measurement | Result |
 | --- | --- |
-| Input | Synthetic BED6 intervals on first 50 contigs of contigs500.fasta |
-| Size | 1,020 intervals in A & B (incl. 20 book-ended) |
+| Input | Sorted BED6 intervals (200 chromosomes x 500 kb; incl. 500 book-ended pairs) |
+| Size | 200,000 intervals in A & 200,000 in B (12.8 MB total) |
 | Reference | bedtools (bedtools v2.31.1) |
 | Agreement | Exact on the reported metric |
 | Subcommand exact pass rate | 1.0000 |
-| Rust wall time | 0.03 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.06 s |
-| Comparator time ÷ Rust time | 2× |
+| Rust wall time | 0.1047 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 1 |
+| Upstream wall time | 0.4088 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 3.9x |
 
-Five commands were checked byte for byte. The result does not cover all twelve commands. Rust used two threads and BEDTools used one.
+Interleaved n=3 replicates at 1 thread after OS page-cache warming and 1 warm-up pass; combined intersect -wo + merge -c 4,5 -o count,sum median 0.1047s vs 0.4088s (3.90x). Subcommand medians: intersect -wo 0.0729s vs 0.3312s (500,124/500,124 lines, 100.00% exact multiset match when sorted; B-hit emission order on multi-hit A intervals differs only because default bedtools uses UCSC binning vs bedtools-rs sorted sweep-line); merge -c 4,5 -o count,sum 0.0323s vs 0.0771s (57,102/57,102 lines, byte-for-byte identical).
 
-[Benchmark record 14 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L251)
+[Benchmark record 14](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L351)
 
 ## Dependencies: upstream vs Rust
 

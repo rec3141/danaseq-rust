@@ -190,13 +190,9 @@ pub fn compute_sp_score(aligned_codes: &[Vec<u8>], scoring: &ScoringParams) -> f
     let mut first_res = vec![len; n];
     let mut last_res = vec![0usize; n];
     for (s, seq) in aligned_codes.iter().enumerate() {
-        for (c, &code) in seq.iter().enumerate() {
-            if code != GAP_CODE {
-                if first_res[s] == len {
-                    first_res[s] = c;
-                }
-                last_res[s] = c;
-            }
+        if let Some(first) = seq.iter().position(|&code| code != GAP_CODE) {
+            first_res[s] = first;
+            last_res[s] = seq.iter().rposition(|&code| code != GAP_CODE).unwrap_or(first);
         }
     }
 
@@ -209,6 +205,7 @@ pub fn compute_sp_score(aligned_codes: &[Vec<u8>], scoring: &ScoringParams) -> f
     // For each sequence `s`, `in_gap_against[s * words + w]` has bit `t` set iff the most recent
     // non-`(-,-)` column between `s` and `t` had `(residue in s, gap in t)`.
     let mut in_gap_against = vec![0u64; n * words];
+    let mut any_in_gap = false;
     let mut res_bits = vec![0u64; words];
     let mut gap_bits = vec![0u64; words];
     let mut term_gap_bits = vec![0u64; words];
@@ -249,10 +246,6 @@ pub fn compute_sp_score(aligned_codes: &[Vec<u8>], scoring: &ScoringParams) -> f
             }
         }
 
-        for w in 0..words {
-            gap_bits[w] = (!res_bits[w]) & valid_mask[w];
-        }
-
         // Exact unordered pair substitution sum in O(K^2).
         let mut col_sub: f64 = 0.0;
         for a in 0..k {
@@ -270,26 +263,59 @@ pub fn compute_sp_score(aligned_codes: &[Vec<u8>], scoring: &ScoringParams) -> f
         }
         sub_score += col_sub;
 
-        // Exact residue-vs-gap extension counts split by terminal vs interior gap in the gapped sequence.
-        term_ext_pairs += n_res * n_term_gap;
-        int_ext_pairs += n_res * n_int_gap;
-
-        // Exact gap-open tracking per sequence `s`.
-        // Note: if `n_res == 0` (all-gap column), state is completely unchanged.
+        // If every sequence has a residue in column `c`, no gaps extend or open and all active
+        // pairwise gap runs close simultaneously.
+        if n_res == n as u64 {
+            if any_in_gap {
+                in_gap_against.fill(0);
+                any_in_gap = false;
+            }
+            continue;
+        }
+        // If `n_res == 0` (all-gap column), state is completely unchanged.
         if n_res == 0 {
             continue;
         }
+
+        for w in 0..words {
+            gap_bits[w] = (!res_bits[w]) & valid_mask[w];
+        }
+
+        // Exact residue-vs-gap extension counts split by terminal vs interior gap in the gapped sequence.
+        term_ext_pairs += n_res * n_term_gap;
+        int_ext_pairs += n_res * n_int_gap;
+        any_in_gap = true;
+
+        // Exact gap-open tracking per sequence `s`.
+        let only_int = n_term_gap == 0;
+        let only_term = n_int_gap == 0;
         for s in 0..n {
             let row_off = s * words;
             let s_has_res = (res_bits[s >> 6] & (1u64 << (s & 63))) != 0;
             if s_has_res {
-                for w in 0..words {
-                    let prev = in_gap_against[row_off + w];
-                    let newly_opened = gap_bits[w] & !prev;
-                    term_open_pairs += (newly_opened & term_gap_bits[w]).count_ones() as u64;
-                    int_open_pairs += (newly_opened & int_gap_bits[w]).count_ones() as u64;
-                    // Clear bits where `t` has a residue; set bits where `t` has a gap.
-                    in_gap_against[row_off + w] = (prev & !res_bits[w]) | gap_bits[w];
+                if only_int {
+                    for w in 0..words {
+                        let prev = in_gap_against[row_off + w];
+                        let g = gap_bits[w];
+                        int_open_pairs += (g & !prev).count_ones() as u64;
+                        in_gap_against[row_off + w] = g;
+                    }
+                } else if only_term {
+                    for w in 0..words {
+                        let prev = in_gap_against[row_off + w];
+                        let g = gap_bits[w];
+                        term_open_pairs += (g & !prev).count_ones() as u64;
+                        in_gap_against[row_off + w] = g;
+                    }
+                } else {
+                    for w in 0..words {
+                        let prev = in_gap_against[row_off + w];
+                        let g = gap_bits[w];
+                        let newly_opened = g & !prev;
+                        term_open_pairs += (newly_opened & term_gap_bits[w]).count_ones() as u64;
+                        int_open_pairs += (newly_opened & int_gap_bits[w]).count_ones() as u64;
+                        in_gap_against[row_off + w] = g;
+                    }
                 }
             } else {
                 // Sequence `s` is gapped: clear bits for any `t` that has a residue, keep `(-,-)` unchanged.

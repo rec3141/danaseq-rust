@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process;
 
 use protalign_rs::align::{
-    banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch,
+    banded_gotoh_align, banded_gotoh_align_scalar, banded_gotoh_max_score,
+    banded_gotoh_score_only, banded_gotoh_score_only_scalar, ungapped_extend, AlignScratch,
 };
 use protalign_rs::blosum::{
     bitscore, blosum62_score, encode_aa, encode_seq, evalue, evalue_spouge, ALPHABET_SIZE,
@@ -985,3 +986,174 @@ fn fasta_invalid_utf8_preserves_ids_and_stitle_normalizes_tabs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_banded_gotoh_simd_matches_scalar_exactly() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut scratch_simd = AlignScratch::default();
+    let mut scratch_scalar = AlignScratch::default();
+
+    // Test a wide matrix of sequence lengths, alphabets (including X/*), indels, and band edges
+    // covering widths both below, equal to, and non-multiples of 16.
+    for case in 0..400usize {
+        let q_len = match case {
+            0 => 0,
+            1 => 1,
+            2 => 16,
+            3 => 17,
+            4 => 31,
+            5 => 32,
+            6 => 33,
+            _ => 5 + rng.next_usize(180),
+        };
+        let mut q = Vec::with_capacity(q_len);
+        for _ in 0..q_len {
+            q.push(rng.next_usize(ALPHABET_SIZE) as u8);
+        }
+
+        // Mix homologous mutated+indel pairs with unrelated random pairs.
+        let s = if case % 2 == 0 && q_len > 0 {
+            let mut base = mutate_protein_blosum(&q, 0.35 + 0.55 * rng.next_f64(), &mut rng);
+            // Inject random insertions/deletions to exercise E and F gap states + affine extensions.
+            if base.len() > 20 {
+                let del_pos = rng.next_usize(base.len() - 10);
+                let del_len = 1 + rng.next_usize(8);
+                base.drain(del_pos..del_pos + del_len);
+            }
+            if base.len() > 10 {
+                let ins_pos = rng.next_usize(base.len());
+                let ins_len = 1 + rng.next_usize(10);
+                for _ in 0..ins_len {
+                    base.insert(ins_pos, rng.next_usize(20) as u8);
+                }
+            }
+            base
+        } else {
+            let s_len = if case == 0 { 10 } else { 1 + rng.next_usize(180) };
+            (0..s_len).map(|_| rng.next_usize(ALPHABET_SIZE) as u8).collect()
+        };
+
+        let center = (rng.next_usize(41) as i32) - 20;
+        let half_w = match case % 7 {
+            0 => 0,
+            1 => 7,
+            2 => 15,
+            3 => 16,
+            4 => 17,
+            5 => 31,
+            _ => 1 + rng.next_usize(60) as i32,
+        };
+        let d_lo = center - half_w;
+        let d_hi = center + half_w + (case as i32 % 3);
+
+        let expected_sc = banded_gotoh_score_only_scalar(&q, &s, d_lo, d_hi, &mut scratch_scalar);
+        let got_sc = banded_gotoh_score_only(&q, &s, d_lo, d_hi, &mut scratch_simd);
+        let got_max = banded_gotoh_max_score(&q, &s, d_lo, d_hi, &mut scratch_simd);
+        assert_eq!(
+            got_sc, expected_sc,
+            "score_only mismatch on case {} (m={}, n={}, d=[{}, {}])",
+            case, q.len(), s.len(), d_lo, d_hi
+        );
+        assert_eq!(
+            got_max, expected_sc.0,
+            "max_score mismatch on case {} (m={}, n={}, d=[{}, {}])",
+            case, q.len(), s.len(), d_lo, d_hi
+        );
+
+        let expected_aln = banded_gotoh_align_scalar(&q, &s, d_lo, d_hi, &mut scratch_scalar);
+        let got_aln = banded_gotoh_align(&q, &s, d_lo, d_hi, &mut scratch_simd);
+        assert_eq!(
+            got_aln, expected_aln,
+            "align mismatch on case {} (m={}, n={}, d=[{}, {}])",
+            case, q.len(), s.len(), d_lo, d_hi
+        );
+    }
+}
+
+#[test]
+fn test_makedb_parallel_matches_single_thread_bytes() {
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let mut records = Vec::with_capacity(320);
+    for i in 0..320usize {
+        let len = 40 + rng.next_usize(120);
+        let seq: Vec<u8> = (0..len).map(|_| rng.next_usize(20) as u8).collect();
+        records.push(ProteinRecord {
+            id: format!("prot_{}", i),
+            title: format!("prot_{} synthetic", i),
+            seq,
+        });
+    }
+    let dir = tmp_dir("makedb_det");
+    let p1 = dir.join("t1.pdbidx");
+    let p4 = dir.join("t4.pdbidx");
+    let shapes = default_shapes();
+    let r1 = protalign_rs::index::build_index_parallel(&records, &shapes, 2000, 1, &p1).unwrap();
+    let r4 = protalign_rs::index::build_index_parallel(&records, &shapes, 2000, 4, &p4).unwrap();
+    assert_eq!(r1, r4);
+    assert_eq!(fs::read(&p1).unwrap(), fs::read(&p4).unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_seed_only_soft_masking_preserves_pident_and_blocks_pure_repeat_seeds() {
+    let dir = tmp_dir("soft_mask");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+
+    // Protein with globular flanks and an internal homopolymer tract:
+    // seeding happens on the flanks, while alignment keeps the unmasked sequence (100% identity).
+    let flank_a = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    let poly_q = "QQQQQQQQQQQQQQQQQQQQ";
+    let flank_b = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+    let mixed = format!("{}{}{}", flank_a, poly_q, flank_b);
+    let pure_rep = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+
+    fs::write(
+        &ref_faa,
+        format!(">mixed_ref\n{}\n>pure_rep_ref\n{}\n", mixed, pure_rep),
+    )
+    .unwrap();
+    let records = read_fasta_file(&ref_faa).unwrap();
+    build_index(&records, &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    let queries = vec![
+        ProteinRecord {
+            id: "q_mixed".to_string(),
+            title: "q_mixed".to_string(),
+            seq: encode_seq(mixed.as_bytes()),
+        },
+        ProteinRecord {
+            id: "q_pure_rep".to_string(),
+            title: "q_pure_rep".to_string(),
+            seq: encode_seq(pure_rep.as_bytes()),
+        },
+    ];
+
+    let opts = SearchOptions {
+        max_target_seqs: 5,
+        max_evalue: 1e-5,
+        masking: true,
+        comp_based_stats: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let hits = search_queries(&meta, &idx_path, &queries, &opts).unwrap();
+
+    let mixed_hit = hits
+        .iter()
+        .find(|h| h.query_idx == 0)
+        .expect("mixed protein with globular flanks must be found");
+    assert!(
+        (mixed_hit.pident - 100.0).abs() < 1e-6,
+        "seed-only soft-masking must preserve 100% identity across internal low-complexity tract, got {:.2}%",
+        mixed_hit.pident
+    );
+    assert!(
+        !hits.iter().any(|h| h.query_idx == 1),
+        "purely low-complexity query must generate zero seeds under masking=true"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

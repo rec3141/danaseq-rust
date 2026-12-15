@@ -58,7 +58,7 @@ impl Default for CliArgs {
             batch_size: 128,
             knn: 30,
             temperature: 0.22,
-            resolutions: vec![1.0, 2.5, 5.0, 10.0, 20.0, 40.0],
+            resolutions: vec![0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0],
         }
     }
 }
@@ -85,7 +85,7 @@ fn print_usage() {
            --batch-size <INT>     Mini-batch contigs per InfoNCE step [default: 128]\n\
            --knn <INT>            Neighbors per contig in cosine k-NN graph [default: 30]\n\
            --temperature <FLOAT>  InfoNCE softmax temperature [default: 0.22]\n\
-           --resolutions <CSV>    Leiden resolution grid [default: 1,2.5,5,10,20,40]\n\
+           --resolutions <CSV>    Leiden resolution grid [default: 0.5,1,2.5,5,10,20,40]\n\
            -h, --help             Show this help message"
     );
 }
@@ -883,6 +883,31 @@ mod tests {
             .expect("NaN feature cell must fail");
         assert!(err.contains("non-finite"), "unexpected error: {}", err);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hmmer_paralog_filtering_keeps_best_hit_per_protein_and_drops_weak_tails() {
+        let dir = env::temp_dir().join(format!("comebin_paralog_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tbl_path = dir.join("paralogs.tbl");
+        // Protein NODE_1_1 hits BA00004 strongly (900) and BA00005 weakly (80);
+        // NODE_2_1 hits BA00004 as a weak paralog tail (150 < 0.30 * 900).
+        std::fs::write(
+            &tbl_path,
+            "NODE_1_1 - BA00004 - 1e-250 900.0 0.0 1e-250 900.0 0.0 1 1 0 0 1 1 1 1 desc\n\
+             NODE_1_1 - BA00005 - 1e-20   80.0 0.0 1e-20   80.0 0.0 1 1 0 0 1 1 1 1 desc\n\
+             NODE_2_1 - BA00004 - 1e-40  150.0 0.0 1e-40  150.0 0.0 1 1 0 0 1 1 1 1 desc\n\
+             NODE_2_2 - BA00005 - 1e-180 620.0 0.0 1e-180 620.0 0.0 1 1 0 0 1 1 1 1 desc\n",
+        )
+        .unwrap();
+
+        let known: HashSet<String> = ["NODE_1".to_string(), "NODE_2".to_string()]
+            .into_iter()
+            .collect();
+        let m = read_markers(&tbl_path, &known).unwrap();
+        assert_eq!(m.get("NODE_1").unwrap(), &vec!["BA00004"]);
+        assert_eq!(m.get("NODE_2").unwrap(), &vec!["BA00005"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,19 +29,19 @@ Interchangeable SortMeRNA indexes and the entire Barrnap HMM pipeline. Agreement
 
 | Measurement | Result |
 | --- | --- |
-| Input | 5 polar MAGs from polar41_bins (binette_rs_0001..0005) |
-| Size | 5 MAGs (2,094 contigs, 11.73 Mbp) |
+| Input | 20 real Polar MAGs (48.8 Mbp; also 10-MAG subset) |
+| Size | 20 Polar MAGs (48.8 Mbp) |
 | Reference | barrnap (barrnap 0.9) |
-| Agreement | High agreement |
-| MIMAG completeness agreement | 1.0000 |
-| Rust wall time | 0.46 s |
-| Reported threads | 2 |
-| Comparator wall time | 5.57 s |
-| Comparator time ÷ Rust time | 12.11× |
+| Agreement | Exact on the reported metric |
+| Call level f1 vs barrnap | 1.0000 |
+| Rust wall time | 0.5391 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 7.6137 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 14.12x |
 
-The five completeness calls agreed. This comparison covers the scan command, independent of read filtering.
+Added bacterial 119-col BAC_5S_PWM + local affine-gap SW DP + barrnap Viterbi E-value calibration. Warm-cache n=3 interleaved at 4 threads on 20 real Polar MAGs (48.8 Mbp): exact 25/25 call-level F1=1.0000 (0 FP, 0 FN; also 10/10 on 10-MAG subset) vs barrnap 0.9; median 0.5391s vs 7.6137s (14.12x faster; 12.37x on 10 MAGs).
 
-[Benchmark record 61 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1097)
+[Benchmark record 61](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1584)
 
 ## Dependencies: upstream vs Rust
 

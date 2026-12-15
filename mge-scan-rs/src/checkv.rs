@@ -98,6 +98,7 @@ struct AnnotatedCds {
     start: usize,
     end: usize,
     cat: GeneCat,
+    marker_idx: usize,
     bitscore: f64,
     exp_len_mean: f64,
     exp_len_cv: f64,
@@ -372,6 +373,7 @@ fn score_cds_against_checkv(
                 start,
                 end,
                 cat,
+                marker_idx: hit.marker_idx,
                 bitscore: hit.bitscore,
                 exp_len_mean: m.expected_len_mean as f64,
                 exp_len_cv: m.expected_len_cv as f64,
@@ -383,6 +385,7 @@ fn score_cds_against_checkv(
         start,
         end,
         cat: GeneCat::Unannotated,
+        marker_idx: usize::MAX,
         bitscore: 0.0,
         exp_len_mean: 0.0,
         exp_len_cv: 0.0,
@@ -460,66 +463,95 @@ fn trim_provirus_boundaries(
         .filter(|c| c.cat == GeneCat::Viral)
         .count();
 
-    if core_viral == 0 || (left_host_genes == 0 && right_host_genes == 0) {
+    // Require >= 2 flanking host genes on a trimmed side so a single phage AMG hit
+    // does not falsely trim a free phage contig as a provirus.
+    let trim_left = left_host_genes >= 2;
+    let trim_right = right_host_genes >= 2;
+    if core_viral == 0 || (!trim_left && !trim_right) {
         return (false, 1, contig_len, 0, m - 1);
     }
 
-    // Only trim a side that actually contains host genes.
-    let p_start = if left_host_genes > 0 {
+    // Only trim a side that actually contains a host flank.
+    let p_start = if trim_left {
         cds[best_l].start.max(1)
     } else {
         1
     };
-    let p_end = if right_host_genes > 0 {
+    let p_end = if trim_right {
         cds[best_r].end.min(contig_len)
     } else {
         contig_len
     };
+    let core_lo_out = if trim_left { best_l } else { 0 };
+    let core_hi_out = if trim_right { best_r } else { m - 1 };
     let p_len = p_end.saturating_sub(p_start) + 1;
     let trimmed_bp = contig_len.saturating_sub(p_len);
 
     // Require meaningful host flank removal (>= 1000 bp or >= 2 flanking host genes) and a viable viral core.
     let min_trim_bp = 1000usize.min(contig_len / 10);
-    if p_len >= 1200
-        && (trimmed_bp >= min_trim_bp || left_host_genes + right_host_genes >= 2)
-    {
-        (true, p_start, p_end, best_l, best_r)
+    if p_len >= 1200 && trimmed_bp >= min_trim_bp {
+        (true, p_start, p_end, core_lo_out, core_hi_out)
     } else {
         (false, 1, contig_len, 0, m - 1)
     }
 }
 
 /// Estimates expected viral genome length and completeness (%) from CheckV's `genome_lengths.tsv`
-/// models using inverse-variance weighted median across matched viral HMMs.
+/// models using CheckV's `1/CV` (capped at 50) weighted completeness over deduplicated viral HMMs
+/// with `genomes >= 10` (falling back to `>= 3` when no well-sampled HMM hits) and log-normal
+/// skewness correction (`median = mean / sqrt(1 + cv^2)`).
 fn estimate_hmm_completeness(
     core_cds: &[AnnotatedCds],
     viral_len_bp: usize,
 ) -> (Option<f64>, Option<f64>, String) {
-    let mut obs: Vec<(f64, f64, f64)> = Vec::new(); // (expected_len, weight, cv)
-    for c in core_cds {
-        if c.cat == GeneCat::Viral && c.exp_len_mean > 500.0 && c.exp_len_n >= 3 {
-            let cv = c.exp_len_cv.clamp(0.05, 1.0);
-            let w = (1.0 / (cv * cv)) * ((c.exp_len_n as f64).ln().max(1.0));
-            obs.push((c.exp_len_mean, w, cv));
+    let collect = |min_n: u32| -> Vec<(f64, f64, f64, f64)> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut out = Vec::new();
+        for c in core_cds {
+            if c.cat == GeneCat::Viral && c.exp_len_mean > 500.0 && c.exp_len_n >= min_n {
+                if c.marker_idx != usize::MAX && !seen.insert(c.marker_idx) {
+                    continue;
+                }
+                let cv = c.exp_len_cv.clamp(0.02, 1.5);
+                // Log-normal median de-skewing: right-skewed reference means inflate expected length.
+                let eff_len = c.exp_len_mean / (1.0 + cv * cv).sqrt();
+                let comp_i = (100.0 * viral_len_bp as f64 / eff_len).clamp(0.0, 100.0);
+                let w = (1.0 / cv).min(50.0);
+                out.push((eff_len, comp_i, w, cv));
+            }
         }
+        out
+    };
+
+    let mut obs = collect(10);
+    if obs.is_empty() {
+        obs = collect(3);
     }
     if obs.is_empty() {
         return (None, None, "NA".to_string());
     }
+
+    let total_w: f64 = obs.iter().map(|x| x.2).sum();
+    let comp = (obs.iter().map(|x| x.1 * x.2).sum::<f64>() / total_w.max(1e-9)).clamp(0.0, 100.0);
+    // Representative expected length consistent with the weighted completeness estimate.
     obs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let total_w: f64 = obs.iter().map(|x| x.1).sum();
-    let half_w = total_w * 0.5;
-    let mut acc = 0.0;
-    let mut est_len = obs[0].0;
-    for &(len, w, _) in &obs {
-        acc += w;
-        if acc >= half_w {
-            est_len = len;
-            break;
+    let est_len = if comp > 0.0 && comp < 100.0 {
+        (100.0 * viral_len_bp as f64) / comp
+    } else {
+        let half_w = total_w * 0.5;
+        let mut acc = 0.0;
+        let mut med = obs[0].0;
+        for &(len, _, w, _) in &obs {
+            acc += w;
+            if acc >= half_w {
+                med = len;
+                break;
+            }
         }
-    }
-    let mean_cv = obs.iter().map(|x| x.2 * x.1).sum::<f64>() / total_w.max(1e-9);
-    let comp = (100.0 * viral_len_bp as f64 / est_len).clamp(0.0, 100.0);
+        med
+    };
+
+    let mean_cv = obs.iter().map(|x| x.3 * x.2).sum::<f64>() / total_w.max(1e-9);
     let method = if obs.len() >= 3 && mean_cv <= 0.25 {
         "HMM-based (high-confidence)"
     } else if obs.len() >= 2 || mean_cv <= 0.35 {

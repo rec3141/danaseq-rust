@@ -140,6 +140,21 @@ pub fn blosum62_score(a: u8, b: u8) -> i32 {
     BLOSUM62[a as usize][b as usize] as i32
 }
 
+/// 32-entry padded BLOSUM62 rows enabling bounds-check-free indexing via `(res & 31) as usize`.
+pub const BLOSUM62_PADDED: [[i8; 32]; AA_ALPHABET_SIZE] = {
+    let mut out = [[0i8; 32]; AA_ALPHABET_SIZE];
+    let mut i = 0;
+    while i < AA_ALPHABET_SIZE {
+        let mut j = 0;
+        while j < AA_ALPHABET_SIZE {
+            out[i][j] = BLOSUM62[i][j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
 /// Encodes an ASCII nucleotide byte into `0=A, 1=C, 2=G, 3=T/U, 4=ambiguous/N`.
 #[inline(always)]
 pub fn encode_nt(b: u8) -> u8 {

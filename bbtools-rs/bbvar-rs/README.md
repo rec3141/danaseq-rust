@@ -35,19 +35,19 @@ Cohort joint genotyping, haplotype assembly and the full Java variant scoring mo
 
 | Measurement | Result |
 | --- | --- |
-| Input | 20,000 150bp reads from 1% mutated binette_rs_0005 100kb ref aligned with bbmap.sh |
-| Size | 20,000 aligned reads (~30x on 100 kb, 976 truth variants) |
-| Reference | BBTools 39.91, callvariants.sh |
-| Agreement | Near-exact agreement |
-| Variant call jaccard | 0.9980 |
-| Rust wall time | 0.046 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.87 s |
-| Comparator time ÷ Rust time | 18.91× |
+| Input | 300,000 150 bp reads (~30x) on 1.50 Mb Polar MAG genome with 1,000 planted variants, shared sorted BAM |
+| Size | 300,000 aligned reads (45.00 Mb on 1.50 Mb ref, 1,000 truth variants) |
+| Reference | callvariants.sh (BBTools 40.07) |
+| Agreement | Near-exact on the reported metric |
+| Variant call jaccard | 0.9909 |
+| Rust wall time | 0.2003 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.5320 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 7.65x |
 
-The call sets shared 976 variants. Both recovered 975 of 976 truth variants.
+BBTools 40.07 at threads=4 on shared bbmap-aligned sorted BAM. Truth=1000 variants (SNPs + 1 bp indels); bbvar-rs called 984 PASS (978 TP) vs callvariants.sh 975 PASS (975 TP); 975 shared (Jaccard=0.9909).
 
-[Benchmark record 10 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L179)
+[Benchmark record 10](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L235)
 
 ## Dependencies: upstream vs Rust
 

@@ -36,19 +36,19 @@ The overlap merger warns on BBMerge graph extension options (`extend2=`, `rem`, 
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 interleaved 10,000 read pairs (adapters ktrim=r k=23 mink=11 hdist=1 qtrim=r trimq=10 minlen=50) |
-| Size | 20,000 reads (3.02 Mb) |
-| Reference | BBTools 39.91, bbduk.sh |
-| Agreement | Near-exact agreement |
-| Exact sequence match (%) | 99.97 |
-| Rust wall time | 0.106 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.702 s |
-| Comparator time ÷ Rust time | 6.62× |
+| Input | ERR10878205 paired-end 250,000 read pairs (adapters ktrim=r k=23 mink=11 hdist=1 qtrim=r trimq=10 minlen=50) |
+| Size | 500,000 reads (250,000 uniform 151 bp pairs, 75.50 Mb) |
+| Reference | bbduk.sh (BBTools 40.07) |
+| Agreement | Near-exact on the reported metric |
+| Exact sequence match pct | 99.89 |
+| Rust wall time | 0.6237 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.0956 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.76x |
 
-Both kept 19,414 reads. Of these, 19,409 had identical sequences.
+BBTools 40.07 on uniform 151 bp PE uncompressed FASTQs at t=4 (avoiding unthrottled external pigz). Kept 498,436 vs 498,420 reads (74,195,707 vs 74,199,904 bp); 497,911/498,436 (99.89%) trimmed sequences identical.
 
-[Benchmark record 4 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L71)
+[Benchmark record 4](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L94)
 
 ## Dependencies: upstream vs Rust
 

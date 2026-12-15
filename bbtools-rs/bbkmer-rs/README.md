@@ -36,17 +36,17 @@ The Java object formats, JVM tuning and the remaining BBTools programs outside t
 | --- | --- |
 | Input | polar_ERR15799235 contigs_1kb.fasta (first 200 contigs, k=31) |
 | Size | 200 contigs (5.65 Mb) |
-| Reference | BBTools 39.91, kmercountexact.sh |
+| Reference | kmercountexact.sh |
 | Agreement | Exact on the reported metric |
-| Exact kmer count match (%) | 100.00 |
-| Rust wall time | 0.672 s |
+| Exact kmer count match pct | 100.00 |
+| Rust wall time | 0.6720 s |
 | Reported threads | 2 |
-| Comparator wall time | 2.963 s |
-| Comparator time ÷ Rust time | 4.41× |
+| Upstream wall time | 2.9630 s |
+| Speedup | 4.41x |
 
-The reference and Rust counts agreed for 5,093,302 distinct canonical 31-mers and 18 histogram bins.
+BBTools 39.91. Exact dictionary equality across all 5,093,302 canonical 31-mers and their counts, plus 18/18 khist bins exact. Also tested loglog (4,910,422 vs 4,793,685 cardinality, +2.44%, 0.023s vs 0.455s) and bbcountunique on 10k R1 reads (exact match on all 5 'first' curve points: 98.700..97.300%, 0.007s vs 0.372s).
 
-[Benchmark record 5 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L89)
+[Benchmark record 5](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L123)
 
 ## Dependencies: upstream vs Rust
 

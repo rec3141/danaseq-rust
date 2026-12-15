@@ -7,16 +7,19 @@
 //! in parallel across candidate subjects, applies Karlin-Altschul E-value / identity /
 //! coverage cutoffs, and ranks hits per query.
 
-use std::io;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use crate::align::{banded_gotoh_align, banded_gotoh_score_only, ungapped_extend, AlignScratch};
+use crate::align::{banded_gotoh_align, banded_gotoh_max_score, ungapped_extend, AlignScratch};
 use crate::blosum::{bitscore, evalue, evalue_spouge, KA_K, KA_LAMBDA};
 use crate::complexity::{cbs_adjust_score, mask_low_complexity};
 use crate::fasta::ProteinRecord;
 use crate::index::{PdbIndexMeta, ShapeTable};
-use crate::seeds::reduce_seq;
+use crate::seeds::{reduce_seq, split_seed_key};
 
 /// X-drop threshold (raw BLOSUM62 score) for ungapped diagonal extension.
 const UNGAPPED_XDROP: i32 = 20;
@@ -232,64 +235,148 @@ pub fn search_queries(
         min_raw_score_for_evalue(250, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
     let stage1_min_ungapped = (((typical_min_raw as i64) * 34) / 100).clamp(24, 38) as i32;
 
-    // Precompute low-complexity masked query views (when enabled) and Murphy-11 reduced sequences.
-    let query_masked: Vec<Vec<u8>> = if opts.masking {
-        queries.iter().map(|q| mask_low_complexity(&q.seq)).collect()
+    // Precompute Murphy-11 reduced query sequences in parallel.
+    // When `opts.masking` is enabled, low-complexity regions are soft-masked for seeding only
+    // (suppressing spurious low-complexity seeds while keeping original residues for alignment,
+    // matching DIAMOND default `--masking 1`).
+    let query_reduced: Vec<Vec<u8>> = if threads > 1 && queries.len() >= 256 {
+        let chunk_size = (queries.len() + threads - 1) / threads;
+        let parts: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let lo = t * chunk_size;
+                if lo >= queries.len() {
+                    break;
+                }
+                let hi = (lo + chunk_size).min(queries.len());
+                let q_slice = &queries[lo..hi];
+                let do_mask = opts.masking;
+                handles.push(s.spawn(move || {
+                    let mut reduced = Vec::with_capacity(q_slice.len());
+                    for q in q_slice {
+                        if do_mask {
+                            let m = mask_low_complexity(&q.seq);
+                            let mut r = Vec::with_capacity(m.len());
+                            reduce_seq(&m, &mut r);
+                            reduced.push(r);
+                        } else {
+                            let mut r = Vec::with_capacity(q.seq.len());
+                            reduce_seq(&q.seq, &mut r);
+                            reduced.push(r);
+                        }
+                    }
+                    reduced
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut all_reduced = Vec::with_capacity(queries.len());
+        for mut r in parts {
+            all_reduced.append(&mut r);
+        }
+        all_reduced
     } else {
-        Vec::new()
-    };
-    let query_aln_seqs: Vec<&[u8]> = if opts.masking {
-        query_masked.iter().map(|v| v.as_slice()).collect()
-    } else {
-        queries.iter().map(|q| q.seq.as_slice()).collect()
+        let mut reduced = Vec::with_capacity(queries.len());
+        for q in queries {
+            if opts.masking {
+                let m = mask_low_complexity(&q.seq);
+                let mut r = Vec::with_capacity(m.len());
+                reduce_seq(&m, &mut r);
+                reduced.push(r);
+            } else {
+                let mut r = Vec::with_capacity(q.seq.len());
+                reduce_seq(&q.seq, &mut r);
+                reduced.push(r);
+            }
+        }
+        reduced
     };
 
-    let mut query_reduced: Vec<Vec<u8>> = Vec::with_capacity(queries.len());
-    for &seq in &query_aln_seqs {
-        let mut r = Vec::with_capacity(seq.len());
-        reduce_seq(seq, &mut r);
-        query_reduced.push(r);
-    }
+    let query_aln_seqs: Vec<&[u8]> = queries.iter().map(|q| q.seq.as_slice()).collect();
 
     // Per-query surviving ungapped diagonal candidates accumulated across shapes.
     let mut per_query_cands: Vec<Vec<DiagCandidate>> =
         (0..queries.len()).map(|_| Vec::new()).collect();
 
-    // Stage 1: stream one shape CSR table at a time to bound peak RSS.
+    // Stage 1: stream one shape CSR table at a time into a single reusable buffer to bound peak RSS
+    // and avoid repeated large allocations/page-faults across shapes.
+    let mut db_file = File::open(db_path)?;
+    let mut table = ShapeTable::empty(meta.prefix_bits);
+    let s1_batch = 64usize;
+
     for shape_idx in 0..meta.shapes.len() {
         let shape = meta.shapes[shape_idx].shape;
-        let table = meta.read_shape(db_path, shape_idx)?;
+        meta.read_shape_into(&mut db_file, shape_idx, &mut table)?;
 
-        let chunk_size = (queries.len() + threads - 1) / threads;
-        std::thread::scope(|s| {
+        if threads > 1 && queries.len() > s1_batch {
+            let mut work_items: VecDeque<(usize, &mut [Vec<DiagCandidate>])> =
+                VecDeque::with_capacity((queries.len() + s1_batch - 1) / s1_batch);
             let mut rem_cands = per_query_cands.as_mut_slice();
             let mut start_q = 0usize;
-            for _ in 0..threads {
-                if start_q >= queries.len() {
-                    break;
-                }
-                let take = chunk_size.min(queries.len() - start_q);
+            while !rem_cands.is_empty() {
+                let take = s1_batch.min(rem_cands.len());
                 let (slice, rest) = rem_cands.split_at_mut(take);
+                work_items.push_back((start_q, slice));
                 rem_cands = rest;
-                let q_slice = &query_aln_seqs[start_q..start_q + take];
-                let qr_slice = &query_reduced[start_q..start_q + take];
-                let table_ref: &ShapeTable = &table;
-                s.spawn(move || {
-                    seed_extend_worker(
-                        meta,
-                        table_ref,
-                        shape,
-                        stage1_min_ungapped,
-                        q_slice,
-                        qr_slice,
-                        slice,
-                    );
-                });
                 start_q += take;
             }
-        });
-        // `table` drops here before loading the next shape.
+            let queue = Mutex::new(work_items);
+            let table_ref: &ShapeTable = &table;
+            let aln_ref = &query_aln_seqs;
+            let red_ref = &query_reduced;
+
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    let q_ref = &queue;
+                    s.spawn(move || {
+                        let mut diag_cache = vec![DiagCacheSlot::default(); DIAG_CACHE_SIZE];
+                        let mut stamp = 1u32;
+                        let mut seeds_buf: Vec<(u32, u32, u16)> = Vec::new();
+                        let mut ranges_buf: Vec<(u32, u32)> = Vec::new();
+                        while let Some((lo, slice)) = {
+                            let mut guard = q_ref.lock().unwrap();
+                            guard.pop_front()
+                        } {
+                            let hi = lo + slice.len();
+                            seed_extend_batch(
+                                meta,
+                                table_ref,
+                                shape,
+                                stage1_min_ungapped,
+                                &aln_ref[lo..hi],
+                                &red_ref[lo..hi],
+                                slice,
+                                &mut diag_cache,
+                                &mut stamp,
+                                &mut seeds_buf,
+                                &mut ranges_buf,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut diag_cache = vec![DiagCacheSlot::default(); DIAG_CACHE_SIZE];
+            let mut stamp = 1u32;
+            let mut seeds_buf: Vec<(u32, u32, u16)> = Vec::new();
+            let mut ranges_buf: Vec<(u32, u32)> = Vec::new();
+            seed_extend_batch(
+                meta,
+                &table,
+                shape,
+                stage1_min_ungapped,
+                &query_aln_seqs,
+                &query_reduced,
+                &mut per_query_cands,
+                &mut diag_cache,
+                &mut stamp,
+                &mut seeds_buf,
+                &mut ranges_buf,
+            );
+        }
     }
+    drop(table);
+    drop(db_file);
 
     // Stage 2: parallel banded Gotoh affine-gap alignment with dynamic chunk stealing.
     let mut per_query_hits: Vec<Vec<SearchHit>> = (0..queries.len()).map(|_| Vec::new()).collect();
@@ -350,7 +437,17 @@ pub fn search_queries(
     Ok(all_hits)
 }
 
-fn seed_extend_worker(
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+fn seed_extend_batch(
     meta: &PdbIndexMeta,
     table: &ShapeTable,
     shape: crate::seeds::SpacedSeed,
@@ -358,10 +455,16 @@ fn seed_extend_worker(
     query_seqs: &[&[u8]],
     query_reduced: &[Vec<u8>],
     out_cands: &mut [Vec<DiagCandidate>],
+    diag_cache: &mut [DiagCacheSlot],
+    stamp: &mut u32,
+    seeds_buf: &mut Vec<(u32, u32, u16)>,
+    ranges_buf: &mut Vec<(u32, u32)>,
 ) {
+    const PREFETCH_DIST: usize = 8;
     let span = shape.span as usize;
-    let mut diag_cache = vec![DiagCacheSlot::default(); DIAG_CACHE_SIZE];
-    let mut stamp = 1u32;
+    let prefix_bits = table.prefix_bits;
+    let bucket_offsets = &table.bucket_offsets;
+    let entries_all = &table.entries;
 
     for idx in 0..query_seqs.len() {
         let q_seq = query_seqs[idx];
@@ -369,44 +472,80 @@ fn seed_extend_worker(
         if q_seq.len() < span {
             continue;
         }
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            for slot in &mut diag_cache {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            for slot in diag_cache.iter_mut() {
                 slot.stamp = 0;
             }
-            stamp = 1;
+            *stamp = 1;
         }
+        let cur_stamp = *stamp;
 
         let cands = &mut out_cands[idx];
         // Pre-populate cache with diagonals already discovered by previous shapes.
         for c in cands.iter() {
             let sidx = diag_slot_idx(c.seq_id, c.diag);
             diag_cache[sidx] = DiagCacheSlot {
-                stamp,
+                stamp: cur_stamp,
                 seq_id: c.seq_id,
                 diag: c.diag,
                 q_end: c.q_end,
             };
         }
 
+        // Phase A: extract all valid spaced-seed (q_pos, bucket, rem) keys for this query.
+        seeds_buf.clear();
         let max_q = q_seq.len() - span;
         for q_pos in 0..=max_q {
-            let key = match shape.extract(q_red, q_pos) {
-                Some(k) => k,
-                None => continue,
-            };
-            let entries = table.lookup(key);
+            if let Some(key) = shape.extract(q_red, q_pos) {
+                let (bucket, rem) = split_seed_key(key, prefix_bits);
+                seeds_buf.push((q_pos as u32, bucket as u32, rem));
+            }
+        }
+        let n_seeds = seeds_buf.len();
+        if n_seeds == 0 {
+            continue;
+        }
+
+        // Phase B: software-prefetched CSR directory lookup (`bucket_offsets` is ~4 MB).
+        ranges_buf.clear();
+        ranges_buf.reserve(n_seeds);
+        let bo_ptr = bucket_offsets.as_ptr();
+        for k in 0..n_seeds {
+            if k + PREFETCH_DIST < n_seeds {
+                let nb = seeds_buf[k + PREFETCH_DIST].1 as usize;
+                prefetch_read(unsafe { bo_ptr.add(nb) });
+            }
+            let b = seeds_buf[k].1 as usize;
+            ranges_buf.push((bucket_offsets[b], bucket_offsets[b + 1]));
+        }
+
+        // Phase C: software-prefetched CSR posting lookup (`entries` is ~120 MB) + ungapped extend.
+        let ent_ptr = entries_all.as_ptr();
+        for k in 0..n_seeds {
+            if k + PREFETCH_DIST < n_seeds {
+                let (ns, ne) = ranges_buf[k + PREFETCH_DIST];
+                if ns < ne {
+                    prefetch_read(unsafe { ent_ptr.add(ns as usize) });
+                }
+            }
+            let (start, end) = ranges_buf[k];
+            if start == end {
+                continue;
+            }
+            let (qp32, _, rem) = seeds_buf[k];
+            let entries = table.lookup_range(start as usize, end as usize, rem);
             if entries.is_empty() {
                 continue;
             }
-            let qp32 = q_pos as u32;
+            let q_pos = qp32 as usize;
             for entry in entries {
                 let seq_id = entry.seq_id;
                 let s_pos = entry.pos as usize;
                 let diag = s_pos as i32 - q_pos as i32;
                 let sidx = diag_slot_idx(seq_id, diag);
                 let slot = diag_cache[sidx];
-                if slot.stamp == stamp
+                if slot.stamp == cur_stamp
                     && slot.seq_id == seq_id
                     && slot.diag == diag
                     && qp32 < slot.q_end
@@ -418,7 +557,7 @@ fn seed_extend_worker(
                 let hit = ungapped_extend(q_seq, s_seq, q_pos, s_pos, UNGAPPED_XDROP);
                 let cover_end = hit.q_end.max(qp32 + span as u32);
                 diag_cache[sidx] = DiagCacheSlot {
-                    stamp,
+                    stamp: cur_stamp,
                     seq_id,
                     diag,
                     q_end: cover_end,
@@ -562,20 +701,31 @@ fn align_query_candidates(
 
         let s_seq = meta.seq(g.seq_id);
         let min_len = qlen.min(s_seq.len());
-        let screen_pad = (min_len / 14).clamp(28, 56) as i32;
-        let (raw_score, _, _) = banded_gotoh_score_only(
-            q_seq,
-            s_seq,
-            g.d_lo_core - screen_pad,
-            g.d_hi_core + screen_pad,
-            scratch,
-        );
-        // Exact per-subject Spouge FSC upper bound (CBS never inflates score above raw_score).
-        if raw_score <= 0 || evalue_spouge(raw_score, qlen, s_seq.len(), meta.total_residues) > opts.max_evalue {
-            continue;
-        }
-        if hits.len() >= opts.max_target_seqs && raw_score < worst_kept_score {
-            continue;
+        // Skip score-only gapped screening when the ungapped score alone already guarantees
+        // passing both the E-value cutoff and top-k threshold (gapped score >= best_ungapped).
+        let ungapped_passes = g.best_ungapped > 0
+            && (hits.len() < opts.max_target_seqs || g.best_ungapped >= worst_kept_score)
+            && evalue_spouge(g.best_ungapped, qlen, s_seq.len(), meta.total_residues)
+                <= opts.max_evalue;
+        if !ungapped_passes {
+            let screen_pad = (min_len / 14).clamp(28, 56) as i32;
+            let raw_score = banded_gotoh_max_score(
+                q_seq,
+                s_seq,
+                g.d_lo_core - screen_pad,
+                g.d_hi_core + screen_pad,
+                scratch,
+            );
+            // Exact per-subject Spouge FSC upper bound (CBS never inflates score above raw_score).
+            if raw_score <= 0
+                || evalue_spouge(raw_score, qlen, s_seq.len(), meta.total_residues)
+                    > opts.max_evalue
+            {
+                continue;
+            }
+            if hits.len() >= opts.max_target_seqs && raw_score < worst_kept_score {
+                continue;
+            }
         }
 
         let align_pad = (min_len / 8).clamp(48, 128) as i32;
@@ -590,7 +740,11 @@ fn align_query_candidates(
             None => continue,
         };
         let final_score = if opts.comp_based_stats {
-            cbs_adjust_score(aln.score, q_raw_seq, s_seq)
+            cbs_adjust_score(
+                aln.score,
+                &q_raw_seq[aln.q_start..aln.q_end],
+                &s_seq[aln.s_start..aln.s_end],
+            )
         } else {
             aln.score
         };
@@ -694,6 +848,66 @@ fn push_sanitized_tab_field(dst: &mut String, s: &str) {
     }
 }
 
+fn write_sanitized_tab_field<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
+    if !s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        return w.write_all(s.as_bytes());
+    }
+    let mut buf = String::with_capacity(s.len());
+    push_sanitized_tab_field(&mut buf, s);
+    w.write_all(buf.as_bytes())
+}
+
+/// Writes a single `SearchHit` as a tab-separated `--outfmt 6` line directly to `w` with no
+/// intermediate per-field `String` heap allocations.
+pub fn write_outfmt6_line<W: Write>(
+    w: &mut W,
+    hit: &SearchHit,
+    queries: &[ProteinRecord],
+    meta: &PdbIndexMeta,
+    fields: &[OutField],
+) -> io::Result<()> {
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b"\t")?;
+        }
+        match field {
+            OutField::Qseqid => write_sanitized_tab_field(w, &queries[hit.query_idx].id)?,
+            OutField::Sseqid => write_sanitized_tab_field(w, meta.id(hit.subject_idx))?,
+            OutField::Pident => write!(w, "{:.1}", hit.pident)?,
+            OutField::Length => write!(w, "{}", hit.aln_len)?,
+            OutField::Mismatch => write!(w, "{}", hit.mismatches)?,
+            OutField::Gapopen => write!(w, "{}", hit.gap_opens)?,
+            OutField::Qstart => write!(w, "{}", hit.qstart)?,
+            OutField::Qend => write!(w, "{}", hit.qend)?,
+            OutField::Sstart => write!(w, "{}", hit.sstart)?,
+            OutField::Send => write!(w, "{}", hit.send)?,
+            OutField::Evalue => {
+                if hit.evalue == 0.0 {
+                    w.write_all(b"0.0")?;
+                } else if hit.evalue < 1e-3 || hit.evalue >= 1e4 {
+                    write!(w, "{:.2e}", hit.evalue)?;
+                } else {
+                    write!(w, "{:.4}", hit.evalue)?;
+                }
+            }
+            OutField::Bitscore => {
+                if hit.bitscore >= 100.0 {
+                    write!(w, "{:.0}", hit.bitscore)?;
+                } else {
+                    write!(w, "{:.1}", hit.bitscore)?;
+                }
+            }
+            OutField::Score => write!(w, "{}", hit.raw_score)?,
+            OutField::Stitle => write_sanitized_tab_field(w, meta.title(hit.subject_idx))?,
+            OutField::Qlen => write!(w, "{}", hit.qlen)?,
+            OutField::Slen => write!(w, "{}", hit.slen)?,
+            OutField::Qcovhsp => write!(w, "{:.1}", hit.qcovhsp)?,
+            OutField::Scovhsp => write!(w, "{:.1}", hit.scovhsp)?,
+        }
+    }
+    w.write_all(b"\n")
+}
+
 /// Formats a single `SearchHit` as a tab-separated `--outfmt 6` line.
 pub fn format_outfmt6_line(
     hit: &SearchHit,
@@ -701,31 +915,10 @@ pub fn format_outfmt6_line(
     meta: &PdbIndexMeta,
     fields: &[OutField],
 ) -> String {
-    let mut line = String::with_capacity(128);
-    for (idx, field) in fields.iter().enumerate() {
-        if idx > 0 {
-            line.push('\t');
-        }
-        match field {
-            OutField::Qseqid => push_sanitized_tab_field(&mut line, &queries[hit.query_idx].id),
-            OutField::Sseqid => push_sanitized_tab_field(&mut line, meta.id(hit.subject_idx)),
-            OutField::Pident => line.push_str(&format!("{:.1}", hit.pident)),
-            OutField::Length => line.push_str(&hit.aln_len.to_string()),
-            OutField::Mismatch => line.push_str(&hit.mismatches.to_string()),
-            OutField::Gapopen => line.push_str(&hit.gap_opens.to_string()),
-            OutField::Qstart => line.push_str(&hit.qstart.to_string()),
-            OutField::Qend => line.push_str(&hit.qend.to_string()),
-            OutField::Sstart => line.push_str(&hit.sstart.to_string()),
-            OutField::Send => line.push_str(&hit.send.to_string()),
-            OutField::Evalue => line.push_str(&format_evalue(hit.evalue)),
-            OutField::Bitscore => line.push_str(&format_bitscore(hit.bitscore)),
-            OutField::Score => line.push_str(&hit.raw_score.to_string()),
-            OutField::Stitle => push_sanitized_tab_field(&mut line, meta.title(hit.subject_idx)),
-            OutField::Qlen => line.push_str(&hit.qlen.to_string()),
-            OutField::Slen => line.push_str(&hit.slen.to_string()),
-            OutField::Qcovhsp => line.push_str(&format!("{:.1}", hit.qcovhsp)),
-            OutField::Scovhsp => line.push_str(&format!("{:.1}", hit.scovhsp)),
-        }
+    let mut buf = Vec::with_capacity(128);
+    let _ = write_outfmt6_line(&mut buf, hit, queries, meta, fields);
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
     }
-    line
+    String::from_utf8(buf).unwrap_or_default()
 }

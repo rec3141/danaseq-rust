@@ -29,18 +29,19 @@ The upstream pplacer workflow and direct use of the raw release directory as the
 
 | Measurement | Result |
 | --- | --- |
-| Input | 4 real polar MAGs (3 Bacteria + 1 Archaea from bins) + 5-MAG 97% ANI mutated self-test |
-| Size | 4 real MAGs (10.5 MB) vs GTDB r232 (199,923 refs); 5 mutated MAGs (97% ANI) self-test |
-| Reference | Control labels and real-data timing |
-| Agreement | Custom task or no direct upstream run |
-| Domain and species accuracy (%) | 100.00 |
-| Rust wall time | 8.41 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | 8 real Polar MAGs (6 Bacteria across 6 phyla + 2 Archaea; 5 known species + 3 novel species) against full GTDB r232 |
+| Size | 8 real MAGs (16.54 Mb) vs GTDB r232 (199,923 species reps) |
+| Reference | gtdbtk 2.8.0 (GTDB r232) |
+| Agreement | Near-exact on the reported metric |
+| All 7 ranks exact agreement pct | 100.00 |
+| Rust wall time | 5.0607 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 8 |
+| Upstream wall time | 1282.6548 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 253.45x |
 
-The real-data timing includes 7.922 s of index loading. The accuracy figure comes from five controlled queries. A direct GTDB-Tk run did not complete.
+Full GTDB r232 runs (GTDB-Tk 2.8.0 matches the r232 skani pre-sketched DB; older gtdbtk 2.5.2 is incompatible with r232 skani format). 1 warm-up pass (gtdbtk --cpus 8 --pplacer_cpus 4 took 1,383.01 s due to Gammaproteobacteria class-tree memory pressure) followed by 2 interleaved replicates using gtdb-place-rs --threads 8 vs gtdbtk classify_wf --cpus 8 --pplacer_cpus 1 (fitting within 123 GiB RAM without swap thrashing). Median wall time: gtdb-place-rs 5.0607 s (range 3.4595-6.6619 s; rep 2 reflected page-cache eviction by pplacer, whereas warm back-to-back Rust runs take 3.47-3.49 s with 0.19-0.22 s classify time) vs gtdbtk 2.8.0 1,282.6548 s (range 1,266.7937-1,298.5159 s; 253.5x speedup). Both tools were 100% deterministic across replicates and achieved 100.0% exact taxonomic agreement (8/8 MAGs) across all 7 ranks (Domain 8/8, Phylum 8/8, Class 8/8, Order 8/8, Family 8/8, Genus 8/8, Species 8/8), including 3/3 novel-species genus placements (Archaea MGIIb-O2, Gammaproteobacteria CAJJAM01, Patescibacteriota UBA1550) and 5/5 identical closest reference accessions (mean |ANI diff|=0.288 pp, max=0.530 pp).
 
-[Benchmark record 33 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L593)
+[Benchmark record 33](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L858)
 
 ## Dependencies: upstream vs Rust
 

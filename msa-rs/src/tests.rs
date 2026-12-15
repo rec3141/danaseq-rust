@@ -10,7 +10,7 @@ use crate::io::{detect_alphabet, read_fasta, write_aligned_fasta, FastaRecord};
 use crate::kmer::build_sketches;
 use crate::profile::Profile;
 use crate::progressive::progressive_align;
-use crate::refine::refine_alignment;
+use crate::refine::{refine_alignment, refine_alignment_parallel};
 use crate::scoring::{
     compute_sp_score, Alphabet, ScoringParams, BLOSUM62, GAP_CODE,
 };
@@ -618,6 +618,72 @@ fn parallel_progressive_matches_serial_deterministically() {
     let serial = progressive_align(&encoded, &tree, &scoring, 1, BandConfig::Auto);
     let parallel = progressive_align(&encoded, &tree, &scoring, 2, BandConfig::Auto);
     assert_eq!(serial, parallel, "parallel progressive alignment differed from serial");
+
+    // Verify deterministic parallel refinement matches serial refinement bit-for-bit.
+    let mut ref_serial = serial.clone();
+    let mut ref_parallel = parallel.clone();
+    let st_s = refine_alignment_parallel(&mut ref_serial, &tree, &scoring, 2, BandConfig::Auto, 1);
+    let st_p = refine_alignment_parallel(&mut ref_parallel, &tree, &scoring, 2, BandConfig::Auto, 4);
+    assert_eq!(ref_serial, ref_parallel, "parallel refinement differed from serial");
+    assert_eq!(st_s.splits_evaluated, st_p.splits_evaluated);
+    assert_eq!(st_s.splits_accepted, st_p.splits_accepted);
+    assert!((st_s.final_sp - st_p.final_sp).abs() < 1e-6);
+}
+
+#[test]
+fn banded_protein_profile_dp_matches_full_dp() {
+    let mut rng = Rng(0x5150_7777_1234);
+    let aas = *b"ARNDCQEGHILKMFPSTWYV";
+    let base: Vec<u8> = (0..180).map(|_| Alphabet::Protein.encode(aas[rng.next_usize(20)])).collect();
+
+    // Build two multi-sequence sub-alignments with internal gaps and a 6-aa indel between groups.
+    let mut group_a = Vec::new();
+    for i in 0..5 {
+        let mut s = base.clone();
+        for p in 0..s.len() {
+            if rng.next_f64() < 0.15 {
+                s[p] = Alphabet::Protein.encode(aas[rng.next_usize(20)]);
+            }
+        }
+        if i == 0 {
+            for p in 30..34 {
+                s[p] = GAP_CODE;
+            }
+        }
+        group_a.push(s);
+    }
+    let mut group_b = Vec::new();
+    for i in 0..4 {
+        let mut s = base.clone();
+        for p in 0..s.len() {
+            if rng.next_f64() < 0.15 {
+                s[p] = Alphabet::Protein.encode(aas[rng.next_usize(20)]);
+            }
+        }
+        s.drain(90..96);
+        if i == 1 {
+            for p in 120..123 {
+                s[p] = GAP_CODE;
+            }
+        }
+        group_b.push(s);
+    }
+
+    let scoring = ScoringParams::default_for(Alphabet::Protein);
+    let pa = Profile::from_alignment(&group_a, &scoring, true);
+    let pb = Profile::from_alignment(&group_b, &scoring, false);
+    let full_ops = align_profiles_full(&pa, &pb, &scoring);
+    let banded_ops = align_profiles_banded(&pa, &pb, &scoring, 32)
+        .expect("protein profile band should contain optimal path");
+    assert_eq!(full_ops, banded_ops);
+
+    // Also verify single-sequence profile fast path matches full DP.
+    let single_b = Profile::from_alignment(&[group_b[0].clone()], &scoring, false);
+    assert!(single_b.single_seq.is_some());
+    let full_single = align_profiles_full(&pa, &single_b, &scoring);
+    let banded_single = align_profiles_banded(&pa, &single_b, &scoring, 32)
+        .expect("profile-vs-single band should contain optimal path");
+    assert_eq!(full_single, banded_single);
 }
 
 #[test]

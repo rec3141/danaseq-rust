@@ -38,14 +38,14 @@ The upstream external-reference scoring workflow and alignment-based polishing.
 | Reference | filtlong (Filtlong v0.3.1) |
 | Agreement | Exact on the reported metric |
 | Kept read id jaccard | 1.0000 |
-| Rust wall time | 0.25 s |
+| Rust wall time | 0.2500 s |
 | Reported threads | 2 |
-| Comparator wall time | 1.2 s |
-| Comparator time ÷ Rust time | 4.8× |
+| Upstream wall time | 1.2000 s |
+| Speedup | 4.8x |
 
-The exact result applies to retained IDs under the tested length, mean-accuracy and retention filters. The underscore and hyphen quality flags use different units.
+Filtered with --min-length/--min_length 1000 --min_mean_q 85 --keep-percent/--keep_percent 80: both tools kept the exact same 293 reads and 3,119,365 bases (Jaccard=1.0000, 0 mismatches). Upstream filtlong is single-threaded; filtlong-rs ran with -j 2.
 
-[Benchmark record 31 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L557)
+[Benchmark record 31](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L813)
 
 ## Dependencies: upstream vs Rust
 

@@ -37,19 +37,19 @@ Opening eggNOG’s SQLite or DIAMOND databases directly as protein FASTA, the fu
 
 | Measurement | Result |
 | --- | --- |
-| Input | binette_001_005.faa (500 proteins) x 10 KOfam HMMs + 5-MAG KO table |
-| Size | 500 proteins, 10 HMMs; 5 MAGs (770 KO calls) |
-| Reference | KofamScan exec_annotation 1.3.0 |
-| Agreement | Near-exact agreement |
-| Significant KO F1 | 1.0000 |
-| Rust wall time | 0.22 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.65 s |
-| Comparator time ÷ Rust time | 2.95× |
+| Input | 5,000 real Polar MAG proteins (9-MAG set) x 50 KOfam profile HMMs |
+| Size | 5,000 proteins (1,562,907 aa) x 50 KOfam HMMs |
+| Reference | exec_annotation 1.3.0 / hmmsearch 3.4 |
+| Agreement | Exact on the reported metric |
+| Significant ko f1 | 1.0000 |
+| Rust wall time | 0.4714 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.2371 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 2.62x |
 
-Seven significant KO assignments agreed. HMMER search alone took 0.21 s. The separate decoder comparison covered 101 Rust pathways and 178 upstream pathways.
+Optimized zero-dependency kofam-emapper-rs (HMMER3 background insert emissions, 2-state bias filter, Stage 3a f3, AVX2+FMA probability-space Forward + fused Backward/Posterior with FtzDazGuard, O(L*q8+20*M) Null2): byte-identical across t=1/t=4. Warm-cache n=3 interleaved at 4 threads on 5,000 real Polar proteins x 50 KOfam HMMs: exact 38/38 significant KO calls (F1=1.0000, 0 FP, 0 FN, median bitscore |diff|=0.10 bits); median 0.4714s vs exec_annotation 1.3.0 1.2371s (2.62x faster) and standalone hmmsearch 3.4 1.5301s (3.25x faster).
 
-[Benchmark record 37 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L665)
+[Benchmark record 37](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L959)
 
 ## Dependencies: upstream vs Rust
 

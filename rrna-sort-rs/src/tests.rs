@@ -881,3 +881,60 @@ fn test_scan_and_filter_reject_aliased_input_without_truncating() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_scan_5s_contig_edge_truncation_and_internal_deletion() {
+    let dir = temp_dir("scan_5s_edge_indel");
+    let mag_fa = dir.join("edge_5s.fa");
+    let mut rng = Rng::new(7331);
+
+    let full_5s = synthesize_5s();
+    // 1. Contig-edge 5'-truncated 5S (missing first 12 bp, starting at position 2 of contig)
+    let mut c_edge = vec![b'A'];
+    c_edge.extend_from_slice(&full_5s[12..]);
+    c_edge.extend_from_slice(&rng.rand_seq(2000));
+
+    // 2. Internal 7-bp deletion in 3' arm (loop D / helix IV, cols 82..89)
+    let mut del_5s = Vec::with_capacity(full_5s.len() - 7);
+    del_5s.extend_from_slice(&full_5s[..82]);
+    del_5s.extend_from_slice(&full_5s[89..]);
+    let mut c_del = rng.rand_seq(1500);
+    c_del.extend_from_slice(&del_5s);
+    c_del.extend_from_slice(&rng.rand_seq(1500));
+
+    fs::write(
+        &mag_fa,
+        format!(
+            ">EDGE_5S\n{}\n>DEL_5S\n{}\n",
+            String::from_utf8_lossy(&c_edge),
+            String::from_utf8_lossy(&c_del),
+        ),
+    )
+    .unwrap();
+
+    let cfg = ScanConfig {
+        inputs: vec![mag_fa.to_string_lossy().into_owned()],
+        kingdom: ScanKingdom::Bac,
+        builtin_5s: true,
+        threads: 2,
+        ..Default::default()
+    };
+    let rep = run_scan(&cfg).unwrap();
+    assert!(
+        rep.calls
+            .iter()
+            .any(|c| c.contig_id == "EDGE_5S" && c.rrna_type == RrnaType::R5S && c.start <= 10),
+        "5'-truncated contig-edge 5S rRNA must be detected, got {:?}",
+        rep.calls
+    );
+    assert!(
+        rep.calls
+            .iter()
+            .any(|c| c.contig_id == "DEL_5S" && c.rrna_type == RrnaType::R5S),
+        "5S rRNA with 7-bp internal deletion must be detected, got {:?}",
+        rep.calls
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

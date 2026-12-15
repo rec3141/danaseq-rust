@@ -29,6 +29,10 @@ pub struct Config {
     pub k: usize,
     pub target: u32,
     pub min_depth: u32,
+    pub min_kmers: usize,
+    pub percentile: f64,
+    pub remove_dup_kmers: bool,
+    pub use_lower_depth: bool,
     pub min_solid: u32,
     pub min_solid_explicit: bool,
     pub err_ratio: f64,
@@ -60,6 +64,10 @@ impl Default for Config {
             k: 31,
             target: 100,
             min_depth: 2,
+            min_kmers: 15,
+            percentile: 54.0,
+            remove_dup_kmers: true,
+            use_lower_depth: true,
             min_solid: 4,
             min_solid_explicit: false,
             err_ratio: 4.0,
@@ -425,6 +433,30 @@ pub fn parse_args_from(args: &[String]) -> Result<Config, String> {
                         .parse()
                         .map_err(|_| format!("Invalid mindepth='{val}'"))?;
                     min_depth_explicit = true;
+                }
+                "minkmers" | "minkmersovermindepth" | "mingoodkmersperread" | "mgkpr" => {
+                    cfg.min_kmers = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid minkmers='{val}'"))?
+                        .max(1);
+                }
+                "dp" | "percentile" | "depthpercentile" => {
+                    let mut p: f64 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid percentile='{val}'"))?;
+                    if p > 0.0 && p <= 1.0 {
+                        p *= 100.0;
+                    }
+                    if !(0.0..=100.0).contains(&p) {
+                        return Err(format!("percentile must be in 0..=100, got '{val}'"));
+                    }
+                    cfg.percentile = p;
+                }
+                "rdk" | "removeduplicatekmers" => {
+                    cfg.remove_dup_kmers = parse_bool(val)?;
+                }
+                "uld" | "uselowerdepth" => {
+                    cfg.use_lower_depth = parse_bool(val)?;
                 }
                 "minsolid" | "min-solid" | "mincount" | "mincountseed" => {
                     cfg.min_solid = val

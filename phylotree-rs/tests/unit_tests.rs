@@ -733,3 +733,90 @@ fn square_two_label_numeric_labels_and_incomplete_pairwise_rejection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ml_refine_wag_improves_likelihood_and_recovers_perturbed_topology() {
+    use phylotree_rs::ml::ml_refine_wag;
+
+    // Construct an 8-taxon protein alignment with clear nested clade structure ((A,B),(C,D)) | ((E,F),(G,H)).
+    let aa = b"ARNDCQEGHILKMFPSTWYV";
+    let n_cols = 240usize;
+    let mut seqs: Vec<Vec<u8>> = (0..8)
+        .map(|_| (0..n_cols).map(|c| aa[(c * 7 + 3) % 20]).collect())
+        .collect();
+    // Apply clade-defining substitutions along internal splits.
+    for c in 0..60 {
+        // Split {0,1,2,3} vs {4,5,6,7}
+        let alt = aa[((c * 7 + 3) + 5) % 20];
+        for t in 4..8 {
+            seqs[t][c] = alt;
+        }
+    }
+    for c in 60..120 {
+        // Split {0,1} vs rest
+        let alt = aa[((c * 7 + 3) + 7) % 20];
+        seqs[0][c] = alt;
+        seqs[1][c] = alt;
+    }
+    for c in 120..180 {
+        // Split {2,3} vs rest
+        let alt = aa[((c * 7 + 3) + 11) % 20];
+        seqs[2][c] = alt;
+        seqs[3][c] = alt;
+    }
+    for c in 180..240 {
+        // Split {4,5} vs {6,7}
+        let alt = aa[((c * 7 + 3) + 13) % 20];
+        seqs[4][c] = alt;
+        seqs[5][c] = alt;
+    }
+    // Add modest tip-specific substitutions so all terminal branches are positive.
+    for t in 0..8 {
+        for k in 0..10 {
+            let c = (t * 29 + k * 23) % n_cols;
+            seqs[t][c] = aa[(c + t + 1) % 20];
+        }
+    }
+
+    let dir = std::env::temp_dir().join("phylotree_test_ml_wag");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let msa_path = dir.join("clades8.faa");
+    let mut fasta = String::new();
+    for t in 0..8 {
+        fasta.push_str(&format!(">T{}\n{}\n", t, std::str::from_utf8(&seqs[t]).unwrap()));
+    }
+    std::fs::write(&msa_path, fasta).unwrap();
+
+    let aln = Alignment::from_fasta(&msa_path, Alphabet::Protein, 1.0).unwrap();
+    let dm = aln.distance_matrix(DistanceModel::Wag, 2);
+    let mut ref_tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+    ref_tree.bme_nni_refine(&dm);
+
+    // Deliberately scramble topology by building a wrong distance matrix (pairing 0 with 4, 2 with 6).
+    let mut bad_dm = dm.clone();
+    bad_dm.set(0, 4, 0.01);
+    bad_dm.set(4, 0, 0.01);
+    bad_dm.set(2, 6, 0.01);
+    bad_dm.set(6, 2, 0.01);
+    let mut tree = Tree::build_distance_tree(&bad_dm, BuildMethod::BioNj);
+    let rf_before = robinson_foulds(&tree, &ref_tree).unwrap();
+    assert!(rf_before.rf_distance > 0, "perturbed tree should differ before ML refinement");
+
+    let stats = ml_refine_wag(&mut tree, &aln, 2);
+    assert!(
+        stats.final_ll > stats.initial_ll + 10.0,
+        "ML refinement must improve log-likelihood: {} -> {}",
+        stats.initial_ll,
+        stats.final_ll
+    );
+    assert!(stats.nni_swaps > 0, "expected ML NNI swaps to repair perturbed tree");
+    let rf_after = robinson_foulds(&tree, &ref_tree).unwrap();
+    assert_eq!(
+        rf_after.rf_distance, 0,
+        "ML refinement should recover exact clade topology (rf_after={})",
+        rf_after.rf_distance
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

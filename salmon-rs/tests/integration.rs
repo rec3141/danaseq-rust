@@ -1346,3 +1346,162 @@ fn test_gz_writer_finish_surfaces_dev_full_error() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_minimizer_ring_and_window_consistency() {
+    use salmon_rs::kmer::{
+        extract_minimizers, extract_window_minimizer, is_low_complexity_kmer, mix64, BASE_LUT,
+        Minimizer, MinimizerScratch,
+    };
+
+    let mut rng = Rng::new(424242);
+    let mut seq = random_dna(&mut rng, 180, 0.50);
+    seq.push(b'N');
+    seq.extend_from_slice(&random_dna(&mut rng, 34, 0.50)); // short run < w=31
+    seq.push(b'N');
+    for _ in 0..14 {
+        seq.extend_from_slice(b"CTA");
+    }
+    seq.extend_from_slice(&random_dna(&mut rng, 180, 0.55));
+
+    let naive_extract = |s: &[u8], k: usize, w: usize| -> Vec<Minimizer> {
+        let mask = (1u64 << (2 * k)) - 1;
+        let rc_shift = 2 * (k - 1);
+        let mut runs: Vec<Vec<Minimizer>> = Vec::new();
+        let mut cur: Vec<Minimizer> = Vec::new();
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+        for (i, &b) in s.iter().enumerate() {
+            let code = BASE_LUT[b as usize];
+            if code >= 4 {
+                if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+                valid = 0;
+                fwd = 0;
+                rc = 0;
+                continue;
+            }
+            fwd = ((fwd << 2) | (code as u64)) & mask;
+            rc = (rc >> 2) | (((3 - code) as u64) << rc_shift);
+            valid += 1;
+            if valid >= k {
+                let (canon, is_rc, is_pal) = if fwd < rc {
+                    (fwd, false, false)
+                } else if rc < fwd {
+                    (rc, true, false)
+                } else {
+                    (fwd, false, true)
+                };
+                let hash = if is_low_complexity_kmer(canon, k) {
+                    u64::MAX
+                } else {
+                    let h = mix64(canon);
+                    if w > 1 && h == u64::MAX {
+                        u64::MAX - 1
+                    } else {
+                        h
+                    }
+                };
+                cur.push(Minimizer {
+                    hash,
+                    pos: (i + 1 - k) as u32,
+                    is_rc,
+                    is_pal,
+                });
+            }
+        }
+        if !cur.is_empty() {
+            runs.push(cur);
+        }
+
+        let mut out = Vec::new();
+        let mut last_pos = u32::MAX;
+        for run in runs {
+            if w == 1 {
+                for m in run {
+                    if m.hash != u64::MAX {
+                        out.push(m);
+                    }
+                }
+                continue;
+            }
+            if run.len() < w {
+                let min_h = run.iter().map(|m| m.hash).min().unwrap_or(u64::MAX);
+                if min_h != u64::MAX {
+                    for m in run {
+                        if m.hash == min_h && (last_pos == u32::MAX || m.pos > last_pos) {
+                            out.push(m);
+                            last_pos = m.pos;
+                        }
+                    }
+                }
+            } else {
+                for win in run.windows(w) {
+                    let min_h = win.iter().map(|m| m.hash).min().unwrap_or(u64::MAX);
+                    if min_h != u64::MAX {
+                        for &m in win {
+                            if m.hash == min_h && (last_pos == u32::MAX || m.pos > last_pos) {
+                                out.push(m);
+                                last_pos = m.pos;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let mut scratch = MinimizerScratch::new();
+    let mut got = Vec::new();
+    for &k in &[21usize, 25, 30, 31] {
+        for &w in &[1usize, 5, 15, 31] {
+            extract_minimizers(&seq, k, w, &mut scratch, &mut got);
+            let expected = naive_extract(&seq, k, w);
+            assert_eq!(got, expected, "mismatch for k={k} w={w}");
+
+            // Every single-window minimizer returned must be present in the full minimizer set.
+            let win_bp = k + w - 1;
+            for start in (0..seq.len().saturating_sub(win_bp)).step_by(7) {
+                if let Some(m) = extract_window_minimizer(&seq, start, k, w) {
+                    assert!(
+                        got.contains(&m),
+                        "window minimizer {m:?} missing from full set (k={k}, w={w}, start={start})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_flat_fastq_reader_crlf_and_eof_edge_cases() {
+    use salmon_rs::io::{read_paired_batch_flat, FastqReader, PairedBatch};
+
+    let dir = temp_dir("fastq_flat_edges");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    fs::write(
+        &r1,
+        "\r\n@r1/1\r\nACGTACGT\r\n+\r\nIIIIIIII\r\n\n@r2/1\nTTTTAAAA\n+\nIIIIIIII",
+    )
+    .unwrap();
+    fs::write(
+        &r2,
+        "@r1/2\nGGCCGGCC\n+\nIIIIIIII\n@r2/2\r\nCCCCCCCC\r\n+\r\nIIIIIIII",
+    )
+    .unwrap();
+
+    let mut fr1 = FastqReader::open(&r1).unwrap();
+    let mut fr2 = FastqReader::open(&r2).unwrap();
+    let mut batch = PairedBatch::with_capacity(8);
+    let n = read_paired_batch_flat(&mut fr1, &mut fr2, &mut batch, 8).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(batch.pair(0), (b"ACGTACGT".as_slice(), b"GGCCGGCC".as_slice()));
+    assert_eq!(batch.pair(1), (b"TTTTAAAA".as_slice(), b"CCCCCCCC".as_slice()));
+    assert_eq!(read_paired_batch_flat(&mut fr1, &mut fr2, &mut batch, 8).unwrap(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

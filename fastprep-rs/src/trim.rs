@@ -123,6 +123,50 @@ fn mott_left_end(seq: &[u8], qual: &[u8], thresh: i32) -> usize {
     best_start
 }
 
+/// Outcome of per-read quality and ambiguous-base (`N`) filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualFilterOutcome {
+    Pass,
+    LowQuality,
+    TooManyN,
+}
+
+/// Evaluate fastp-style per-read quality (`-q`/`-u`) and N-base (`-n`) filters.
+///
+/// A read fails `LowQuality` when more than `unqualified_pct_limit`% of its bases have
+/// Phred quality `< qualified_phred`, and fails `TooManyN` when its count of `N`/`n` bases
+/// exceeds `n_base_limit`.
+#[inline]
+pub fn check_quality_filter(
+    rec: &FastqRecord,
+    qualified_phred: u8,
+    unqualified_pct_limit: u8,
+    n_base_limit: usize,
+) -> QualFilterOutcome {
+    let len = rec.seq.len();
+    if len == 0 {
+        return QualFilterOutcome::LowQuality;
+    }
+    let thresh_ascii = qualified_phred.saturating_add(33);
+    let mut unqual = 0usize;
+    let mut n_bases = 0usize;
+    for (&b, &q) in rec.seq.iter().zip(rec.qual.iter()) {
+        if q < thresh_ascii {
+            unqual += 1;
+        }
+        if b == b'N' || b == b'n' {
+            n_bases += 1;
+        }
+    }
+    if unqualified_pct_limit < 100 && unqual * 100 > (unqualified_pct_limit as usize) * len {
+        return QualFilterOutcome::LowQuality;
+    }
+    if n_bases > n_base_limit {
+        return QualFilterOutcome::TooManyN;
+    }
+    QualFilterOutcome::Pass
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -102,6 +102,17 @@ pub enum PostingHit<'a> {
 }
 
 impl SqiIndex {
+    #[inline(always)]
+    fn decode_payload(&self, payload: u64) -> PostingHit<'_> {
+        if (payload & MULTI_FLAG) == 0 {
+            PostingHit::Single(payload)
+        } else {
+            let off = (payload & MULTI_OFFSET_MASK) as usize;
+            let len = ((payload & !MULTI_FLAG) >> 38) as usize;
+            PostingHit::Slice(&self.postings[off..off + len])
+        }
+    }
+
     /// Looks up a bijective k-mer hash in O(1) expected time via the prefix directory.
     #[inline]
     pub fn lookup(&self, hash: u64) -> Option<PostingHit<'_>> {
@@ -114,29 +125,19 @@ impl SqiIndex {
         let end = self.bucket_offsets[bucket + 1] as usize;
         let slice = &self.entries[start..end];
         // Buckets average 3-6 entries, so linear scan stays in one cache line; binary search handles larger buckets.
-        let entry = if slice.len() <= 16 {
-            let mut found = None;
+        if slice.len() <= 16 {
             for e in slice {
-                if e.hash == hash {
-                    found = Some(*e);
-                    break;
-                }
-                if e.hash > hash {
-                    break;
+                if e.hash >= hash {
+                    if e.hash == hash {
+                        return Some(self.decode_payload(e.payload));
+                    }
+                    return None;
                 }
             }
-            found?
+            None
         } else {
             let idx = slice.binary_search_by_key(&hash, |e| e.hash).ok()?;
-            slice[idx]
-        };
-
-        if (entry.payload & MULTI_FLAG) == 0 {
-            Some(PostingHit::Single(entry.payload))
-        } else {
-            let off = (entry.payload & MULTI_OFFSET_MASK) as usize;
-            let len = ((entry.payload & !MULTI_FLAG) >> 38) as usize;
-            Some(PostingHit::Slice(&self.postings[off..off + len]))
+            Some(self.decode_payload(slice[idx].payload))
         }
     }
 

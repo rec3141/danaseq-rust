@@ -948,3 +948,43 @@ fn test_saf_mixed_strand_order_invariance_and_per_interval_metadata() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_paired_end_mate_vote_resolution() {
+    let dir = temp_dir("pe_mate_vote");
+    // Adjacent prokaryotic CDS genes: G1 [100, 300), G2 [300, 500)
+    let gff = "\
+##gff-version 3
+chr1\tsrc\tCDS\t101\t300\t.\t+\t0\tlocus_tag=G1
+chr1\tsrc\tCDS\t301\t500\t.\t+\t0\tlocus_tag=G2
+";
+    let ann = parse_annotation_reader(
+        Cursor::new(gff),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        false,
+    )
+    .unwrap();
+
+    let bam = dir.join("pe_vote.bam");
+    let mut recs = Vec::new();
+    // Pair 1: R1 strictly inside G1 [120, 220), R2 mostly in G1 touching G2 [210, 310) -> G1 gets 2 votes, G2 gets 1 -> Assigned G1.
+    push_bam_record(&mut recs, 0, 120, 60, 0x63, 0, 210, 190, "p_2v1", &[cigar_op(100, 0)], 100, &[]);
+    push_bam_record(&mut recs, 0, 210, 60, 0x93, 0, 120, -190, "p_2v1", &[cigar_op(100, 0)], 100, &[]);
+    // Pair 2: R1 strictly in G1 [150, 250), R2 strictly in G2 [350, 450) -> 1 vote each -> Unassigned_Ambiguity.
+    push_bam_record(&mut recs, 0, 150, 60, 0x63, 0, 350, 300, "p_1v1", &[cigar_op(100, 0)], 100, &[]);
+    push_bam_record(&mut recs, 0, 350, 60, 0x93, 0, 150, -300, "p_1v1", &[cigar_op(100, 0)], 100, &[]);
+    // Pair 3: Both R1 and R2 straddle G1/G2 boundary [250, 350) -> 2 votes each -> Unassigned_Ambiguity.
+    push_bam_record(&mut recs, 0, 250, 60, 0x63, 0, 260, 110, "p_2v2", &[cigar_op(100, 0)], 100, &[]);
+    push_bam_record(&mut recs, 0, 260, 60, 0x93, 0, 250, -110, "p_2v2", &[cigar_op(100, 0)], 100, &[]);
+    write_bgzf_bam(&bam, &[("chr1", 1000)], &recs);
+
+    let mut cfg = CountConfig::default();
+    cfg.paired = true;
+    let res = count_bams(&ann, &[bam], None, &cfg, false).unwrap();
+    assert_eq!(res[0].counts, vec![1.0, 0.0]);
+    assert_eq!(res[0].summary.assigned, 1);
+    assert_eq!(res[0].summary.unassigned_ambiguity, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+

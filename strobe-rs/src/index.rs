@@ -5,7 +5,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::seq::RefContig;
-use crate::strobe::{extract_randstrobes, Randstrobe, StrobeParams, Syncmer, MAX_STROBE_SPAN};
+use crate::strobe::{
+    extract_randstrobes, Randstrobe, StrobeParams, Syncmer, MAIN_LO_MASK, MAX_STROBE_SPAN,
+};
 
 const STRIDX_MAGIC: &[u8; 8] = b"STRIDX01";
 
@@ -329,42 +331,97 @@ impl StrobeIndex {
         })
     }
 
-    /// Queries the flat sorted CSR hash table for all occurrences of `hash`.
+    /// Queries the flat sorted CSR hash table for all exact occurrences of `hash`.
     #[inline]
     pub fn query(&self, hash: u64) -> &[StrobeEntry] {
+        let (full, _) = self.query_full_and_main(hash);
+        full
+    }
+
+    /// Queries the flat sorted CSR hash table in a single bucket lookup, returning both:
+    /// - `full`: entries matching all bits (both strobe 1 and strobe 2), and
+    /// - `main`: all contiguous entries sharing the same strobe-1 main hash (partial hits).
+    #[inline]
+    pub fn query_full_and_main(&self, hash: u64) -> (&[StrobeEntry], &[StrobeEntry]) {
         let shift = 64 - self.bucket_bits as u32;
         let b = (hash >> shift) as usize;
         let lo = self.offsets[b] as usize;
         let hi = self.offsets[b + 1] as usize;
         let bucket = &self.entries[lo..hi];
         if bucket.is_empty() {
-            return &[];
+            return (&[], &[]);
         }
         let key = hash as u32;
-        if bucket.len() <= 16 {
-            let mut start = 0;
-            while start < bucket.len() && bucket[start].hash_lo < key {
-                start += 1;
+        let main_key = key & MAIN_LO_MASK;
+
+        let main_start = if bucket.len() <= 16 {
+            let mut s = 0;
+            while s < bucket.len() && (bucket[s].hash_lo & MAIN_LO_MASK) < main_key {
+                s += 1;
             }
-            if start == bucket.len() || bucket[start].hash_lo != key {
-                return &[];
-            }
-            let mut end = start + 1;
-            while end < bucket.len() && bucket[end].hash_lo == key {
-                end += 1;
-            }
-            &bucket[start..end]
+            s
         } else {
-            let start = bucket.partition_point(|e| e.hash_lo < key);
-            if start == bucket.len() || bucket[start].hash_lo != key {
-                return &[];
-            }
-            let mut end = start + 1;
-            while end < bucket.len() && bucket[end].hash_lo == key {
-                end += 1;
-            }
-            &bucket[start..end]
+            bucket.partition_point(|e| (e.hash_lo & MAIN_LO_MASK) < main_key)
+        };
+        if main_start == bucket.len() || (bucket[main_start].hash_lo & MAIN_LO_MASK) != main_key {
+            return (&[], &[]);
         }
+
+        let mut main_end = main_start + 1;
+        while main_end < bucket.len() && (bucket[main_end].hash_lo & MAIN_LO_MASK) == main_key {
+            main_end += 1;
+        }
+        let main_slice = &bucket[main_start..main_end];
+
+        // Find exact full-randstrobe matches within the already-narrow main_slice.
+        let full_start = if main_slice.len() <= 16 {
+            let mut s = 0;
+            while s < main_slice.len() && main_slice[s].hash_lo < key {
+                s += 1;
+            }
+            s
+        } else {
+            main_slice.partition_point(|e| e.hash_lo < key)
+        };
+        if full_start == main_slice.len() || main_slice[full_start].hash_lo != key {
+            return (&[], main_slice);
+        }
+        let mut full_end = full_start + 1;
+        while full_end < main_slice.len() && main_slice[full_end].hash_lo == key {
+            full_end += 1;
+        }
+        (&main_slice[full_start..full_end], main_slice)
+    }
+
+    /// Queries all entries sharing strobe-1 hash `h1` (for partial syncmer matching).
+    #[inline]
+    pub fn query_main(&self, h1: u64) -> &[StrobeEntry] {
+        let shift = 64 - self.bucket_bits as u32;
+        let b = (h1 >> shift) as usize;
+        let lo = self.offsets[b] as usize;
+        let hi = self.offsets[b + 1] as usize;
+        let bucket = &self.entries[lo..hi];
+        if bucket.is_empty() {
+            return &[];
+        }
+        let main_key = (h1 as u32) & MAIN_LO_MASK;
+        let start = if bucket.len() <= 16 {
+            let mut s = 0;
+            while s < bucket.len() && (bucket[s].hash_lo & MAIN_LO_MASK) < main_key {
+                s += 1;
+            }
+            s
+        } else {
+            bucket.partition_point(|e| (e.hash_lo & MAIN_LO_MASK) < main_key)
+        };
+        if start == bucket.len() || (bucket[start].hash_lo & MAIN_LO_MASK) != main_key {
+            return &[];
+        }
+        let mut end = start + 1;
+        while end < bucket.len() && (bucket[end].hash_lo & MAIN_LO_MASK) == main_key {
+            end += 1;
+        }
+        &bucket[start..end]
     }
 
     /// Returns the uppercase reference sequence slice for `ref_id`.

@@ -32,16 +32,16 @@ Prodigal single-genome training (`-p single`), training-file exchange and GenBan
 | Input | ERR15799235 (69.00 Mbp, 33,064 contigs) + GENICEII circular ONT (27.10 Mbp, 2,387 contigs) |
 | Size | 113,313 genes (96.11 Mbp total) |
 | Reference | prodigal (Prodigal 2.6.3) |
-| Agreement | Near-exact agreement |
+| Agreement | Near-exact on the reported metric |
 | Exact gene coordinate match rate | 0.9999 |
-| Rust wall time | 9.18 s |
+| Rust wall time | 9.1800 s |
 | Reported threads | 4 |
-| Comparator wall time | 245.13 s |
-| Comparator time ÷ Rust time | 26.7× |
+| Upstream wall time | 245.1300 s |
+| Speedup | 26.7x |
 
-113,305 of 113,313 calls matched both ends. The remaining eight shared the stop. Rust took 33.04 s with one thread, compared with 245.13 s for single-threaded Prodigal.
+113,305 of 113,313 genes match Prodigal 2.6.3 exactly (byte-identical to commit 511c416; remaining 8 share exact stop codon). On ERR15799235 (69 Mb): 9.18 s on 4 threads and 33.04 s on 1 thread vs 245.13 s for Prodigal 2.6.3 on 1 thread.
 
-[Benchmark record 54 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L971)
+[Benchmark record 54](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1403)
 
 ## Dependencies: upstream vs Rust
 

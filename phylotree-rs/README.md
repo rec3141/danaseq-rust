@@ -34,19 +34,19 @@ IQ-TREE’s full ModelFinder catalog, partition-language support and identical F
 
 | Measurement | Result |
 | --- | --- |
-| Input | 12 archaeal taxa x 400-aa conserved marker MSA from mOTUs4.0_archaea.MSA.faa.gz |
-| Size | 12 taxa x 400 aa |
-| Reference | FastTree 2.2.0 |
-| Agreement | Exact on the reported metric |
-| Robinson–Foulds distance | 0 |
-| Rust wall time | 0.0037 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.1016 s |
-| Comparator time ÷ Rust time | 27.46× |
+| Input | 200 distinct archaeal taxa x 1,000-aa conserved marker MSA (GTDB r232 ar53) |
+| Size | 200 taxa x 1000 aa (200,000 alignment cells) |
+| Reference | FastTreeMP (v2.2.0, -wag, OpenMP) |
+| Agreement | High agreement on the reported metric |
+| Shared splits pct and lnl | 86.3% splits (+53.6 lnL vs FastTree) |
+| Rust wall time | 1.1360 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 5.4027 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 4.76x |
 
-All nine splits agreed with FastTree. A distance of zero concerns topology and does not require identical branch lengths. Weighted RF was 0.9742.
+Added pure-Rust exact WAG + empirical-Bayes CAT-20 ML NNI and branch-length refinement (src/ml.rs) with eigenspace 1D Newton optimization. Warm-cache n=3 interleaved at 4 threads on 200 archaeal taxa x 1,000 aa (GTDB r232 ar53): normalized RF vs FastTreeMP 2.2.0 -wag dropped 0.2487->0.1371 (86.3% shared splits, 170/197), weighted RF dropped 5.6x (17.51->3.13), and FastTreeMP-evaluated WAG+CAT20 log-likelihood improved by +53.60 lnL (-211,373.82 vs -211,427.42); median 1.1360s vs 5.4027s (4.76x faster).
 
-[Benchmark record 56 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1007)
+[Benchmark record 56](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1450)
 
 ## Dependencies: upstream vs Rust
 

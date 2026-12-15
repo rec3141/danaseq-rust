@@ -41,7 +41,7 @@ Panaroo’s full graph-cleaning pipeline, all Roary external alignment backends 
 
 Head-to-head interleaved n=3 benchmark (4 threads, page-cache warmed) comparing pangenome-rs build --split-paralogs vs Panaroo 1.8.1 --clean-mode strict on the exact same 20 GFF3+FASTA genomes (32,856 CDS across 2,200 ground-truth families). Exact gene-level partition agreement across all 32,856 CDS: 2,200/2,200 exact clusters matched (100.00%, Adjusted Rand Index = 1.0000) between pangenome-rs and Panaroo, and 2,200/2,200 (100.00%, ARI = 1.0000) against ground truth for both tools. Tier counts matched identically: Core=1,200 (99-100%), Soft-core=120 (95-99%), Shell=580 (15-95%), Cloud=300 (<15%), Total=2,200. Median wall time: 4.644s (including 1,320-gene 425,472-aa core MSA, Heaps' law openness, and SVG report) vs 45.530s for Panaroo without core MSA (9.80x speedup).
 
-[Benchmark record 55 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1092)
+[Benchmark record 55](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1421)
 
 ## Dependencies: upstream vs Rust
 

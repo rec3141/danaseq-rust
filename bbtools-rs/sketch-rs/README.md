@@ -35,19 +35,19 @@ Remote SendSketch queries and direct loading of the Java sketch server’s datab
 
 | Measurement | Result |
 | --- | --- |
-| Input | 10 polar MAGs (binette_rs_0001..0005 + err_binette_001..005), all-vs-all 45 pairs (k=31, size=10000) |
-| Size | 10 MAGs (23.02 MB, 45 pairs) |
-| Reference | BBTools 39.91, comparesketch.sh |
-| Agreement | Near-exact agreement |
-| Containment WKID Pearson r | 1.0000 |
-| Rust wall time | 0.079 s |
-| Reported threads | 2 |
-| Comparator wall time | 1.885 s |
-| Comparator time ÷ Rust time | 23.86× |
+| Input | 50 real Polar MAGs, all-vs-all 1,225 pairs (k=31, bottom-k size=10000) |
+| Size | 50 MAGs (128.92 Mb, 1,225 pairs) |
+| Reference | comparesketch.sh (BBTools 40.07) |
+| Agreement | Near-exact on the reported metric |
+| Containment wkid pearson r | 1.0000 |
+| Rust wall time | 0.2464 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 3.3151 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 13.45x |
 
-The unrounded correlation for containment versus weighted k-mer identity was 0.999963 across 45 pairs. Default FracMinHash took 0.061 s.
+BBTools 40.07 bottom-k=10000 mode (sketch-rs dist --sketch-size 10000 -k 31 -t 4 vs comparesketch.sh alltoall size=10000 autosize=f k=31 threads=4). max_containment vs WKID Pearson r=0.999966 across all 1,225 pairs; ANI MAE=3.369 pp across 83 shared hits.
 
-[Benchmark record 12 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L215)
+[Benchmark record 12](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L293)
 
 ## Dependencies: upstream vs Rust
 

@@ -29,17 +29,17 @@ Reading Java BBMap indexes, complete scoring compatibility and JVM memory flags.
 | --- | --- |
 | Input | ERR15799235 interleaved 10,000 read pairs mapped to 200 polar contigs |
 | Size | 20,000 reads (3.02 Mb) vs 200 contigs (5.65 Mb) |
-| Reference | BBTools 39.91, bbmap.sh |
-| Agreement | Near-exact agreement |
-| Mapping status agreement (%) | 99.70 |
-| Rust wall time | 0.408 s |
+| Reference | bbmap.sh |
+| Agreement | Near-exact on the reported metric |
+| Mapping status agreement pct | 99.70 |
+| Rust wall time | 0.4080 s |
 | Reported threads | 2 |
-| Comparator wall time | 6.584 s |
-| Comparator time ÷ Rust time | 16.14× |
+| Upstream wall time | 6.5840 s |
+| Speedup | 16.14x |
 
-19,940 of 20,000 status calls agreed. Rust mapped 785 reads and BBMap mapped 797.
+BBTools 39.91 (nodisk=t). Mapped reads: 785 (3.92%) vs 797 (3.985%); 19,940/20,000 (99.70%) mapped/unmapped status agreement. Among 761 co-mapped reads: 754/761 (99.08%) same contig, 751/761 (98.69%) within +-50 bp, 687/761 exact start coordinate; covstats Avg_fold Pearson r=0.9105.
 
-[Benchmark record 6 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L107)
+[Benchmark record 6](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L141)
 
 ## Dependencies: upstream vs Rust
 

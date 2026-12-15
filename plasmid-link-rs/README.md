@@ -22,16 +22,17 @@ Experimental validation of host range, transfer prediction and an independent up
 | --- | --- |
 | Input | synthetic 4-MAG + 6-MGE multi-channel fixture |
 | Size | 4 host MAGs (160 kb), 6 MGEs (47,240 bp), 3 samples |
-| Reference | Known associations |
-| Agreement | Custom task or no direct upstream run |
-| Host link F1 | 1.0000 |
-| Rust wall time | 0.01 s |
+| Reference | none (custom multi-evidence plasmid/phage host-MAG linker) |
+| Agreement | Custom tool / no standalone upstream binary |
+| Host link f1 | 1.0000 |
+| Rust wall time | 0.0100 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-All five labeled associations were recovered. The benchmark contains no separate upstream runtime.
+Recovered 5/5 true phage/plasmid->MAG links at high confidence (scores 0.9807-0.9981 across CRISPR, k-mer, GFA, co-abundance, TNF channels); negative control unlinked_X emitted only low-confidence TNF fallback (0.3900), yielding 100% precision and recall at high/medium confidence.
 
-[Benchmark record 57 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1025)
+[Benchmark record 57](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1479)
 
 ## Dependencies: upstream vs Rust
 

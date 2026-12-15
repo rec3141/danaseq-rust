@@ -20,19 +20,19 @@ Medaka’s neural network weights, raw-signal inference and a built-in read mapp
 
 | Measurement | Result |
 | --- | --- |
-| Input | 50 kb synthetic draft with 100 planted errors (70 SNPs, 15 1-bp dels, 15 1-bp ins) + 25x simulated long reads (212 reads, 1,252,600 bp, 4-8 kb, 0.3% SNP + 0.1% indel error) mapped with minimap2 -ax map-ont |
-| Size | 50 kb draft, 1.25 Mb reads |
+| Input | 1.5 Mb bacterial draft (Polar MAG sequence with 15,000 planted errors: 10k SNPs, 2.5k 1-bp dels, 2.5k 1-bp ins) + 35x long reads (5-10 kb) + shared minimap2 -ax map-ont SAM |
+| Size | 1.50 Mb draft (1% error); 7,011 reads (52.51 Mb); 103 MB shared SAM |
 | Reference | racon v1.5.0 (racon) |
-| Agreement | High agreement |
-| Error correction rate (%) | 100.00 |
-| Rust wall time | 0.08 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.418 s |
-| Comparator time ÷ Rust time | 5.22× |
+| Agreement | Near-exact on the reported metric |
+| Error correction rate pct | 100.00 |
+| Rust wall time | 0.5371 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 7.0879 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 13.2x |
 
-The comparison includes 100 planted errors and a 50 kb reference. Racon supplied the timed baseline.
+Interleaved n=3 replicates at 4 threads after OS page-cache warming and 1 warm-up pass (both read the identical shared minimap2 -ax map-ont SAM, as lr-polish-rs accepts --sam/--bam and racon natively reads SAM): median 0.5371s vs 7.0879s (13.20x). lr-polish-rs output 1,500,000 bp (aligned span 1,500,000 bp, NM=0 vs truth, 100.00000% truth identity, 100.00% error correction); racon v1.5.0 output 1,499,951 bp (aligned span 1,499,958 bp, NM=12 vs truth, 99.99920% truth identity, 99.92% error correction); head-to-head identity 99.99920% (NM=12).
 
-[Benchmark record 43 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L773)
+[Benchmark record 43](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1119)
 
 ## Dependencies: upstream vs Rust
 

@@ -31,6 +31,28 @@ impl MarkerIndex {
     }
 
     pub fn from_map(names: &[String], map: &HashMap<String, Vec<String>>) -> Self {
+        // Filter multi-copy outlier marker families whose contig occurrence count vastly
+        // exceeds the dataset median (e.g. unthresholded paralogous HMM families).
+        let mut raw_counts: HashMap<&str, usize> = HashMap::new();
+        for name in names {
+            if let Some(ms) = map.get(name) {
+                let mut seen: Vec<&str> = ms.iter().map(|s| s.as_str()).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                for m in seen {
+                    *raw_counts.entry(m).or_insert(0) += 1;
+                }
+            }
+        }
+        let max_allowed_count = if raw_counts.len() >= 10 {
+            let mut freqs: Vec<usize> = raw_counts.values().copied().collect();
+            freqs.sort_unstable();
+            let med = freqs[freqs.len() / 2].max(1);
+            (med.saturating_mul(3)).max(med.saturating_add(6))
+        } else {
+            usize::MAX
+        };
+
         let mut marker_to_id: HashMap<&str, u16> = HashMap::new();
         let mut contig_markers: Vec<Vec<u16>> = Vec::with_capacity(names.len());
         let mut n_marked_contigs = 0usize;
@@ -39,6 +61,9 @@ impl MarkerIndex {
             if let Some(ms) = map.get(name) {
                 let mut ids = Vec::with_capacity(ms.len());
                 for m in ms {
+                    if raw_counts.get(m.as_str()).copied().unwrap_or(0) > max_allowed_count {
+                        continue;
+                    }
                     let next_id = marker_to_id.len() as u16;
                     let id = *marker_to_id.entry(m.as_str()).or_insert(next_id);
                     ids.push(id);
@@ -142,20 +167,25 @@ impl MarkerIndex {
     }
 
     /// CheckM-style composite bin quality score prioritizing HQ (>=90% C, <=5% X)
-    /// and MQ (>=50% C, <=10% X) bins without rewarding low-completeness fragmentation.
+    /// and MQ (>=50% C, <=15% X) bins with a strictly convex completeness reward
+    /// and smooth contamination decay so minor paralog noise never triggers a cliff
+    /// that rewards shattering a complete genome into marker-poor shards.
     #[inline]
     pub fn bin_quality_score(st: &BinMarkerStats) -> f64 {
         let base = st.completeness - 5.0 * st.contamination;
         if st.completeness >= 0.90 && st.contamination <= 0.05 {
             6.0 + base
-        } else if st.completeness >= 0.50 && st.contamination <= 0.10 {
-            2.0 + base
+        } else if st.completeness >= 0.50 && st.contamination <= 0.15 {
+            (5.0 * st.completeness * st.completeness + st.completeness - 12.0 * st.contamination)
+                .max(0.0)
         } else if st.contamination <= 0.10 {
             if st.completeness >= 0.35 {
                 base.max(0.0) * 0.25
             } else {
                 0.0
             }
+        } else if st.completeness >= 0.50 {
+            (st.completeness - 2.0 * st.contamination).max(-st.contamination.min(2.0))
         } else {
             -st.contamination.min(2.0)
         }

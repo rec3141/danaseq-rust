@@ -44,7 +44,7 @@ A full long-read assembler, read mapping and all of Pilon’s structural variant
 
 Identical bwa mem -a SAM alignment fed to both polishers at matched 1 thread (Polypolish polish is single-threaded; hyb-asm-rs at -t 4 median 1.5872s). hyb-asm-rs fixed 900/900 (100.00%) planted errors (600 SNPs + 150 1-3 bp insertions + 150 1-3 bp deletions; 0 false edits; 5/5 contigs bit-identical to truth; 100.000000% identity). Polypolish fixed 898/900 (99.78%; 2 indels / 5 bp remaining; 0 false edits; 4/5 contigs bit-identical; 99.999667% identity). Pairwise identity between hyb-asm-rs and Polypolish polished assemblies: 99.999667%. 1.75x faster.
 
-[Benchmark record 35 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L690)
+[Benchmark record 35](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L903)
 
 ## Dependencies: upstream vs Rust
 

@@ -4,6 +4,7 @@
 mod engine;
 mod io;
 mod model;
+mod msf_xml;
 mod output;
 mod rules;
 
@@ -18,6 +19,7 @@ use model::{
     load_bakta_tsv, load_bins_tsv, load_circular_list, load_gff3, load_hmmer_tblout, load_pfam_tsv,
     GenomeDataset,
 };
+use msf_xml::load_macsyfinder_models;
 use output::write_all_outputs;
 use rules::{builtin_rules, load_custom_rules_tsv, SystemDomain, SystemRule};
 
@@ -29,7 +31,10 @@ struct CliConfig {
     hmms: Vec<PathBuf>,
     pfams: Vec<PathBuf>,
     rules_arg: String,
+    rules_explicit: bool,
     extra_rules: Option<PathBuf>,
+    models_dirs: Vec<PathBuf>,
+    include_antidefense: bool,
     circular_list: Option<PathBuf>,
     circular_all: bool,
     bins: Option<PathBuf>,
@@ -39,8 +44,10 @@ struct CliConfig {
     run_bgc: bool,
     threads: usize,
     max_evalue: f64,
+    max_evalue_explicit: bool,
     min_score: f64,
     min_profile_cov: f64,
+    min_profile_cov_explicit: bool,
     list_rules: bool,
 }
 
@@ -52,7 +59,10 @@ impl Default for CliConfig {
             hmms: Vec::new(),
             pfams: Vec::new(),
             rules_arg: "builtin".to_string(),
+            rules_explicit: false,
             extra_rules: None,
+            models_dirs: Vec::new(),
+            include_antidefense: false,
             circular_list: None,
             circular_all: false,
             bins: None,
@@ -62,8 +72,10 @@ impl Default for CliConfig {
             run_bgc: true,
             threads: 1,
             max_evalue: 1e-5,
+            max_evalue_explicit: false,
             min_score: 0.0,
             min_profile_cov: 0.5,
+            min_profile_cov_explicit: false,
             list_rules: false,
         }
     }
@@ -89,7 +101,9 @@ fn print_help() {
            --modes <list>           Comma-separated modes: all, defense, macsy, bgc [default: all]\n\
            --rules <builtin|path>   Built-in rules or custom rule TSV [default: builtin]\n\
            --extra-rules <path>     Additional custom rule TSV merged with --rules\n\
-           --max-evalue <float>     Max HMMER/PFAM E-value [default: 1e-5]\n\
+           --models <dir>           MacSyFinder v2 / DefenseFinder / CasFinder XML models dir (repeatable)\n\
+           --antidefense            Include Anti-DefenseFinder (ADF) XML models when loading --models\n\
+           --max-evalue <float>     Max HMMER/PFAM E-value [default: 1e-5; per-model when --models used]\n\
            --min-score <float>      Min HMMER bitscore [default: 0.0]\n\
            --min-profile-cov <flt>  Min HMMER domtblout profile coverage [default: 0.5]\n\
            --threads <int>          Worker threads [default: 1]\n\
@@ -145,10 +159,23 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
             "--rules" => {
                 i += 1;
                 cfg.rules_arg = args.get(i).ok_or("--rules requires builtin or a path")?.clone();
+                cfg.rules_explicit = true;
             }
             "--extra-rules" => {
                 i += 1;
                 cfg.extra_rules = Some(PathBuf::from(args.get(i).ok_or("--extra-rules requires a path")?));
+            }
+            "--models" | "--models-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--models requires a directory path")?;
+                for part in v.split(',') {
+                    if !part.is_empty() {
+                        cfg.models_dirs.push(PathBuf::from(part));
+                    }
+                }
+            }
+            "--antidefense" | "--antidefensefinder" => {
+                cfg.include_antidefense = true;
             }
             "--circular-list" => {
                 i += 1;
@@ -202,6 +229,7 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                     return Err("--max-evalue must be a finite number >= 0.0".to_string());
                 }
                 cfg.max_evalue = v;
+                cfg.max_evalue_explicit = true;
             }
             "--min-score" => {
                 i += 1;
@@ -226,6 +254,7 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                     return Err("--min-profile-cov must be a finite number in [0.0, 1.0]".to_string());
                 }
                 cfg.min_profile_cov = v;
+                cfg.min_profile_cov_explicit = true;
             }
             other => return Err(format!("unknown argument: {}", other)),
         }
@@ -235,12 +264,37 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
 }
 
 fn load_rules(cfg: &CliConfig) -> Result<Vec<SystemRule>, String> {
-    let mut rules = if cfg.rules_arg.eq_ignore_ascii_case("builtin") {
-        builtin_rules()
+    let mut xml_rules: Vec<SystemRule> = Vec::new();
+    for dir in &cfg.models_dirs {
+        let loaded = load_macsyfinder_models(dir, cfg.include_antidefense)
+            .map_err(|e| format!("failed to load models from '{}': {}", dir.display(), e))?;
+        xml_rules.extend(loaded);
+    }
+
+    let mut rules = if cfg.models_dirs.is_empty() || cfg.rules_explicit {
+        if cfg.rules_arg.eq_ignore_ascii_case("builtin") {
+            builtin_rules()
+        } else {
+            load_custom_rules_tsv(&cfg.rules_arg)
+                .map_err(|e| format!("failed to load rules '{}': {}", cfg.rules_arg, e))?
+        }
     } else {
-        load_custom_rules_tsv(&cfg.rules_arg)
-            .map_err(|e| format!("failed to load rules '{}': {}", cfg.rules_arg, e))?
+        // When --models is provided without explicit --rules, replace built-in rules
+        // for any domain covered by the XML models while keeping built-in rules for other domains.
+        let has_xml_def = xml_rules.iter().any(|r| r.domain == SystemDomain::Defense);
+        let has_xml_msf = xml_rules.iter().any(|r| r.domain == SystemDomain::MacSy);
+        builtin_rules()
+            .into_iter()
+            .filter(|r| match r.domain {
+                SystemDomain::Defense => !has_xml_def,
+                SystemDomain::MacSy => !has_xml_msf,
+                SystemDomain::Bgc => true,
+            })
+            .collect()
     };
+
+    rules.extend(xml_rules);
+
     if let Some(ref extra) = cfg.extra_rules {
         let more = load_custom_rules_tsv(extra)
             .map_err(|e| format!("failed to load extra rules '{}': {}", extra.display(), e))?;
@@ -352,14 +406,31 @@ fn run(cfg: CliConfig) -> Result<(), String> {
 
     dataset.finalize(cfg.circular_all, &circular_set);
 
+    let load_max_evalue = if cfg.max_evalue_explicit || cfg.models_dirs.is_empty() {
+        cfg.max_evalue
+    } else {
+        rules
+            .iter()
+            .filter_map(|r| r.max_evalue)
+            .fold(cfg.max_evalue, f64::max)
+    };
+    let load_min_profile_cov = if cfg.min_profile_cov_explicit || cfg.models_dirs.is_empty() {
+        cfg.min_profile_cov
+    } else {
+        rules
+            .iter()
+            .filter_map(|r| r.min_profile_cov)
+            .fold(cfg.min_profile_cov, f64::min)
+    };
+
     let mut hmm_hits = 0usize;
     for hmm in &cfg.hmms {
         hmm_hits += load_hmmer_tblout(
             hmm,
             &mut dataset,
-            cfg.max_evalue,
+            load_max_evalue,
             cfg.min_score,
-            cfg.min_profile_cov,
+            load_min_profile_cov,
         )
             .map_err(|e| format!("failed to load HMMER '{}': {}", hmm.display(), e))?;
     }
@@ -630,10 +701,17 @@ mod tests {
             max_bp_space: None,
             space_mode: SpaceMode::GeneSteps,
             flank_bp: 0,
+            max_nb_genes: None,
+            arbitration_group: String::new(),
+            max_evalue: None,
+            min_profile_cov: None,
+            single_slot_per_gene: false,
             slots: vec![RuleGeneSlot {
                 name: "S1".to_string(),
                 role: GeneRole::Mandatory,
                 weight: 1.0,
+                inter_gene_max_space: None,
+                multi_model: false,
                 matcher: GeneMatcher {
                     symbols: vec!["x1".to_string()],
                     ..Default::default()
@@ -651,11 +729,18 @@ mod tests {
             max_bp_space: None,
             space_mode: SpaceMode::GeneSteps,
             flank_bp: 0,
+            max_nb_genes: None,
+            arbitration_group: String::new(),
+            max_evalue: None,
+            min_profile_cov: None,
+            single_slot_per_gene: false,
             slots: vec![
                 RuleGeneSlot {
                     name: "S1".to_string(),
                     role: GeneRole::Mandatory,
                     weight: 1.0,
+                    inter_gene_max_space: None,
+                    multi_model: false,
                     matcher: GeneMatcher {
                         symbols: vec!["x1".to_string()],
                         ..Default::default()
@@ -665,6 +750,8 @@ mod tests {
                     name: "S2".to_string(),
                     role: GeneRole::Mandatory,
                     weight: 1.0,
+                    inter_gene_max_space: None,
+                    multi_model: false,
                     matcher: GeneMatcher {
                         symbols: vec!["x2".to_string()],
                         ..Default::default()
@@ -1138,6 +1225,88 @@ mod tests {
 
         assert_eq!(ds.total_genes(), 1);
         assert_eq!(ds.contigs[0].genes[0].id, "g1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_macsyfinder_xml_model_loader_exchangeables_and_aliases() {
+        let tmp = std::env::temp_dir().join(format!("bgc_def_msf_xml_{}", process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let defs = tmp.join("defense-finder-models/definitions/DefenseFinder/MySys");
+        let profs = tmp.join("defense-finder-models/profiles");
+        let adf = tmp.join("defense-finder-models/definitions/ADF/AntiMySys");
+        std::fs::create_dir_all(&defs).unwrap();
+        std::fs::create_dir_all(&profs).unwrap();
+        std::fs::create_dir_all(&adf).unwrap();
+
+        std::fs::write(
+            defs.join("MySys_I.xml"),
+            r#"<!-- sample model -->
+<model inter_gene_max_space="2" min_mandatory_genes_required="2" min_genes_required="2" vers="2.0">
+  <gene name="MySys__A" presence="mandatory"/>
+  <gene name="MySys__B1" presence="mandatory">
+    <exchangeables>
+      <gene name="MySys__B2"/>
+    </exchangeables>
+  </gene>
+  <gene name="MySys__N" presence="neutral"/>
+  <gene name="MySys__Forb" presence="forbidden"/>
+</model>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            adf.join("AntiMySys.xml"),
+            r#"<model inter_gene_max_space="1" min_mandatory_genes_required="1" min_genes_required="1" vers="2.0">
+  <gene name="Anti__X" presence="mandatory"/>
+</model>"#,
+        )
+        .unwrap();
+        // Profile whose internal NAME differs from its filename stem
+        std::fs::write(
+            profs.join("MySys__B2.hmm"),
+            "HMMER3/f [3.3]\nNAME  MySys_B2_internal\nLENG  200\n",
+        )
+        .unwrap();
+
+        let rules_no_adf = load_macsyfinder_models(&tmp, false).unwrap();
+        assert_eq!(rules_no_adf.len(), 1);
+        assert_eq!(rules_no_adf[0].system_type, "MySys");
+        assert_eq!(rules_no_adf[0].subtype, "MySys_I");
+
+        let rules_with_adf = load_macsyfinder_models(&tmp, true).unwrap();
+        assert_eq!(rules_with_adf.len(), 2);
+
+        // Build contig where G0 hits MySys__A and G1 hits MySys_B2_internal (via alias)
+        let mut g0 = make_gene(0, "c1", "G0", 1, 900, "", "", &[]);
+        g0.hmms.push(crate::model::HmmHit {
+            profile_name: "MySys__A".to_string(),
+            profile_name_lc: "mysys__a".to_string(),
+            profile_acc: String::new(),
+            score: 80.0,
+            evalue: 1e-20,
+            profile_cov: 0.8,
+            seq_cov: 0.8,
+            begin_match: 1,
+            end_match: 200,
+        });
+        let mut g1 = make_gene(1, "c1", "G1", 1000, 1900, "", "", &[]);
+        g1.hmms.push(crate::model::HmmHit {
+            profile_name: "MySys_B2_internal".to_string(),
+            profile_name_lc: "mysys_b2_internal".to_string(),
+            profile_acc: String::new(),
+            score: 90.0,
+            evalue: 1e-25,
+            profile_cov: 0.85,
+            seq_cov: 0.85,
+            begin_match: 1,
+            end_match: 200,
+        });
+        let ds = dataset_from_genes("c1", 3000, false, vec![g0, g1]);
+        let res = scan_dataset(&ds, &rules_no_adf, true, false, false, 1);
+        assert_eq!(res.defense_systems.len(), 1);
+        assert_eq!(res.defense_systems[0].subtype, "MySys_I");
+        assert_eq!(res.defense_systems[0].genes_count, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

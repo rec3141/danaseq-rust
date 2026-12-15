@@ -332,6 +332,7 @@ pub fn build_sketch<K: KmerWord>(cfg: &Config) -> io::Result<(CountMinSketch, u6
         let chunk_size = (batch.len() + cfg.threads - 1) / cfg.threads;
         let k = cfg.k;
         let min_qual = cfg.min_qual;
+        let rdk = cfg.remove_dup_kmers;
         let sketch_ref = &sketch;
 
         let (batch_reads, batch_kmers) = thread::scope(|s| {
@@ -340,43 +341,95 @@ pub fn build_sketch<K: KmerWord>(cfg: &Config) -> io::Result<(CountMinSketch, u6
                 handles.push(s.spawn(move || {
                     let mut r = 0u64;
                     let mut km = 0u64;
+                    let mut unit_kmers: Vec<K> = if rdk {
+                        Vec::with_capacity(512)
+                    } else {
+                        Vec::new()
+                    };
                     for unit in chunk {
-                        match unit {
-                            ReadUnit::Single(rec) => {
-                                r += 1;
-                                for_each_canonical_kmer::<K, _>(
-                                    &rec.seq,
-                                    &rec.qual,
-                                    k,
-                                    min_qual,
-                                    |_, ck| {
-                                        sketch_ref.insert(ck);
-                                        km += 1;
-                                    },
-                                );
+                        if rdk {
+                            unit_kmers.clear();
+                            match unit {
+                                ReadUnit::Single(rec) => {
+                                    r += 1;
+                                    for_each_canonical_kmer::<K, _>(
+                                        &rec.seq,
+                                        &rec.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            unit_kmers.push(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                }
+                                ReadUnit::Pair(r1, r2) => {
+                                    r += 2;
+                                    for_each_canonical_kmer::<K, _>(
+                                        &r1.seq,
+                                        &r1.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            unit_kmers.push(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                    for_each_canonical_kmer::<K, _>(
+                                        &r2.seq,
+                                        &r2.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            unit_kmers.push(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                }
                             }
-                            ReadUnit::Pair(r1, r2) => {
-                                r += 2;
-                                for_each_canonical_kmer::<K, _>(
-                                    &r1.seq,
-                                    &r1.qual,
-                                    k,
-                                    min_qual,
-                                    |_, ck| {
-                                        sketch_ref.insert(ck);
-                                        km += 1;
-                                    },
-                                );
-                                for_each_canonical_kmer::<K, _>(
-                                    &r2.seq,
-                                    &r2.qual,
-                                    k,
-                                    min_qual,
-                                    |_, ck| {
-                                        sketch_ref.insert(ck);
-                                        km += 1;
-                                    },
-                                );
+                            unit_kmers.sort_unstable();
+                            unit_kmers.dedup();
+                            for &ck in &unit_kmers {
+                                sketch_ref.insert(ck);
+                            }
+                        } else {
+                            match unit {
+                                ReadUnit::Single(rec) => {
+                                    r += 1;
+                                    for_each_canonical_kmer::<K, _>(
+                                        &rec.seq,
+                                        &rec.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            sketch_ref.insert(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                }
+                                ReadUnit::Pair(r1, r2) => {
+                                    r += 2;
+                                    for_each_canonical_kmer::<K, _>(
+                                        &r1.seq,
+                                        &r1.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            sketch_ref.insert(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                    for_each_canonical_kmer::<K, _>(
+                                        &r2.seq,
+                                        &r2.qual,
+                                        k,
+                                        min_qual,
+                                        |_, ck| {
+                                            sketch_ref.insert(ck);
+                                            km += 1;
+                                        },
+                                    );
+                                }
                             }
                         }
                     }

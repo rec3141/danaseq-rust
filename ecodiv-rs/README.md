@@ -40,19 +40,19 @@ The full vegan formula language, constrained ordination via cca or rda and the s
 
 | Measurement | Result |
 | --- | --- |
-| Input | Simulated 100-taxon x 20-sample (10 GroupA vs 10 GroupB) NB community matrix |
-| Size | 20 samples x 100 taxa |
-| Reference | Rscript (vegan 2.7.8 + stats::wilcox.test) |
+| Input | Simulated 200-sample (100 GroupA vs 100 GroupB) x 2,000-taxon sparse NB community matrix |
+| Size | 200 samples x 2,000 taxa (19,900 sample pairs, 61.8% zeros) |
+| Reference | Rscript (R 4.6.2, vegan 2.7.8) |
 | Agreement | Exact on the reported metric |
-| Bray–Curtis max abs diff | 0.0000 |
-| Rust wall time | 0.015 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.125 s |
-| Comparator time ÷ Rust time | 8.33× |
+| Bray curtis max abs diff | 5.00e-09 |
+| Rust wall time | 0.1761 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 1 |
+| Upstream wall time | 2.6065 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 14.8x |
 
-The headline value is an absolute difference, so zero means agreement. Other tests include a maximum Shannon difference of 4.71 × 10⁻⁷.
+Interleaved n=3 benchmark (1 thread matched, page-cache warmed) of full ecology suite (alpha diversity + Bray-Curtis beta matrix + 2D PCoA + PERMANOVA 9999 permutations) on 200 samples x 2,000 taxa: ecodiv-rs (4 sequential CLI invocations, -t 1) vs single R vegan 2.7.8 script. Exact numerical agreement: richness max_diff=0, Shannon max_diff=4.99e-07, Simpson max_diff=4.99e-07, Bray-Curtis (19,900 pairs) max_abs_diff=5.00e-09, PERMANOVA (9999 perms) R2=0.011590 vs 0.011590 and F=2.321805 vs 2.321805 (p=0.0001 vs 0.0001). Median wall time: 0.1761s vs 2.6065s (14.80x faster).
 
-[Benchmark record 25 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L449)
+[Benchmark record 25](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L639)
 
 ## Dependencies: upstream vs Rust
 

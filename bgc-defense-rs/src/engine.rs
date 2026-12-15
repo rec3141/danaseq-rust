@@ -19,6 +19,7 @@ pub struct DetectedGeneHit {
     pub aa_len: u32,
     pub slot_name: String,
     pub role: GeneRole,
+    pub multi_model: bool,
     pub evidence: String,
     pub hmm_score: f64,
     pub hmm_evalue: f64,
@@ -36,6 +37,7 @@ pub struct DetectedSystem {
     pub system_type: String,
     pub subtype: String,
     pub activity: String,
+    pub arbitration_group: String,
     pub sys_beg: String,
     pub sys_end: String,
     pub start_bp: u64,
@@ -78,15 +80,28 @@ struct GeneMatchBundle {
     gene_idx: usize,
     matches: Vec<SlotMatch>,
     has_forbidden: bool,
+    slot_space: Option<usize>,
+}
+
+#[inline]
+fn pair_max_space(rule: &SystemRule, s1: Option<usize>, s2: Option<usize>) -> usize {
+    match (s1, s2) {
+        (None, None) => rule.inter_gene_max_space,
+        (Some(d1), None) => d1,
+        (None, Some(d2)) => d2,
+        (Some(d1), Some(d2)) => d1.min(d2),
+    }
 }
 
 #[inline]
 fn within_space(
     rule: &SystemRule,
+    s1: Option<usize>,
+    s2: Option<usize>,
     gap_genes: usize,
     gap_bp: u64,
 ) -> bool {
-    if gap_genes <= rule.inter_gene_max_space {
+    if gap_genes <= pair_max_space(rule, s1, s2) {
         return true;
     }
     if rule.space_mode == SpaceMode::GeneOrBp {
@@ -115,17 +130,23 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
             continue;
         }
         let mut has_forbidden = false;
+        let mut slot_space: Option<usize> = None;
         for m in &matches {
-            match rule.slots[m.slot_idx].role {
+            let s = &rule.slots[m.slot_idx];
+            match s.role {
                 GeneRole::Mandatory => any_mandatory = true,
                 GeneRole::Forbidden => has_forbidden = true,
-                GeneRole::Accessory => {}
+                GeneRole::Accessory | GeneRole::Neutral => {}
+            }
+            if let Some(sp) = s.inter_gene_max_space {
+                slot_space = Some(slot_space.map_or(sp, |cur| cur.min(sp)));
             }
         }
         bundles.push(GeneMatchBundle {
             gene_idx: g.idx,
             matches,
             has_forbidden,
+            slot_space,
         });
     }
 
@@ -141,7 +162,13 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
         let curr_g = &contig.genes[bundles[i].gene_idx];
         let gap_genes = curr_g.idx.saturating_sub(prev_g.idx).saturating_sub(1);
         let gap_bp = curr_g.start.saturating_sub(prev_g.end);
-        if within_space(rule, gap_genes, gap_bp) {
+        if within_space(
+            rule,
+            bundles[i - 1].slot_space,
+            bundles[i].slot_space,
+            gap_genes,
+            gap_bp,
+        ) {
             current.push(i);
         } else {
             clusters.push(current);
@@ -162,7 +189,13 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
             .length
             .saturating_sub(last_g.end)
             .saturating_add(first_g.start.saturating_sub(1));
-        if within_space(rule, wrap_genes, wrap_bp) {
+        if within_space(
+            rule,
+            bundles[last_b].slot_space,
+            bundles[first_b].slot_space,
+            wrap_genes,
+            wrap_bp,
+        ) {
             let mut merged = clusters.pop().unwrap();
             let first_cluster = clusters.remove(0);
             merged.extend(first_cluster);
@@ -194,7 +227,7 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
                 match slot.role {
                     GeneRole::Mandatory => mand_slots[m.slot_idx] = true,
                     GeneRole::Accessory => acc_slots[m.slot_idx] = true,
-                    GeneRole::Forbidden => {}
+                    GeneRole::Neutral | GeneRole::Forbidden => {}
                 }
                 tier_sum += m.evidence_tier as f64;
                 hits.push(DetectedGeneHit {
@@ -206,6 +239,7 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
                     aa_len: g.aa_len(),
                     slot_name: slot.name.clone(),
                     role: slot.role,
+                    multi_model: slot.multi_model,
                     evidence: m.evidence.clone(),
                     hmm_score: m.hmm_score,
                     hmm_evalue: m.hmm_evalue,
@@ -230,20 +264,29 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
             continue;
         }
 
-        let wholeness = (n_distinct as f64 / rule.total_non_forbidden_slots() as f64).min(1.0);
+        let denom = rule
+            .max_nb_genes
+            .unwrap_or_else(|| rule.total_non_forbidden_slots())
+            .max(1);
+        let wholeness = (n_distinct as f64 / denom as f64).min(1.0);
         let mut slot_weight_sum = 0.0f64;
         for (si, s) in rule.slots.iter().enumerate() {
             if mand_slots[si] || acc_slots[si] {
                 slot_weight_sum += s.weight;
             }
         }
-        let extra_copies = genes_count.saturating_sub(n_distinct) as f64;
-        let avg_tier = if hits.is_empty() {
-            0.0
+        let score = if rule.single_slot_per_gene {
+            // Exact MacSyFinder cluster score: sum of distinct satisfied mandatory/accessory weights.
+            slot_weight_sum
         } else {
-            tier_sum / hits.len() as f64
+            let extra_copies = genes_count.saturating_sub(n_distinct) as f64;
+            let avg_tier = if hits.is_empty() {
+                0.0
+            } else {
+                tier_sum / hits.len() as f64
+            };
+            slot_weight_sum + 0.05 * extra_copies + 0.01 * avg_tier
         };
-        let score = slot_weight_sum + 0.05 * extra_copies + 0.01 * avg_tier;
 
         let first_g = &contig.genes[bundles[*cluster.first().unwrap()].gene_idx];
         let last_g = &contig.genes[bundles[*cluster.last().unwrap()].gene_idx];
@@ -257,8 +300,16 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
 
         let mut profiles: Vec<String> = Vec::new();
         for h in &hits {
-            if !profiles.iter().any(|p| p == &h.slot_name) {
-                profiles.push(h.slot_name.clone());
+            let prof_label = if rule.single_slot_per_gene {
+                h.evidence
+                    .strip_prefix("HMM:")
+                    .unwrap_or(&h.slot_name)
+                    .to_string()
+            } else {
+                h.slot_name.clone()
+            };
+            if !profiles.iter().any(|p| p == &prof_label) {
+                profiles.push(prof_label);
             }
         }
 
@@ -268,6 +319,7 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
             system_type: rule.system_type.clone(),
             subtype: rule.subtype.clone(),
             activity: rule.activity.clone(),
+            arbitration_group: rule.arbitration_group.clone(),
             sys_beg: first_g.id.clone(),
             sys_end: last_g.id.clone(),
             start_bp,
@@ -285,11 +337,20 @@ fn evaluate_rule_on_contig(contig: &Contig, rule: &SystemRule) -> Vec<DetectedSy
     out
 }
 
-/// Checks whether two candidate systems conflict (share at least one matched gene).
+/// Checks whether two candidate systems conflict (share at least one non-multi_model gene
+/// within the same arbitration group).
 fn systems_conflict(a: &DetectedSystem, b: &DetectedSystem) -> bool {
+    if a.arbitration_group != b.arbitration_group {
+        return false;
+    }
+    let same_model = a.subtype == b.subtype && a.system_type == b.system_type;
     for ha in &a.hits {
-        if b.hits.iter().any(|hb| hb.gene_idx == ha.gene_idx) {
-            return true;
+        for hb in &b.hits {
+            if hb.gene_idx == ha.gene_idx {
+                if same_model || !(ha.multi_model && hb.multi_model) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -639,6 +700,7 @@ struct RuleIndex<'a> {
     rules: Vec<&'a SystemRule>,
     pfam_to_rules: FxHashMap<String, Vec<usize>>,
     symbol_to_rules: FxHashMap<String, Vec<usize>>,
+    exact_hmm_to_rules: FxHashMap<String, Vec<usize>>,
     hmm_rules: Vec<usize>,
     product_rules: Vec<usize>,
     always_run: Vec<usize>,
@@ -648,6 +710,7 @@ impl<'a> RuleIndex<'a> {
     fn build(rules: Vec<&'a SystemRule>) -> Self {
         let mut pfam_to_rules: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut symbol_to_rules: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut exact_hmm_to_rules: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut hmm_rules: Vec<usize> = Vec::new();
         let mut product_rules: Vec<usize> = Vec::new();
         let mut always_run: Vec<usize> = Vec::new();
@@ -657,7 +720,7 @@ impl<'a> RuleIndex<'a> {
                 always_run.push(r_idx);
                 continue;
             }
-            let mut has_hmm = false;
+            let mut has_fuzzy_hmm = false;
             let mut has_prod = false;
             for slot in &rule.slots {
                 if slot.role != GeneRole::Mandatory {
@@ -668,7 +731,7 @@ impl<'a> RuleIndex<'a> {
                     if entry.last() != Some(&r_idx) {
                         entry.push(r_idx);
                     }
-                    has_hmm = true;
+                    has_fuzzy_hmm = true;
                 }
                 for sym in &slot.matcher.symbols {
                     let entry = symbol_to_rules.entry(sym.clone()).or_default();
@@ -677,13 +740,22 @@ impl<'a> RuleIndex<'a> {
                     }
                 }
                 if !slot.matcher.hmms.is_empty() {
-                    has_hmm = true;
+                    if slot.matcher.exact_hmm_only {
+                        for h in &slot.matcher.hmms {
+                            let entry = exact_hmm_to_rules.entry(h.clone()).or_default();
+                            if entry.last() != Some(&r_idx) {
+                                entry.push(r_idx);
+                            }
+                        }
+                    } else {
+                        has_fuzzy_hmm = true;
+                    }
                 }
                 if !slot.matcher.products.is_empty() {
                     has_prod = true;
                 }
             }
-            if has_hmm {
+            if has_fuzzy_hmm {
                 hmm_rules.push(r_idx);
             }
             if has_prod {
@@ -695,6 +767,7 @@ impl<'a> RuleIndex<'a> {
             rules,
             pfam_to_rules,
             symbol_to_rules,
+            exact_hmm_to_rules,
             hmm_rules,
             product_rules,
             always_run,
@@ -771,6 +844,27 @@ fn scan_single_contig<'a>(
             continue;
         }
         if !g.hmms.is_empty() {
+            for hit in &g.hmms {
+                if let Some(list) = index.exact_hmm_to_rules.get(&hit.profile_name_lc) {
+                    for &r_idx in list {
+                        if !triggered[r_idx] {
+                            triggered[r_idx] = true;
+                            any_triggered = true;
+                        }
+                    }
+                }
+                if !hit.profile_acc.is_empty() {
+                    let acc_lc = hit.profile_acc.to_ascii_lowercase();
+                    if let Some(list) = index.exact_hmm_to_rules.get(&acc_lc) {
+                        for &r_idx in list {
+                            if !triggered[r_idx] {
+                                triggered[r_idx] = true;
+                                any_triggered = true;
+                            }
+                        }
+                    }
+                }
+            }
             for &r_idx in &index.hmm_rules {
                 if !triggered[r_idx] {
                     triggered[r_idx] = true;

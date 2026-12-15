@@ -57,7 +57,7 @@ fn print_usage() {
          \t    --min-length <INT>      Minimum predicted protein length in aa (default: 20)\n\
          \t    --min-intron <INT>      Minimum intron length in bp (default: 30)\n\
          \t    --max-intron <INT>      Maximum intron length in bp (default: 10000)\n\
-         \t    --metaeuk-tcov <FLOAT>  Minimum target coverage in homology mode (default: 0.6)\n\
+         \t    --metaeuk-tcov <FLOAT>  Minimum target coverage in homology mode (default: 0.5)\n\
          \t    --metaeuk-eval <FLOAT>  Maximum E-value in homology mode (default: 1e-4)\n\
          \t    --no-gc-ag              Disallow non-canonical GC-AG introns (GT-AG only)\n\
          \t-t, --threads <INT>         Number of worker threads (default: 1)\n\

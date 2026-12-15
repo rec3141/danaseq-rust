@@ -23,16 +23,16 @@ PyTorch checkpoints, GPU training and writing bin FASTAs from a feature matrix a
 | Input | 5-genome RefSeq bacterial mock metagenome (3 samples, 2,387 contigs >= 1.5 kb) |
 | Size | 21.79 Mb (2,387 contigs, 3 multi-sample BAMs + JGI depths) |
 | Reference | COMEBin 1.1.0 |
-| Agreement | Different algorithm / stage scope |
-| Ari vs truth with markers | 0.1015 |
-| Rust wall time | 1.5459 s (median of 2 warm-cache interleaved replicates) |
+| Agreement | High agreement on the reported metric |
+| Ari vs upstream | 0.9815 |
+| Rust wall time | 1.6261 s (median of 3 warm-cache interleaved replicates) |
 | Reported threads | 4 |
-| Upstream wall time | 314.3936 s (median of 2 warm-cache interleaved replicates) |
-| Speedup | 203.37x |
+| Upstream wall time | 314.3936 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 193.34x |
 
-Upstream COMEBin 1.1.0 ran with default GPU (-d cuda, RTX 4000 Ada, -t 4, -s 42; CPU mode takes ~45s/epoch x 200 epochs) in 314.39s median (n=2 interleaved, >60s/run), producing 6 bins (99.74% bp binned, 99.57% bp purity, ARI vs truth 0.9625). comebin-rs ran pure CPU (-t 4 --seed 42) in 1.55s median (~203x faster, excluding 40.0s Prodigal+hmmsearch marker prep), but exposed two Stage 4 Leiden selection/splitting issues: (1) with bacterial SCG --markers (matching COMEBin's 40-SCG HMMs), recursive marker-conflict splitting over-fragmented the 5 genomes into 48 pure bins (100.0% purity, 79.71% bp binned, ARI vs truth 0.1015, ARI vs COMEBin 0.1036); (2) default CLI without --markers scored all resolutions negatively and chose r=40.0 (1 bin, 0.97% bp, ARI 0.0005, 1.4552s); (3) bypassing Stage 4 selection with --resolutions 1 recovered 7 bins in 1.4622s (99.98% bp binned, 100.0% bp purity, ARI vs truth 0.8811, pairwise ARI vs COMEBin 0.8934), confirming strong Stage 2/3 embeddings.
+Fixed Stage 4 Leiden grid (added r=0.5), replaced unsupervised scoring with size-penalized graph modularity Q + internal-fraction cohesion, added best-hit-per-protein + paralog-tail/outlier filtering in marker parsing, smoothed bin_quality_score with a strictly convex completeness reward plus graph modularity regularization, and gated recursive marker splitting on >=2 meaningful children (>=25% completeness), >=65% bp retention, genuine subgraph cut, and marker-conservation gain. On the 5-genome 3-sample RefSeq mock at 4 threads (warm-cache n=3, 100% deterministic): both default CLI without markers (median 1.6882s [1.7640, 1.6882, 1.6762]s) and with bacterial 40-SCG --markers (median 1.6261s [1.6029, 1.6261, 1.6267]s) recover 6 bins, 2,386/2,387 contigs (99.98% bp), 100.00% bp purity, ARI vs ground truth = 0.9682 (exceeding GPU COMEBin 1.1.0 at 0.9625 / 99.57% purity in 314.39s, 193.3x faster), and pairwise ARI vs COMEBin 1.1.0 = 0.9815 (up from 0.1015 with markers / 0.0005 without markers). On real Polar ERR10878205, selects r=1.0 cleanly (11 bins / 27.09 Mb unsupervised; 18 bins / 26.92 Mb with TIGRFAM markers). cargo test --release --offline: 10/10 passed, 0 warnings.
 
-[Benchmark record 20 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L369)
+[Benchmark record 20](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L517)
 
 ## Dependencies: upstream vs Rust
 

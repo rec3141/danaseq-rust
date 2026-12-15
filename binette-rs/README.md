@@ -20,18 +20,19 @@ An internal CheckM2 prediction run or an end-to-end reproduction of Binette’s 
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn 4-binner consensus (comebin-rs, maxbin-rs, vamb-rs, lorbin-rs) |
-| Size | 7.50 Mb (542 contigs, 36 input bins) |
-| Reference | Best input binner by Q5 sum |
-| Agreement | Different algorithm |
-| Gain in total Q5 | 12.50 |
-| Rust wall time | 0.007 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Real Polar marine metagenome (ERR15799235) 4-binner consensus (comebin-rs, metabat-rs, semibin-rs, vamb-rs) with pre-called proteins |
+| Size | 67.0 Mb assembly (152 input bins, 41,886 contig assignments, 27,908 unique binned contigs) |
+| Reference | binette 1.2.1 |
+| Agreement | Different algorithm / stage scope |
+| Shared contig ari | 0.9882 |
+| Rust wall time | 0.0814 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 8 |
+| Upstream wall time | 173.3076 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 2129.09x |
 
-The Binette run timed out after 60.07 s. The +12.50 figure is an increase in the sum of Q5 scores. A separate DAS Tool run took 7.785 s.
+Matched 8-thread runs to full completion (binette 1.2.1 with pre-called proteins, CheckM2 DIAMOND DB, and --no-write-fasta-bins) with 1 warm-up pass (binette 167.13 s) followed by 2 interleaved replicates (Rust, Binette, Rust, Binette). Median wall time: binette-rs 0.0814 s (range 0.0777-0.0851 s, 100% deterministic) vs binette 1.2.1 173.3076 s (range 165.9133-180.7020 s; 2,129x speedup on refinement; note binette-rs consumes pre-scanned CheckM1 markers whose hmmscan-rs pass takes ~9.5 s at 4 threads, whereas binette 1.2.1 runs DIAMOND blastp against CheckM2 internally). Output bins: binette-rs 9 bins (4,110 contigs, 16.78 Mb; 2 HQ and 4 MQ+HQ under CheckM2) vs binette 1.2.1 11 bins (8,301 contigs, 24.44 Mb; 2 HQ and 9 MQ+HQ). Shared contigs: 2,060 (12.28 Mb = 73.2% of binette-rs bp), shared-contig ARI=0.9882 (union binned ARI=0.2463). All 4 MQ/HQ binette-rs bins matched 1-to-1 with binette 1.2.1 top bins with bp-Jaccard 0.9406, 0.9439, 0.8889, and 0.8142 (mean 0.8969).
 
-[Benchmark record 16 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L287)
+[Benchmark record 16](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L407)
 
 ## Dependencies: upstream vs Rust
 

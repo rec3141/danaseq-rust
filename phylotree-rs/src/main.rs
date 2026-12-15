@@ -4,6 +4,7 @@ use phylotree_rs::genome::{
     pairwise_genome_distances, sketch_from_assembly_and_bins, sketch_genome_files, GenomeConfig,
 };
 use phylotree_rs::io::{collect_genome_files, DistanceMatrix};
+use phylotree_rs::ml::ml_refine_wag;
 use phylotree_rs::msa::{run_bootstrap, Alignment, Alphabet, DistanceModel};
 use phylotree_rs::newick::{parse_newick, render_ascii, to_newick};
 use phylotree_rs::rf::robinson_foulds;
@@ -316,7 +317,7 @@ fn cmd_from_msa(args: &[String]) -> Result<(), String> {
     let dm = aln.distance_matrix(resolved_model, threads);
 
     let mut tree = Tree::build_distance_tree(&dm, method);
-    let bme = if use_nni {
+    let mut bme = if use_nni {
         tree.bme_nni_refine(&dm)
     } else {
         let len = tree.pauplin_bme_length(&dm);
@@ -325,6 +326,14 @@ fn cmd_from_msa(args: &[String]) -> Result<(), String> {
             final_length: len,
             nni_swaps: 0,
         }
+    };
+
+    let ml_stats = if use_nni && resolved_model == DistanceModel::Wag && aln.alphabet == Alphabet::Protein {
+        let stats = ml_refine_wag(&mut tree, &aln, threads);
+        bme.nni_swaps += stats.nni_swaps;
+        Some(stats)
+    } else {
+        None
     };
 
     if bootstraps > 0 {
@@ -347,19 +356,39 @@ fn cmd_from_msa(args: &[String]) -> Result<(), String> {
         Alphabet::Dna => "dna",
         _ => "protein",
     };
-    eprintln!(
-        "[phylotree-rs] from-msa: taxa={} cols={}/{} alpha={} model={} nni_swaps={} bme={:.4}->{:.4} bs={} elapsed={:.1}ms",
-        aln.names.len(),
-        aln.kept_columns,
-        aln.raw_columns,
-        alpha_str,
-        resolved_model.name(),
-        bme.nni_swaps,
-        bme.initial_length,
-        bme.final_length,
-        bootstraps,
-        elapsed_ms
-    );
+    if let Some(ref ml) = ml_stats {
+        eprintln!(
+            "[phylotree-rs] from-msa: taxa={} cols={}/{} alpha={} model={} nni_swaps={} bme={:.4}->{:.4} ml_ll={:.1}->{:.1} ml_swaps={} alpha_cat={:.2} bs={} elapsed={:.1}ms",
+            aln.names.len(),
+            aln.kept_columns,
+            aln.raw_columns,
+            alpha_str,
+            resolved_model.name(),
+            bme.nni_swaps,
+            bme.initial_length,
+            bme.final_length,
+            ml.initial_ll,
+            ml.final_ll,
+            ml.nni_swaps,
+            ml.gamma_alpha,
+            bootstraps,
+            elapsed_ms
+        );
+    } else {
+        eprintln!(
+            "[phylotree-rs] from-msa: taxa={} cols={}/{} alpha={} model={} nni_swaps={} bme={:.4}->{:.4} bs={} elapsed={:.1}ms",
+            aln.names.len(),
+            aln.kept_columns,
+            aln.raw_columns,
+            alpha_str,
+            resolved_model.name(),
+            bme.nni_swaps,
+            bme.initial_length,
+            bme.final_length,
+            bootstraps,
+            elapsed_ms
+        );
+    }
 
     let extra = format!(
         ",\n  \"alphabet\": \"{}\",\n  \"model\": \"{}\",\n  \"raw_columns\": {},\n  \"kept_columns\": {}",

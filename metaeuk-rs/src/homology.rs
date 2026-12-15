@@ -683,7 +683,7 @@ fn refine_splice_junction(
     a_ex: &StrandExon,
     b_ex: &StrandExon,
     cfg: &PredictConfig,
-) -> Option<(usize, usize, bool)> {
+) -> Option<(usize, usize, bool, f32)> {
     let n = dna.len();
     let f_a = a_ex.frame as usize;
     let f_b = b_ex.frame as usize;
@@ -830,7 +830,7 @@ fn refine_splice_junction(
     }
 
     let n_t = t_anc_b - t_anc_a;
-    let mut best_pair: Option<(usize, usize, bool)> = None;
+    let mut best_pair: Option<(usize, usize, bool, f32)> = None;
     let mut best_total = f32::NEG_INFINITY;
 
     for &(d, d_sc, is_gt) in &donors {
@@ -902,7 +902,7 @@ fn refine_splice_junction(
 
             if total > best_total {
                 best_total = total;
-                best_pair = Some((d, a, is_gt));
+                best_pair = Some((d, a, is_gt, d_sc + a_sc));
             }
         }
     }
@@ -961,23 +961,52 @@ fn build_gene_from_chain(
         let prev = clean_exons.last().unwrap().clone();
         let next = exons[i].clone();
 
-        // Check if same-frame unbroken single exon (no stop codon and small gap)
-        if prev.frame == next.frame && next.start <= prev.end + 30 {
+    // Check if same-frame unbroken single exon (no stop codon and genomic gap explained by target gap/insertion).
+        if prev.frame == next.frame && next.start <= prev.end + 450 {
             let f = prev.frame as usize;
-            let s_aa = (prev.end - f) / 3;
-            let e_aa = (next.start - f) / 3;
+            let s_aa = (prev.end.saturating_sub(f)) / 3;
+            let e_aa = (next.start.saturating_sub(f)) / 3;
             let q_aa = &frames[f];
             let no_stop = e_aa <= s_aa || !q_aa[s_aa..e_aa.min(q_aa.len())].contains(&AA_STOP);
             if no_stop {
+                let g_gap = next.start.saturating_sub(prev.end);
+                let t_gap_nt = next.t_start.saturating_sub(prev.t_end) * 3;
+                // Merge directly if gap is <= 30 bp OR there is insufficient extra genomic span
+                // above the target gap for a genuine intron, OR if it is a moderate same-frame
+                // open reading frame without a strong canonical splice junction.
+                let force_merge = g_gap <= 30 || g_gap <= t_gap_nt + cfg.min_intron + 15;
+                if force_merge {
+                    let last = clean_exons.last_mut().unwrap();
+                    last.end = last.end.max(next.end);
+                    last.t_end = last.t_end.max(next.t_end);
+                    last.score += next.score;
+                    continue;
+                }
+            }
+        }
+
+        if let Some((d, a, is_gt, splice_motif_sc)) =
+            refine_splice_junction(dna, target, &prev, &next, cfg)
+        {
+            // For same-frame segments with no intervening stop codon, require a strong canonical
+            // GT-AG splice signal so divergent loops/insertions inside a single exon are not
+            // falsely excised as phase-0 introns.
+            let same_frame_no_stop = if prev.frame == next.frame && next.start <= prev.end + 450 {
+                let f = prev.frame as usize;
+                let s_aa = (prev.end.saturating_sub(f)) / 3;
+                let e_aa = (next.start.saturating_sub(f)) / 3;
+                let q_aa = &frames[f];
+                e_aa <= s_aa || !q_aa[s_aa..e_aa.min(q_aa.len())].contains(&AA_STOP)
+            } else {
+                false
+            };
+            if same_frame_no_stop && (!is_gt || splice_motif_sc < 4.5) {
                 let last = clean_exons.last_mut().unwrap();
                 last.end = last.end.max(next.end);
                 last.t_end = last.t_end.max(next.t_end);
                 last.score += next.score;
                 continue;
             }
-        }
-
-        if let Some((d, a, is_gt)) = refine_splice_junction(dna, target, &prev, &next, cfg) {
             clean_exons.last_mut().unwrap().end = d;
             let mut next_adj = next;
             next_adj.start = a;
@@ -1011,16 +1040,16 @@ fn build_gene_from_chain(
     }
 
     // Refine 5' start of first exon: extend upstream in-frame up to ATG or target start
+    // (capped tightly past target start to avoid over-extending into non-coding DNA).
     {
         let first = &mut final_exons[0];
-        let max_up_codons = first.t_start + 12;
+        let max_up_codons = first.t_start + 6;
         let mut p = first.start;
         let mut best_atg: Option<usize> = None;
         let mut best_ext = first.start;
         let mut best_ext_sc = 0i32;
         let mut cur_sc = 0i32;
 
-        // Also check if an ATG is already at first.start or 1..=3 codons inward when t_start == 0
         if first.t_start == 0 && first.start + 3 <= first.end {
             if is_start_codon(dna[first.start], dna[first.start + 1], dna[first.start + 2]) {
                 best_atg = Some(first.start);
@@ -1045,7 +1074,6 @@ fn build_gene_from_chain(
                 }
                 if is_start_codon(dna[p], dna[p + 1], dna[p + 2]) {
                     best_atg = Some(p);
-                    // Prefer the ATG closest to target position 0
                     if step >= first.t_start {
                         break;
                     }
@@ -1061,10 +1089,11 @@ fn build_gene_from_chain(
     }
 
     // Refine 3' end of last exon: extend downstream in-frame up to stop codon or target end
+    // (capped tightly past target end to avoid appending unaligned 3' tails).
     {
         let last = final_exons.last_mut().unwrap();
         let rem_t = target.len().saturating_sub(last.t_end);
-        let max_dn_codons = rem_t + 15;
+        let max_dn_codons = rem_t + 6;
         let mut p = last.end;
         let mut best_end = last.end;
         let mut best_sc = 0i32;
@@ -1091,8 +1120,7 @@ fn build_gene_from_chain(
             step += 1;
         }
         if let Some(stop_pos) = hit_stop {
-            // Stop codon right near the expected target end: cleanly terminate right before stop
-            if stop_pos <= last.end + (rem_t + 10) * 3 {
+            if stop_pos <= last.end + (rem_t + 6) * 3 {
                 last.end = stop_pos;
             } else {
                 last.end = best_end;

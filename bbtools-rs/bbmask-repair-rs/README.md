@@ -35,19 +35,19 @@ Porechop’s full adapter catalog, arbitrary barcode edit distances and the Java
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 R1 10,000 reads (entropy=0.70, window=80, k=5) |
-| Size | 10,000 reads (1.70 Mb) |
-| Reference | BBTools 39.91, bbmask.sh |
-| Agreement | Near-exact agreement |
-| Base mask exact match (%) | 100.00 |
-| Rust wall time | 0.019 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.533 s |
-| Comparator time ÷ Rust time | 28.05× |
+| Input | ERR10878205 Polar metagenome assembly >=1 kb contigs (entropy=0.80, window=80, ke=5) |
+| Size | 16,905 contigs (27.21 Mb) |
+| Reference | bbmask.sh (BBTools 40.07) |
+| Agreement | Exact on the reported metric |
+| Base mask exact match pct | 100.00 |
+| Rust wall time | 0.1088 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 0.8288 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 7.62x |
 
-The reported percentage rounds to 100.00. Masks differed at 66 of 1,700,000 bases.
+BBTools 40.07 at threads=4. Masked N bases: 557 vs 557 (mask Jaccard=1.0000, 27,209,580/27,209,580 bp exact = 100.0000%).
 
-[Benchmark record 7 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L125)
+[Benchmark record 7](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L159)
 
 ## Dependencies: upstream vs Rust
 

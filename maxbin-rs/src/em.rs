@@ -1180,9 +1180,11 @@ fn select_unseeded_peaks(dataset: &Dataset, cfg: &EmConfig, eligible: &[bool]) -
     }
 
     // Pass 3: Local Voronoi bp-support filter on large assemblies to drop isolated outlier seeds.
+    // Scale the minimum bp support with total assembly size (up to 150 kb, below standard 200 kb
+    // MAG floor) so multi-Mb metagenomes do not over-seed tiny outlier clusters that steal EM mass.
     if total_bp >= 500_000 && seeds.len() > 4 {
         let support_bp = compute_seed_support_bp(dataset, eligible, &seeds, cfg.threads);
-        let min_support = 25_000usize;
+        let min_support = (total_bp / 40).clamp(25_000, 150_000);
         let filtered: Vec<usize> = seeds
             .iter()
             .enumerate()

@@ -27,19 +27,19 @@ The MetaBAT clustering stage, CRAM decoding and generating alignments from raw r
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 10,000 real mapped reads sorted BAM on 200 megahit contigs |
-| Size | 200 contigs (1,069,372 bp); 10,000 mapped reads |
-| Reference | jgi_summarize_bam_contig_depths |
-| Agreement | Near-exact agreement |
-| Depth Pearson r | 1.0000 |
-| Rust wall time | 0.0216 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.1734 s |
-| Comparator time ÷ Rust time | 8.03× |
+| Input | Real Polar ERR10878205 >=1 kb assembly + 500,000 real mapped reads sorted BAM |
+| Size | 16,905 contigs (27.21 Mb); 500,000 primary mapped reads (50 MB sorted BAM) |
+| Reference | jgi_summarize_bam_contig_depths (MetaBAT2 2.12.1) |
+| Agreement | Near-exact on the reported metric |
+| Depth pearson r | 1.0000 |
+| Rust wall time | 0.1690 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 4.8937 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 28.96x |
 
-The unrounded correlation for mean depth was 0.99999643. The maximum absolute depth difference was 0.02185.
+Interleaved n=3 replicates at 4 threads (covdepth-rs -t 4 vs jgi_summarize_bam_contig_depths with OMP_NUM_THREADS=4; upstream uses OpenMP across BAMs and runs ~1.15 CPUs on a single BAM) after OS page-cache warming and 1 warm-up pass: median 0.1690s vs 4.8937s (28.96x; covdepth-rs -t 1 median 0.5063s, 9.67x). Across all 16,905 contigs: totalAvgDepth Pearson r=0.99999325 (MAE=0.000289, max_diff=0.205971); intra-contig depth variance Pearson r=0.99999697 (MAE=0.001392).
 
-[Benchmark record 21 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L377)
+[Benchmark record 21](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L545)
 
 ## Dependencies: upstream vs Rust
 

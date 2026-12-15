@@ -970,25 +970,45 @@ pub fn apply_prok_structure_gate(raw_logit: f64, gc: f64, s: &ProkStructure) -> 
         && s.longest_orf_bp >= 600
         && s.mean_intergenic_bp <= 195.0;
 
-    let operonic_ok = (s.operon_frac >= 0.12 || s.max_operon_run >= 3)
-        && (s.rbs_frac >= 0.26
-            || s.rbs_strong_frac >= 0.08
-            || s.rbs_purine_excess >= 0.04
-            || s.gc1_minus_gc2 >= 0.125);
+    let operonic_ok = if gc > 0.56 {
+        // High-GC genomes have naturally sparse AT-rich stop codons and purine-rich spacers,
+        // so require strong polycistronic operon + Shine-Dalgarno RBS evidence.
+        (s.operon_frac >= 0.35 || s.max_operon_run >= 3)
+            && s.rbs_frac >= 0.45
+            && (s.rbs_strong_frac >= 0.15 || s.rbs_purine_excess >= 0.04)
+    } else {
+        (s.operon_frac >= 0.20 || s.max_operon_run >= 3)
+            && (s.rbs_frac >= 0.35
+                || s.rbs_strong_frac >= 0.12
+                || (s.rbs_frac >= 0.25 && s.rbs_purine_excess >= 0.04))
+    };
 
-    let leaderless_frame_ok = s.prok_coding_density >= 0.83
-        && s.coding_density_600 >= 0.56
-        && s.mean_intergenic_bp <= 170.0
-        && s.gc1_minus_gc2 >= 0.135
-        && s.mean_orf_bp <= 1320.0
-        && (s.same_strand_frac >= 0.50 || s.period3_power >= 3.0);
+    // Leaderless prokaryotic frame evidence is only specific below high-GC stop-codon depletion.
+    let leaderless_frame_ok = gc <= 0.55
+        && s.prok_coding_density >= 0.85
+        && s.coding_density_600 >= 0.60
+        && s.mean_intergenic_bp <= 150.0
+        && s.gc1_minus_gc2 >= 0.14
+        && s.mean_orf_bp <= 1250.0
+        && s.operon_frac >= 0.25
+        && (s.same_strand_frac >= 0.55 || s.period3_power >= 3.5);
 
     let alt_code_boost = if s.alt_code_used != 11 { 0.05 } else { 0.0 };
     let effective_score = (s.prok_structure_score + alt_code_boost).min(1.0);
 
-    if multi_gene_ok && density_ok && (operonic_ok || leaderless_frame_ok) && effective_score >= 0.54 {
-        let excess = ((effective_score - 0.54) / 0.36).clamp(0.0, 1.0);
-        let penalty = (raw_logit + 1.5) * (0.85 + 0.55 * excess) + 1.0;
+    if multi_gene_ok && density_ok && (operonic_ok || leaderless_frame_ok) && effective_score >= 0.58 {
+        // Bounded additive log-odds penalty proportional to structural evidence strength,
+        // so ambiguous prokaryotic contigs are corrected without overriding high-confidence
+        // eukaryotic sequence calls.
+        let excess = ((effective_score - 0.58) / 0.32).clamp(0.0, 1.0);
+        let strong_operon_bonus = if (s.operon_frac >= 0.50 && s.rbs_frac >= 0.50)
+            || s.alt_code_used != 11
+        {
+            1.2
+        } else {
+            0.0
+        };
+        let penalty = 1.6 + 2.8 * excess + strong_operon_bonus;
         let adjusted = raw_logit - penalty;
         return (adjusted, adjusted < 0.0);
     }
@@ -1184,5 +1204,55 @@ mod tests {
         assert!((s1.operon_frac - s2.operon_frac).abs() < 1e-6);
         assert!((s1.rbs_frac - s2.rbs_frac).abs() < 1e-6);
         assert!((s1.prok_structure_score - s2.prok_structure_score).abs() < 1e-6);
+    }
+
+    #[test]
+    fn high_gc_compact_eukaryote_and_high_confidence_euk_not_falsely_gated() {
+        // High-GC compact eukaryote (e.g. pico-eukaryote/haptophyte): high coding density
+        // due to AT-rich stop codon depletion, no Shine-Dalgarno RBS enrichment.
+        let s = ProkStructure {
+            prok_coding_density: 0.89,
+            coding_density_450: 0.78,
+            coding_density_600: 0.68,
+            n_orfs: 5,
+            mean_orf_bp: 950.0,
+            operon_frac: 0.25,
+            n_operon_pairs: 1,
+            max_operon_run: 2,
+            same_strand_frac: 0.60,
+            rbs_frac: 0.20,
+            rbs_strong_frac: 0.0,
+            rbs_purine_excess: 0.01,
+            mean_intergenic_bp: 120.0,
+            longest_orf_bp: 1300,
+            gc1_minus_gc2: 0.16,
+            period3_power: 4.0,
+            alt_code_used: 11,
+            rrna_signal: RrnaSignal::None,
+            prok_structure_score: 0.72,
+        };
+        let (adj_hi_gc, trig_hi_gc) = apply_prok_structure_gate(2.5, 0.64, &s);
+        assert!(
+            !trig_hi_gc && adj_hi_gc > 0.0,
+            "high-GC compact eukaryote without strong SD-RBS must not be gated: adj={}",
+            adj_hi_gc
+        );
+
+        // Even with strong prokaryotic structure at moderate GC, a very high-confidence
+        // eukaryotic sequence call receives a bounded log-odds penalty rather than an unbounded override.
+        let strong_s = ProkStructure {
+            operon_frac: 0.80,
+            rbs_frac: 0.75,
+            rbs_strong_frac: 0.40,
+            rbs_purine_excess: 0.10,
+            prok_structure_score: 0.88,
+            ..s
+        };
+        let (adj_conf, trig_conf) = apply_prok_structure_gate(8.0, 0.50, &strong_s);
+        assert!(
+            !trig_conf && adj_conf > 0.0 && adj_conf < 8.0,
+            "high-confidence eukaryote must only receive bounded penalty: adj={}",
+            adj_conf
+        );
     }
 }

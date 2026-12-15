@@ -14,7 +14,7 @@ use protalign_rs::marferret::{
     write_marferret_proteins,
 };
 use protalign_rs::search::{
-    default_outfmt_fields, format_outfmt6_line, search_queries, validate_search_options, OutField,
+    default_outfmt_fields, search_queries, validate_search_options, write_outfmt6_line, OutField,
     SearchOptions,
 };
 use protalign_rs::seeds::{default_shapes, sensitive_shapes};
@@ -339,13 +339,13 @@ fn run_blastp(args: &[String]) -> io::Result<()> {
             let stdout = io::stdout();
             let mut w = BufWriter::new(stdout.lock());
             for hit in &hits {
-                writeln!(w, "{}", format_outfmt6_line(hit, &queries, &meta, &out_fields))?;
+                write_outfmt6_line(&mut w, hit, &queries, &meta, &out_fields)?;
             }
             w.flush()?;
         } else {
             let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
             for hit in &hits {
-                writeln!(w, "{}", format_outfmt6_line(hit, &queries, &meta, &out_fields))?;
+                write_outfmt6_line(&mut w, hit, &queries, &meta, &out_fields)?;
             }
             w.flush()?;
         }
@@ -353,7 +353,7 @@ fn run_blastp(args: &[String]) -> io::Result<()> {
         let stdout = io::stdout();
         let mut w = BufWriter::new(stdout.lock());
         for hit in &hits {
-            writeln!(w, "{}", format_outfmt6_line(hit, &queries, &meta, &out_fields))?;
+            write_outfmt6_line(&mut w, hit, &queries, &meta, &out_fields)?;
         }
         w.flush()?;
     }

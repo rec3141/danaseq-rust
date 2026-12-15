@@ -37,16 +37,17 @@ Serving the dashboard, browser-side rendering, raw read quantification and an in
 | --- | --- |
 | Input | ERR10878205_paired/mag (97,689 contigs, 80.71 Mb, 14 bins across 4 binners, 82,591 Bakta CDS) |
 | Size | 97,689 contigs (80.71 Mb), 16,905 contigs >= 1 kb |
-| Reference | Independent calculation and repeated runs |
-| Agreement | Custom task or no direct upstream run |
-| Star metrics and repeatability (%) | 100.00 |
-| Rust wall time | 0.24 s |
+| Reference | custom danaSeq viz preprocessor (no upstream binary) |
+| Agreement | Custom tool / no standalone upstream binary |
+| Star metric and determinism match pct | 100.00 |
+| Rust wall time | 0.2400 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-The reference is an independent calculation of the star metric and a repeatability check, without a timed external executable. The single-threaded run took 0.17 s and produced identical JSON.
+Verified exact star-metric calculation on ERR10878205_paired/mag against independent Python recomputation: eligible >=1 kb totals match exactly (16,905 contigs, 27,209,580 bp, 106,514,035.93 depth_proxy), binette binned_any matches exactly (828 contigs, 3,243,421 bp, 11.9201%). Output JSONs (star_metrics.json, bins.json, contigs.json) are byte-identical between --threads 1 (0.17s) and --threads 2 (0.24s).
 
-[Benchmark record 72 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1295)
+[Benchmark record 72](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1879)
 
 ## Dependencies: upstream vs Rust
 

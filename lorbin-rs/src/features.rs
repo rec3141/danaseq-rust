@@ -680,7 +680,8 @@ impl FeatureDataset {
         let b4 = &self.clr4[j * TNF4_DIM..(j + 1) * TNF4_DIM];
         let d2_4 = (self.norm2_4[i] + self.norm2_4[j] - 2.0 * dot_slice(a4, b4)).max(0.0);
         let msd4 = d2_4 * (1.0 / (TNF4_DIM as f32));
-        let tau4 = 0.055 + 0.85 * (self.noise4[i] + self.noise4[j]);
+        let var4 = 0.5 * (self.norm2_4[i] + self.norm2_4[j]) * (1.0 / (TNF4_DIM as f32));
+        let tau4 = 0.055 + 0.85 * (self.noise4[i] + self.noise4[j]) + 0.45 * var4;
         let sim4 = (-msd4 / tau4).exp();
 
         if self.has_5mer {
@@ -691,7 +692,8 @@ impl FeatureDataset {
                 let d2_5 =
                     (self.norm2_5[i] + self.norm2_5[j] - 2.0 * dot_slice(a5, b5)).max(0.0);
                 let msd5 = d2_5 * (1.0 / (TNF5_DIM as f32));
-                let tau5 = 0.090 + 0.85 * (self.noise5[i] + self.noise5[j]);
+                let var5 = 0.5 * (self.norm2_5[i] + self.norm2_5[j]) * (1.0 / (TNF5_DIM as f32));
+                let tau5 = 0.090 + 0.85 * (self.noise5[i] + self.noise5[j]) + 0.45 * var5;
                 let sim5 = (-msd5 / tau5).exp();
                 let alpha = 0.45 * w;
                 return (1.0 - alpha) * sim4 + alpha * sim5;
@@ -716,7 +718,8 @@ impl FeatureDataset {
         let a4 = &self.clr4[i * TNF4_DIM..(i + 1) * TNF4_DIM];
         let d2_4 = (self.norm2_4[i] + c4_norm2 - 2.0 * dot_slice(a4, c4)).max(0.0);
         let msd4 = d2_4 * (1.0 / (TNF4_DIM as f32));
-        let tau4 = 0.055 + 0.85 * (self.noise4[i] + c4_noise);
+        let var4 = 0.5 * (self.norm2_4[i] + c4_norm2) * (1.0 / (TNF4_DIM as f32));
+        let tau4 = 0.055 + 0.85 * (self.noise4[i] + c4_noise) + 0.45 * var4;
         let sim4 = (-msd4 / tau4).exp();
 
         if self.has_5mer {
@@ -726,7 +729,8 @@ impl FeatureDataset {
                     let a5 = &self.clr5[i * TNF5_DIM..(i + 1) * TNF5_DIM];
                     let d2_5 = (self.norm2_5[i] + c5_norm2 - 2.0 * dot_slice(a5, c5_vec)).max(0.0);
                     let msd5 = d2_5 * (1.0 / (TNF5_DIM as f32));
-                    let tau5 = 0.090 + 0.85 * (self.noise5[i] + c5_noise);
+                    let var5 = 0.5 * (self.norm2_5[i] + c5_norm2) * (1.0 / (TNF5_DIM as f32));
+                    let tau5 = 0.090 + 0.85 * (self.noise5[i] + c5_noise) + 0.45 * var5;
                     let sim5 = (-msd5 / tau5).exp();
                     let alpha = 0.45 * w;
                     return (1.0 - alpha) * sim4 + alpha * sim5;

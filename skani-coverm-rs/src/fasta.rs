@@ -1,7 +1,8 @@
-use std::io::{self, BufRead, BufReader};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::zlib::open_maybe_gz;
+use crate::zlib::GzReader;
 
 /// A single parsed FASTA record (name without leading `>`, full header description, uppercase sequence bytes).
 pub struct FastaRecord {
@@ -10,13 +11,10 @@ pub struct FastaRecord {
     pub seq: Vec<u8>,
 }
 
-/// Streams FASTA records from a plain or `.gz` file, invoking `cb` for each record.
-pub fn for_each_fasta_record<F>(path: &Path, mut cb: F) -> io::Result<()>
+fn for_each_fasta_record_reader<R: BufRead, F>(mut reader: R, mut cb: F) -> io::Result<()>
 where
     F: FnMut(&str, &str, &[u8]),
 {
-    let stream = open_maybe_gz(path)?;
-    let mut reader = BufReader::with_capacity(262144, stream);
     let mut line = Vec::with_capacity(256);
 
     let mut cur_name = String::new();
@@ -50,9 +48,13 @@ where
             cur_seq.clear();
             has_rec = true;
         } else if has_rec {
-            for &b in &line {
-                if !b.is_ascii_whitespace() {
-                    cur_seq.push(b);
+            if !line.iter().any(|b| b.is_ascii_whitespace()) {
+                cur_seq.extend_from_slice(&line);
+            } else {
+                for &b in &line {
+                    if !b.is_ascii_whitespace() {
+                        cur_seq.push(b);
+                    }
                 }
             }
         }
@@ -62,6 +64,25 @@ where
         cb(&cur_name, &cur_full, &cur_seq);
     }
     Ok(())
+}
+
+/// Streams FASTA records from a plain or `.gz` file, invoking `cb` for each record.
+pub fn for_each_fasta_record<F>(path: &Path, cb: F) -> io::Result<()>
+where
+    F: FnMut(&str, &str, &[u8]),
+{
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic)?;
+    if n == 2 && magic == [0x1f, 0x8b] {
+        drop(file);
+        let reader = BufReader::with_capacity(262144, GzReader::open(path)?);
+        for_each_fasta_record_reader(reader, cb)
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+        let reader = BufReader::with_capacity(262144, file);
+        for_each_fasta_record_reader(reader, cb)
+    }
 }
 
 /// Reads only contig names (first whitespace-delimited token) and lengths from a FASTA file.

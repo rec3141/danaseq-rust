@@ -20,19 +20,19 @@ Full AMRFinderPlus, ResFinder, VFDB and dbCAN database distributions, clinical s
 
 | Measurement | Result |
 | --- | --- |
-| Input | Labeled screening panel |
+| Input | 200 polar proteins + 7 AMRProt + 1 A. baumannii GyrA S81L |
 | Size | 208 proteins |
-| Reference | AMRFinderPlus 4.2.7 |
+| Reference | amrfinder 4.2.7 (AMRFinderPlus DB 2026-01-21.1) |
 | Agreement | Exact on the reported metric |
-| AMR call F1 | 1.0000 |
-| Rust wall time | 0.57 s |
+| Amr call f1 | 1.0000 |
+| Rust wall time | 0.5700 s |
 | Reported threads | 2 |
-| Comparator wall time | 1.65 s |
-| Comparator time ÷ Rust time | 2.89× |
+| Upstream wall time | 1.6500 s |
+| Speedup | 2.89x |
 
-The exact score covers eight positives and 200 background records with the shared reference. The embedded catalog has narrower coverage.
+With shared AMRProt.fa + AMRProt-mutation.tsv (-O Acinetobacter_baumannii), matched amrfinder 4.2.7 on 8/8 positives (7 EXACTP + 1 POINTP gyrA_S81L) with 0/200 false positives on polar proteins. Built-in 22-ref DB recovered 5/5 covered genes with 0 FP in 0.02s.
 
-[Benchmark record 1 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L17)
+[Benchmark record 1](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L18)
 
 ## Dependencies: upstream vs Rust
 

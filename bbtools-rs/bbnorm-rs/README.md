@@ -20,19 +20,19 @@ Full Tadpole scaffolding, the Java memory manager and guaranteed per-read agreem
 
 | Measurement | Result |
 | --- | --- |
-| Input | 20,000 simulated 150bp reads (~30x) from 100 kb of binette_rs_0005 (target=10, min=2, k=31) |
-| Size | 20,000 reads (3.00 Mb) from 100 kb polar MAG |
-| Reference | BBTools 39.91, bbnorm.sh |
-| Agreement | High agreement |
-| Kept read count agreement (%) | 97.44 |
-| Rust wall time | 0.51 s |
-| Reported threads | 2 |
-| Comparator wall time | 2.052 s |
-| Comparator time ÷ Rust time | 4.02× |
+| Input | Real Polar ERR10878205 SE reads (200k reads) + 100k PE pairs + 20k sim 30x reads |
+| Size | 200,000 real Polar reads (30.2 Mb) |
+| Reference | bbnorm.sh |
+| Agreement | Near-exact on the reported metric |
+| Kept read count agreement pct | 98.27 |
+| Rust wall time | 1.6249 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 4.4478 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 2.74x |
 
-Rust kept 8,347 reads and BBNorm kept 8,139. This compares counts, not membership.
+Added per-unit canonical k-mer dedup (rdk=t), BBNorm 54th-percentile depth proxy (dp=54.0), and lower-mate PE depth (uld=t). Warm-cache n=3 interleaved at 4 threads on 200k real Polar SE reads: kept-count agreement vs bbnorm.sh 98.27% (4,965 vs 4,879; 99.92% vs passes=1), median 1.6249s vs 4.4478s (2.74x faster). On 20k sim 30x: 98.94% agreement (0.2953s vs 1.6846s, 5.70x). On 100k real Polar PE pairs: fixed 6.1x overlap inflation (16.35% -> 96.86%, 2,262 vs 2,191 pairs).
 
-[Benchmark record 8 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L143)
+[Benchmark record 8](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L188)
 
 ## Dependencies: upstream vs Rust
 

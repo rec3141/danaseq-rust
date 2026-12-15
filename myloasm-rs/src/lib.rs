@@ -8,12 +8,13 @@ pub mod io;
 pub mod minimizer;
 pub mod overlap;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::consensus::layout_and_polish_unitigs;
-use crate::graph::{GraphStats, StringGraph};
+use crate::consensus::{layout_and_polish_unitigs, PolishedUnitig};
+use crate::graph::{GraphStats, RawUnitigLink, StringGraph};
 use crate::io::{
     assembly_metrics, format_contig_id, load_reads, write_fasta, write_gfa, AssembledContig,
     GfaLink, ReadRecord,
@@ -149,6 +150,9 @@ pub fn assemble_reads(
             .then_with(|| a.cmp(&b))
     });
 
+    // Drop redundant low-depth linear fragments contained inside strictly longer retained contigs.
+    filter_contained_linear_contigs(&polished, &mut kept_indices, &raw_links, cfg.snp_filter);
+
     let mut old_to_new: Vec<Option<usize>> = vec![None; polished.len()];
     let mut contigs: Vec<AssembledContig> = Vec::with_capacity(kept_indices.len());
     for (new_idx, &old_idx) in kept_indices.iter().enumerate() {
@@ -218,6 +222,124 @@ pub fn assemble_reads(
     };
 
     (contigs, gfa_links, report)
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn base_2bit(b: u8) -> Option<u64> {
+    match b {
+        b'A' | b'a' => Some(0),
+        b'C' | b'c' => Some(1),
+        b'G' | b'g' => Some(2),
+        b'T' | b't' => Some(3),
+        _ => None,
+    }
+}
+
+/// Calls `f(canon_kmer)` for every canonical 21-mer whose SplitMix64 hash satisfies `(h & 3) == 0`
+/// (shift- and strand-invariant 1-in-4 FracMinHash sketch).
+fn for_each_sketch_kmer21(seq: &[u8], circular: bool, mut f: impl FnMut(u64)) {
+    const K: usize = 21;
+    const MASK: u64 = (1u64 << (2 * K)) - 1;
+    const RC_SHIFT: u32 = (2 * (K - 1)) as u32;
+
+    if seq.len() < K {
+        return;
+    }
+    let extra = if circular { K - 1 } else { 0 };
+    let total = seq.len() + extra;
+    let mut fwd = 0u64;
+    let mut rev = 0u64;
+    let mut valid = 0usize;
+
+    for i in 0..total {
+        let b = if i < seq.len() { seq[i] } else { seq[i - seq.len()] };
+        if let Some(code) = base_2bit(b) {
+            fwd = ((fwd << 2) | code) & MASK;
+            rev = (rev >> 2) | ((3 - code) << RC_SHIFT);
+            valid += 1;
+            if valid >= K {
+                let canon = fwd.min(rev);
+                if (mix64(canon) & 3) == 0 {
+                    f(canon);
+                }
+            }
+        } else {
+            fwd = 0;
+            rev = 0;
+            valid = 0;
+        }
+    }
+}
+
+/// Drops redundant, unlinked, low-depth linear contigs that are heavily contained inside strictly
+/// longer retained contigs, preserving circular replicons, graph-linked contigs, and 99%-ANI strains.
+fn filter_contained_linear_contigs(
+    polished: &[PolishedUnitig],
+    kept_indices: &mut Vec<usize>,
+    raw_links: &[RawUnitigLink],
+    snp_filter: bool,
+) {
+    if kept_indices.len() <= 1 || kept_indices.iter().all(|&i| polished[i].circular) {
+        return;
+    }
+
+    // Never filter out a contig connected to another surviving contig by a GFA link.
+    let kept_set: HashSet<usize> = kept_indices.iter().copied().collect();
+    let mut linked_utgs: HashSet<usize> = HashSet::new();
+    for rl in raw_links {
+        if rl.from_utg != rl.to_utg
+            && kept_set.contains(&rl.from_utg)
+            && kept_set.contains(&rl.to_utg)
+        {
+            linked_utgs.insert(rl.from_utg);
+            linked_utgs.insert(rl.to_utg);
+        }
+    }
+
+    // 1% SNP divergence yields (0.99)^21 = 0.810 shared 21-mers; redundant error fragments
+    // (>= 99.5% identity) share >= 0.90 (and >= 0.96 under strict SNP filtering).
+    let min_contain_frac: f64 = if snp_filter { 0.96 } else { 0.90 };
+    let mut retained_kmers: HashSet<u64> = HashSet::new();
+    let mut retained_meta: Vec<(usize, f64)> = Vec::with_capacity(kept_indices.len());
+    let mut survivors: Vec<usize> = Vec::with_capacity(kept_indices.len());
+
+    for &idx in kept_indices.iter() {
+        let p = &polished[idx];
+        let can_be_contained = !p.circular
+            && !linked_utgs.contains(&idx)
+            && retained_meta
+                .iter()
+                .any(|&(rlen, rdepth)| rlen >= p.seq.len().saturating_mul(2) && p.depth < rdepth * 0.55);
+
+        if can_be_contained {
+            let mut total = 0usize;
+            let mut matched = 0usize;
+            for_each_sketch_kmer21(&p.seq, false, |km| {
+                total += 1;
+                if retained_kmers.contains(&km) {
+                    matched += 1;
+                }
+            });
+            if total >= 50 && (matched as f64) / (total as f64) >= min_contain_frac {
+                continue;
+            }
+        }
+
+        for_each_sketch_kmer21(&p.seq, p.circular, |km| {
+            retained_kmers.insert(km);
+        });
+        retained_meta.push((p.seq.len(), p.depth));
+        survivors.push(idx);
+    }
+
+    *kept_indices = survivors;
 }
 
 /// Loads reads from `input_path`, runs the assembler, and writes `assembly_primary.fa` and
@@ -889,5 +1011,57 @@ mod tests {
             let again = layout_and_polish_unitigs(&[utg.clone()], &tie_reads, &graph, 2);
             assert_eq!(again[0].seq, first[0].seq);
         }
+    }
+
+    #[test]
+    fn test_post_assembly_containment_filter_drops_redundant_preserves_strain_and_novel() {
+        let mut rng = Rng::new(20261215);
+        let chrom = random_dna(&mut rng, 60_000);
+        // 1. Redundant low-depth error fragment (10 kb slice of chrom with 0.2% error, revcomped)
+        let (err_frag, _) = mutate_snps(&mut rng, &chrom[10_000..20_000], 0.002);
+        let err_frag_rc = revcomp(&err_frag);
+        // 2. Divergent 99.0% ANI strain fragment (1.0% SNP rate) -> must be preserved
+        let (strain_frag, _) = mutate_snps(&mut rng, &chrom[25_000..35_000], 0.010);
+        // 3. Novel unrelated linear plasmid (10 kb) -> must be preserved
+        let novel_plasmid = random_dna(&mut rng, 10_000);
+
+        let polished = vec![
+            PolishedUnitig {
+                seq: chrom,
+                circular: true,
+                depth: 30.0,
+                n_reads: 180,
+                backbone_reads: 60,
+            },
+            PolishedUnitig {
+                seq: err_frag_rc,
+                circular: false,
+                depth: 3.0,
+                n_reads: 3,
+                backbone_reads: 2,
+            },
+            PolishedUnitig {
+                seq: strain_frag,
+                circular: false,
+                depth: 4.0,
+                n_reads: 4,
+                backbone_reads: 2,
+            },
+            PolishedUnitig {
+                seq: novel_plasmid,
+                circular: false,
+                depth: 3.5,
+                n_reads: 4,
+                backbone_reads: 2,
+            },
+        ];
+
+        let mut kept = vec![0usize, 1, 2, 3];
+        filter_contained_linear_contigs(&polished, &mut kept, &[], false);
+        assert_eq!(
+            kept,
+            vec![0, 2, 3],
+            "must drop redundant contained error fragment (1) while keeping chrom (0), 99%-ANI strain (2), and novel plasmid (3)"
+        );
     }
 }

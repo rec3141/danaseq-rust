@@ -20,19 +20,19 @@ The interactive Java GUI and support for all FastQC input formats such as BAM.
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235_R1_001.fastq.gz (first 25,000 reads) |
-| Size | 25,000 reads (4.25 Mbp) |
+| Input | ERR15799235 R1 first 500,000 real Polar reads (gzipped FASTQ) |
+| Size | 500,000 reads (85.00 Mb, 170 bp) |
 | Reference | fastqc (FastQC v0.12.1) |
 | Agreement | Exact on the reported metric |
 | Module status agreement | 1.0000 |
-| Rust wall time | 0.06 s |
-| Reported threads | 2 |
-| Comparator wall time | 2.19 s |
-| Comparator time ÷ Rust time | 36.5× |
+| Rust wall time | 1.0220 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 6.1720 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 6.04x |
 
-All ten module decisions agreed. Eight passed, one warned and one failed.
+FastQC v0.12.1 at -t 4. 10/10 module PASS/WARN/FAIL statuses matched identically; Basic Statistics exact (500,000 reads, 170 bp); per-base mean Phred Q across all 42 position bins max_abs_diff=0.000000.
 
-[Benchmark record 28 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L503)
+[Benchmark record 28](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L726)
 
 ## Dependencies: upstream vs Rust
 

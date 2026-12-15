@@ -91,64 +91,168 @@ impl SeqDb {
 
     /// Loads one or more FASTA (or `.gz`) files into a descending-length-ordered `SeqDb`.
     pub fn from_fasta_files(paths: &[&Path], mode: SeqTypeMode) -> io::Result<Self> {
-        let mut records: Vec<RawRecord> = Vec::new();
-        let mut staging_raw: Vec<u8> = Vec::new();
+        let est_bytes: usize = paths
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len() as usize)
+            .sum();
+        let mut records: Vec<RawRecord> = Vec::with_capacity((est_bytes / 400).max(64));
+        let mut staging_raw: Vec<u8> = Vec::with_capacity(est_bytes);
         let mut dropped_empty: usize = 0;
+
+        #[inline]
+        fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
+            while let Some(&b) = s.first() {
+                if b.is_ascii_whitespace() {
+                    s = &s[1..];
+                } else {
+                    break;
+                }
+            }
+            while let Some(&b) = s.last() {
+                if b.is_ascii_whitespace() {
+                    s = &s[..s.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            s
+        }
+
+        #[inline]
+        fn process_line(
+            mut raw_line: &[u8],
+            sample_idx: u32,
+            cur_id: &mut Option<String>,
+            cur_header: &mut String,
+            cur_start: &mut usize,
+            records: &mut Vec<RawRecord>,
+            staging_raw: &mut Vec<u8>,
+            dropped_empty: &mut usize,
+        ) {
+            while let Some(&b) = raw_line.last() {
+                if b == b'\n' || b == b'\r' {
+                    raw_line = &raw_line[..raw_line.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            if raw_line.is_empty() {
+                return;
+            }
+            if raw_line[0] == b'>' {
+                if let Some(id) = cur_id.take() {
+                    let raw_len = staging_raw.len() - *cur_start;
+                    if raw_len > 0 {
+                        let input_idx = records.len();
+                        records.push(RawRecord {
+                            id,
+                            header: std::mem::take(cur_header),
+                            sample_id: sample_idx,
+                            input_idx,
+                            raw_start: *cur_start,
+                            raw_len,
+                        });
+                    } else {
+                        *dropped_empty += 1;
+                    }
+                }
+                let hdr_bytes = trim_ascii_ws(&raw_line[1..]);
+                let hdr = match std::str::from_utf8(hdr_bytes) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => String::from_utf8_lossy(hdr_bytes).into_owned(),
+                };
+                let short_id = hdr
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                *cur_id = Some(short_id);
+                *cur_header = hdr;
+                *cur_start = staging_raw.len();
+            } else if cur_id.is_some() {
+                if raw_line
+                    .iter()
+                    .all(|&b| b.is_ascii_uppercase() || b == b'*')
+                {
+                    staging_raw.extend_from_slice(raw_line);
+                } else {
+                    staging_raw.reserve(raw_line.len());
+                    for &b in raw_line {
+                        if !b.is_ascii_whitespace() {
+                            staging_raw.push(b.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+        }
 
         for (sample_idx, path) in paths.iter().enumerate() {
             let reader = open_maybe_gzip(path)?;
             let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
-            let mut line = Vec::with_capacity(1024);
+            let mut partial = Vec::with_capacity(1024);
 
             let mut cur_id: Option<String> = None;
             let mut cur_header = String::new();
             let mut cur_start: usize = 0;
 
             loop {
-                line.clear();
-                let n = buf_reader.read_until(b'\n', &mut line)?;
-                if n == 0 {
+                let buf = buf_reader.fill_buf()?;
+                let avail = buf.len();
+                if avail == 0 {
+                    if !partial.is_empty() {
+                        process_line(
+                            &partial,
+                            sample_idx as u32,
+                            &mut cur_id,
+                            &mut cur_header,
+                            &mut cur_start,
+                            &mut records,
+                            &mut staging_raw,
+                            &mut dropped_empty,
+                        );
+                        partial.clear();
+                    }
                     break;
                 }
-                while matches!(line.last(), Some(b'\n' | b'\r')) {
-                    line.pop();
-                }
-                if line.is_empty() {
-                    continue;
-                }
-                if line[0] == b'>' {
-                    if let Some(id) = cur_id.take() {
-                        let raw_len = staging_raw.len() - cur_start;
-                        if raw_len > 0 {
-                            let input_idx = records.len();
-                            records.push(RawRecord {
-                                id,
-                                header: std::mem::take(&mut cur_header),
-                                sample_id: sample_idx as u32,
-                                input_idx,
-                                raw_start: cur_start,
-                                raw_len,
-                            });
+                let mut pos = 0usize;
+                while pos < avail {
+                    let rem = &buf[pos..];
+                    if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                        let line_end = pos + nl + 1;
+                        if partial.is_empty() {
+                            process_line(
+                                &buf[pos..line_end],
+                                sample_idx as u32,
+                                &mut cur_id,
+                                &mut cur_header,
+                                &mut cur_start,
+                                &mut records,
+                                &mut staging_raw,
+                                &mut dropped_empty,
+                            );
                         } else {
-                            dropped_empty += 1;
+                            partial.extend_from_slice(&buf[pos..line_end]);
+                            process_line(
+                                &partial,
+                                sample_idx as u32,
+                                &mut cur_id,
+                                &mut cur_header,
+                                &mut cur_start,
+                                &mut records,
+                                &mut staging_raw,
+                                &mut dropped_empty,
+                            );
+                            partial.clear();
                         }
-                    }
-                    let hdr = String::from_utf8_lossy(&line[1..]).trim().to_string();
-                    let short_id = hdr
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    cur_id = Some(short_id);
-                    cur_header = hdr;
-                    cur_start = staging_raw.len();
-                } else if cur_id.is_some() {
-                    for &b in &line {
-                        if !b.is_ascii_whitespace() {
-                            staging_raw.push(b.to_ascii_uppercase());
-                        }
+                        pos = line_end;
+                    } else {
+                        partial.extend_from_slice(rem);
+                        pos = avail;
                     }
                 }
+                buf_reader.consume(avail);
             }
 
             if let Some(id) = cur_id.take() {
@@ -193,8 +297,12 @@ impl SeqDb {
             );
         }
 
-        // Sort deterministically: descending length, then ascending ID, sample, and input order.
-        records.sort_unstable_by(|a, b| {
+        // Sort indices deterministically: descending length, then ascending ID, sample, and input order.
+        let n_seqs = records.len();
+        let mut order: Vec<usize> = (0..n_seqs).collect();
+        order.sort_unstable_by(|&ai, &bi| {
+            let a = &records[ai];
+            let b = &records[bi];
             b.raw_len
                 .cmp(&a.raw_len)
                 .then_with(|| a.id.cmp(&b.id))
@@ -202,35 +310,36 @@ impl SeqDb {
                 .then_with(|| a.input_idx.cmp(&b.input_idx))
         });
 
-        let n_seqs = records.len();
         let total_len: usize = records.iter().map(|r| r.raw_len).sum();
         let mut ids = Vec::with_capacity(n_seqs);
         let mut headers = Vec::with_capacity(n_seqs);
         let mut sample_ids = Vec::with_capacity(n_seqs);
         let mut raw_data = Vec::with_capacity(total_len);
-        let mut enc_data = Vec::with_capacity(total_len);
         let mut offsets = Vec::with_capacity(n_seqs + 1);
         offsets.push(0);
 
-        for rec in records {
+        for idx in order {
+            let rec = &mut records[idx];
             let slice = &staging_raw[rec.raw_start..rec.raw_start + rec.raw_len];
             raw_data.extend_from_slice(slice);
-            match seq_type {
-                SeqType::Protein => {
-                    for &b in slice {
-                        enc_data.push(encode_aa(b));
-                    }
-                }
-                SeqType::Nucleotide => {
-                    for &b in slice {
-                        enc_data.push(encode_nt(b));
-                    }
-                }
-            }
-            ids.push(rec.id);
-            headers.push(rec.header);
+            ids.push(std::mem::take(&mut rec.id));
+            headers.push(std::mem::take(&mut rec.header));
             sample_ids.push(rec.sample_id);
             offsets.push(raw_data.len());
+        }
+
+        let mut enc_data = vec![0u8; total_len];
+        match seq_type {
+            SeqType::Protein => {
+                for (dst, &b) in enc_data.iter_mut().zip(raw_data.iter()) {
+                    *dst = encode_aa(b);
+                }
+            }
+            SeqType::Nucleotide => {
+                for (dst, &b) in enc_data.iter_mut().zip(raw_data.iter()) {
+                    *dst = encode_nt(b);
+                }
+            }
         }
 
         Ok(SeqDb {

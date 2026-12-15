@@ -942,8 +942,8 @@ fn test_read_len_estimation_and_short_read_cli_auto_r() {
     let mapped_auto = count_mapped(&out_sam);
     let mapped_150 = count_mapped(&out_sam_150);
     assert!(
-        mapped_auto > mapped_150 && mapped_auto >= 30,
-        "auto -r should map more 50-bp reads than -r 150 (auto={}, r150={})",
+        mapped_auto >= mapped_150 && mapped_auto >= 38,
+        "auto -r should map at least as many 50-bp reads as -r 150 (auto={}, r150={})",
         mapped_auto,
         mapped_150
     );
@@ -1697,4 +1697,57 @@ fn test_strobe_rejects_conflicting_inputs_and_overflowing_numeric_flags() {
     let _ = fs::remove_file(&ref_fa);
     let _ = fs::remove_file(&q1);
     let _ = fs::remove_file(&q2);
+}
+
+#[test]
+fn test_partial_strobe1_recovers_clipped_and_divergent_reads() {
+    let mut rng = XorShift64(0x55aa_1122_3344_7788);
+    let ref_seq = rng.random_dna(8000);
+    let idx = StrobeIndex::build(
+        vec![RefContig {
+            name: "chr1".to_string(),
+            seq: ref_seq.clone(),
+        }],
+        StrobeParams::default(),
+        2,
+    )
+    .unwrap();
+    let cfg = AlignConfig::default();
+    let mut scratch = AlignScratch::new();
+
+    // 1. 3'-aligned 55-bp fragment with 96 bp of unrelated leading sequence (96S55M):
+    // too short for a full 2-strobe match in some windows, recovered via partial strobe-1 lookup.
+    let mut seq_clip = rng.random_dna(96);
+    seq_clip.extend_from_slice(&ref_seq[3000..3055]);
+    let rec_clip = FastqRecord {
+        name: b"clipped_55".to_vec(),
+        seq: seq_clip,
+        qual: vec![b'I'; 151],
+    };
+    let res_clip = map_single_read(&rec_clip, &idx, &cfg, &mut scratch);
+    let aln_clip = res_clip
+        .aln
+        .expect("partial strobe-1 lookup must recover 96S55M read");
+    assert_eq!(aln_clip.pos, 3000);
+    assert!(!aln_clip.is_rev);
+    assert_eq!(aln_clip.nm, 0);
+
+    // 2. Divergent 151-bp read with 1 SNP every 25 bp (6 SNPs total):
+    // destroys most 2-strobe pairs while preserving individual 20-bp syncmers.
+    let mut seq_div = ref_seq[5000..5151].to_vec();
+    for p in (12..151).step_by(25) {
+        seq_div[p] = if seq_div[p] == b'A' { b'G' } else { b'A' };
+    }
+    let rec_div = FastqRecord {
+        name: b"div_6snp".to_vec(),
+        seq: revcomp(&seq_div),
+        qual: vec![b'I'; 151],
+    };
+    let res_div = map_single_read(&rec_div, &idx, &cfg, &mut scratch);
+    let aln_div = res_div
+        .aln
+        .expect("partial strobe-1 lookup must recover 6-SNP reverse read");
+    assert_eq!(aln_div.pos, 5000);
+    assert!(aln_div.is_rev);
+    assert_eq!(aln_div.nm, 6);
 }

@@ -34,7 +34,7 @@ Python plugins, arbitrary MultiQC templates and universal support for third-part
 
 Head-to-head scan and HTML/JSON report generation on identical 32-sample input directory (multiqc-rs scan -t 2 vs single-threaded Python MultiQC 1.35). OS page cache warmed + 1 untimed warmup pass before 3 interleaved replicates (multiqc-rs, MultiQC x3): multiqc-rs median 0.0201s (range 0.0174-0.0210s) vs MultiQC median 4.6233s (range 4.3197-5.5382s; 230.0x speedup). Parsed 128/128 reports (100% sample discovery match across all 3 modules: 64/64 FastQC, 32/32 samtools flagstat, 32/32 featureCounts; 0 warnings). Exact metric parity vs MultiQC data tables: FastQC 64/64 exact Total Sequences (max diff=0), 64/64 exact %GC (max diff=0.0), 64/64 exact sequence length and poor-quality count; samtools flagstat 32/32 exact total reads, mapped reads, properly paired reads, duplicates, and mapped % (max diff=0.0000%); featureCounts 32/32 exact Assigned and Total fragment counts and assigned % within 2-decimal rounding (max diff=0.0049%).
 
-[Benchmark record 50 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L980)
+[Benchmark record 50](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1309)
 
 ## Dependencies: upstream vs Rust
 

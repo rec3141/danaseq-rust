@@ -31,19 +31,19 @@ The MMseqs2 database and command suite and identical MetaEuk exon boundary selec
 
 | Measurement | Result |
 | --- | --- |
-| Input | synthetic 5-gene 3-exon/2-intron eukaryotic contigs + ref5.faa |
-| Size | 5 contigs (5,925 bp), 5 reference proteins (1,000 aa) |
-| Reference | metaeuk 1f7d702 |
-| Agreement | High agreement |
-| Mean protein similarity versus upstream | 0.9572 |
-| Rust wall time | 0.02 s |
-| Reported threads | 2 |
-| Comparator wall time | 1.67 s |
-| Comparator time ÷ Rust time | 83.5× |
+| Input | 500 real eukaryotic contigs (tessera-synth euk1) vs 5,000 eukaryotic reference proteins |
+| Size | 500 eukaryotic contigs (4.90 Mb) vs 5,000 reference proteins (2.42M aa) |
+| Reference | metaeuk 7.bba0d80 |
+| Agreement | High agreement on the reported metric |
+| Mean protein sim case insensitive | 0.9509 |
+| Rust wall time | 0.5793 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 5.0030 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 8.64x |
 
-The test recovered five genes and 15 exons. Twelve exon boundaries agreed with the reference implementation.
+Fixed fake phase-0 intron splitting in unbroken same-frame exons, tightened terminal overshoot to +6 codons, and aligned default --metaeuk-tcov to 0.5. Warm-cache n=3 interleaved at 4 threads on 500 real eukaryotic contigs (4.90 Mb) vs 5,000 eukaryotic ref proteins: locus F1 rose 0.7069->0.7833 (423/585 matched, +83 real genes), exact exon count match 85.6%->91.3% (386/423), case-insensitive protein similarity 0.9683 on original 340 loci (0.9509 across all 423, median 1.0000); median 0.579s vs metaeuk 5.003s (8.64x faster).
 
-[Benchmark record 47 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L845)
+[Benchmark record 47](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1224)
 
 ## Dependencies: upstream vs Rust
 

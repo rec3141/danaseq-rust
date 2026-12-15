@@ -463,92 +463,381 @@ impl FastaReader {
     }
 }
 
+#[inline]
+fn find_newline(buf: &[u8]) -> Option<usize> {
+    #[cfg(target_endian = "little")]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+        let mut i = 0;
+        let len = buf.len();
+        while i + 8 <= len {
+            let word = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
+            let x = word ^ NL;
+            let has = x.wrapping_sub(LO) & !x & HI;
+            if has != 0 {
+                return Some(i + ((has.trailing_zeros() >> 3) as usize));
+            }
+            i += 8;
+        }
+        while i < len {
+            if buf[i] == b'\n' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        buf.iter().position(|&b| b == b'\n')
+    }
+}
+
+enum FastqSource {
+    Plain(BufReader<File>),
+    Gzip(BufReader<GzReader>),
+}
+
+impl FastqSource {
+    #[inline(always)]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match self {
+            Self::Plain(r) => r.fill_buf(),
+            Self::Gzip(r) => r.fill_buf(),
+        }
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, amt: usize) {
+        match self {
+            Self::Plain(r) => r.consume(amt),
+            Self::Gzip(r) => r.consume(amt),
+        }
+    }
+}
+
+/// Flat contiguous buffer of single-end read sequences for zero-allocation batch reuse.
+pub struct SingleBatch {
+    pub data: Vec<u8>,
+    pub offsets: Vec<usize>,
+}
+
+impl SingleBatch {
+    pub fn with_capacity(batch_size: usize) -> Self {
+        let mut offsets = Vec::with_capacity(batch_size + 1);
+        offsets.push(0);
+        Self {
+            data: Vec::with_capacity(batch_size * 160),
+            offsets,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn seq(&self, i: usize) -> &[u8] {
+        &self.data[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+/// Flat contiguous buffer of paired-end read sequences for zero-allocation batch reuse.
+pub struct PairedBatch {
+    pub data1: Vec<u8>,
+    pub offsets1: Vec<usize>,
+    pub data2: Vec<u8>,
+    pub offsets2: Vec<usize>,
+}
+
+impl PairedBatch {
+    pub fn with_capacity(batch_size: usize) -> Self {
+        let mut offsets1 = Vec::with_capacity(batch_size + 1);
+        let mut offsets2 = Vec::with_capacity(batch_size + 1);
+        offsets1.push(0);
+        offsets2.push(0);
+        Self {
+            data1: Vec::with_capacity(batch_size * 160),
+            offsets1,
+            data2: Vec::with_capacity(batch_size * 160),
+            offsets2,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data1.clear();
+        self.offsets1.clear();
+        self.offsets1.push(0);
+        self.data2.clear();
+        self.offsets2.clear();
+        self.offsets2.push(0);
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets1.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn pair(&self, i: usize) -> (&[u8], &[u8]) {
+        (
+            &self.data1[self.offsets1[i]..self.offsets1[i + 1]],
+            &self.data2[self.offsets2[i]..self.offsets2[i + 1]],
+        )
+    }
+}
+
 /// Streaming FASTQ/FASTA sequence reader returning read nucleotide sequences.
 pub struct FastqReader {
-    reader: Box<dyn BufRead + Send>,
-    line_buf: Vec<u8>,
+    source: FastqSource,
 }
 
 impl FastqReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let reader = open_reader(path)?;
-        Ok(Self {
-            reader,
-            line_buf: Vec::with_capacity(512),
-        })
+        let p = path.as_ref();
+        let gz = is_gzip_file(p).map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
+        let source = if gz {
+            let r =
+                GzReader::open(p).map_err(|e| format!("Cannot open gzip {}: {e}", p.display()))?;
+            FastqSource::Gzip(BufReader::with_capacity(IO_BUF_SIZE, r))
+        } else {
+            let f = File::open(p).map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
+            FastqSource::Plain(BufReader::with_capacity(IO_BUF_SIZE, f))
+        };
+        Ok(Self { source })
+    }
+
+    #[inline(always)]
+    fn skip_line(&mut self, io_ctx: &str, eof_msg: &str) -> Result<(), String> {
+        let mut saw_any = false;
+        loop {
+            let buf = self
+                .source
+                .fill_buf()
+                .map_err(|e| format!("{io_ctx}: {e}"))?;
+            if buf.is_empty() {
+                if !saw_any {
+                    return Err(eof_msg.to_string());
+                }
+                return Ok(());
+            }
+            saw_any = true;
+            if let Some(nl) = find_newline(buf) {
+                self.source.consume(nl + 1);
+                return Ok(());
+            }
+            let n = buf.len();
+            self.source.consume(n);
+        }
+    }
+
+    /// Appends the next FASTQ record sequence onto `out_seq`, returning `false` at EOF.
+    #[inline]
+    pub fn next_seq_append(&mut self, out_seq: &mut Vec<u8>) -> Result<bool, String> {
+        // Line 1: header (`@...`), skipping blank lines without copying.
+        loop {
+            let buf = self
+                .source
+                .fill_buf()
+                .map_err(|e| format!("FASTQ header read error: {e}"))?;
+            if buf.is_empty() {
+                return Ok(false);
+            }
+            if let Some(nl) = find_newline(buf) {
+                let mut end = nl;
+                while end > 0 && buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if end == 0 {
+                    self.source.consume(nl + 1);
+                    continue;
+                }
+                let first = buf[0];
+                self.source.consume(nl + 1);
+                if first != b'@' {
+                    return Err(format!(
+                        "Expected FASTQ '@' header, found byte 0x{first:02x}"
+                    ));
+                }
+                break;
+            }
+            // Header spans a buffer boundary: scan chunks until newline/EOF.
+            let mut first_byte: Option<u8> = None;
+            let mut has_non_cr = false;
+            loop {
+                let chunk = self
+                    .source
+                    .fill_buf()
+                    .map_err(|e| format!("FASTQ header read error: {e}"))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if first_byte.is_none() {
+                    first_byte = Some(chunk[0]);
+                }
+                if let Some(nl) = find_newline(chunk) {
+                    if !has_non_cr && chunk[..nl].iter().any(|&b| b != b'\r') {
+                        has_non_cr = true;
+                    }
+                    self.source.consume(nl + 1);
+                    break;
+                }
+                if !has_non_cr && chunk.iter().any(|&b| b != b'\r') {
+                    has_non_cr = true;
+                }
+                let n = chunk.len();
+                self.source.consume(n);
+            }
+            if has_non_cr {
+                let first = first_byte.unwrap_or(0);
+                if first != b'@' {
+                    return Err(format!(
+                        "Expected FASTQ '@' header, found byte 0x{first:02x}"
+                    ));
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Line 2: sequence
+        let start_len = out_seq.len();
+        {
+            let buf = self
+                .source
+                .fill_buf()
+                .map_err(|e| format!("FASTQ sequence read error: {e}"))?;
+            if buf.is_empty() {
+                return Err("Truncated FASTQ record at sequence line".to_string());
+            }
+            if let Some(nl) = find_newline(buf) {
+                let mut end = nl;
+                while end > 0 && buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                out_seq.extend_from_slice(&buf[..end]);
+                self.source.consume(nl + 1);
+            } else {
+                loop {
+                    let chunk = self
+                        .source
+                        .fill_buf()
+                        .map_err(|e| format!("FASTQ sequence read error: {e}"))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if let Some(nl) = find_newline(chunk) {
+                        out_seq.extend_from_slice(&chunk[..nl]);
+                        self.source.consume(nl + 1);
+                        break;
+                    }
+                    out_seq.extend_from_slice(chunk);
+                    let n = chunk.len();
+                    self.source.consume(n);
+                }
+                while out_seq.len() > start_len
+                    && matches!(out_seq.last(), Some(b'\n' | b'\r'))
+                {
+                    out_seq.pop();
+                }
+            }
+        }
+
+        // Line 3: `+` separator
+        self.skip_line("FASTQ '+' read error", "Truncated FASTQ record at '+' line")?;
+
+        // Line 4: quality scores
+        self.skip_line(
+            "FASTQ quality read error",
+            "Truncated FASTQ record at quality line",
+        )?;
+
+        Ok(true)
     }
 
     /// Reads the next FASTQ record sequence into `out_seq`, returning `false` at EOF.
     #[inline]
     pub fn next_seq(&mut self, out_seq: &mut Vec<u8>) -> Result<bool, String> {
-        // Line 1: header (`@...`)
-        loop {
-            self.line_buf.clear();
-            let n = self
-                .reader
-                .read_until(b'\n', &mut self.line_buf)
-                .map_err(|e| format!("FASTQ header read error: {e}"))?;
-            if n == 0 {
-                return Ok(false);
-            }
-            trim_bytes_end(&mut self.line_buf);
-            if !self.line_buf.is_empty() {
+        out_seq.clear();
+        self.next_seq_append(out_seq)
+    }
+
+    /// Reads up to `batch_size` sequences into a flat `SingleBatch`.
+    pub fn read_single_batch_flat(
+        &mut self,
+        batch: &mut SingleBatch,
+        batch_size: usize,
+    ) -> Result<usize, String> {
+        batch.clear();
+        while batch.len() < batch_size {
+            if !self.next_seq_append(&mut batch.data)? {
                 break;
             }
+            batch.offsets.push(batch.data.len());
         }
-        if self.line_buf[0] != b'@' {
-            return Err(format!(
-                "Expected FASTQ '@' header, found byte 0x{:02x}",
-                self.line_buf[0]
-            ));
-        }
-
-        // Line 2: sequence
-        out_seq.clear();
-        let n = self
-            .reader
-            .read_until(b'\n', out_seq)
-            .map_err(|e| format!("FASTQ sequence read error: {e}"))?;
-        if n == 0 {
-            return Err("Truncated FASTQ record at sequence line".to_string());
-        }
-        trim_bytes_end(out_seq);
-
-        // Line 3: `+` separator
-        self.line_buf.clear();
-        let n = self
-            .reader
-            .read_until(b'\n', &mut self.line_buf)
-            .map_err(|e| format!("FASTQ '+' read error: {e}"))?;
-        if n == 0 {
-            return Err("Truncated FASTQ record at '+' line".to_string());
-        }
-
-        // Line 4: quality scores
-        self.line_buf.clear();
-        let n = self
-            .reader
-            .read_until(b'\n', &mut self.line_buf)
-            .map_err(|e| format!("FASTQ quality read error: {e}"))?;
-        if n == 0 {
-            return Err("Truncated FASTQ record at quality line".to_string());
-        }
-
-        Ok(true)
+        Ok(batch.len())
     }
 
     /// Reads up to `batch_size` sequences into `batch`.
     pub fn read_batch(&mut self, batch: &mut Vec<Vec<u8>>, batch_size: usize) -> Result<usize, String> {
         batch.clear();
-        let mut seq = Vec::with_capacity(200);
         while batch.len() < batch_size {
-            if !self.next_seq(&mut seq)? {
+            let mut seq = Vec::with_capacity(200);
+            if !self.next_seq_append(&mut seq)? {
                 break;
             }
-            batch.push(std::mem::take(&mut seq));
+            batch.push(seq);
         }
         Ok(batch.len())
     }
+}
+
+/// Reads paired batches of up to `batch_size` read pairs into a flat `PairedBatch`.
+pub fn read_paired_batch_flat(
+    r1: &mut FastqReader,
+    r2: &mut FastqReader,
+    batch: &mut PairedBatch,
+    batch_size: usize,
+) -> Result<usize, String> {
+    batch.clear();
+    while batch.len() < batch_size {
+        let ok1 = r1.next_seq_append(&mut batch.data1)?;
+        let ok2 = r2.next_seq_append(&mut batch.data2)?;
+        match (ok1, ok2) {
+            (true, true) => {
+                batch.offsets1.push(batch.data1.len());
+                batch.offsets2.push(batch.data2.len());
+            }
+            (false, false) => break,
+            _ => {
+                return Err(
+                    "Paired FASTQ files have different numbers of records".to_string()
+                );
+            }
+        }
+    }
+    Ok(batch.len())
 }
 
 /// Reads paired batches of up to `batch_size` read pairs from R1 and R2 readers.
@@ -559,14 +848,14 @@ pub fn read_paired_batch(
     batch_size: usize,
 ) -> Result<usize, String> {
     batch.clear();
-    let mut s1 = Vec::with_capacity(200);
-    let mut s2 = Vec::with_capacity(200);
     while batch.len() < batch_size {
-        let ok1 = r1.next_seq(&mut s1)?;
-        let ok2 = r2.next_seq(&mut s2)?;
+        let mut s1 = Vec::with_capacity(200);
+        let mut s2 = Vec::with_capacity(200);
+        let ok1 = r1.next_seq_append(&mut s1)?;
+        let ok2 = r2.next_seq_append(&mut s2)?;
         match (ok1, ok2) {
             (true, true) => {
-                batch.push((std::mem::take(&mut s1), std::mem::take(&mut s2)));
+                batch.push((s1, s2));
             }
             (false, false) => break,
             _ => {

@@ -20,18 +20,19 @@ A full implementation of each upstream classifier, their entire model collection
 
 | Measurement | Result |
 | --- | --- |
-| Input | 95 polar41_bins contigs + 3 viral + 2 plasmid contigs (geniceii) |
-| Size | 100 contigs, 3,379,678 bp |
-| Reference | Labeled fixture |
-| Agreement | Different algorithm |
-| Mge spikein recall | 1.0000 |
-| Rust wall time | 2.62 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | 150 real contigs: 50 polar circular viral contigs + 50 RefSeq PLSDB plasmids + 50 polar bacterial MAG chromosomal contigs |
+| Size | 150 contigs (5.25 Mb) for classify; 50 viral contigs (1.60 Mb) for CheckV |
+| Reference | genomad 1.13.0 + checkv 1.1.1 |
+| Agreement | Different algorithm / stage scope |
+| Genomad 3class agreement pct | 87.33 |
+| Rust wall time | 1.6391 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 8 |
+| Upstream wall time | 162.6216 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 99.21x |
 
-Recall measures recovery of the labeled additions. It does not measure precision across the full sample.
+Matched 8-thread warm-cache n=2 interleaved runs to full completion on 150 real viral/plasmid/chromosome contigs (5.25 Mb): combined median 1.6391s vs geNomad 1.13.0 + CheckV 1.1.1 162.6216s (99.2x faster). Ground-truth audit showed mge-scan-rs classify is more accurate than geNomad (93.33% [140/150] vs 84.67% [127/150]; 88.0% H2H 3-class agreement, 39/39 geNomad virus recall). Fixed CheckV HMM weighting/median de-skewing & flanking-host provirus gate: CheckV exact tier 52% (within-1-tier 88%), HMM_mid MAE cut 19.87->13.97 pp (r=0.562->0.677), false provirus trims cut 6->1 (checkv subcommand 0.503s vs 47.671s = 94.8x faster).
 
-[Benchmark record 48 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L863)
+[Benchmark record 48](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1253)
 
 ## Dependencies: upstream vs Rust
 

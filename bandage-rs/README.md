@@ -32,19 +32,19 @@ Interactive Qt editing, GUI selections and pixel-identical Bandage layouts.
 
 | Measurement | Result |
 | --- | --- |
-| Input | Synthetic 20-node, 20-edge GFA v1.0 (103,307 bp, 55M overlaps, 2 connected components, 1 simple bubble, 3 dead ends) |
-| Size | 20 nodes, 20 edges, 103,307 bp |
+| Input | Realistic multi-component bacterial metagenome GFA v1.0 assembly graph (real Polar DNA sequences, 55M overlaps, bubbles, branches, dead ends, DP:f:/KC:i: tags) |
+| Size | 5,000 nodes, 7,500 edges, 25,003,126 bp (25.32 MB GFA) |
 | Reference | Bandage v0.8.1 (Bandage) |
 | Agreement | Exact on the reported metric |
-| Topology and reduction match (%) | 100.00 |
-| Rust wall time | 0.0017 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.0087 s |
-| Comparator time ÷ Rust time | 5.12× |
+| Topology core exact match pct | 100.00 |
+| Rust wall time | 0.1097 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 1 |
+| Upstream wall time | 0.4442 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 4.05x |
 
-The match covers topology counts and subgraph reduction. It says nothing about SVG layout.
+Interleaved n=3 replicates at 1 thread (bandage-rs info --threads 1 vs QT_QPA_PLATFORM=offscreen Bandage info) after OS page-cache warming and 1 warm-up pass: median 0.1097s vs 0.4442s (4.05x). Exact 11/11 match on core Bandage info statistics: node_count=5000, edge_count=7500, overlap=55..55 bp, total_length=25003126 bp, dead_ends=618 (6.18%), connected_components=117, largest_component=855987 bp, N50=6406 bp, median_depth=41.40x. Total length no overlaps differed slightly by overlap-deduplication convention on branching hubs (24590626 vs 24728126 bp).
 
-[Benchmark record 3 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L53)
+[Benchmark record 3](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L65)
 
 ## Dependencies: upstream vs Rust
 

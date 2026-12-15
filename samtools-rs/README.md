@@ -42,19 +42,19 @@ CRAM, CSI index creation, mpileup, markdup and a separate depth subcommand.
 
 | Measurement | Result |
 | --- | --- |
-| Input | Synthetic paired BAM on 10 real polar contigs (contigs10.fasta) |
-| Size | 2,000 alignments (1,000 pairs) |
+| Input | 500,000 real Polar PE alignments (ERR10878205 on 27.2 Mb assembly; sort + flagstat + coverage) |
+| Size | 500,000 alignments (43 MB unsorted BAM, 16,905 reference contigs) |
 | Reference | samtools (samtools 1.19.2) |
 | Agreement | Exact on the reported metric |
 | Tested subcommand exact rate | 1.0000 |
-| Rust wall time | 0.02 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.09 s |
-| Comparator time ÷ Rust time | 4.5× |
+| Rust wall time | 0.9790 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.2642 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.29x |
 
-The comparison covered view, sort, index, flagstat, coverage and faidx.
+samtools 1.19.2 (-@ 4 on sort and flagstat; single-threaded coverage as upstream coverage has no -@ flag). All 3/3 subcommands exact: sort (500,000/500,000 coordinate-sorted records; 0.6956s vs 0.9506s), flagstat (byte-identical; 0.0618s vs 0.0538s), coverage (byte-identical across all 16,905 contigs; 0.2204s vs 0.2708s).
 
-[Benchmark record 63 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1133)
+[Benchmark record 63](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1642)
 
 ## Dependencies: upstream vs Rust
 

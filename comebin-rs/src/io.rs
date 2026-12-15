@@ -410,6 +410,9 @@ pub fn read_markers(
 
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
     if is_hmmer {
+        // Retain the highest-scoring marker hit per protein so a single ORF cannot be
+        // double-counted across paralogous marker families.
+        let mut best_per_protein: HashMap<String, (String, String, f64, f64)> = HashMap::new();
         for line in text.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
@@ -426,6 +429,10 @@ pub fn read_markers(
             if evalue > 1e-5 {
                 continue;
             }
+            let score: f64 = fields
+                .get(5)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
             let target = fields[0];
             let contig = resolve_hmmer_target_to_contig(target, known_contigs);
             let acc = fields[3];
@@ -434,9 +441,48 @@ pub fn read_markers(
             } else {
                 fields[2]
             };
-            if !contig.is_empty() && !marker.is_empty() {
-                out.entry(contig).or_default().insert(marker.to_string());
+            if contig.is_empty() || marker.is_empty() {
+                continue;
             }
+            match best_per_protein.get_mut(target) {
+                Some(prev) => {
+                    let better = score > prev.2 + 1e-9
+                        || ((score - prev.2).abs() <= 1e-9
+                            && (evalue < prev.3
+                                || (evalue == prev.3 && marker < prev.1.as_str())));
+                    if better {
+                        *prev = (contig, marker.to_string(), score, evalue);
+                    }
+                }
+                None => {
+                    best_per_protein.insert(
+                        target.to_string(),
+                        (contig, marker.to_string(), score, evalue),
+                    );
+                }
+            }
+        }
+
+        // Drop weak paralogous tail hits within each marker family when the family has
+        // strong full-length hits (bitscore >= 60).
+        let mut max_score_by_marker: HashMap<&str, f64> = HashMap::new();
+        for (_, marker, score, _) in best_per_protein.values() {
+            let e = max_score_by_marker.entry(marker.as_str()).or_insert(0.0);
+            if *score > *e {
+                *e = *score;
+            }
+        }
+        for (contig, marker, score, _) in &best_per_protein.values().cloned().collect::<Vec<_>>() {
+            let max_sc = max_score_by_marker
+                .get(marker.as_str())
+                .copied()
+                .unwrap_or(0.0);
+            if max_sc >= 60.0 && *score < 0.30 * max_sc {
+                continue;
+            }
+            out.entry(contig.clone())
+                .or_default()
+                .insert(marker.clone());
         }
     } else {
         for line in text.lines() {

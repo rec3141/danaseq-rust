@@ -22,19 +22,19 @@ The MMseqs2 database format and its complete iterative search and alignment comm
 
 | Measurement | Result |
 | --- | --- |
-| Input | err15799235_orfcall_v02.faa (first 1,000 proteins) |
-| Size | 1,000 proteins (465,865 bytes) |
-| Reference | mmseqs easy-linclust |
-| Agreement | Exact on the reported metric |
-| Exact cluster partition fraction | 1.0000 |
-| Rust wall time | 0.01 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.15 s |
-| Comparator time ÷ Rust time | 15× |
+| Input | Real Polar MAG proteins (first 50,000 proteins from 70-MAG Polar atlas) |
+| Size | 50,000 proteins (16.06M aa, 19.6 MB FASTA) |
+| Reference | mmseqs easy-linclust (MMseqs2 18.8cc5c) |
+| Agreement | Near-exact on the reported metric |
+| Exact cluster partition fraction | 0.9983 |
+| Rust wall time | 0.3312 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.3571 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 4.1x |
 
-All 999 clusters matched for the tested 90% identity and 80% coverage settings.
+Optimized zero-dependency linclust-rs (X-drop Kadane ungapped filter cutting Gotoh calls 59,977->5,993 and DP cells 1.64B->144M, adaptive Murphy-13 k-mers, fused parallel 256-way radix k-mer bucketing): 100% bit-identical clusters to baseline and across t=1/t=4. Warm-cache n=3 interleaved at 4 threads on 50,000 real Polar proteins (--min-seq-id 0.9 -c 0.8): median 0.3312s vs mmseqs easy-linclust 1.3571s (4.10x faster); 49,384/49,470 (99.83%) exact cluster partition match, ARI=0.9480.
 
-[Benchmark record 38 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L683)
+[Benchmark record 38](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L988)
 
 ## Dependencies: upstream vs Rust
 

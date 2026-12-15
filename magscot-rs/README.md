@@ -32,19 +32,19 @@ The full dRep comparison pipeline, all-vs-all alignment of every genome pair and
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn 4-binner consensus (comebin-rs, maxbin-rs, vamb-rs, lorbin-rs) |
-| Size | 7.50 Mb (542 contigs, 36 input bins, 311 GTDBtk HMM hits) |
+| Input | Polar ERR10878205 4-binner consensus (metabat, semibin, vamb-rs, maxbin-rs) |
+| Size | 27.21 Mb (16,905 contigs >= 1 kb; 36 input bins, 6,688 contig-to-bin assignments, 1,059 GTDBtk rel207 HMM hits) |
 | Reference | MAGScoT (danaSeq magscot.py) |
-| Agreement | Exact on the reported metric |
-| Adjusted Rand index versus upstream | 1.0000 |
-| Rust wall time | 0.003 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.311 s |
-| Comparator time ÷ Rust time | 103.67× |
+| Agreement | High agreement on the reported metric |
+| Ari vs upstream | 0.9754 |
+| Rust wall time | 0.0210 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 0.4264 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 20.3x |
 
-Both runs selected the same four bins given the same inputs. The timing is for consensus refinement.
+Kept as-is: shared-contig ARI is 1.0000 (3,073/3,073 exact) and the 79-contig iteration-2 merge difference improves bin 1 biological quality (+3 unique SCGs, 0 duplicate SCGs).
 
-[Benchmark record 44 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L791)
+[Benchmark record 44](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1148)
 
 ## Dependencies: upstream vs Rust
 

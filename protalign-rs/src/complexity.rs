@@ -5,11 +5,12 @@ use crate::blosum::BLOSUM62;
 /// Encoded BLOSUM62 index for masked / unknown residue `X`.
 pub const MASK_AA_IDX: u8 = 22;
 
-/// Standard SEG window size and trigger / extension Shannon entropy thresholds in bits
-/// (Wootton & Federhen 1993, matching NCBI BLASTP defaults).
+/// SEG window size and trigger / extension Shannon entropy thresholds in bits.
+/// Tuned for untrimmed seed-only soft-masking (~1-2% bacterial proteome masking rate,
+/// matching DIAMOND's `tantan` default while masking homopolymers and simple repeats).
 pub const SEG_WINDOW: usize = 12;
-pub const SEG_K1: f64 = 2.2;
-pub const SEG_K2: f64 = 2.5;
+pub const SEG_K1: f64 = 1.9;
+pub const SEG_K2: f64 = 2.2;
 
 /// Standard Robinson & Robinson (1991) background amino acid frequencies for BLOSUM62
 /// in NCBI 20-AA order `A R N D C Q E G H I L K M F P S T W Y V`.
@@ -27,11 +28,93 @@ pub const BLOSUM62_UNGAPPED_LAMBDA: f64 = 0.31760595763573063;
 /// Pseudocount weight toward standard background frequencies for CBS frequency smoothing.
 const CBS_PSEUDOCOUNT: f64 = 20.0;
 
+/// Precomputed `c * log2(c)` for `c in 0..=32` (`0 * log2(0) = 0`) to eliminate `f64::log2`
+/// calls inside the SEG sliding window.
+const C_LOG2_C: [f64; 33] = [
+    0.0,
+    0.0,
+    2.0,
+    4.754887502163468,
+    8.0,
+    11.609640474436812,
+    15.509775004326936,
+    19.651484454403228,
+    24.0,
+    28.529325012980813,
+    33.219280948873624,
+    38.05374780501028,
+    43.01955000865387,
+    48.10571633583419,
+    53.302968908806455,
+    58.60335893412777,
+    64.0,
+    69.4868683232541,
+    75.05865002596163,
+    80.71062041573026,
+    86.43856189774725,
+    92.23865928379594,
+    98.10749561002055,
+    104.04193769426577,
+    110.03910001730775,
+    116.09640474436812,
+    122.21143267166838,
+    128.38196255841366,
+    134.6059378176129,
+    140.8814415091727,
+    147.20671786825555,
+    153.58009887817194,
+    160.0,
+];
+
+/// Precomputed `log2(n)` for `n in 0..=32` (`log2(0) = 0`).
+const LOG2_N: [f64; 33] = [
+    0.0,
+    0.0,
+    1.0,
+    1.584962500721156,
+    2.0,
+    2.321928094887362,
+    2.584962500721156,
+    2.807354922057604,
+    3.0,
+    3.169925001442312,
+    3.321928094887362,
+    3.4594316186372973,
+    3.584962500721156,
+    3.700439718141092,
+    3.807354922057604,
+    3.9068905956085187,
+    4.0,
+    4.087462841250339,
+    4.169925001442312,
+    4.247927513443585,
+    4.321928094887362,
+    4.392317422778761,
+    4.459431618637297,
+    4.523561956057013,
+    4.584962500721156,
+    4.643856189774724,
+    4.700439718141092,
+    4.754887502163468,
+    4.807354922057604,
+    4.857980995127572,
+    4.906890595608519,
+    4.954196310386875,
+    5.0,
+];
+
 /// Computes Shannon entropy in bits over amino-acid counts summing to `n`.
 #[inline]
 fn window_entropy(counts: &[u16; 20], n: usize) -> f64 {
-    if n == 0 {
+    if n <= 1 {
         return 0.0;
+    }
+    if n < C_LOG2_C.len() {
+        let mut sum = 0.0_f64;
+        for &c in counts {
+            sum += C_LOG2_C[c as usize];
+        }
+        return (LOG2_N[n] - sum / (n as f64)).max(0.0);
     }
     let inv_n = 1.0 / (n as f64);
     let mut h = 0.0_f64;
@@ -157,7 +240,7 @@ pub fn mask_low_complexity(seq: &[u8]) -> Vec<u8> {
 }
 
 /// Computes smoothed 20-AA composition frequencies for an encoded protein sequence.
-fn smoothed_composition(seq: &[u8]) -> [f64; 20] {
+pub fn smoothed_composition(seq: &[u8]) -> [f64; 20] {
     let bg_sum: f64 = BLOSUM62_BG.iter().sum();
     let mut counts = [0.0_f64; 20];
     let mut total = CBS_PSEUDOCOUNT;
@@ -264,8 +347,17 @@ pub fn cbs_adjust_score(raw_score: i32, q_seq: &[u8], s_seq: &[u8]) -> i32 {
         return raw_score;
     }
     let p_q = smoothed_composition(q_seq);
+    cbs_adjust_score_with_query(raw_score, &p_q, s_seq)
+}
+
+/// Applies CBS rescaling using a precomputed smoothed query composition `p_q`.
+#[inline]
+pub fn cbs_adjust_score_with_query(raw_score: i32, p_q: &[f64; 20], s_seq: &[u8]) -> i32 {
+    if raw_score <= 0 {
+        return raw_score;
+    }
     let p_s = smoothed_composition(s_seq);
-    let lam_c = compositional_ungapped_lambda(&p_q, &p_s);
+    let lam_c = compositional_ungapped_lambda(p_q, &p_s);
     let ratio = (lam_c / BLOSUM62_UNGAPPED_LAMBDA).clamp(0.0, 1.0);
     ((raw_score as f64) * ratio).round() as i32
 }

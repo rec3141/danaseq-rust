@@ -27,19 +27,19 @@ Kraken 2 hash.k2d indexes, Bracken abundance re-estimation and Kaiju maximum exa
 
 | Measurement | Result |
 | --- | --- |
-| Input | 5-genome custom DB (100 kb each from real Bacteria+Archaea polar MAGs) + 500 simulated 150-bp reads (1% error) |
-| Size | 5 genomes (500 kb) + 500 reads (75 kb) |
+| Input | 10-MAG custom Polar DB (25 Mb real Polar MAGs) + 100,000 real Polar Illumina reads (ERR15799235) |
+| Size | 10 Polar MAGs (24.45 Mb, 1896 contigs) + 100,000 reads (17.00 Mb) |
 | Reference | kraken2 (v2.1.3) |
-| Agreement | Exact on the reported metric |
-| Exact taxon ID agreement (%) | 100.00 |
-| Rust wall time | 0.0274 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.6976 s |
-| Comparator time ÷ Rust time | 25.46× |
+| Agreement | Near-exact on the reported metric |
+| Exact taxid agreement pct | 99.79 |
+| Rust wall time | 0.5694 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 3.8883 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 6.83x |
 
-All 500 taxonomic IDs matched both the reference output and known labels in the test.
+Interleaved n=3 benchmark (4 threads, page-cache warmed) on a 10-MAG real Polar DB (24.45 Mb) and 100,000 real Polar reads (ERR15799235). Exact per-read taxid agreement: 99,786/100,000 (99.79%); classified reads Rust=4,406 vs kraken2=4,380, with 4,274/4,298 (99.44%) exact taxid agreement on jointly classified reads. Build median: taxkmer-rs 0.3622s vs kraken2-build (--no-masking) 3.6444s (10.06x); Classify median: taxkmer-rs 0.2072s vs kraken2 0.2453s (1.18x); Combined build+classify median: 0.5694s vs 3.8883s (6.83x).
 
-[Benchmark record 69 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1241)
+[Benchmark record 69](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1805)
 
 ## Dependencies: upstream vs Rust
 

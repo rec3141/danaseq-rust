@@ -7,8 +7,9 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use crate::clans::checkm1_clan_competitor;
 use crate::json::{parse_marker_sets_json, stream_contig_markers_json};
-use crate::markers::{MarkerHit, MarkerModel};
+use crate::markers::{normalize_marker_name, MarkerHit, MarkerModel};
 
 #[link(name = "z")]
 extern "C" {
@@ -443,10 +444,14 @@ pub fn protein_id_to_contig(prot_id: &str) -> &str {
 
 #[derive(Debug, Clone, Copy)]
 struct HmmerProtHit {
-    marker_id: u16,
+    /// `Some(mid)` for target markers in the active model; `None` for non-marker Pfam clan competitors.
+    marker_id: Option<u16>,
+    /// Pfam clan ID when the hit is a Pfam model belonging to a known CheckM1 clan.
+    clan: Option<&'static str>,
     bitscore: f32,
     dom_score: f32,
     evalue: f64,
+    i_evalue: f64,
     /// Alignment coordinates `(ali_from, ali_to)` on the protein when parsed from `--domtblout`.
     ali_range: Option<(usize, usize)>,
 }
@@ -461,53 +466,57 @@ fn regions_overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool
     }
 }
 
-/// Resolves Pfam clan overlaps per protein across all vetted alignment intervals, keeping
-/// the highest-bitscore hit for each overlapping region within a Pfam clan (CheckM1
-/// `pfam.filterHitsFromSameClan`), then collapsing retained intervals to one hit per
-/// `(protein, marker)`.
+/// Resolves Pfam clan overlaps per protein across all vetted alignment intervals (including
+/// non-marker CheckM1 clan competitors), keeping the lowest-E-value hit for each overlapping
+/// region within a Pfam clan (CheckM1 `pfam.filterHitsFromSameClan`), then collapsing retained
+/// target-marker intervals to one hit per `(protein, marker)`.
 fn filter_pfam_clans_per_protein(
     by_prot: HashMap<String, Vec<HmmerProtHit>>,
-    model: &MarkerModel,
 ) -> Vec<(String, u16, f32)> {
     let mut kept_all = Vec::new();
     for (prot_id, mut hits) in by_prot {
         if hits.len() == 1 {
             let h = hits[0];
-            kept_all.push((prot_id, h.marker_id, h.bitscore));
+            if let Some(mid) = h.marker_id {
+                kept_all.push((prot_id, mid, h.bitscore));
+            }
             continue;
         }
-        // Highest full-sequence bitscore wins; break ties deterministically across all fields.
+        // Lowest full-sequence E-value (then domain i-Evalue) wins, matching CheckM1 `pfam.py`.
         hits.sort_by(|a, b| {
-            b.bitscore
-                .total_cmp(&a.bitscore)
-                .then_with(|| a.evalue.total_cmp(&b.evalue))
+            a.evalue
+                .total_cmp(&b.evalue)
+                .then_with(|| a.i_evalue.total_cmp(&b.i_evalue))
+                .then_with(|| b.bitscore.total_cmp(&a.bitscore))
                 .then_with(|| b.dom_score.total_cmp(&a.dom_score))
                 .then_with(|| a.marker_id.cmp(&b.marker_id))
                 .then_with(|| a.ali_range.cmp(&b.ali_range))
         });
 
-        let mut kept: Vec<(Option<&'static str>, HmmerProtHit)> = Vec::with_capacity(hits.len());
+        let mut kept: Vec<HmmerProtHit> = Vec::with_capacity(hits.len());
         for hit in hits {
-            let clan = model.pfam_clan(hit.marker_id);
-            let shadowed = if let Some(cl) = clan {
-                kept.iter().any(|&(k_clan, k_hit)| {
-                    k_clan == Some(cl)
-                        && k_hit.marker_id != hit.marker_id
+            let shadowed = if let Some(cl) = hit.clan {
+                kept.iter().any(|k_hit| {
+                    k_hit.clan == Some(cl)
+                        && (k_hit.marker_id != hit.marker_id || hit.marker_id.is_none())
                         && regions_overlap(hit.ali_range, k_hit.ali_range)
                 })
             } else {
                 false
             };
             if !shadowed {
-                kept.push((clan, hit));
+                kept.push(hit);
             }
         }
 
-        // Collapse multiple retained intervals of the same marker on one protein to its top score.
+        // Collapse multiple retained intervals of the same target marker on one protein to its top score.
         let mut best_by_marker: HashMap<u16, f32> = HashMap::new();
-        for (_, h) in kept {
+        for h in kept {
+            let Some(mid) = h.marker_id else {
+                continue;
+            };
             best_by_marker
-                .entry(h.marker_id)
+                .entry(mid)
                 .and_modify(|sc| {
                     if h.bitscore > *sc {
                         *sc = h.bitscore;
@@ -630,12 +639,13 @@ pub fn load_hmmer_tblout(
             && cols[9].parse::<usize>().is_ok()
             && cols[10].parse::<usize>().is_ok();
 
-        let (query_name, query_acc, evalue, full_score, dom_score, ali_cov, ali_range) =
+        let (query_name, query_acc, evalue, i_evalue, full_score, dom_score, ali_cov, ali_range) =
             if is_domtbl {
-                let (Ok(qlen), Ok(ev), Ok(sc), Ok(dsc), Ok(ali_from), Ok(ali_to)) = (
+                let (Ok(qlen), Ok(ev), Ok(sc), Ok(iev), Ok(dsc), Ok(ali_from), Ok(ali_to)) = (
                     cols[5].parse::<usize>(),
                     cols[6].parse::<f64>(),
                     cols[7].parse::<f64>(),
+                    cols[12].parse::<f64>(),
                     cols[13].parse::<f64>(),
                     cols[17].parse::<usize>(),
                     cols[18].parse::<usize>(),
@@ -651,6 +661,7 @@ pub fn load_hmmer_tblout(
                     cols[3],
                     cols[4],
                     ev,
+                    iev,
                     sc,
                     dsc,
                     cov,
@@ -664,45 +675,73 @@ pub fn load_hmmer_tblout(
                     .get(8)
                     .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or(sc);
-                (cols[2], cols[3], ev, sc, dsc, None, None)
+                (cols[2], cols[3], ev, ev, sc, dsc, None, None)
             };
 
-        // Resolve marker from either query accession or query name.
-        let mid = match model
+        // Resolve marker from either query accession or query name; otherwise retain vetted
+        // CheckM1 same-clan Pfam competitors so they shadow weaker overlapping marker hits.
+        let cand = if let Some(mid) = model
             .lookup_marker(query_acc)
             .or_else(|| model.lookup_marker(query_name))
         {
-            Some(id) => id,
-            None => continue,
-        };
-
-        if !model.vet_hmmer_hit(
-            mid,
-            evalue,
-            full_score,
-            dom_score,
-            ali_cov,
-            use_model_cutoffs,
-            max_evalue,
-            min_score,
-        ) {
+            if !model.vet_hmmer_hit(
+                mid,
+                evalue,
+                full_score,
+                dom_score,
+                ali_cov,
+                use_model_cutoffs,
+                max_evalue,
+                min_score,
+            ) {
+                continue;
+            }
+            HmmerProtHit {
+                marker_id: Some(mid),
+                clan: model.pfam_clan(mid),
+                bitscore: full_score as f32,
+                dom_score: dom_score as f32,
+                evalue,
+                i_evalue,
+                ali_range,
+            }
+        } else if use_model_cutoffs {
+            let norm_acc = if query_acc != "-" {
+                normalize_marker_name(query_acc)
+            } else {
+                normalize_marker_name(query_name)
+            };
+            let Some((clan, seq_min, dom_min)) = checkm1_clan_competitor(&norm_acc) else {
+                continue;
+            };
+            if let Some(cov) = ali_cov {
+                if cov < 0.3 {
+                    continue;
+                }
+            }
+            if full_score < seq_min || dom_score < dom_min {
+                continue;
+            }
+            HmmerProtHit {
+                marker_id: None,
+                clan: Some(clan),
+                bitscore: full_score as f32,
+                dom_score: dom_score as f32,
+                evalue,
+                i_evalue,
+                ali_range,
+            }
+        } else {
             continue;
-        }
-
-        let cand = HmmerProtHit {
-            marker_id: mid,
-            bitscore: full_score as f32,
-            dom_score: dom_score as f32,
-            evalue,
-            ali_range,
         };
+
         hits_by_prot
             .entry(target_prot.to_owned())
             .or_default()
             .push(cand);
     }
 
-    let clan_filtered = filter_pfam_clans_per_protein(hits_by_prot, model);
+    let clan_filtered = filter_pfam_clans_per_protein(hits_by_prot);
     Ok(merge_adjacent_orf_hits(
         clan_filtered
             .into_iter()
@@ -1180,5 +1219,36 @@ contigY_1\tUniRef100_D~PF00181\t50.0\t40\t20\t0\t1\t40\t1\t40\t1.0e-06\t25.0
             assert!(cc.iter().any(|h| h.marker_id == pf164));
             assert!(cc.iter().any(|h| h.marker_id == pf181));
         }
+    }
+
+    #[test]
+    fn test_non_marker_clan_competitor_shadows_marker_hit() {
+        let model = MarkerModel::embedded_checkm1();
+        let pf13603 = model.lookup_marker("PF13603").unwrap();
+        assert_eq!(model.pfam_clan(pf13603), Some("CL0039"));
+        assert!(checkm1_clan_competitor("PF00133").is_some());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "checkm_rs_clan_comp_{}.domtblout",
+            std::process::id()
+        ));
+        // PF00133 (non-marker CL0039 competitor) strongly overlaps PF13603 on ctgX_1 -> PF13603 shadowed.
+        // On ctgY_1, PF13603 has no overlapping CL0039 competitor -> PF13603 retained.
+        let content = "\
+ctgX_1  -  700  tRNA-synt_1   PF00133.17  601  1.1e-200  665.4  0.0  1  1  1.1e-200  1.1e-200  661.6  0.0  1  600   50  668   48  670  0.99  competitor
+ctgX_1  -  700  tRNA-synt_1g  PF13603.1   185  1.0e-10    39.0  0.0  1  1  1.0e-10   1.0e-10    34.3  0.0  1   60  286  343  280  348  0.90  shadowed_marker
+ctgY_1  -  250  tRNA-synt_1g  PF13603.1   185  1.5e-62   208.0  0.0  1  1  1.5e-62   1.5e-62   207.5  0.0  1  185   10  200    8  202  0.98  genuine_marker
+";
+        fs::write(&tmp, content).unwrap();
+        let hits = load_hmmer_tblout(&tmp, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(
+            !hits.contains_key("ctgX"),
+            "overlapping stronger CL0039 competitor PF00133 must shadow PF13603"
+        );
+        let cy = hits.get("ctgY").expect("ctgY genuine PF13603 must be kept");
+        assert_eq!(cy.len(), 1);
+        assert_eq!(cy[0].marker_id, pf13603);
     }
 }

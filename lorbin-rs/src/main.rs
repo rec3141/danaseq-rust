@@ -802,4 +802,52 @@ mod tests {
             ">50% ambiguous contig must remain unbinned"
         );
     }
+
+    #[test]
+    fn test_extreme_gc_genomes_cluster_cleanly() {
+        // Two 3 kb-fragmented genomes with strongly skewed GC (32% vs 67%) at matching depth
+        // must remain well-connected in the CLR kNN graph and separate cleanly into 2 bins.
+        let mut contigs = Vec::new();
+        let mut depth_map = HashMap::new();
+        for c in 0..80 {
+            let name_lo = format!("lo_gc_{}", c);
+            contigs.push(Contig {
+                name: name_lo.clone(),
+                seq: synth_dna(3_500, [0.34, 0.16, 0.16, 0.34], 101, 5000 + c as u64),
+            });
+            depth_map.insert(name_lo, (vec![10.0], vec![10.0]));
+
+            let name_hi = format!("hi_gc_{}", c);
+            contigs.push(Contig {
+                name: name_hi.clone(),
+                seq: synth_dna(3_500, [0.165, 0.335, 0.335, 0.165], 201, 9000 + c as u64),
+            });
+            depth_map.insert(name_hi, (vec![10.0], vec![10.0]));
+        }
+        let dt = DepthTable {
+            n_samples: 1,
+            has_var: true,
+            map: depth_map,
+            circular: HashSet::new(),
+        };
+        let ds = build_from_fasta(&contigs, Some(&dt), &HashSet::new(), 2, 42);
+        // Same-genome 67%-GC pair must have strong similarity well above the kNN gate (0.45).
+        assert!(
+            ds.comp_similarity(1, 3) > 0.55,
+            "same-genome 67%-GC similarity too low: {}",
+            ds.comp_similarity(1, 3)
+        );
+        // Cross-genome (32% vs 67% GC) pair must remain well below the gate.
+        assert!(
+            ds.comp_similarity(0, 1) < 0.25,
+            "cross-genome 32%-vs-67%-GC similarity too high: {}",
+            ds.comp_similarity(0, 1)
+        );
+        let markers = MarkerIndex::empty(ds.n_contigs);
+        let s1 = extract_chromosome_seeds(&ds, &markers, false);
+        let summary = run_stage2_and_finalize(&ds, &markers, s1, 200_000, 2, 42);
+        assert_eq!(summary.n_bins, 2, "expected 2 bins for 32%-GC and 67%-GC genomes");
+        let binned = summary.assignments.iter().filter(|a| a.is_some()).count();
+        assert!(binned >= 150, "expected >=150/160 contigs binned, got {}", binned);
+    }
 }

@@ -27,19 +27,19 @@ Bakta’s complete curated database and web service, identical feature identifie
 
 | Measurement | Result |
 | --- | --- |
-| Input | polar41_bins/binette_rs_0001.fa |
-| Size | 36 contigs, 1,303,308 bp |
-| Reference | Prodigal, ARAGORN, Barrnap and MinCED combined |
-| Agreement | High agreement |
-| Feature F1 | 0.9909 |
-| Rust wall time | 0.16 s |
-| Reported threads | 2 |
-| Comparator wall time | 4.11 s |
-| Comparator time ÷ Rust time | 25.69× |
+| Input | 10 real Polar MAGs (structural annotation: CDS, tRNA, tmRNA, rRNA, CRISPR) |
+| Size | 10 MAGs (4,035 contigs, 26.35 Mb) |
+| Reference | prodigal 2.6.3 + aragorn 1.2.41 + barrnap 0.9 + minced 0.4.2 (bakta 1.8.1 installed) |
+| Agreement | High agreement on the reported metric |
+| Feature f1 | 0.9715 |
+| Rust wall time | 1.0664 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 14.5106 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 13.61x |
 
-The comparator time adds four separate callers. Of 1,337 reference coding sequences, 1,320 shared a stop and 1,224 shared both ends. This was a component comparison.
+Tuned CDS initiation/partial-edge thresholds and added edge-truncated/wider-shift 5S rRNA scanning. Warm-cache n=3 interleaved at 4 threads on 10 real Polar MAGs (4,035 contigs, 26.35 Mb): feature F1 rose from 0.9681 to 0.9715 (27,727/28,458 CDS 3'-stop, 25,351 exact [+977], 10/10 = 100% rRNA, 7/7 tmRNA, 3/3 CRISPR, 302/315 linear Aragorn tRNA); median 1.066s vs 14.511s upstream (13.61x faster).
 
-[Benchmark record 2 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L35)
+[Benchmark record 2](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L36)
 
 ## Dependencies: upstream vs Rust
 

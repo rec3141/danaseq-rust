@@ -2,12 +2,14 @@ use std::io::Cursor;
 use std::path::Path;
 
 use hmmscan_rs::dp::{
-    bias_filter_bits, evaluate_hit_full, exp_pvalue, forward_score_fast, forward_score_scalar,
-    gumbel_inv_pvalue, gumbel_pvalue, msv_score, msv_score_scalar, segment_envelopes,
-    viterbi_score, viterbi_score_scalar, DpWorkspace, MsvOutcome,
+    bias_filter_bits, evaluate_hit_full, evaluate_hit_full_scalar, exp_pvalue, forward_score_fast,
+    forward_score_scalar, gumbel_inv_pvalue, gumbel_pvalue, msv_score, msv_score_scalar,
+    segment_envelopes, viterbi_score, viterbi_score_scalar, DpWorkspace, MsvOutcome,
 };
 use hmmscan_rs::fasta::ProteinDb;
-use hmmscan_rs::hmm::{parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG};
+use hmmscan_rs::hmm::{
+    load_profiles_parallel, parse_hmm_file, parse_hmm_reader, EvdStats, Profile, AA_BG,
+};
 use hmmscan_rs::search::{
     format_evalue, run_search, try_run_search, validate_cutoffs, write_tblout, CutoffMode,
     SearchConfig,
@@ -1268,6 +1270,206 @@ fn fasta_preserves_valid_ascii_id_when_description_has_invalid_utf8() {
     assert_eq!(db.id(1), "yy");
     assert_ne!(db.id(0), db.id(1));
     assert!(!db.id(0).is_empty());
+}
+
+#[test]
+fn wavefront_msv_large_model_and_avx2_stage3b_match_scalar() {
+    // 1. Verify AVX2 Stage 3b (`evaluate_hit_full`) matches scalar (`evaluate_hit_full_scalar`)
+    //    across exact, flanked, gapped, and tandem 2-domain hits with bias enabled & disabled.
+    let (biased_txt, cons) = synthetic_biased_hmm_text("AvxStage3b", "AVX001", 35.0, 45.0);
+    let models = parse_hmm_reader(Cursor::new(biased_txt.as_bytes())).unwrap();
+    let prof = Profile::from_model(&models[0], 0);
+    let faa = format!(
+        ">exact\n{}\n>flanked\n{}{}{}\n>gapped\n{}WWWWW{}\n>tandem\n{}{}{}{}{}\n",
+        cons,
+        "M".repeat(40),
+        cons,
+        "G".repeat(40),
+        &cons[..15],
+        &cons[15..],
+        "A".repeat(15),
+        cons,
+        "G".repeat(25),
+        cons,
+        "S".repeat(15),
+    );
+    let db = ProteinDb::from_reader(Cursor::new(faa.as_bytes())).unwrap();
+    let mut ws = DpWorkspace::new(prof.length);
+
+    for use_bias in [false, true] {
+        for idx in 0..db.len() {
+            let seq = db.seq(idx);
+            let ev_fast = evaluate_hit_full(&prof, seq, db.len(), use_bias, Some(35.0), &mut ws);
+            let ev_scal =
+                evaluate_hit_full_scalar(&prof, seq, db.len(), use_bias, Some(35.0), &mut ws);
+            assert!(
+                (ev_fast.raw_fwd_bits - ev_scal.raw_fwd_bits).abs() < 0.15,
+                "seq {} bias={} raw_fwd fast={:.3} vs scalar={:.3}",
+                db.id(idx),
+                use_bias,
+                ev_fast.raw_fwd_bits,
+                ev_scal.raw_fwd_bits
+            );
+            assert!(
+                (ev_fast.seq_score - ev_scal.seq_score).abs() < 0.25,
+                "seq {} bias={} seq_score fast={:.3} vs scalar={:.3}",
+                db.id(idx),
+                use_bias,
+                ev_fast.seq_score,
+                ev_scal.seq_score
+            );
+            assert!(
+                (ev_fast.seq_bias - ev_scal.seq_bias).abs() < 0.25,
+                "seq {} bias={} seq_bias fast={:.3} vs scalar={:.3}",
+                db.id(idx),
+                use_bias,
+                ev_fast.seq_bias,
+                ev_scal.seq_bias
+            );
+            assert!(
+                (ev_fast.dom_score - ev_scal.dom_score).abs() < 0.25,
+                "seq {} bias={} dom_score fast={:.3} vs scalar={:.3}",
+                db.id(idx),
+                use_bias,
+                ev_fast.dom_score,
+                ev_scal.dom_score
+            );
+            assert_eq!(
+                ev_fast.dom, ev_scal.dom,
+                "seq {} bias={} dom count fast={} vs scalar={}",
+                db.id(idx),
+                use_bias,
+                ev_fast.dom,
+                ev_scal.dom
+            );
+        }
+    }
+
+    // 2. Verify 4-row wavefront MSV (`q32 >= 9`, e.g. M = 330 -> q32 = 11) matches scalar MSV
+    //    across sequence lengths hitting every remainder `l % 4 in 0..4`.
+    let m = 330usize;
+    let mut big_hmm = String::new();
+    big_hmm.push_str("HMMER3/f [3.4 | Aug 2023]\nNAME  Big330\nACC   BG0330\nLENG  330\nALPH  amino\n");
+    big_hmm.push_str("GA    20.00 20.00\nTC    25.00 25.00\nNC    15.00 15.00\n");
+    big_hmm.push_str("STATS LOCAL MSV       -10.0000  0.71000\n");
+    big_hmm.push_str("STATS LOCAL VITERBI   -11.0000  0.71000\n");
+    big_hmm.push_str("STATS LOCAL FORWARD    -5.0000  0.71000\n");
+    big_hmm.push_str("HMM          A        C        D        E        F        G        H        I        K        L        M        N        P        Q        R        S        T        V        W        Y\n");
+    big_hmm.push_str("            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n");
+    let bg_line: String = AA_BG
+        .iter()
+        .map(|p| format!("{:.5}", -p.ln()))
+        .collect::<Vec<_>>()
+        .join("  ");
+    big_hmm.push_str(&format!("  COMPO   {}\n          {}\n", bg_line, bg_line));
+    big_hmm.push_str("          0.01005  5.29832  5.29832  0.69315  0.69315  0.00000        *\n");
+    for k in 1..=m {
+        let fav = (k * 7 + 3) % 20;
+        let mut probs = [0.0_f64; 20];
+        let mut sum = 0.0;
+        for a in 0..20 {
+            probs[a] = if a == fav { 0.70 } else { 0.30 * AA_BG[a] };
+            sum += probs[a];
+        }
+        let em_str: String = probs
+            .iter()
+            .map(|p| format!("{:.5}", -(p / sum).ln()))
+            .collect::<Vec<_>>()
+            .join("  ");
+        big_hmm.push_str(&format!("    {:>3}   {}      {} - - -\n", k, em_str, k));
+        big_hmm.push_str(&format!("          {}\n", bg_line));
+        if k < m {
+            big_hmm.push_str("          0.02020  4.60517  4.60517  0.69315  0.69315  0.51083  0.91629\n");
+        } else {
+            big_hmm.push_str("          0.00000        *        *  0.69315  0.69315  0.00000        *\n");
+        }
+    }
+    big_hmm.push_str("//\n");
+
+    let big_models = parse_hmm_reader(Cursor::new(big_hmm.as_bytes())).unwrap();
+    let big_prof = Profile::from_model(&big_models[0], 0);
+    assert_eq!(big_prof.q32, 11);
+    let mut big_ws = DpWorkspace::new(big_prof.length);
+
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    for &seq_len in &[1usize, 3, 4, 5, 17, 64, 101, 250] {
+        let mut s = String::with_capacity(seq_len);
+        for i in 0..seq_len {
+            let idx = if i >= 10 && i < 35 {
+                ((i - 10 + 1) * 7 + 3) % 20
+            } else {
+                (i * 13 + 5) % 20
+            };
+            s.push(AA[idx] as char);
+        }
+        let sdb = ProteinDb::from_reader(Cursor::new(format!(">s\n{}\n", s).into_bytes())).unwrap();
+        let seq = sdb.seq(0);
+        let msv_sc = msv_score_scalar(&big_prof, seq, &mut big_ws);
+        if let MsvOutcome::Score(msv_v) = msv_score(&big_prof, seq, &mut big_ws, 1e9) {
+            assert!(
+                (msv_v - msv_sc).abs() <= 1.5,
+                "M=330 L={} MSV wavefront={} vs scalar={}",
+                seq_len,
+                msv_v,
+                msv_sc
+            );
+        }
+        let vit_sc = viterbi_score_scalar(&big_prof, seq, &mut big_ws);
+        let vit_v = viterbi_score(&big_prof, seq, &mut big_ws);
+        assert!(
+            (vit_v - vit_sc).abs() < 1e-3,
+            "M=330 L={} Viterbi AVX2={} vs scalar={}",
+            seq_len,
+            vit_v,
+            vit_sc
+        );
+    }
+}
+
+#[test]
+fn load_profiles_parallel_matches_serial_and_validates_errors() {
+    let dir = std::env::temp_dir().join(format!("hmmscan_par_load_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Repeat 40 copies (~100 KB > 64 KB parallel threshold) to exercise multi-worker chunking.
+    let mut multi = String::new();
+    for i in 0..40 {
+        multi.push_str(&synthetic_hmm_text(
+            &format!("Mod{:02}", i),
+            &format!("PF{:05}.1", i),
+            15.0,
+            20.0,
+            10.0,
+        ));
+    }
+    let ok_path = dir.join("multi.hmm");
+    std::fs::write(&ok_path, &multi).unwrap();
+
+    let serial_models = parse_hmm_file(&ok_path).unwrap();
+    let serial_profs: Vec<Profile> = serial_models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Profile::from_model(m, i))
+        .collect();
+    let par_profs = load_profiles_parallel(&ok_path, 4).unwrap();
+    assert_eq!(par_profs.len(), serial_profs.len());
+    for (p, s) in par_profs.iter().zip(serial_profs.iter()) {
+        assert_eq!(p.index, s.index);
+        assert_eq!(p.name, s.name);
+        assert_eq!(p.acc, s.acc);
+        assert_eq!(p.length, s.length);
+        assert_eq!(p.em_lod, s.em_lod);
+        assert_eq!(p.t_mm, s.t_mm);
+    }
+
+    // Missing terminator in the middle must still fail in parallel mode.
+    let bad = multi.replacen("//\n", "", 1);
+    let bad_path = dir.join("bad.hmm");
+    std::fs::write(&bad_path, &bad).unwrap();
+    assert!(load_profiles_parallel(&bad_path, 4).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

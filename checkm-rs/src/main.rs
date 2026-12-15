@@ -1,6 +1,7 @@
 //! `checkm-rs`: zero-dependency pure-Rust fast MAG quality, contamination, strain heterogeneity,
 //! domain (`Bacteria`/`Archaea`/`Likely_Eukarya`), and MIMAG rRNA/tRNA completeness scorer.
 
+mod clans;
 mod io;
 mod json;
 mod markers;

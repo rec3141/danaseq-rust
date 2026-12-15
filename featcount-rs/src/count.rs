@@ -779,7 +779,140 @@ fn assign_pair(
         }
     }
 
-    assign_hits(raw_hits, agg_hits, weight, cfg, counts, summary);
+    assign_pair_hits(
+        ann,
+        ref_to_ann,
+        m1,
+        r2_ref,
+        r2_strand,
+        r2_blocks,
+        r2_clipped_fail,
+        raw_hits,
+        agg_hits,
+        weight,
+        cfg,
+        counts,
+        summary,
+    );
+}
+
+#[inline]
+fn mate_overlaps_gene(
+    ann: &Annotation,
+    ref_to_ann: &[Option<usize>],
+    ref_id: i32,
+    req_strand: Option<Strand>,
+    blocks: &[(u32, u32)],
+    gene_idx: u32,
+) -> bool {
+    if ref_id < 0 || (ref_id as usize) >= ref_to_ann.len() {
+        return false;
+    }
+    let Some(ann_cid) = ref_to_ann[ref_id as usize] else {
+        return false;
+    };
+    let gene = &ann.genes[gene_idx as usize];
+    if let Some(req) = req_strand {
+        if gene.strand != req {
+            return false;
+        }
+    }
+    let ivs = gene.intervals_on(ann_cid);
+    for &(bs, be) in blocks {
+        for &(is, ie) in ivs {
+            if bs < ie && is < be {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Aggregates raw paired-end fragment hits by `gene_idx` and applies `featureCounts` rules.
+///
+/// When multiple candidate genes overlap a paired-end fragment in default strict mode
+/// (`!largest_overlap && !allow_multi_overlap`), resolves ties by counting how many mates (1 or 2)
+/// overlap each candidate gene and assigning to the unique gene with the maximum mate votes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn assign_pair_hits(
+    ann: &Annotation,
+    ref_to_ann: &[Option<usize>],
+    m1: &PendingMate,
+    r2_ref: i32,
+    r2_strand: Option<Strand>,
+    r2_blocks: &[(u32, u32)],
+    r2_clipped_fail: bool,
+    raw_hits: &mut Vec<(u32, u32)>,
+    agg_hits: &mut Vec<(u32, u32)>,
+    weight: f64,
+    cfg: &CountConfig,
+    counts: &mut [f64],
+    summary: &mut CountSummary,
+) {
+    if raw_hits.is_empty() {
+        summary.unassigned_no_features += 1;
+        return;
+    }
+
+    aggregate_raw_hits(raw_hits, agg_hits, cfg.min_overlap);
+
+    match agg_hits.len() {
+        0 => {
+            summary.unassigned_no_features += 1;
+        }
+        1 => {
+            counts[agg_hits[0].0 as usize] += weight;
+            summary.assigned += 1;
+        }
+        _ => {
+            if cfg.largest_overlap || cfg.allow_multi_overlap {
+                resolve_multi_hits(agg_hits, weight, cfg, counts, summary);
+            } else {
+                let mut max_votes = 0u8;
+                let mut n_max = 0usize;
+                let mut winner = 0u32;
+                for &(gid, _) in agg_hits.iter() {
+                    let v1 = u8::from(
+                        !m1.clipped_fail
+                            && mate_overlaps_gene(
+                                ann,
+                                ref_to_ann,
+                                m1.ref_id,
+                                m1.required_strand,
+                                &m1.blocks,
+                                gid,
+                            ),
+                    );
+                    let v2 = u8::from(
+                        !r2_clipped_fail
+                            && mate_overlaps_gene(
+                                ann,
+                                ref_to_ann,
+                                r2_ref,
+                                r2_strand,
+                                r2_blocks,
+                                gid,
+                            ),
+                    );
+                    let votes = v1 + v2;
+                    if votes > max_votes {
+                        max_votes = votes;
+                        n_max = 1;
+                        winner = gid;
+                    } else if votes == max_votes {
+                        n_max += 1;
+                    }
+                }
+                if n_max == 1 && max_votes > 0 {
+                    counts[winner as usize] += weight;
+                    summary.assigned += 1;
+                } else {
+                    summary.unassigned_ambiguity += 1;
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -802,6 +935,85 @@ fn coalesce_blocks(blocks: &mut Vec<(u32, u32)>) {
     blocks.truncate(w + 1);
 }
 
+#[inline]
+fn aggregate_raw_hits(
+    raw_hits: &mut Vec<(u32, u32)>,
+    agg_hits: &mut Vec<(u32, u32)>,
+    min_overlap: u32,
+) {
+    agg_hits.clear();
+    if raw_hits.len() == 1 {
+        let (gid, ov) = raw_hits[0];
+        if ov >= min_overlap {
+            agg_hits.push((gid, ov));
+        }
+    } else {
+        raw_hits.sort_unstable_by_key(|&(gid, _)| gid);
+        let mut cur_gid = raw_hits[0].0;
+        let mut cur_ov = raw_hits[0].1;
+        for &(gid, ov) in &raw_hits[1..] {
+            if gid == cur_gid {
+                cur_ov = cur_ov.saturating_add(ov);
+            } else {
+                if cur_ov >= min_overlap {
+                    agg_hits.push((cur_gid, cur_ov));
+                }
+                cur_gid = gid;
+                cur_ov = ov;
+            }
+        }
+        if cur_ov >= min_overlap {
+            agg_hits.push((cur_gid, cur_ov));
+        }
+    }
+}
+
+#[inline]
+fn resolve_multi_hits(
+    agg_hits: &[(u32, u32)],
+    weight: f64,
+    cfg: &CountConfig,
+    counts: &mut [f64],
+    summary: &mut CountSummary,
+) {
+    if cfg.largest_overlap {
+        let max_ov = agg_hits.iter().map(|&(_, ov)| ov).max().unwrap_or(0);
+        let n_max = agg_hits.iter().filter(|&&(_, ov)| ov == max_ov).count();
+        if n_max == 1 {
+            let winner = agg_hits
+                .iter()
+                .find(|&&(_, ov)| ov == max_ov)
+                .unwrap()
+                .0;
+            counts[winner as usize] += weight;
+            summary.assigned += 1;
+        } else if cfg.allow_multi_overlap {
+            let per_gene = if cfg.fraction {
+                weight / (n_max as f64)
+            } else {
+                weight
+            };
+            for &(gid, ov) in agg_hits.iter() {
+                if ov == max_ov {
+                    counts[gid as usize] += per_gene;
+                }
+            }
+            summary.assigned += 1;
+        } else {
+            summary.unassigned_ambiguity += 1;
+        }
+    } else if cfg.allow_multi_overlap {
+        let k = agg_hits.len() as f64;
+        let per_gene = if cfg.fraction { weight / k } else { weight };
+        for &(gid, _) in agg_hits.iter() {
+            counts[gid as usize] += per_gene;
+        }
+        summary.assigned += 1;
+    } else {
+        summary.unassigned_ambiguity += 1;
+    }
+}
+
 /// Aggregates raw per-interval hits by `gene_idx`, filters by `min_overlap`, and applies assignment rules.
 #[inline]
 fn assign_hits(
@@ -817,31 +1029,7 @@ fn assign_hits(
         return;
     }
 
-    agg_hits.clear();
-    if raw_hits.len() == 1 {
-        let (gid, ov) = raw_hits[0];
-        if ov >= cfg.min_overlap {
-            agg_hits.push((gid, ov));
-        }
-    } else {
-        raw_hits.sort_unstable_by_key(|&(gid, _)| gid);
-        let mut cur_gid = raw_hits[0].0;
-        let mut cur_ov = raw_hits[0].1;
-        for &(gid, ov) in &raw_hits[1..] {
-            if gid == cur_gid {
-                cur_ov = cur_ov.saturating_add(ov);
-            } else {
-                if cur_ov >= cfg.min_overlap {
-                    agg_hits.push((cur_gid, cur_ov));
-                }
-                cur_gid = gid;
-                cur_ov = ov;
-            }
-        }
-        if cur_ov >= cfg.min_overlap {
-            agg_hits.push((cur_gid, cur_ov));
-        }
-    }
+    aggregate_raw_hits(raw_hits, agg_hits, cfg.min_overlap);
 
     match agg_hits.len() {
         0 => {
@@ -852,42 +1040,7 @@ fn assign_hits(
             summary.assigned += 1;
         }
         _ => {
-            if cfg.largest_overlap {
-                let max_ov = agg_hits.iter().map(|&(_, ov)| ov).max().unwrap_or(0);
-                let n_max = agg_hits.iter().filter(|&&(_, ov)| ov == max_ov).count();
-                if n_max == 1 {
-                    let winner = agg_hits
-                        .iter()
-                        .find(|&&(_, ov)| ov == max_ov)
-                        .unwrap()
-                        .0;
-                    counts[winner as usize] += weight;
-                    summary.assigned += 1;
-                } else if cfg.allow_multi_overlap {
-                    let per_gene = if cfg.fraction {
-                        weight / (n_max as f64)
-                    } else {
-                        weight
-                    };
-                    for &(gid, ov) in agg_hits.iter() {
-                        if ov == max_ov {
-                            counts[gid as usize] += per_gene;
-                        }
-                    }
-                    summary.assigned += 1;
-                } else {
-                    summary.unassigned_ambiguity += 1;
-                }
-            } else if cfg.allow_multi_overlap {
-                let k = agg_hits.len() as f64;
-                let per_gene = if cfg.fraction { weight / k } else { weight };
-                for &(gid, _) in agg_hits.iter() {
-                    counts[gid as usize] += per_gene;
-                }
-                summary.assigned += 1;
-            } else {
-                summary.unassigned_ambiguity += 1;
-            }
+            resolve_multi_hits(agg_hits, weight, cfg, counts, summary);
         }
     }
 }

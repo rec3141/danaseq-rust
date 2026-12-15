@@ -3,7 +3,7 @@
 
 use crate::index::StrobeIndex;
 use crate::seq::{revcomp_into, BASE_TO_2BIT};
-use crate::strobe::{extract_randstrobes, mix64, Randstrobe, Syncmer};
+use crate::strobe::{extract_open_syncmers, link_randstrobes, mix64, Randstrobe, Syncmer};
 
 /// Alignment scoring parameters (Strobealign 0.17.0 short-read defaults: A=2, B=8, O=12, E=1, L=10).
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +31,8 @@ impl Default for AlignConfig {
             min_score: 30,
             max_seed_occ: 500,
             soft_seed_occ: 50,
-            max_nams: 20,
-            band_half_width: 24,
+            max_nams: 24,
+            band_half_width: 16,
         }
     }
 }
@@ -96,11 +96,12 @@ pub struct Alignment {
     pub cigar: Vec<CigarOp>,
 }
 
-/// Raw randstrobe seed hit linking a read strobe to a reference occurrence.
+/// Raw randstrobe (weight=2) or partial strobe-1 (weight=1) seed hit.
 #[derive(Clone, Copy, Debug)]
 pub struct SeedHit {
     pub ref_id: u32,
     pub strand: u8,
+    pub weight: u8,
     pub q_start: u32,
     pub q_end: u32,
     pub r_start: u32,
@@ -139,6 +140,7 @@ impl Nam {
 pub struct AlignScratch {
     pub rc_seq: Vec<u8>,
     pub sync_buf: Vec<Syncmer>,
+    pub sync_rc_buf: Vec<Syncmer>,
     pub strobes_fwd: Vec<Randstrobe>,
     pub strobes_rc: Vec<Randstrobe>,
     pub hits: Vec<SeedHit>,
@@ -156,6 +158,7 @@ impl AlignScratch {
         Self {
             rc_seq: Vec::with_capacity(512),
             sync_buf: Vec::with_capacity(128),
+            sync_rc_buf: Vec::with_capacity(128),
             strobes_fwd: Vec::with_capacity(128),
             strobes_rc: Vec::with_capacity(128),
             hits: Vec::with_capacity(256),
@@ -194,36 +197,38 @@ pub fn find_nams(
     }
 
     revcomp_into(seq, &mut scratch.rc_seq);
-    extract_randstrobes(seq, &index.params, &mut scratch.sync_buf, &mut scratch.strobes_fwd);
-    extract_randstrobes(
-        &scratch.rc_seq,
-        &index.params,
-        &mut scratch.sync_buf,
-        &mut scratch.strobes_rc,
-    );
+    extract_open_syncmers(seq, &index.params, &mut scratch.sync_buf);
+    link_randstrobes(&scratch.sync_buf, &index.params, &mut scratch.strobes_fwd);
+    extract_open_syncmers(&scratch.rc_seq, &index.params, &mut scratch.sync_rc_buf);
+    link_randstrobes(&scratch.sync_rc_buf, &index.params, &mut scratch.strobes_rc);
 
     scratch.hits.clear();
     let hard_cap = cfg.max_seed_occ.max(index.filter_cutoff as usize);
     let soft_cap = cfg.soft_seed_occ.min(hard_cap);
+    let partial_cap = soft_cap.min(35);
 
-    // First pass: collect hits from low-multiplicity seeds (<= soft_cap) for speed and specificity.
+    // First pass: collect full randstrobe hits and partial strobe-1 fallback hits.
     let mut skipped_medium = false;
     collect_strand_hits(
         &scratch.strobes_fwd,
+        &scratch.sync_buf,
         0,
         k,
         index,
         soft_cap,
+        partial_cap,
         hard_cap,
         &mut scratch.hits,
         &mut skipped_medium,
     );
     collect_strand_hits(
         &scratch.strobes_rc,
+        &scratch.sync_rc_buf,
         1,
         k,
         index,
         soft_cap,
+        partial_cap,
         hard_cap,
         &mut scratch.hits,
         &mut skipped_medium,
@@ -231,8 +236,28 @@ pub fn find_nams(
 
     // If low-multiplicity seeds yielded few hits, expand medium-multiplicity seeds up to hard_cap.
     if skipped_medium && scratch.hits.len() < 4 {
-        collect_medium_hits(&scratch.strobes_fwd, 0, k, index, soft_cap, hard_cap, &mut scratch.hits);
-        collect_medium_hits(&scratch.strobes_rc, 1, k, index, soft_cap, hard_cap, &mut scratch.hits);
+        collect_medium_hits(
+            &scratch.strobes_fwd,
+            &scratch.sync_buf,
+            0,
+            k,
+            index,
+            soft_cap,
+            partial_cap,
+            hard_cap,
+            &mut scratch.hits,
+        );
+        collect_medium_hits(
+            &scratch.strobes_rc,
+            &scratch.sync_rc_buf,
+            1,
+            k,
+            index,
+            soft_cap,
+            partial_cap,
+            hard_cap,
+            &mut scratch.hits,
+        );
     }
 
     if scratch.hits.is_empty() {
@@ -245,69 +270,179 @@ pub fn find_nams(
 #[allow(clippy::too_many_arguments)]
 fn collect_strand_hits(
     strobes: &[Randstrobe],
+    syncmers: &[Syncmer],
     strand: u8,
     k: u32,
     index: &StrobeIndex,
     soft_cap: usize,
+    partial_cap: usize,
     hard_cap: usize,
     hits: &mut Vec<SeedHit>,
     skipped_medium: &mut bool,
 ) {
     for st in strobes {
-        let entries = index.query(st.hash);
-        let n = entries.len();
-        if n == 0 || n > hard_cap {
-            continue;
+        let (full, main) = index.query_full_and_main(st.hash);
+        if !full.is_empty() {
+            let n = full.len();
+            if n > hard_cap {
+                continue;
+            }
+            if n > soft_cap {
+                *skipped_medium = true;
+                continue;
+            }
+            let q_s = st.pos1;
+            let q_e = st.pos2 + k;
+            for e in full {
+                let r_s = e.pos1();
+                let r_e = e.pos2() + k;
+                hits.push(SeedHit {
+                    ref_id: e.ref_id(),
+                    strand: strand ^ e.strand(),
+                    weight: 2,
+                    q_start: q_s,
+                    q_end: q_e,
+                    r_start: r_s,
+                    r_end: r_e,
+                    diag: r_s as i32 - q_s as i32,
+                });
+            }
+        } else if !main.is_empty() {
+            let n = main.len();
+            if n > hard_cap {
+                continue;
+            }
+            if n > partial_cap {
+                *skipped_medium = true;
+                continue;
+            }
+            let q_s = st.pos1;
+            let q_e = q_s + k;
+            for e in main {
+                let r_s = e.pos1();
+                hits.push(SeedHit {
+                    ref_id: e.ref_id(),
+                    strand: strand ^ e.strand(),
+                    weight: 1,
+                    q_start: q_s,
+                    q_end: q_e,
+                    r_start: r_s,
+                    r_end: r_s + k,
+                    diag: r_s as i32 - q_s as i32,
+                });
+            }
         }
-        if n > soft_cap {
-            *skipped_medium = true;
-            continue;
-        }
-        let q_s = st.pos1;
-        let q_e = st.pos2 + k;
-        for e in entries {
-            let r_s = e.pos1();
-            let r_e = e.pos2() + k;
-            hits.push(SeedHit {
-                ref_id: e.ref_id(),
-                strand: strand ^ e.strand(),
-                q_start: q_s,
-                q_end: q_e,
-                r_start: r_s,
-                r_end: r_e,
-                diag: r_s as i32 - q_s as i32,
-            });
+    }
+
+    // Only query trailing syncmers (which lacked a strobe-2 partner) when randstrobe hits are sparse.
+    if hits.len() < 4 {
+        let tail_start = syncmers.len().saturating_sub(index.params.w_min);
+        for sync in &syncmers[tail_start..] {
+            let main = index.query_main(sync.hash);
+            let n = main.len();
+            if n == 0 || n > hard_cap {
+                continue;
+            }
+            if n > partial_cap {
+                *skipped_medium = true;
+                continue;
+            }
+            let q_s = sync.pos;
+            let q_e = q_s + k;
+            for e in main {
+                let r_s = e.pos1();
+                hits.push(SeedHit {
+                    ref_id: e.ref_id(),
+                    strand: strand ^ e.strand(),
+                    weight: 1,
+                    q_start: q_s,
+                    q_end: q_e,
+                    r_start: r_s,
+                    r_end: r_s + k,
+                    diag: r_s as i32 - q_s as i32,
+                });
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_medium_hits(
     strobes: &[Randstrobe],
+    syncmers: &[Syncmer],
     strand: u8,
     k: u32,
     index: &StrobeIndex,
     soft_cap: usize,
+    partial_cap: usize,
     hard_cap: usize,
     hits: &mut Vec<SeedHit>,
 ) {
     for st in strobes {
-        let entries = index.query(st.hash);
-        let n = entries.len();
-        if n <= soft_cap || n > hard_cap {
+        let (full, main) = index.query_full_and_main(st.hash);
+        if !full.is_empty() {
+            let n = full.len();
+            if n <= soft_cap || n > hard_cap {
+                continue;
+            }
+            let q_s = st.pos1;
+            let q_e = st.pos2 + k;
+            for e in full {
+                let r_s = e.pos1();
+                let r_e = e.pos2() + k;
+                hits.push(SeedHit {
+                    ref_id: e.ref_id(),
+                    strand: strand ^ e.strand(),
+                    weight: 2,
+                    q_start: q_s,
+                    q_end: q_e,
+                    r_start: r_s,
+                    r_end: r_e,
+                    diag: r_s as i32 - q_s as i32,
+                });
+            }
+        } else if !main.is_empty() {
+            let n = main.len();
+            if n <= partial_cap || n > hard_cap {
+                continue;
+            }
+            let q_s = st.pos1;
+            let q_e = q_s + k;
+            for e in main {
+                let r_s = e.pos1();
+                hits.push(SeedHit {
+                    ref_id: e.ref_id(),
+                    strand: strand ^ e.strand(),
+                    weight: 1,
+                    q_start: q_s,
+                    q_end: q_e,
+                    r_start: r_s,
+                    r_end: r_s + k,
+                    diag: r_s as i32 - q_s as i32,
+                });
+            }
+        }
+    }
+
+    let tail_start = syncmers.len().saturating_sub(index.params.w_min);
+    for sync in &syncmers[tail_start..] {
+        let main = index.query_main(sync.hash);
+        let n = main.len();
+        if n <= partial_cap || n > hard_cap {
             continue;
         }
-        let q_s = st.pos1;
-        let q_e = st.pos2 + k;
-        for e in entries {
+        let q_s = sync.pos;
+        let q_e = q_s + k;
+        for e in main {
             let r_s = e.pos1();
-            let r_e = e.pos2() + k;
             hits.push(SeedHit {
                 ref_id: e.ref_id(),
                 strand: strand ^ e.strand(),
+                weight: 1,
                 q_start: q_s,
                 q_end: q_e,
                 r_start: r_s,
-                r_end: r_e,
+                r_end: r_s + k,
                 diag: r_s as i32 - q_s as i32,
             });
         }
@@ -372,7 +507,7 @@ pub fn cluster_hits_to_nams(
             nam.r_end = nam.r_end.max(h.r_end);
             nam.diag_min = nam.diag_min.min(h.diag);
             nam.diag_max = nam.diag_max.max(h.diag);
-            nam.n_hits += 1;
+            nam.n_hits += h.weight as u32;
         } else {
             out_nams.push(Nam {
                 ref_id: h.ref_id,
@@ -383,7 +518,7 @@ pub fn cluster_hits_to_nams(
                 r_end: h.r_end,
                 diag_min: h.diag,
                 diag_max: h.diag,
-                n_hits: 1,
+                n_hits: h.weight as u32,
                 score: 0,
             });
         }
@@ -453,9 +588,9 @@ pub fn align_candidate(
         }
 
         let total_diff = mm + n_pen;
-        // Ungapped is optimal for <= 1 mismatch anywhere, or <= 6 mismatches with
+        // Ungapped is optimal for <= 1 mismatch anywhere, or <= 5 mismatches with
         // zero diagonal spread across NAM hits and clean 8-bp ends (no end soft-clipping).
-        let fast_accept = total_diff <= 1 || (total_diff <= 6 && diag_spread == 0 && edge_mm == 0);
+        let fast_accept = total_diff <= 1 || (total_diff <= 5 && diag_spread == 0 && edge_mm == 0);
         if fast_accept {
             let matches = (qlen as u32 - total_diff) as i32;
             let score = matches * cfg.match_score - (mm as i32) * cfg.mismatch_pen - (n_pen as i32);
@@ -481,7 +616,7 @@ pub fn align_candidate(
         }
     }
 
-    let band = cfg.band_half_width.max(diag_spread + 12).min(64);
+    let band = cfg.band_half_width.max(diag_spread + 8).min(48);
     banded_gotoh_align(query, is_rev, ref_id, ref_seq, est_r0, band, cfg, scratch)
 }
 
@@ -774,7 +909,7 @@ fn push_cigar_merged(ops: &mut Vec<CigarOp>, op: CigarOp) {
 }
 
 /// Rescues an unmapped/discordant mate inside `[win_start, win_end)` on `ref_id` using
-/// a fast 11-mer Bloom-filtered diagonal scan followed by `align_candidate`.
+/// a fast 9-mer Bloom-filtered diagonal scan followed by `align_candidate`.
 pub fn rescue_mate_in_window(
     query: &[u8],
     is_rev: bool,
@@ -785,28 +920,28 @@ pub fn rescue_mate_in_window(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<Alignment> {
-    const K11: usize = 11;
-    const K11_MASK: u32 = (1u32 << (2 * K11)) - 1;
+    const K9: usize = 9;
+    const K9_MASK: u32 = (1u32 << (2 * K9)) - 1;
 
     let qlen = query.len();
     let win_end = win_end.min(ref_seq.len());
-    if qlen < K11 || win_start + K11 > win_end {
+    if qlen < K9 || win_start + K9 > win_end {
         return None;
     }
 
-    // Extract up to 12 evenly spaced 11-mers from query.
-    let mut seeds = [(0u16, 0u32); 12];
+    // Extract up to 24 evenly spaced 9-mers from query (dense enough to rescue high-NM and soft-clipped mates).
+    let mut seeds = [(0u16, 0u32); 24];
     let mut n_seeds = 0usize;
-    let mut bloom = [0u64; 4]; // 256-bit fast pre-filter
+    let mut bloom = [0u64; 8]; // 512-bit fast pre-filter
 
-    let max_start = qlen - K11;
-    let step = (max_start / 11).max(1);
+    let max_start = qlen - K9;
+    let step = (max_start / 23).max(1);
     let mut pos = 0usize;
-    while pos <= max_start && n_seeds < 12 {
-        if let Some(code) = encode_kmer_11(&query[pos..pos + K11]) {
+    while pos <= max_start && n_seeds < 24 {
+        if let Some(code) = encode_kmer_n(&query[pos..pos + K9]) {
             seeds[n_seeds] = (pos as u16, code);
             n_seeds += 1;
-            let h = (code.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+            let h = (code.wrapping_mul(0x9e37_79b1) >> 23) as usize;
             bloom[h >> 6] |= 1u64 << (h & 63);
         }
         pos += step;
@@ -829,12 +964,12 @@ pub fn rescue_mate_in_window(
             rcode = 0;
             continue;
         }
-        rcode = ((rcode << 2) | c as u32) & K11_MASK;
+        rcode = ((rcode << 2) | c as u32) & K9_MASK;
         valid += 1;
-        if valid >= K11 {
-            let h = (rcode.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+        if valid >= K9 {
+            let h = (rcode.wrapping_mul(0x9e37_79b1) >> 23) as usize;
             if ((bloom[h >> 6] >> (h & 63)) & 1) != 0 {
-                let r_pos = (win_start + i + 1 - K11) as i32;
+                let r_pos = (win_start + i + 1 - K9) as i32;
                 for &(q_pos, scode) in &seeds[..n_seeds] {
                     if scode == rcode {
                         scratch.rescue_diags.push(r_pos - q_pos as i32);
@@ -910,7 +1045,7 @@ pub fn rescue_mate_in_window(
 }
 
 #[inline]
-fn encode_kmer_11(seq: &[u8]) -> Option<u32> {
+fn encode_kmer_n(seq: &[u8]) -> Option<u32> {
     let mut v = 0u32;
     for &b in seq {
         let c = BASE_TO_2BIT[b as usize];

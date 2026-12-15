@@ -7,9 +7,10 @@ use crate::em::{
 use crate::index::{unpack_posting, PostingHit, SqiIndex};
 use crate::io::{
     fx_hashmap_with_capacity, json_escape, load_contig_to_bin, load_gff_gene_to_contig_checked,
-    open_writer, read_paired_batch, FastqReader, FxHashMap, GffContigLookup,
+    open_writer, read_paired_batch_flat, FastqReader, FxHashMap, GffContigLookup, PairedBatch,
+    SingleBatch,
 };
-use crate::kmer::{extract_minimizers, Minimizer, MinimizerScratch};
+use crate::kmer::{extract_minimizers, extract_window_minimizer, Minimizer, MinimizerScratch};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
@@ -104,13 +105,43 @@ pub struct QuantSummary {
     pub mag_rows: usize,
 }
 
+const OFFSET_BIAS: i64 = 1i64 << 30;
+
 #[derive(Clone, Copy, Debug)]
 struct RawHit {
-    tx_id: u32,
-    is_rev: bool,
-    offset: i32,
+    /// Packed sort key: `(tx_id << 33) | (is_rev << 32) | ((offset + OFFSET_BIAS) as u32)`.
+    key: u64,
     r_pos: u32,
     t_pos: u32,
+}
+
+impl RawHit {
+    #[inline(always)]
+    fn new(tx_id: u32, is_rev: bool, offset: i32, r_pos: u32, t_pos: u32) -> Self {
+        let biased_off = ((offset as i64) + OFFSET_BIAS) as u32;
+        let key = ((tx_id as u64) << 33) | ((is_rev as u64) << 32) | (biased_off as u64);
+        Self { key, r_pos, t_pos }
+    }
+
+    #[inline(always)]
+    fn group_key(self) -> u32 {
+        (self.key >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn tx_id(self) -> u32 {
+        (self.key >> 33) as u32
+    }
+
+    #[inline(always)]
+    fn is_rev(self) -> bool {
+        ((self.key >> 32) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn offset(self) -> i32 {
+        ((self.key as u32) as i64 - OFFSET_BIAS) as i32
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +182,7 @@ impl MapperScratch {
 
 /// Thread-local quantification accumulator merged deterministically after mapping.
 struct WorkerAccum {
+    single_counts: Vec<u64>,
     eq_counts: FxHashMap<Vec<u32>, u64>,
     fld_hist: Vec<u64>,
     obs_gc: [u64; GC_BINS],
@@ -161,9 +193,10 @@ struct WorkerAccum {
 }
 
 impl WorkerAccum {
-    fn new(max_frag_len: usize) -> Self {
+    fn new(n_tx: usize, max_frag_len: usize) -> Self {
         Self {
-            eq_counts: fx_hashmap_with_capacity(8192),
+            single_counts: vec![0u64; n_tx],
+            eq_counts: fx_hashmap_with_capacity(2048),
             fld_hist: vec![0u64; max_frag_len + 1],
             obs_gc: [0u64; GC_BINS],
             num_processed: 0,
@@ -173,9 +206,16 @@ impl WorkerAccum {
         }
     }
 
+    #[inline(always)]
+    fn record_single(&mut self, tx_id: u32) {
+        self.single_counts[tx_id as usize] += 1;
+    }
+
     #[inline]
     fn record_eq(&mut self, txs: &[u32]) {
-        if let Some(cnt) = self.eq_counts.get_mut(txs) {
+        if txs.len() == 1 {
+            self.single_counts[txs[0] as usize] += 1;
+        } else if let Some(cnt) = self.eq_counts.get_mut(txs) {
             *cnt += 1;
         } else {
             self.eq_counts.insert(txs.to_vec(), 1);
@@ -187,6 +227,9 @@ impl WorkerAccum {
         self.num_mapped += other.num_mapped;
         self.num_concordant += other.num_concordant;
         self.num_orphan_rescued += other.num_orphan_rescued;
+        for (dst, src) in self.single_counts.iter_mut().zip(other.single_counts.iter()) {
+            *dst += *src;
+        }
         for (dst, src) in self.fld_hist.iter_mut().zip(other.fld_hist.iter()) {
             *dst += *src;
         }
@@ -196,6 +239,163 @@ impl WorkerAccum {
         for (k, v) in other.eq_counts {
             *self.eq_counts.entry(k).or_insert(0) += v;
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnchorProbe {
+    Single {
+        tx_id: u32,
+        is_rev: bool,
+        offset: i32,
+        r_pos: u32,
+    },
+    Miss,
+    Ambiguous,
+}
+
+#[inline]
+fn probe_anchor_window(index: &SqiIndex, seq: &[u8], start: usize) -> AnchorProbe {
+    let Some(m) = extract_window_minimizer(seq, start, index.k, index.w) else {
+        return AnchorProbe::Miss;
+    };
+    let Some(hit) = index.lookup(m.hash) else {
+        return AnchorProbe::Miss;
+    };
+    match hit {
+        PostingHit::Single(p) => {
+            let (tx_id, t_pos, t_is_rc) = unpack_posting(p);
+            let is_rev = m.is_rc != t_is_rc;
+            let offset = if !is_rev {
+                t_pos as i32 - m.pos as i32
+            } else {
+                t_pos as i32 + m.pos as i32 + (index.k as i32) - (seq.len() as i32)
+            };
+            AnchorProbe::Single {
+                tx_id,
+                is_rev,
+                offset,
+                r_pos: m.pos,
+            }
+        }
+        PostingHit::Slice(_) => AnchorProbe::Ambiguous,
+    }
+}
+
+/// Fast-path mapper for unambiguous single-copy reads: confirms two disjoint single-posting
+/// minimizer anchors at the exact same `(tx_id, is_rev, offset)` spanning >= 50% of overlap.
+/// Falls back (`None`) on any multi-posting k-mer, offset drift, or anchor disagreement.
+#[inline]
+fn try_fast_unique_map(index: &SqiIndex, seq: &[u8]) -> Option<ReadChain> {
+    let k = index.k;
+    let win_bp = k + index.w - 1;
+    let r_len = seq.len();
+    if r_len < 2 * win_bp {
+        return None;
+    }
+
+    let left = probe_anchor_window(index, seq, 0);
+    if matches!(left, AnchorProbe::Ambiguous) {
+        return None;
+    }
+    let right_start = r_len - win_bp;
+    let right = probe_anchor_window(index, seq, right_start);
+    if matches!(right, AnchorProbe::Ambiguous) {
+        return None;
+    }
+
+    let check_pair = |a_tx: u32,
+                      a_rev: bool,
+                      a_off: i32,
+                      a_pos: u32,
+                      b_tx: u32,
+                      b_rev: bool,
+                      b_off: i32,
+                      b_pos: u32|
+     -> Option<ReadChain> {
+        if a_tx != b_tx || a_rev != b_rev || a_off != b_off || b_pos <= a_pos {
+            return None;
+        }
+        let span = (b_pos - a_pos) + (k as u32);
+        let tx_len = index.tx_lengths[a_tx as usize] as i32;
+        let ov_start = a_off.max(0);
+        let ov_end = (a_off + r_len as i32).min(tx_len);
+        let expected_ov = (ov_end - ov_start).max(0) as u32;
+        if expected_ov >= (k as u32) && span.saturating_mul(2) >= expected_ov {
+            Some(ReadChain {
+                tx_id: a_tx,
+                is_rev: a_rev,
+                offset: a_off,
+                hits: 2,
+                span,
+            })
+        } else {
+            None
+        }
+    };
+
+    match (left, right) {
+        (
+            AnchorProbe::Single {
+                tx_id: tx1,
+                is_rev: rev1,
+                offset: off1,
+                r_pos: pos1,
+            },
+            AnchorProbe::Single {
+                tx_id: tx2,
+                is_rev: rev2,
+                offset: off2,
+                r_pos: pos2,
+            },
+        ) => check_pair(tx1, rev1, off1, pos1, tx2, rev2, off2, pos2),
+        (
+            AnchorProbe::Single {
+                tx_id: tx1,
+                is_rev: rev1,
+                offset: off1,
+                r_pos: pos1,
+            },
+            AnchorProbe::Miss,
+        ) => {
+            let mid_start = right_start.saturating_sub(win_bp).max(win_bp);
+            if mid_start < right_start && mid_start > pos1 as usize {
+                if let AnchorProbe::Single {
+                    tx_id: tx2,
+                    is_rev: rev2,
+                    offset: off2,
+                    r_pos: pos2,
+                } = probe_anchor_window(index, seq, mid_start)
+                {
+                    return check_pair(tx1, rev1, off1, pos1, tx2, rev2, off2, pos2);
+                }
+            }
+            None
+        }
+        (
+            AnchorProbe::Miss,
+            AnchorProbe::Single {
+                tx_id: tx2,
+                is_rev: rev2,
+                offset: off2,
+                r_pos: pos2,
+            },
+        ) => {
+            let mid_start = win_bp;
+            if mid_start + win_bp <= r_len && (mid_start as u32) < pos2 {
+                if let AnchorProbe::Single {
+                    tx_id: tx1,
+                    is_rev: rev1,
+                    offset: off1,
+                    r_pos: pos1,
+                } = probe_anchor_window(index, seq, mid_start)
+                {
+                    return check_pair(tx1, rev1, off1, pos1, tx2, rev2, off2, pos2);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -224,12 +424,25 @@ fn map_single_read(
     raw_hits.clear();
     let k_i32 = k as i32;
     let r_len_i32 = r_len as i32;
+    let mut is_sorted = true;
+    let mut prev_key = 0u64;
+    let mut prev_r_pos = 0u32;
 
     for m in mins.iter() {
         let Some(hit) = index.lookup(m.hash) else {
             continue;
         };
-        let push_posting = |p: u64, hits_vec: &mut Vec<RawHit>| {
+        let mut push_hit = |rh: RawHit, hits_vec: &mut Vec<RawHit>| {
+            if !hits_vec.is_empty()
+                && (rh.key < prev_key || (rh.key == prev_key && rh.r_pos < prev_r_pos))
+            {
+                is_sorted = false;
+            }
+            prev_key = rh.key;
+            prev_r_pos = rh.r_pos;
+            hits_vec.push(rh);
+        };
+        let mut push_posting = |p: u64, hits_vec: &mut Vec<RawHit>| {
             let (tx_id, t_pos, t_is_rc) = unpack_posting(p);
             if !m.is_pal {
                 let is_rev = m.is_rc != t_is_rc;
@@ -238,30 +451,12 @@ fn map_single_read(
                 } else {
                     t_pos as i32 + m.pos as i32 + k_i32 - r_len_i32
                 };
-                hits_vec.push(RawHit {
-                    tx_id,
-                    is_rev,
-                    offset,
-                    r_pos: m.pos,
-                    t_pos,
-                });
+                push_hit(RawHit::new(tx_id, is_rev, offset, m.pos, t_pos), hits_vec);
             } else {
                 let off_f = t_pos as i32 - m.pos as i32;
                 let off_r = t_pos as i32 + m.pos as i32 + k_i32 - r_len_i32;
-                hits_vec.push(RawHit {
-                    tx_id,
-                    is_rev: false,
-                    offset: off_f,
-                    r_pos: m.pos,
-                    t_pos,
-                });
-                hits_vec.push(RawHit {
-                    tx_id,
-                    is_rev: true,
-                    offset: off_r,
-                    r_pos: m.pos,
-                    t_pos,
-                });
+                push_hit(RawHit::new(tx_id, false, off_f, m.pos, t_pos), hits_vec);
+                push_hit(RawHit::new(tx_id, true, off_r, m.pos, t_pos), hits_vec);
             }
         };
 
@@ -279,7 +474,9 @@ fn map_single_read(
         return n_mins;
     }
 
-    raw_hits.sort_unstable_by_key(|h| (h.tx_id, h.is_rev, h.offset, h.r_pos));
+    if !is_sorted {
+        raw_hits.sort_unstable_by_key(|h| (h.key, h.r_pos));
+    }
 
     let min_hits: u32 = if k >= 25 || n_mins <= 1 { 1 } else { 2 };
     let max_hits_cap = n_mins as u32;
@@ -287,15 +484,13 @@ fn map_single_read(
     let mut i = 0usize;
     let total = raw_hits.len();
     while i < total {
-        let tx_id = raw_hits[i].tx_id;
-        let is_rev = raw_hits[i].is_rev;
+        let gkey = raw_hits[i].group_key();
+        let tx_id = raw_hits[i].tx_id();
+        let is_rev = raw_hits[i].is_rev();
 
         // Scan all hits belonging to `(tx_id, is_rev)` and keep the strongest collinear cluster.
         let mut group_end = i + 1;
-        while group_end < total
-            && raw_hits[group_end].tx_id == tx_id
-            && raw_hits[group_end].is_rev == is_rev
-        {
+        while group_end < total && raw_hits[group_end].group_key() == gkey {
             group_end += 1;
         }
 
@@ -303,9 +498,9 @@ fn map_single_read(
         let tx_len = index.tx_lengths[tx_id as usize] as i32;
         let mut c_start = i;
         while c_start < group_end {
-            let anchor_off = raw_hits[c_start].offset;
+            let anchor_off = raw_hits[c_start].offset();
             let mut c_end = c_start + 1;
-            while c_end < group_end && raw_hits[c_end].offset - anchor_off <= MAX_OFFSET_DRIFT {
+            while c_end < group_end && raw_hits[c_end].offset() - anchor_off <= MAX_OFFSET_DRIFT {
                 c_end += 1;
             }
 
@@ -340,7 +535,7 @@ fn map_single_read(
                 let t_span = (max_t - min_t) + (k as u32);
                 let span = r_span.min(t_span);
                 let mid = c_start + (c_end - c_start) / 2;
-                let offset = raw_hits[mid].offset;
+                let offset = raw_hits[mid].offset();
                 let ov_start = offset.max(0);
                 let ov_end = (offset + r_len_i32).min(tx_len);
                 let expected_ov = (ov_end - ov_start).max(0) as u32;
@@ -372,7 +567,7 @@ fn map_single_read(
                 break;
             }
             let mut next_start = c_start + 1;
-            while next_start < group_end && raw_hits[next_start].offset == anchor_off {
+            while next_start < group_end && raw_hits[next_start].offset() == anchor_off {
                 next_start += 1;
             }
             c_start = next_start;
@@ -435,18 +630,43 @@ fn check_concordant_pair(
     Some(frag_len)
 }
 
-/// Infers `ISF` / `ISR` / `IU` deterministically from a prefix of paired-end reads.
-fn autodetect_paired_libtype(
+fn autodetect_batch_counts(
     index: &SqiIndex,
-    batches: &[Vec<(Vec<u8>, Vec<u8>)>],
+    batches: &[PairedBatch],
     max_frag_len: usize,
-) -> LibType {
+) -> (u64, u64) {
     let mut scratch = MapperScratch::new();
     let mut n_isf = 0u64;
     let mut n_isr = 0u64;
 
     for batch in batches {
-        for (s1, s2) in batch {
+        for pair_idx in 0..batch.len() {
+            let (s1, s2) = batch.pair(pair_idx);
+
+            if let (Some(c1), Some(c2)) = (
+                try_fast_unique_map(index, s1),
+                try_fast_unique_map(index, s2),
+            ) {
+                if c1.tx_id == c2.tx_id
+                    && check_concordant_pair(
+                        &c1,
+                        s1.len(),
+                        &c2,
+                        s2.len(),
+                        LibType::IU,
+                        max_frag_len,
+                    )
+                    .is_some()
+                {
+                    if !c1.is_rev && c2.is_rev {
+                        n_isf += 1;
+                    } else if c1.is_rev && !c2.is_rev {
+                        n_isr += 1;
+                    }
+                    continue;
+                }
+            }
+
             map_single_read(
                 index,
                 s1,
@@ -536,6 +756,39 @@ fn autodetect_paired_libtype(
         }
     }
 
+    (n_isf, n_isr)
+}
+
+/// Infers `ISF` / `ISR` / `IU` deterministically from a prefix of paired-end reads.
+fn autodetect_paired_libtype(
+    index: &SqiIndex,
+    batches: &[PairedBatch],
+    max_frag_len: usize,
+    threads: usize,
+) -> LibType {
+    let (n_isf, n_isr) = if threads <= 1 || batches.len() <= 1 {
+        autodetect_batch_counts(index, batches, max_frag_len)
+    } else {
+        let workers = threads.min(batches.len());
+        let chunk_len = batches.len().div_ceil(workers);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in batches.chunks(chunk_len) {
+                handles.push(scope.spawn(move || {
+                    autodetect_batch_counts(index, chunk, max_frag_len)
+                }));
+            }
+            let mut tot_isf = 0u64;
+            let mut tot_isr = 0u64;
+            for h in handles {
+                let (a, b) = h.join().expect("autodetect worker panicked");
+                tot_isf += a;
+                tot_isr += b;
+            }
+            (tot_isf, tot_isr)
+        })
+    };
+
     let total = n_isf + n_isr;
     if total >= 50 {
         let isf_frac = n_isf as f64 / total as f64;
@@ -553,13 +806,25 @@ fn autodetect_paired_libtype(
 /// Maps a single-end batch into a worker accumulator.
 fn process_single_batch(
     index: &SqiIndex,
-    batch: &[Vec<u8>],
+    batch: &SingleBatch,
     libtype: LibType,
     scratch: &mut MapperScratch,
     accum: &mut WorkerAccum,
 ) {
-    for seq in batch {
+    for idx in 0..batch.len() {
+        let seq = batch.seq(idx);
         accum.num_processed += 1;
+
+        if let Some(ch) = try_fast_unique_map(index, seq) {
+            if single_strand_ok(ch.is_rev, libtype) {
+                accum.num_mapped += 1;
+                accum.num_concordant += 1;
+                let gcb = gc_to_bin(index.tx_gc[ch.tx_id as usize]);
+                accum.obs_gc[gcb] += 1;
+                accum.record_single(ch.tx_id);
+                continue;
+            }
+        }
 
         map_single_read(
             index,
@@ -606,15 +871,42 @@ fn process_single_batch(
 /// Maps a paired-end batch into a worker accumulator.
 fn process_paired_batch(
     index: &SqiIndex,
-    batch: &[(Vec<u8>, Vec<u8>)],
+    batch: &PairedBatch,
     libtype: LibType,
     max_frag_len: usize,
     allow_orphans: bool,
     scratch: &mut MapperScratch,
     accum: &mut WorkerAccum,
 ) {
-    for (s1, s2) in batch {
+    for pair_idx in 0..batch.len() {
+        let (s1, s2) = batch.pair(pair_idx);
         accum.num_processed += 1;
+
+        if let (Some(c1), Some(c2)) = (
+            try_fast_unique_map(index, s1),
+            try_fast_unique_map(index, s2),
+        ) {
+            if c1.tx_id == c2.tx_id {
+                if let Some(flen) = check_concordant_pair(
+                    &c1,
+                    s1.len(),
+                    &c2,
+                    s2.len(),
+                    libtype,
+                    max_frag_len,
+                ) {
+                    accum.num_mapped += 1;
+                    accum.num_concordant += 1;
+                    if flen >= 0 && (flen as usize) < accum.fld_hist.len() {
+                        accum.fld_hist[flen as usize] += 1;
+                    }
+                    let gcb = gc_to_bin(index.tx_gc[c1.tx_id as usize]);
+                    accum.obs_gc[gcb] += 1;
+                    accum.record_single(c1.tx_id);
+                    continue;
+                }
+            }
+        }
 
         let n_m1 = map_single_read(
             index,
@@ -856,8 +1148,15 @@ pub fn run_quant_with_index(index: &SqiIndex, cfg: &QuantConfig) -> Result<Quant
         }
     };
 
-    // Sort equivalence classes deterministically so EM summation order is thread-count invariant.
-    let mut eq_classes: Vec<(Vec<u32>, u64)> = accum.eq_counts.into_iter().collect();
+    // Combine single-target counts and multi-target classes, then sort deterministically for EM.
+    let mut eq_classes: Vec<(Vec<u32>, u64)> =
+        Vec::with_capacity(accum.eq_counts.len() + index.num_transcripts());
+    for (tx_id, &cnt) in accum.single_counts.iter().enumerate() {
+        if cnt > 0 {
+            eq_classes.push((vec![tx_id as u32], cnt));
+        }
+    }
+    eq_classes.extend(accum.eq_counts);
     eq_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let fallback_mean = cfg.em.fld_mean_prior.max(1.0);
@@ -926,12 +1225,13 @@ fn map_single_stream(
     max_frag_len: usize,
 ) -> Result<WorkerAccum, String> {
     let mut reader = FastqReader::open(reads_path)?;
+    let n_tx = index.num_transcripts();
     if threads <= 1 {
         let mut scratch = MapperScratch::new();
-        let mut accum = WorkerAccum::new(max_frag_len);
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut accum = WorkerAccum::new(n_tx, max_frag_len);
+        let mut batch = SingleBatch::with_capacity(BATCH_SIZE);
         loop {
-            let n = reader.read_batch(&mut batch, BATCH_SIZE)?;
+            let n = reader.read_single_batch_flat(&mut batch, BATCH_SIZE)?;
             if n == 0 {
                 break;
             }
@@ -940,7 +1240,8 @@ fn map_single_stream(
         return Ok(accum);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(threads * 2);
+    let (tx, rx) = mpsc::sync_channel::<SingleBatch>(threads * 2);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<SingleBatch>();
     let rx_shared = Mutex::new(rx);
     let mut read_err: Option<String> = None;
 
@@ -948,26 +1249,33 @@ fn map_single_stream(
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let rx_ref = &rx_shared;
+            let ret_tx = recycle_tx.clone();
             handles.push(scope.spawn(move || {
                 let mut scratch = MapperScratch::new();
-                let mut accum = WorkerAccum::new(max_frag_len);
+                let mut accum = WorkerAccum::new(n_tx, max_frag_len);
                 loop {
                     let batch = {
                         let guard = rx_ref.lock().unwrap();
                         guard.recv()
                     };
                     match batch {
-                        Ok(b) => process_single_batch(index, &b, libtype, &mut scratch, &mut accum),
+                        Ok(b) => {
+                            process_single_batch(index, &b, libtype, &mut scratch, &mut accum);
+                            let _ = ret_tx.send(b);
+                        }
                         Err(_) => break,
                     }
                 }
                 accum
             }));
         }
+        drop(recycle_tx);
 
         loop {
-            let mut batch = Vec::with_capacity(BATCH_SIZE);
-            match reader.read_batch(&mut batch, BATCH_SIZE) {
+            let mut batch = recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| SingleBatch::with_capacity(BATCH_SIZE));
+            match reader.read_single_batch_flat(&mut batch, BATCH_SIZE) {
                 Ok(0) => break,
                 Ok(_) => {
                     if tx.send(batch).is_err() {
@@ -992,7 +1300,7 @@ fn map_single_stream(
         return Err(e);
     }
 
-    let mut total = WorkerAccum::new(max_frag_len);
+    let mut total = WorkerAccum::new(n_tx, max_frag_len);
     for a in worker_accums {
         total.merge(a);
     }
@@ -1010,21 +1318,22 @@ fn map_paired_stream(
 ) -> Result<(WorkerAccum, LibType), String> {
     let mut r1 = FastqReader::open(r1_path)?;
     let mut r2 = FastqReader::open(r2_path)?;
+    let n_tx = index.num_transcripts();
 
     // Buffer prefix batches when auto-detecting libtype so the FASTQ files are read only once.
-    let mut prefetched: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
+    let mut prefetched: Vec<PairedBatch> = Vec::new();
     let effective_libtype = if requested_libtype == LibType::Auto {
         let mut collected = 0usize;
         while collected < AUTODETECT_PAIRS {
-            let mut batch = Vec::with_capacity(BATCH_SIZE);
-            let n = read_paired_batch(&mut r1, &mut r2, &mut batch, BATCH_SIZE)?;
+            let mut batch = PairedBatch::with_capacity(BATCH_SIZE);
+            let n = read_paired_batch_flat(&mut r1, &mut r2, &mut batch, BATCH_SIZE)?;
             if n == 0 {
                 break;
             }
             collected += n;
             prefetched.push(batch);
         }
-        autodetect_paired_libtype(index, &prefetched, max_frag_len)
+        autodetect_paired_libtype(index, &prefetched, max_frag_len, threads)
     } else if requested_libtype == LibType::U {
         LibType::IU
     } else {
@@ -1033,7 +1342,7 @@ fn map_paired_stream(
 
     if threads <= 1 {
         let mut scratch = MapperScratch::new();
-        let mut accum = WorkerAccum::new(max_frag_len);
+        let mut accum = WorkerAccum::new(n_tx, max_frag_len);
         for batch in prefetched {
             process_paired_batch(
                 index,
@@ -1045,9 +1354,9 @@ fn map_paired_stream(
                 &mut accum,
             );
         }
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut batch = PairedBatch::with_capacity(BATCH_SIZE);
         loop {
-            let n = read_paired_batch(&mut r1, &mut r2, &mut batch, BATCH_SIZE)?;
+            let n = read_paired_batch_flat(&mut r1, &mut r2, &mut batch, BATCH_SIZE)?;
             if n == 0 {
                 break;
             }
@@ -1064,7 +1373,8 @@ fn map_paired_stream(
         return Ok((accum, effective_libtype));
     }
 
-    let (tx, rx) = mpsc::sync_channel::<Vec<(Vec<u8>, Vec<u8>)>>(threads * 2);
+    let (tx, rx) = mpsc::sync_channel::<PairedBatch>(threads * 2);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<PairedBatch>();
     let rx_shared = Mutex::new(rx);
     let mut read_err: Option<String> = None;
 
@@ -1072,30 +1382,35 @@ fn map_paired_stream(
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let rx_ref = &rx_shared;
+            let ret_tx = recycle_tx.clone();
             handles.push(scope.spawn(move || {
                 let mut scratch = MapperScratch::new();
-                let mut accum = WorkerAccum::new(max_frag_len);
+                let mut accum = WorkerAccum::new(n_tx, max_frag_len);
                 loop {
                     let batch = {
                         let guard = rx_ref.lock().unwrap();
                         guard.recv()
                     };
                     match batch {
-                        Ok(b) => process_paired_batch(
-                            index,
-                            &b,
-                            effective_libtype,
-                            max_frag_len,
-                            allow_orphans,
-                            &mut scratch,
-                            &mut accum,
-                        ),
+                        Ok(b) => {
+                            process_paired_batch(
+                                index,
+                                &b,
+                                effective_libtype,
+                                max_frag_len,
+                                allow_orphans,
+                                &mut scratch,
+                                &mut accum,
+                            );
+                            let _ = ret_tx.send(b);
+                        }
                         Err(_) => break,
                     }
                 }
                 accum
             }));
         }
+        drop(recycle_tx);
 
         for batch in prefetched {
             if tx.send(batch).is_err() {
@@ -1103,8 +1418,10 @@ fn map_paired_stream(
             }
         }
         loop {
-            let mut batch = Vec::with_capacity(BATCH_SIZE);
-            match read_paired_batch(&mut r1, &mut r2, &mut batch, BATCH_SIZE) {
+            let mut batch = recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| PairedBatch::with_capacity(BATCH_SIZE));
+            match read_paired_batch_flat(&mut r1, &mut r2, &mut batch, BATCH_SIZE) {
                 Ok(0) => break,
                 Ok(_) => {
                     if tx.send(batch).is_err() {
@@ -1129,7 +1446,7 @@ fn map_paired_stream(
         return Err(e);
     }
 
-    let mut total = WorkerAccum::new(max_frag_len);
+    let mut total = WorkerAccum::new(n_tx, max_frag_len);
     for a in worker_accums {
         total.merge(a);
     }

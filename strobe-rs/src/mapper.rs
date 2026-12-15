@@ -28,7 +28,7 @@ const PE_CHUNK_SIZE: usize = 2048;
 const SE_CHUNK_SIZE: usize = 4096;
 const INSERT_BOOTSTRAP_TARGET: usize = 1000;
 const INSERT_BOOTSTRAP_MAX_PAIRS: usize = 16384;
-const PAIR_BONUS: i32 = 15;
+const PAIR_BONUS: i32 = 34;
 
 /// Input read mode for mapping.
 #[derive(Clone, Debug)]
@@ -216,7 +216,7 @@ pub fn map_single_read(
     let rc_seq = std::mem::take(&mut scratch.rc_seq);
     // `find_nams` already populated `rc_seq` with revcomp(rec.seq).
 
-    let max_check = nams.len().min(6);
+    let max_check = nams.len().min(12);
     let top_nam_score = nams[0].score;
     let mut best: Option<Alignment> = None;
     let mut second_score = 0i32;
@@ -349,8 +349,8 @@ pub fn map_read_pair(
         }
     }
     cand_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    if cand_pairs.len() > 6 {
-        cand_pairs.truncate(6);
+    if cand_pairs.len() > 10 {
+        cand_pairs.truncate(10);
     }
 
     let mut best_pair: Option<(i32, Alignment, Alignment, bool)> = None;
@@ -361,7 +361,7 @@ pub fn map_read_pair(
     for (pidx, &(p_nam_score, i, j)) in cand_pairs.iter().enumerate() {
         if pidx >= 2 {
             if let Some((_, ref ba1, ref ba2, true)) = best_pair {
-                if ba1.nm == 0 && ba2.nm == 0 && p_nam_score * 2 < top_pair_nam_score {
+                if ba1.nm <= 1 && ba2.nm <= 1 && p_nam_score * 2 < top_pair_nam_score {
                     break;
                 }
             }
@@ -423,7 +423,8 @@ pub fn map_read_pair(
     // Fast accept when a strong proper concordant pair already explains both mates well.
     let need_unpaired_check = match &best_pair {
         Some((_, ref a1, ref a2, true))
-            if a1.score >= (r1.seq.len() as i32) && a2.score >= (r2.seq.len() as i32) =>
+            if a1.score >= ((r1.seq.len() as i32) * 3) / 2
+                && a2.score >= ((r2.seq.len() as i32) * 3) / 2 =>
         {
             false
         }
@@ -439,8 +440,16 @@ pub fn map_read_pair(
     let mut n_sub2 = 0usize;
 
     if need_unpaired_check {
-        let check1 = n1_len.min(4);
+        let top1_nam = ps.nams1.first().map_or(0, |x| x.score);
+        let check1 = n1_len.min(6);
         for i in 0..check1 {
+            if i >= 2 {
+                if let Some(ref b) = best1 {
+                    if b.nm <= 1 && ps.nams1[i].score * 2 < top1_nam {
+                        break;
+                    }
+                }
+            }
             if let Some(a1) = get_or_align_nam(
                 i,
                 &ps.nams1,
@@ -454,8 +463,16 @@ pub fn map_read_pair(
                 update_single_best(&mut best1, &mut second1, &mut n_sub1, a1);
             }
         }
-        let check2 = n2_len.min(4);
+        let top2_nam = ps.nams2.first().map_or(0, |x| x.score);
+        let check2 = n2_len.min(6);
         for j in 0..check2 {
+            if j >= 2 {
+                if let Some(ref b) = best2 {
+                    if b.nm <= 1 && ps.nams2[j].score * 2 < top2_nam {
+                        break;
+                    }
+                }
+            }
             if let Some(a2) = get_or_align_nam(
                 j,
                 &ps.nams2,
@@ -472,7 +489,7 @@ pub fn map_read_pair(
     }
 
     // Discordant / unmapped mate rescue using online insert-size distribution.
-    // Require a solid anchor mate (>= 45% of max score) and a real rescued alignment (>= 40% aligned length).
+    // Require a solid anchor mate (>= 25% of max score) and a real rescued alignment (>= 30% aligned length).
     let mut rescued = false;
     if allow_rescue && best_pair.is_none() {
         let rescue_span = if dist.estimated {
@@ -480,20 +497,23 @@ pub fn map_read_pair(
         } else {
             1000usize
         };
-        let min_anchor1 = ((r1.seq.len() as i32) * cfg.match_score * 45) / 100;
-        let min_anchor2 = ((r2.seq.len() as i32) * cfg.match_score * 45) / 100;
-        let min_rescue_q1 = ((r1.seq.len() as u32) * 40) / 100;
-        let min_rescue_q2 = ((r2.seq.len() as u32) * 40) / 100;
+        let min_anchor1 = ((r1.seq.len() as i32) * cfg.match_score * 25) / 100;
+        let min_anchor2 = ((r2.seq.len() as i32) * cfg.match_score * 25) / 100;
+        let min_rescue_q1 = ((r1.seq.len() as u32) * 30) / 100;
+        let min_rescue_q2 = ((r2.seq.len() as u32) * 30) / 100;
 
         if let Some(ref a1) = best1 {
             if a1.score >= min_anchor1 {
                 let ref_seq = index.ref_seq(a1.ref_id);
                 let rev2 = !a1.is_rev;
                 let (win_s, win_e) = if !a1.is_rev {
-                    (a1.pos as usize, a1.pos as usize + rescue_span + r2.seq.len())
+                    (
+                        (a1.pos as usize).saturating_sub(60),
+                        a1.pos as usize + rescue_span + r2.seq.len(),
+                    )
                 } else {
-                    let we = a1.ref_end as usize;
-                    (we.saturating_sub(rescue_span + r2.seq.len()), we)
+                    let we = a1.ref_end as usize + 60;
+                    (we.saturating_sub(rescue_span + r2.seq.len() + 60), we)
                 };
                 let q2 = if rev2 {
                     if ps.rc2.len() != r2.seq.len() {
@@ -523,10 +543,13 @@ pub fn map_read_pair(
                     let ref_seq = index.ref_seq(a2.ref_id);
                     let rev1 = !a2.is_rev;
                     let (win_s, win_e) = if !a2.is_rev {
-                        (a2.pos as usize, a2.pos as usize + rescue_span + r1.seq.len())
+                        (
+                            (a2.pos as usize).saturating_sub(60),
+                            a2.pos as usize + rescue_span + r1.seq.len(),
+                        )
                     } else {
-                        let we = a2.ref_end as usize;
-                        (we.saturating_sub(rescue_span + r1.seq.len()), we)
+                        let we = a2.ref_end as usize + 60;
+                        (we.saturating_sub(rescue_span + r1.seq.len() + 60), we)
                     };
                     let q1 = if rev1 {
                         if ps.rc1.len() != r1.seq.len() {

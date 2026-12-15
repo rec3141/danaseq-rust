@@ -113,6 +113,8 @@ pub struct Profile {
     pub ei_ratio: Vec<f32>,
     /// Composition log-odds `ln(compo[a] / f[a])` for fast bias screening.
     pub compo_lod: [f32; ALPH_SIZE + 1],
+    /// Composition odds ratios `compo[a] / f[a]` for exact probability-space bias screening.
+    pub compo_ratio: [f64; ALPH_SIZE + 1],
 
     /// Core transition log-probabilities in nats indexed by `k in 0..=M`.
     pub t_mm: Vec<f32>,
@@ -151,6 +153,8 @@ pub struct Profile {
     pub vit_tdm: Vec<Align32F32>,
     pub vit_tdd: Vec<Align32F32>,
     pub vit_tbm: Vec<Align32F32>,
+    /// Interleaved Viterbi transitions `[tbm, tmm, tim, tdm, tmi, tii, tmd, tdd]` per stripe `q`.
+    pub vit_trans: Vec<Align32F32>,
 
     // AVX2 striped `f32` probability-space Forward tables (`W = 8`, `q8 = ceil(M / 8)`).
     pub fwd_em: Vec<Align32F32>,
@@ -163,6 +167,15 @@ pub struct Profile {
     pub fwd_tdm: Vec<Align32F32>,
     pub fwd_tdd: Vec<Align32F32>,
     pub fwd_tbm: Vec<Align32F32>,
+
+    // AVX2 striped `f32` probability-space Backward tables (`W = 8`, outgoing from node `k`).
+    pub bwd_tmm: Vec<Align32F32>,
+    pub bwd_tmd: Vec<Align32F32>,
+    pub bwd_tim: Vec<Align32F32>,
+    pub bwd_tdm: Vec<Align32F32>,
+    pub bwd_tdd: Vec<Align32F32>,
+    pub bwd_valid: Vec<Align32F32>,
+    pub bwd_valid_d: Vec<Align32F32>,
 }
 
 impl Profile {
@@ -195,8 +208,11 @@ impl Profile {
         }
 
         let mut compo_lod = [0.0_f32; ALPH_SIZE + 1];
+        let mut compo_ratio = [1.0_f64; ALPH_SIZE + 1];
         for a in 0..ALPH_SIZE {
-            compo_lod[a] = (model.compo[a] / AA_BG[a]).max(1e-30).ln() as f32;
+            let r = (model.compo[a] / AA_BG[a]).max(1e-30);
+            compo_ratio[a] = r;
+            compo_lod[a] = r.ln() as f32;
         }
 
         // Exact HMMER3 occupancy and local entry probabilities (p7_hmm_CalculateOccupancy + p7_profile_ConfigLocal).
@@ -357,6 +373,7 @@ impl Profile {
         let mut vit_tdm = vec![Align32F32([NEG_INF; 8]); q8];
         let mut vit_tdd = vec![Align32F32([NEG_INF; 8]); q8];
         let mut vit_tbm = vec![Align32F32([NEG_INF; 8]); q8];
+        let mut vit_trans = vec![Align32F32([NEG_INF; 8]); q8 * 8];
 
         let mut fwd_tmm = vec![Align32F32([0.0; 8]); q8];
         let mut fwd_tmi = vec![Align32F32([0.0; 8]); q8];
@@ -366,6 +383,14 @@ impl Profile {
         let mut fwd_tdm = vec![Align32F32([0.0; 8]); q8];
         let mut fwd_tdd = vec![Align32F32([0.0; 8]); q8];
         let mut fwd_tbm = vec![Align32F32([0.0; 8]); q8];
+
+        let mut bwd_tmm = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tmd = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tim = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tdm = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_tdd = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_valid = vec![Align32F32([0.0; 8]); q8];
+        let mut bwd_valid_d = vec![Align32F32([0.0; 8]); q8];
 
         let exp_or_zero = |lp: f32| -> f32 {
             if lp <= NEG_INF * 0.5 { 0.0 } else { lp.exp() }
@@ -390,6 +415,14 @@ impl Profile {
             let mut p_dd = [0.0_f32; 8];
             let mut p_bm = [0.0_f32; 8];
 
+            let mut bw_mm = [0.0_f32; 8];
+            let mut bw_md = [0.0_f32; 8];
+            let mut bw_im = [0.0_f32; 8];
+            let mut bw_dm = [0.0_f32; 8];
+            let mut bw_dd = [0.0_f32; 8];
+            let mut bw_val = [0.0_f32; 8];
+            let mut bw_vald = [0.0_f32; 8];
+
             for r in 0..8 {
                 let k0 = r * q8 + q;
                 if k0 < m {
@@ -411,6 +444,20 @@ impl Profile {
                     p_mi[r] = exp_or_zero(t_mi[k]);
                     p_ii[r] = exp_or_zero(t_ii[k]);
                     p_bm[r] = exp_or_zero(t_bm[k]);
+
+                    bw_val[r] = 1.0;
+                    if k < m {
+                        bw_mm[r] = exp_or_zero(t_mm[k]);
+                        bw_md[r] = exp_or_zero(t_md[k]);
+                        bw_im[r] = exp_or_zero(t_im[k]);
+                    }
+                    if k >= 2 {
+                        bw_vald[r] = 1.0;
+                        if k < m {
+                            bw_dm[r] = exp_or_zero(t_dm[k]);
+                            bw_dd[r] = exp_or_zero(t_dd[k]);
+                        }
+                    }
                 }
             }
             vit_tmm[q] = Align32F32(b_mm);
@@ -421,6 +468,14 @@ impl Profile {
             vit_tdm[q] = Align32F32(b_dm);
             vit_tdd[q] = Align32F32(b_dd);
             vit_tbm[q] = Align32F32(b_bm);
+            vit_trans[q * 8] = Align32F32(b_bm);
+            vit_trans[q * 8 + 1] = Align32F32(b_mm);
+            vit_trans[q * 8 + 2] = Align32F32(b_im);
+            vit_trans[q * 8 + 3] = Align32F32(b_dm);
+            vit_trans[q * 8 + 4] = Align32F32(b_mi);
+            vit_trans[q * 8 + 5] = Align32F32(b_ii);
+            vit_trans[q * 8 + 6] = Align32F32(b_md);
+            vit_trans[q * 8 + 7] = Align32F32(b_dd);
 
             fwd_tmm[q] = Align32F32(p_mm);
             fwd_tmi[q] = Align32F32(p_mi);
@@ -430,6 +485,14 @@ impl Profile {
             fwd_tdm[q] = Align32F32(p_dm);
             fwd_tdd[q] = Align32F32(p_dd);
             fwd_tbm[q] = Align32F32(p_bm);
+
+            bwd_tmm[q] = Align32F32(bw_mm);
+            bwd_tmd[q] = Align32F32(bw_md);
+            bwd_tim[q] = Align32F32(bw_im);
+            bwd_tdm[q] = Align32F32(bw_dm);
+            bwd_tdd[q] = Align32F32(bw_dd);
+            bwd_valid[q] = Align32F32(bw_val);
+            bwd_valid_d[q] = Align32F32(bw_vald);
         }
 
         Self {
@@ -449,6 +512,7 @@ impl Profile {
             em_ratio,
             ei_ratio,
             compo_lod,
+            compo_ratio,
             t_mm,
             t_mi,
             t_md,
@@ -478,6 +542,7 @@ impl Profile {
             vit_tdm,
             vit_tdd,
             vit_tbm,
+            vit_trans,
             fwd_em,
             fwd_ei,
             fwd_tmm,
@@ -488,6 +553,13 @@ impl Profile {
             fwd_tdm,
             fwd_tdd,
             fwd_tbm,
+            bwd_tmm,
+            bwd_tmd,
+            bwd_tim,
+            bwd_tdm,
+            bwd_tdd,
+            bwd_valid,
+            bwd_valid_d,
         }
     }
 }
@@ -498,8 +570,114 @@ pub fn parse_hmm_file(path: &Path) -> io::Result<Vec<HmmModel>> {
     parse_hmm_reader(reader)
 }
 
+/// Loads and builds configured `Profile`s from a `.hmm` or `.hmm.gz` file,
+/// parallelizing record parsing and profile construction across `threads` workers.
+pub fn load_profiles_parallel(path: &Path, threads: usize) -> io::Result<Vec<Profile>> {
+    let mut reader = open_maybe_gzip(path)?;
+    let mut raw = Vec::new();
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0 && len <= 2 * 1024 * 1024 * 1024 {
+            raw.reserve(len);
+        }
+    }
+    reader.read_to_end(&mut raw)?;
+
+    let n_threads = threads.max(1);
+    if n_threads <= 1 || raw.len() < 64 * 1024 {
+        let models = parse_hmm_reader_inner(io::Cursor::new(raw.as_slice()), true)?;
+        return Ok(models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| Profile::from_model(m, i))
+            .collect());
+    }
+
+    // Locate byte offsets immediately after every `//` record-terminator line.
+    let mut rec_ends: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    let bytes = raw.as_slice();
+    while pos < bytes.len() {
+        let line_start = pos;
+        let mut line_end = pos;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_pos = if line_end < bytes.len() { line_end + 1 } else { line_end };
+        // Trim ASCII whitespace on the line and check for exact `//`.
+        let mut s = line_start;
+        let mut e = line_end;
+        while s < e && bytes[s].is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && bytes[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        if e - s == 2 && bytes[s] == b'/' && bytes[s + 1] == b'/' {
+            rec_ends.push(next_pos);
+        }
+        pos = next_pos;
+    }
+
+    // Fewer than 2 terminated records: parse directly so exact error diagnostics are preserved.
+    if rec_ends.len() < 2 {
+        let models = parse_hmm_reader_inner(io::Cursor::new(bytes), true)?;
+        return Ok(models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| Profile::from_model(m, i))
+            .collect());
+    }
+
+    let n_workers = n_threads.min(rec_ends.len());
+    let mut chunks: Vec<&[u8]> = Vec::with_capacity(n_workers);
+    let mut start = 0usize;
+    for w in 0..n_workers {
+        let is_last = w + 1 == n_workers;
+        let end = if is_last {
+            bytes.len()
+        } else {
+            let rec_idx = ((w + 1) * rec_ends.len()) / n_workers - 1;
+            rec_ends[rec_idx]
+        };
+        if start < end {
+            chunks.push(&bytes[start..end]);
+            start = end;
+        }
+    }
+
+    let worker_results: Vec<io::Result<Vec<Profile>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            handles.push(s.spawn(move || -> io::Result<Vec<Profile>> {
+                let models = parse_hmm_reader_inner(io::Cursor::new(chunk), true)?;
+                Ok(models
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| Profile::from_model(m, i))
+                    .collect())
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut profiles = Vec::with_capacity(rec_ends.len());
+    for res in worker_results {
+        let mut part = res?;
+        profiles.append(&mut part);
+    }
+    for (idx, p) in profiles.iter_mut().enumerate() {
+        p.index = idx;
+    }
+    Ok(profiles)
+}
+
 /// Parses all HMMER3 models from any `Read` stream.
 pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
+    parse_hmm_reader_inner(reader, false)
+}
+
+fn parse_hmm_reader_inner<R: Read>(reader: R, skip_ins_emit: bool) -> io::Result<Vec<HmmModel>> {
     let mut br = BufReader::with_capacity(256 * 1024, reader);
     let mut models = Vec::new();
     let mut line = String::with_capacity(512);
@@ -652,7 +830,11 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
         let mut trans = vec![[0.0_f64; 7]; length + 1];
 
         // Parse insert-0 emissions (current `trimmed`).
-        ins_emit[0] = parse_20_probs(trimmed, 0)?;
+        if skip_ins_emit {
+            validate_20_probs(trimmed, 0)?;
+        } else {
+            ins_emit[0] = parse_20_probs(trimmed, 0)?;
+        }
 
         // Parse node-0 transitions.
         line.clear();
@@ -672,7 +854,11 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
 
             line.clear();
             br.read_line(&mut line)?;
-            ins_emit[k] = parse_20_probs(line.trim(), 0)?;
+            if skip_ins_emit {
+                validate_20_probs(line.trim(), 0)?;
+            } else {
+                ins_emit[k] = parse_20_probs(line.trim(), 0)?;
+            }
 
             line.clear();
             br.read_line(&mut line)?;
@@ -785,24 +971,91 @@ fn parse_cutoff_pair(label: &str, s: &str) -> io::Result<CutoffPair> {
     Ok(CutoffPair { seq, dom })
 }
 
-#[inline]
-fn parse_neg_ln_prob(tok: &str) -> io::Result<f64> {
-    if tok == "*" {
-        return Ok(0.0);
+const POW10_INV: [f64; 10] = [
+    1.0,
+    1e-1,
+    1e-2,
+    1e-3,
+    1e-4,
+    1e-5,
+    1e-6,
+    1e-7,
+    1e-8,
+    1e-9,
+];
+
+/// Fast exact parser for simple non-negative ASCII decimals (`d+.d+`, up to 15 digits, <= 9 frac digits),
+/// returning `None` to fall back to `str::parse::<f64>()` for exponents, signs, or malformed inputs.
+#[inline(always)]
+fn parse_pos_decimal_fast(tok: &str) -> Option<f64> {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
     }
-    let val = tok.parse::<f64>().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid HMM probability '{}': {}", tok, e),
-        )
-    })?;
+    let mut acc: u64 = 0;
+    let mut digits = 0usize;
+    let mut frac_digits = 0usize;
+    let mut seen_dot = false;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            acc = acc * 10 + (b - b'0') as u64;
+            digits += 1;
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 || digits > 15 || frac_digits >= POW10_INV.len() {
+        return None;
+    }
+    Some((acc as f64) * POW10_INV[frac_digits])
+}
+
+#[inline]
+fn parse_neg_ln_val(tok: &str) -> io::Result<Option<f64>> {
+    if tok == "*" {
+        return Ok(None);
+    }
+    let val = if let Some(v) = parse_pos_decimal_fast(tok) {
+        v
+    } else {
+        tok.parse::<f64>().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HMM probability '{}': {}", tok, e),
+            )
+        })?
+    };
     if !val.is_finite() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("non-finite HMM probability '{}'", tok),
         ));
     }
-    Ok((-val).exp())
+    Ok(Some(val))
+}
+
+#[inline]
+fn parse_neg_ln_prob(tok: &str) -> io::Result<f64> {
+    match parse_neg_ln_val(tok)? {
+        None => Ok(0.0),
+        Some(val) => Ok((-val).exp()),
+    }
+}
+
+fn validate_20_probs(line: &str, skip: usize) -> io::Result<()> {
+    let mut it = line.split_whitespace().skip(skip);
+    for _ in 0..ALPH_SIZE {
+        let tok = it.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "short HMM emission line")
+        })?;
+        let _ = parse_neg_ln_val(tok)?;
+    }
+    Ok(())
 }
 
 fn parse_20_probs(line: &str, skip: usize) -> io::Result<[f64; ALPH_SIZE]> {

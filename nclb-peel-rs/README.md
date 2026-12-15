@@ -29,16 +29,17 @@ De novo assembly, a general-purpose initial binner and automatic generation of e
 | --- | --- |
 | Input | Synthetic chimera (binette_rs_0001 + binette_rs_0002) + clean control (binette_rs_0003) |
 | Size | 839 contigs (8.31 Mbp, 2 input bins) |
-| Reference | Contamination before refinement |
-| Agreement | Custom task or no direct upstream run |
-| Fraction of contamination removed | 0.9425 |
-| Rust wall time | 0.03 s |
+| Reference | None |
+| Agreement | Custom tool / no standalone upstream binary |
+| Chimera contamination reduction frac | 0.9425 |
+| Rust wall time | 0.0300 s |
 | Reported threads | 2 |
 | Upstream wall time | No paired timing |
+| Speedup | N/A |
 
-This is the fraction of contamination removed in a controlled test. It is not the fraction of assignments matching another binner.
+Custom deterministic chimera peeling and rescue tool (no upstream). Using orfcall-rs + hmmscan-rs (domain_207.hmm) markers without depth profiles (TNF+GC only), nclb-peel-rs (2 threads, 0.03 s) split chimera_01 (100.00% complete, 97.41% contaminated) via anchor split (TIGR03594) into chimera_01__s1 (283/283 binette_rs_0002 contigs, 4.01 Mbp, 91.38% complete, 4.31% contam) and chimera_01__s2 (36 binette_rs_0001 + 14 binette_rs_0002 contigs, 1.44 Mbp, 94.83% complete, 6.90% contam), reducing mean chimera contamination by 94.25% (97.41% -> 5.605%) with 825/839 (98.33%) overall contig accuracy and leaving clean_03 untouched (506/506, 88.01% complete, 6.03% contam).
 
-[Benchmark record 53 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L953)
+[Benchmark record 53](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1385)
 
 ## Dependencies: upstream vs Rust
 

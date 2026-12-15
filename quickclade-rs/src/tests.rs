@@ -872,3 +872,61 @@ fn test_truncated_and_malformed_fastq_rejected() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_sketch_tiebreak_prefers_exact_composition_match() {
+    let tmp = std::env::temp_dir().join("quickclade_test_sketch_tiebreak");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Exact genome (listed second) vs superset genome containing all of exact's k-mers plus
+    // extra divergent sequence (listed first). Both achieve 100% query containment, so tie-breaking
+    // must select the exact composition match rather than the earlier-indexed superset.
+    let exact_dna = gen_markov_dna(60_000, &[[0.25; 4]; 4], 101);
+    let extra_gc = gen_markov_dna(
+        40_000,
+        &[
+            [0.10, 0.40, 0.40, 0.10],
+            [0.10, 0.40, 0.40, 0.10],
+            [0.10, 0.40, 0.40, 0.10],
+            [0.10, 0.40, 0.40, 0.10],
+        ],
+        202,
+    );
+    let mut superset_dna = exact_dna.clone();
+    superset_dna.extend_from_slice(&extra_gc);
+
+    let sup_fa = tmp.join("superset.fa");
+    let exact_fa = tmp.join("exact.fa");
+    write_fasta(&sup_fa, &[("s1", &superset_dna)]);
+    write_fasta(&exact_fa, &[("e1", &exact_dna)]);
+
+    let db = build_db(
+        &[
+            BuildEntry {
+                genome_id: "SupersetRef".to_string(),
+                fasta_path: sup_fa,
+                taxonomy: "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Superset".to_string(),
+            },
+            BuildEntry {
+                genome_id: "ExactRef".to_string(),
+                fasta_path: exact_fa,
+                taxonomy: "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Exact".to_string(),
+            },
+        ],
+        DEFAULT_SCALE,
+        1,
+    )
+    .unwrap();
+
+    let cfg = ClassifyConfig {
+        mode: ClassifyMode::Bin,
+        threads: 1,
+        ..ClassifyConfig::default()
+    };
+    let res = classify_sequences(&db, "query_exact", &[exact_dna.as_slice()], &cfg);
+    assert_eq!(res.nearest_ref_id, "ExactRef");
+    assert!(res.comp_dist < 1e-5, "expected exact comp_dist, got {}", res.comp_dist);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

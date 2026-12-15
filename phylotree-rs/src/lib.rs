@@ -2,6 +2,7 @@
 
 pub mod genome;
 pub mod io;
+pub mod ml;
 pub mod msa;
 pub mod newick;
 pub mod rf;

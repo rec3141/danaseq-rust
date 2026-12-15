@@ -397,12 +397,13 @@ fn test_norm_coverage_skew_500x_vs_20x() {
     }
     assert_eq!(out_headers_t1, out_headers_t2);
 
-    // Expected: DOM 500x -> ~50x (~2,500 pairs -> ~50x coverage); RARE 20x -> ~100% kept (~1,000 pairs); NOISE -> 0
+    // Expected: DOM 500x read depth = 400x k-mer depth (k=31, R=150) -> target=50 k-mer depth
+    // corresponds to 50 * 150 / 120 = 62.5x read depth; RARE 20x -> ~100% kept; NOISE -> 0.
     let dom_cov = (dom_kept as f64 * 300.0) / 15_000.0;
     let rare_cov = (rare_kept as f64 * 300.0) / 15_000.0;
     assert!(
-        (40.0..=62.0).contains(&dom_cov),
-        "Dominant genome coverage should normalize near 50x, got {dom_cov:.2}x ({dom_kept} pairs)"
+        (45.0..=70.0).contains(&dom_cov),
+        "Dominant genome coverage should normalize near 62.5x (50x k-mer depth), got {dom_cov:.2}x ({dom_kept} pairs)"
     );
     assert!(
         rare_kept >= 980,
@@ -799,6 +800,59 @@ fn test_norm_and_correct_deterministic_across_threads_and_runs() {
     }
     assert_eq!(cor_bytes[0], cor_bytes[1], "correct t=1 vs t=4 diverged");
     assert_eq!(cor_bytes[1], cor_bytes[2], "correct t=4 repeated runs diverged");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rdk_prevents_overlapping_pair_inflation() {
+    let dir = temp_dir("rdk_overlap");
+    let in1 = dir.join("r1.fq");
+    let in2 = dir.join("r2.fq");
+    let out1 = dir.join("out1.fq");
+    let out2 = dir.join("out2.fq");
+
+    // 20 singleton overlapping pairs (150 bp R1 and R2 from 160 bp unique fragments -> 140 bp overlap).
+    // With rdk=t (default), overlapping k-mers count once per pair (depth=1 < min=2), so 0 pairs survive.
+    let mut w = PairedOutput::create(
+        in1.to_str().unwrap(),
+        Some(in2.to_str().unwrap()),
+        true,
+        1,
+    )
+    .unwrap();
+    for i in 0..20 {
+        let frag = random_genome(160, 77_000 + i as u64);
+        let r1 = FastqRecord {
+            header: format!("OV_{i}/1").into_bytes(),
+            seq: frag[..150].to_vec(),
+            qual: vec![b'I'; 150],
+        };
+        let r2 = FastqRecord {
+            header: format!("OV_{i}/2").into_bytes(),
+            seq: revcomp_dna(&frag[10..160]),
+            qual: vec![b'I'; 150],
+        };
+        w.write_unit(&ReadUnit::Pair(r1, r2)).unwrap();
+    }
+    w.finish().unwrap();
+
+    let cfg = Config {
+        mode: Mode::Norm,
+        in1: vec![in1.to_str().unwrap().to_string()],
+        in2: vec![in2.to_str().unwrap().to_string()],
+        out1: Some(out1.to_str().unwrap().to_string()),
+        out2: Some(out2.to_str().unwrap().to_string()),
+        k: 31,
+        target: 10,
+        min_depth: 2,
+        mem_mb: 2,
+        threads: 2,
+        quiet: true,
+        ..Default::default()
+    };
+    let st = run_norm::<u64>(&cfg).unwrap();
+    assert_eq!(st.units_out, 0, "rdk=t must not inflate singleton overlapping pairs to depth 2");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -9,7 +9,7 @@
 use crate::align::{length_ratio_possible, verify_pair, verify_pair_no_diag, CovMode, GotohWorkspace};
 use crate::blosum::comp_nt;
 use crate::fasta::{SeqDb, SeqType};
-use crate::kmer::{extract_kmers, mix64, KmerEntry, KmerScheme};
+use crate::kmer::{extract_and_sort_kmer_buckets, mix64, KmerEntry, KmerScheme};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -309,50 +309,72 @@ fn collapse_exact_duplicates(db: &SeqDb, threads: usize) -> (Vec<u32>, Vec<u32>,
     let n = db.len();
     let seq_type = db.seq_type;
     let n_threads = threads.max(1).min(n.max(1));
-    let chunk_size = (n + n_threads - 1) / n_threads;
+    let work_chunk = 256usize;
+    let n_chunks = (n + work_chunk - 1) / work_chunk;
+    let next_chunk = AtomicUsize::new(0);
 
-    let hashes: Vec<u64> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for start in (0..n).step_by(chunk_size) {
-            let end = (start + chunk_size).min(n);
-            handles.push(s.spawn(move || {
-                let mut local = Vec::with_capacity(end - start);
-                for i in start..end {
-                    local.push(hash_seq_canonical(db.enc_seq(i), seq_type));
+    let mut hashes = vec![0u64; n];
+    let hashes_ptr = hashes.as_mut_ptr() as usize;
+    thread::scope(|s| {
+        for _ in 0..n_threads {
+            let next_ref = &next_chunk;
+            s.spawn(move || loop {
+                let ch = next_ref.fetch_add(1, Ordering::Relaxed);
+                if ch >= n_chunks {
+                    break;
                 }
-                local
-            }));
+                let start = ch * work_chunk;
+                let end = (start + work_chunk).min(n);
+                for i in start..end {
+                    let h = hash_seq_canonical(db.enc_seq(i), seq_type);
+                    // Safety: each index range `[start, end)` is claimed uniquely by one worker.
+                    unsafe {
+                        *(hashes_ptr as *mut u64).add(i) = h;
+                    }
+                }
+            });
         }
-        let mut all = Vec::with_capacity(n);
-        for h in handles {
-            all.extend(h.join().unwrap());
-        }
-        all
     });
 
     let mut canon_of = vec![0u32; n];
     let mut weights = vec![0u32; n];
     let mut unique_ids = Vec::with_capacity(n);
-    // Map (len, hash) -> list of canonical seq_ids (normally length 1).
-    let mut table: HashMap<(u32, u64), Vec<u32>> = HashMap::with_capacity(n);
+    // Single-slot map `(len, hash) -> first canonical seq_id`, with overflow list on collision.
+    let mut first_rep: HashMap<(u32, u64), u32> = HashMap::with_capacity(n);
+    let mut overflow: HashMap<(u32, u64), Vec<u32>> = HashMap::new();
 
     for i in 0..n {
         let seq_i = db.enc_seq(i);
         let key = (seq_i.len() as u32, hashes[i]);
-        let bucket = table.entry(key).or_default();
-        let mut matched: Option<u32> = None;
-        for &rep in bucket.iter() {
-            if seqs_equal_or_rc(db.enc_seq(rep as usize), seq_i, seq_type) {
-                matched = Some(rep);
-                break;
+        if let Some(&rep0) = first_rep.get(&key) {
+            let mut matched = if seqs_equal_or_rc(db.enc_seq(rep0 as usize), seq_i, seq_type) {
+                Some(rep0)
+            } else {
+                None
+            };
+            if matched.is_none() {
+                if let Some(extra) = overflow.get(&key) {
+                    for &rep in extra {
+                        if seqs_equal_or_rc(db.enc_seq(rep as usize), seq_i, seq_type) {
+                            matched = Some(rep);
+                            break;
+                        }
+                    }
+                }
             }
-        }
-        if let Some(rep) = matched {
-            canon_of[i] = rep;
-            weights[rep as usize] += 1;
+            if let Some(rep) = matched {
+                canon_of[i] = rep;
+                weights[rep as usize] += 1;
+            } else {
+                let id = i as u32;
+                overflow.entry(key).or_default().push(id);
+                canon_of[i] = id;
+                weights[i] = 1;
+                unique_ids.push(id);
+            }
         } else {
             let id = i as u32;
-            bucket.push(id);
+            first_rep.insert(key, id);
             canon_of[i] = id;
             weights[i] = 1;
             unique_ids.push(id);
@@ -371,16 +393,12 @@ fn find_verified_edges(
     cfg: &LinclustConfig,
     threads: usize,
 ) -> (usize, usize, Vec<VerifiedEdge>) {
-    // Stage 1: Parallel lowest-hash k-mer extraction.
-    let kmers = extract_kmers(db, active_ids, scheme, threads);
-    let n_kmers = kmers.len();
+    // Stage 1 + 2a: Parallel lowest-hash k-mer extraction, 256-bucket MSB radix partition,
+    // and deterministic per-bucket sort by `(hash, seq_id, pos_strand)`.
+    let (n_kmers, buckets) = extract_and_sort_kmer_buckets(db, active_ids, scheme, threads);
     if n_kmers < 2 {
         return (n_kmers, 0, Vec::new());
     }
-
-    // Stage 2a: Parallel 256-bucket MSB radix partition + per-bucket sort by (hash, seq_id, pos_strand).
-    let mut buckets = partition_kmers_256(kmers, threads);
-    sort_kmer_buckets_parallel(&mut buckets, threads);
 
     // Stage 2b: O(G) center-star candidate edge emission across the 256 sorted buckets.
     let raw_edges = emit_center_star_edges(db, &buckets, scheme.k, cfg, threads);
@@ -399,55 +417,6 @@ fn find_verified_edges(
     // Stage 3: Parallel ungapped diagonal + banded Gotoh alignment verification.
     let verified = verify_candidates_parallel(db, &cand_edges, cfg, threads);
     (n_kmers, n_cands, verified)
-}
-
-fn partition_kmers_256(kmers: Vec<KmerEntry>, _threads: usize) -> Vec<Vec<KmerEntry>> {
-    let mut counts = [0usize; 256];
-    for e in &kmers {
-        counts[(e.hash >> 56) as usize] += 1;
-    }
-    let mut buckets: Vec<Vec<KmerEntry>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
-    for e in kmers {
-        buckets[(e.hash >> 56) as usize].push(e);
-    }
-    buckets
-}
-
-fn sort_kmer_buckets_parallel(buckets: &mut [Vec<KmerEntry>], threads: usize) {
-    let n_threads = threads.max(1).min(buckets.len());
-    if n_threads <= 1 {
-        for b in buckets.iter_mut() {
-            b.sort_unstable_by(|a, c| {
-                a.hash
-                    .cmp(&c.hash)
-                    .then_with(|| a.seq_id.cmp(&c.seq_id))
-                    .then_with(|| a.pos_strand.cmp(&c.pos_strand))
-            });
-        }
-        return;
-    }
-    let next_idx = AtomicUsize::new(0);
-    let ptr = buckets.as_mut_ptr() as usize;
-    let len = buckets.len();
-    thread::scope(|s| {
-        for _ in 0..n_threads {
-            let next_ref = &next_idx;
-            s.spawn(move || loop {
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= len {
-                    break;
-                }
-                // Safety: each index `idx` is claimed uniquely by a single worker.
-                let bucket = unsafe { &mut *(ptr as *mut Vec<KmerEntry>).add(idx) };
-                bucket.sort_unstable_by(|a, c| {
-                    a.hash
-                        .cmp(&c.hash)
-                        .then_with(|| a.seq_id.cmp(&c.seq_id))
-                        .then_with(|| a.pos_strand.cmp(&c.pos_strand))
-                });
-            });
-        }
-    });
 }
 
 fn emit_center_star_edges(
@@ -654,7 +623,7 @@ fn verify_candidates_parallel(
     threads: usize,
 ) -> Vec<VerifiedEdge> {
     let n_threads = threads.max(1).min(cands.len().max(1));
-    let chunk_size = 512usize;
+    let chunk_size = 64usize;
     let n_chunks = (cands.len() + chunk_size - 1) / chunk_size;
     let next_chunk = AtomicUsize::new(0);
 

@@ -29,18 +29,19 @@ Model training, the upstream database administration CLI and guaranteed DIAMOND-
 
 | Measurement | Result |
 | --- | --- |
-| Input | 4 MAG cohorts (Polar 41, Zymo H14 6, GENICEII Binette 202, GENICEII MAGScoT 139) |
-| Size | 388 MAGs (shared protein + DIAMOND inputs) |
+| Input | 20 real Polar MAGs (49.96 Mb) + 4-cohort 388-MAG exact validation |
+| Size | 20 Polar MAGs (49.96 Mb) timed at 4 threads; 388 MAGs verified for exact ML parity |
 | Reference | checkm2 (CheckM2 1.1.0) |
 | Agreement | Exact on the reported metric |
-| Exact scores with shared inputs | 388/388 |
-| Rust wall time | Unreported |
-| Reported threads | 8 |
-| Upstream wall time | No paired timing |
+| Exact score bin rate | 20/20 exact (0.00 pp shared inputs); 0.58 pp C / 0.11 pp X MAE end-to-end |
+| Rust wall time | 160.5437 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 181.9422 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 1.13x |
 
-All 388 bins matched with the same proteins and alignments. With the Rust gene caller, mean absolute errors were 0.88 percentage points for completeness and 0.17 for contamination. The report supplies no paired wall times.
+Timed on 20 real Polar MAGs (49.96 Mb) at 4 threads after OS page-cache warm-up (UniRef100 KO DIAMOND DB). End-to-end (checkm2-rs --gene-caller orfcall-rs vs checkm2 predict, n=2 interleaved): median 160.54s vs 181.94s (1.13x faster; both call upstream DIAMOND on .dmnd, so orfcall-rs + Rust ML eliminates Prodigal and TensorFlow/LightGBM overhead), end-to-end MAE 0.58 pp completeness (max 2.93 pp) and 0.11 pp contamination (max 0.92 pp). Shared-input ML scoring (n=3 interleaved: rust [0.5735, 0.722, 0.6895]s vs upstream [6.9147, 7.8964, 6.9424]s): median 0.6895s vs 6.9424s (10.07x faster), 20/20 exact (max diff 0.00 pp C, 0.00 pp X). Full 388-bin cohort validation at 410a575 (Polar 41, Zymo 6, GENICEII Binette 202, GENICEII MAGScoT 139): 388/388 exact 0.00 pp difference on shared proteins/alignments; 0.88 pp completeness MAE and 0.17 pp contamination MAE end-to-end with --gene-caller orfcall-rs.
 
-[Benchmark record 19 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L341)
+[Benchmark record 19](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L490)
 
 ## Dependencies: upstream vs Rust
 

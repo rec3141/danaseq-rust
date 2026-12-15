@@ -20,7 +20,7 @@ use crate::io::{detect_alphabet, FastaRecord};
 use crate::kmer::build_sketches;
 use crate::profile::{materialize_ascii_alignment, trim_gap_columns_ascii};
 use crate::progressive::progressive_align;
-use crate::refine::{refine_alignment, RefineStats};
+use crate::refine::{refine_alignment_parallel, RefineStats};
 use crate::scoring::{compute_alignment_metrics, Alphabet, AlignmentMetrics, ScoringParams};
 use crate::tree::{GuideTree, GuideTreeMethod};
 
@@ -127,12 +127,13 @@ pub fn align_records(records: &[FastaRecord], cfg: &AlignConfig) -> AlignOutput 
     };
 
     let t_ref = Instant::now();
-    let refine_stats = refine_alignment(
+    let refine_stats = refine_alignment_parallel(
         &mut aligned_codes,
         &tree,
         &scoring,
         effective_iters,
         cfg.band_cfg,
+        cfg.threads,
     );
     let refine_secs = t_ref.elapsed().as_secs_f64();
 

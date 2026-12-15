@@ -22,19 +22,19 @@ Minimap2 MMI index compatibility and splice-aware presets. The split-prefix flag
 
 | Measurement | Result |
 | --- | --- |
-| Input | polar41_bins/binette_rs_0003.fa + 300 simulated ONT-like long reads (3-8 kb, 4% error) |
-| Size | 506 contigs (2,859,874 bp); 300 long reads |
-| Reference | minimap2 |
-| Agreement | Near-exact agreement |
-| Primary contig and strand agreement (%) | 100.00 |
-| Rust wall time | 0.2321 s |
-| Reported threads | 2 |
-| Comparator wall time | 0.1965 s |
-| Comparator time ÷ Rust time | 0.85× |
+| Input | ERR10878205 >=1 kb assembly + 10,000 simulated 8 kb ONT-like long reads (4% error) |
+| Size | 16,905 contigs (27.21 Mb); 10,000 long reads (80.00 Mb) |
+| Reference | minimap2 (2.30-r1287) |
+| Agreement | Near-exact on the reported metric |
+| Primary contig and strand agreement pct | 96.76 |
+| Rust wall time | 1.8493 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 3.1331 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.69x |
 
-All 300 primary placements agreed on target and strand. The Rust run took longer in this test.
+Warm-cache n=3 interleaved at 4 threads (-x map-ont -t 4) on 10,000 x 8 kb ONT-like reads (80.0 Mb) vs ERR10878205 (27.21 Mb): median 1.8493s vs minimap2 2.30 3.1331s (1.69x faster). Exact 100.00% (9,157/9,157) primary contig+strand agreement on all minimap2 MAPQ>0 reads (0 non-tie disagreements); all 324/10,000 (3.24%) differences are exact s1==s2 MAPQ==0 duplicate-contig ties. Ground-truth accuracy: 96.74% vs minimap2 96.56%.
 
-[Benchmark record 42 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L755)
+[Benchmark record 42](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L1090)
 
 ## Dependencies: upstream vs Rust
 

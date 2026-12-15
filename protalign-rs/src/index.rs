@@ -11,9 +11,10 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fasta::ProteinRecord;
-use crate::seeds::{reduce_seq, split_seed_key, SpacedSeed, MAX_SEED_WEIGHT};
+use crate::seeds::{split_seed_key, SpacedSeed, MAX_SEED_WEIGHT, REDUCED_AA};
 
 const MAGIC: &[u8; 8] = b"PDBIDX01";
 const FORMAT_VERSION: u32 = 1;
@@ -161,19 +162,28 @@ impl PdbIndexMeta {
 
     /// Loads a single shape's CSR table from disk, keeping peak search memory bounded to one shape.
     pub fn read_shape(&self, path: &Path, shape_idx: usize) -> io::Result<ShapeTable> {
-        let info = self.shapes[shape_idx];
         let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(info.file_offset))?;
-        let mut r = BufReader::with_capacity(1024 * 1024, f);
+        let mut table = ShapeTable::empty(self.prefix_bits);
+        self.read_shape_into(&mut f, shape_idx, &mut table)?;
+        Ok(table)
+    }
+
+    /// Loads a single shape's CSR table from an open file handle into a reusable `ShapeTable`,
+    /// avoiding repeated large allocations and zero-fill page faults across shapes.
+    pub fn read_shape_into(
+        &self,
+        file: &mut File,
+        shape_idx: usize,
+        table: &mut ShapeTable,
+    ) -> io::Result<()> {
+        let info = self.shapes[shape_idx];
+        file.seek(SeekFrom::Start(info.file_offset))?;
         let num_buckets = 1usize << self.prefix_bits;
-        let bucket_offsets = read_u32_vec(&mut r, num_buckets + 1)?;
         let num_entries = info.num_entries as usize;
-        let entries = read_entries(&mut r, num_entries)?;
-        Ok(ShapeTable {
-            prefix_bits: self.prefix_bits,
-            bucket_offsets,
-            entries,
-        })
+        table.prefix_bits = self.prefix_bits;
+        read_u32_vec_into(file, num_buckets + 1, &mut table.bucket_offsets)?;
+        read_entries_into(file, num_entries, &mut table.entries)?;
+        Ok(())
     }
 }
 
@@ -185,12 +195,27 @@ pub struct ShapeTable {
 }
 
 impl ShapeTable {
+    /// Creates an empty reusable `ShapeTable` shell.
+    pub fn empty(prefix_bits: u32) -> Self {
+        Self {
+            prefix_bits,
+            bucket_offsets: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
     /// Returns the exact slice of `SeedEntry` hits matching `key` (zero false positives).
     #[inline]
     pub fn lookup(&self, key: u64) -> &[SeedEntry] {
         let (bucket, rem) = split_seed_key(key, self.prefix_bits);
         let start = self.bucket_offsets[bucket] as usize;
         let end = self.bucket_offsets[bucket + 1] as usize;
+        self.lookup_range(start, end, rem)
+    }
+
+    /// Searches a pre-fetched `[start..end)` bucket slice in `entries` for exact remainder `rem`.
+    #[inline]
+    pub fn lookup_range(&self, start: usize, end: usize, rem: u16) -> &[SeedEntry] {
         let slice = &self.entries[start..end];
         if slice.is_empty() {
             return slice;
@@ -316,37 +341,61 @@ pub fn build_index_parallel(
 
     // Precompute reduced sequences once in a flat buffer (1 byte per residue).
     let mut reduced_data = Vec::with_capacity(total_residues as usize);
-    let mut tmp_red = Vec::new();
     for rec in records {
-        reduce_seq(&rec.seq, &mut tmp_red);
-        reduced_data.extend_from_slice(&tmp_red);
+        for &aa in &rec.seq {
+            reduced_data.push(REDUCED_AA[aa as usize]);
+        }
     }
 
-    // Build and write one shape CSR table at a time to keep peak RSS low.
+    // Build and write one shape CSR table at a time using a cache-friendly 256-super-bucket
+    // parallel radix pipeline (single seed extraction pass + L2-resident fine scatter/sort/compact).
+    const SUPER_BITS: u32 = 8;
+    const NUM_SUPER: usize = 1 << SUPER_BITS;
+    let fine_bits = prefix_bits - SUPER_BITS;
+    let num_fine = 1usize << fine_bits;
+    let fine_mask = num_fine - 1;
+    let freq_cap = if max_seed_freq == 0 {
+        usize::MAX
+    } else {
+        max_seed_freq as usize
+    };
+
+    #[derive(Clone, Copy)]
+    struct RawSeed {
+        seq_id: u32,
+        pos: u16,
+        rem: u16,
+        fine_bucket: u16,
+    }
+
     let mut shape_infos = Vec::with_capacity(shapes.len());
     let mut total_indexed_seeds = 0u64;
     let n_rec = records.len();
+    let mut bucket_offsets = vec![0u32; num_buckets + 1];
 
     for shape in shapes {
         let span = shape.span as usize;
         let shape_copy = *shape;
+        let active_threads = if n_rec >= 256 { threads } else { 1 };
+        let est_per_sb = ((total_residues as usize) / (active_threads * NUM_SUPER)).max(16);
 
-        // Pass 1: parallel count per prefix bucket.
-        let mut counts = vec![0u32; num_buckets];
-        if threads > 1 && n_rec >= 256 {
-            let chunk = (n_rec + threads - 1) / threads;
-            let partial: Vec<Vec<u32>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(threads);
+        // Pass 1 (parallel): extract seeds once into 256 L1-resident super-bucket buffers per thread.
+        let mut per_thread_sbs: Vec<Vec<Vec<RawSeed>>> = if active_threads > 1 {
+            let chunk = (n_rec + active_threads - 1) / active_threads;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(active_threads);
                 let red_ref = &reduced_data;
                 let off_ref = &seq_offsets;
-                for t in 0..threads {
+                for t in 0..active_threads {
                     let lo = t * chunk;
                     if lo >= n_rec {
                         break;
                     }
                     let hi = (lo + chunk).min(n_rec);
                     handles.push(s.spawn(move || {
-                        let mut local = vec![0u32; num_buckets];
+                        let mut sbs: Vec<Vec<RawSeed>> = (0..NUM_SUPER)
+                            .map(|_| Vec::with_capacity(est_per_sb))
+                            .collect();
                         for seq_idx in lo..hi {
                             let s0 = off_ref[seq_idx] as usize;
                             let s1 = off_ref[seq_idx + 1] as usize;
@@ -355,24 +404,30 @@ pub fn build_index_parallel(
                                 continue;
                             }
                             let max_pos = (red.len() - span).min(u16::MAX as usize);
+                            let sid = seq_idx as u32;
                             for pos in 0..=max_pos {
                                 if let Some(key) = shape_copy.extract(red, pos) {
-                                    let (bucket, _) = split_seed_key(key, prefix_bits);
-                                    local[bucket] += 1;
+                                    let (bucket, rem) = split_seed_key(key, prefix_bits);
+                                    let sb = bucket >> fine_bits;
+                                    let fb = (bucket & fine_mask) as u16;
+                                    sbs[sb].push(RawSeed {
+                                        seq_id: sid,
+                                        pos: pos as u16,
+                                        rem,
+                                        fine_bucket: fb,
+                                    });
                                 }
                             }
                         }
-                        local
+                        sbs
                     }));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for local in partial {
-                for b in 0..num_buckets {
-                    counts[b] += local[b];
-                }
-            }
+            })
         } else {
+            let mut sbs: Vec<Vec<RawSeed>> = (0..NUM_SUPER)
+                .map(|_| Vec::with_capacity(est_per_sb))
+                .collect();
             for seq_idx in 0..n_rec {
                 let s0 = seq_offsets[seq_idx] as usize;
                 let s1 = seq_offsets[seq_idx + 1] as usize;
@@ -381,140 +436,189 @@ pub fn build_index_parallel(
                     continue;
                 }
                 let max_pos = (red.len() - span).min(u16::MAX as usize);
+                let sid = seq_idx as u32;
                 for pos in 0..=max_pos {
                     if let Some(key) = shape_copy.extract(red, pos) {
-                        let (bucket, _) = split_seed_key(key, prefix_bits);
-                        counts[bucket] += 1;
+                        let (bucket, rem) = split_seed_key(key, prefix_bits);
+                        let sb = bucket >> fine_bits;
+                        let fb = (bucket & fine_mask) as u16;
+                        sbs[sb].push(RawSeed {
+                            seq_id: sid,
+                            pos: pos as u16,
+                            rem,
+                            fine_bucket: fb,
+                        });
                     }
                 }
             }
-        }
+            vec![sbs]
+        };
 
-        // Prefix sums -> bucket_offsets
-        let mut bucket_offsets = vec![0u32; num_buckets + 1];
-        let mut running = 0u64;
-        for b in 0..num_buckets {
-            bucket_offsets[b] = running as u32;
-            running += counts[b] as u64;
-        }
-        bucket_offsets[num_buckets] = running as u32;
-        assert!(
-            running <= u32::MAX as u64,
-            "single shape exceeds u32::MAX seed entries"
-        );
-
-        // Pass 2: scatter into single entries array (L3-resident 4 MB cursor).
-        let mut entries = vec![
-            SeedEntry {
-                seq_id: 0,
-                pos: 0,
-                rem: 0,
-            };
-            running as usize
-        ];
-        let mut cursor = bucket_offsets[..num_buckets].to_vec();
-
-        for seq_idx in 0..n_rec {
-            let s0 = seq_offsets[seq_idx] as usize;
-            let s1 = seq_offsets[seq_idx + 1] as usize;
-            let red = &reduced_data[s0..s1];
-            if red.len() < span {
-                continue;
+        // Regroup by super-bucket so workers can drop raw staging buffers as they finish each super-bucket.
+        let mut sb_inputs: Vec<Vec<Vec<RawSeed>>> = (0..NUM_SUPER)
+            .map(|_| Vec::with_capacity(per_thread_sbs.len()))
+            .collect();
+        for mut tsbs in per_thread_sbs.drain(..) {
+            for sb in (0..NUM_SUPER).rev() {
+                sb_inputs[sb].push(tsbs.pop().unwrap());
             }
-            let max_pos = (red.len() - span).min(u16::MAX as usize);
-            let sid = seq_idx as u32;
-            for pos in 0..=max_pos {
-                if let Some(key) = shape_copy.extract(red, pos) {
-                    let (bucket, rem) = split_seed_key(key, prefix_bits);
-                    let idx = cursor[bucket] as usize;
-                    cursor[bucket] += 1;
+        }
+        // Restore thread order (not required for correctness because every fine bucket is sorted,
+        // but keeps scatter order deterministic before sorting).
+        for inputs in &mut sb_inputs {
+            inputs.reverse();
+        }
+
+        // Pass 2 (parallel): L2-resident fine counting, scatter, sort, and frequency compaction per super-bucket.
+        let process_sb = |inputs: Vec<Vec<RawSeed>>,
+                          counts: &mut Vec<u32>,
+                          cursor: &mut Vec<u32>|
+         -> (Vec<SeedEntry>, Vec<u32>) {
+            let total_sb: usize = inputs.iter().map(|v| v.len()).sum();
+            let mut local_off = vec![0u32; num_fine + 1];
+            if total_sb == 0 {
+                return (Vec::new(), local_off);
+            }
+            counts.fill(0);
+            for part in &inputs {
+                for r in part {
+                    counts[r.fine_bucket as usize] += 1;
+                }
+            }
+            let mut run = 0u32;
+            for fb in 0..num_fine {
+                local_off[fb] = run;
+                cursor[fb] = run;
+                run += counts[fb];
+            }
+            local_off[num_fine] = run;
+
+            let mut entries = vec![
+                SeedEntry {
+                    seq_id: 0,
+                    pos: 0,
+                    rem: 0,
+                };
+                total_sb
+            ];
+            for part in inputs {
+                for r in part {
+                    let fb = r.fine_bucket as usize;
+                    let idx = cursor[fb] as usize;
+                    cursor[fb] += 1;
                     entries[idx] = SeedEntry {
-                        seq_id: sid,
-                        pos: pos as u16,
-                        rem,
+                        seq_id: r.seq_id,
+                        pos: r.pos,
+                        rem: r.rem,
                     };
                 }
             }
-        }
-        drop(counts);
-        drop(cursor);
 
-        // Parallel bucket sorting over disjoint bucket ranges.
-        if threads > 1 && entries.len() >= 10_000 {
-            let b_chunk = (num_buckets + threads - 1) / threads;
-            std::thread::scope(|s| {
-                let mut rem_entries = entries.as_mut_slice();
-                let mut base_entry = 0usize;
-                for t in 0..threads {
-                    let b_lo = t * b_chunk;
-                    if b_lo >= num_buckets {
-                        break;
+            // Sort each fine bucket by (rem, seq_id, pos) and compact out runs > freq_cap in-place.
+            let mut write_idx = 0usize;
+            for fb in 0..num_fine {
+                let f0 = local_off[fb] as usize;
+                let f1 = local_off[fb + 1] as usize;
+                local_off[fb] = write_idx as u32;
+                let len = f1 - f0;
+                if len == 0 {
+                    continue;
+                }
+                if len > 1 {
+                    entries[f0..f1].sort_unstable_by_key(|e| e.sort_key());
+                }
+                let mut i = f0;
+                while i < f1 {
+                    let rem_val = entries[i].rem;
+                    let mut j = i + 1;
+                    while j < f1 && entries[j].rem == rem_val {
+                        j += 1;
                     }
-                    let b_hi = (b_lo + b_chunk).min(num_buckets);
-                    let e_end = bucket_offsets[b_hi] as usize;
-                    let take = e_end - base_entry;
-                    let (slice, rest) = rem_entries.split_at_mut(take);
-                    rem_entries = rest;
-                    let off_slice = &bucket_offsets[b_lo..=b_hi];
-                    let base = base_entry;
-                    s.spawn(move || {
-                        for k in 0..(b_hi - b_lo) {
-                            let s0 = off_slice[k] as usize - base;
-                            let s1 = off_slice[k + 1] as usize - base;
-                            if s1 - s0 > 1 {
-                                slice[s0..s1].sort_unstable_by_key(|e| e.sort_key());
-                            }
+                    let run_len = j - i;
+                    if run_len <= freq_cap {
+                        if write_idx != i {
+                            entries.copy_within(i..j, write_idx);
                         }
-                    });
-                    base_entry = e_end;
+                        write_idx += run_len;
+                    }
+                    i = j;
                 }
+            }
+            local_off[num_fine] = write_idx as u32;
+            entries.truncate(write_idx);
+            (entries, local_off)
+        };
+
+        let mut sb_outputs: Vec<(Vec<SeedEntry>, Vec<u32>)> = (0..NUM_SUPER)
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect();
+
+        if active_threads > 1 {
+            let next_sb = AtomicUsize::new(0);
+            let sb_in_slots: Vec<std::sync::Mutex<Vec<Vec<RawSeed>>>> =
+                sb_inputs.into_iter().map(std::sync::Mutex::new).collect();
+            let thread_out: Vec<Vec<(usize, Vec<SeedEntry>, Vec<u32>)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(active_threads);
+                for _ in 0..active_threads {
+                    let next_ref = &next_sb;
+                    let in_ref = &sb_in_slots;
+                    handles.push(s.spawn(move || {
+                        let mut counts = vec![0u32; num_fine];
+                        let mut cursor = vec![0u32; num_fine];
+                        let mut local = Vec::new();
+                        loop {
+                            let sb = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if sb >= NUM_SUPER {
+                                break;
+                            }
+                            let inputs = std::mem::take(&mut *in_ref[sb].lock().unwrap());
+                            let (entries, loff) = process_sb(inputs, &mut counts, &mut cursor);
+                            local.push((sb, entries, loff));
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-        } else {
-            for b in 0..num_buckets {
-                let b_start = bucket_offsets[b] as usize;
-                let b_end = bucket_offsets[b + 1] as usize;
-                if b_end - b_start > 1 {
-                    entries[b_start..b_end].sort_unstable_by_key(|e| e.sort_key());
+            for part in thread_out {
+                for (sb, entries, loff) in part {
+                    sb_outputs[sb] = (entries, loff);
                 }
+            }
+        } else {
+            let mut counts = vec![0u32; num_fine];
+            let mut cursor = vec![0u32; num_fine];
+            for (sb, inputs) in sb_inputs.into_iter().enumerate() {
+                sb_outputs[sb] = process_sb(inputs, &mut counts, &mut cursor);
             }
         }
 
-        // Compact out over-represented seeds (> max_seed_freq).
-        let freq_cap = if max_seed_freq == 0 {
-            usize::MAX
-        } else {
-            max_seed_freq as usize
-        };
-        let mut write_idx = 0usize;
-        for b in 0..num_buckets {
-            let b_start = bucket_offsets[b] as usize;
-            let b_end = bucket_offsets[b + 1] as usize;
-            bucket_offsets[b] = write_idx as u32;
-            let mut i = b_start;
-            while i < b_end {
-                let rem_val = entries[i].rem;
-                let mut j = i + 1;
-                while j < b_end && entries[j].rem == rem_val {
-                    j += 1;
-                }
-                let run_len = j - i;
-                if run_len <= freq_cap {
-                    if write_idx != i {
-                        entries.copy_within(i..j, write_idx);
-                    }
-                    write_idx += run_len;
-                }
-                i = j;
+        // Assemble global bucket_offsets and stream compacted super-buckets straight to disk.
+        let mut running = 0u64;
+        for sb in 0..NUM_SUPER {
+            let base_b = sb << fine_bits;
+            let (ref entries, ref loff) = sb_outputs[sb];
+            let base_off = running as u32;
+            for fb in 0..num_fine {
+                bucket_offsets[base_b + fb] = base_off + loff[fb];
             }
+            running += entries.len() as u64;
+            assert!(
+                running <= u32::MAX as u64,
+                "single shape exceeds u32::MAX seed entries"
+            );
         }
-        bucket_offsets[num_buckets] = write_idx as u32;
-        entries.truncate(write_idx);
+        bucket_offsets[num_buckets] = running as u32;
 
         let file_offset = w.stream_position()?;
         write_u32_slice(&mut w, &bucket_offsets)?;
-        write_entries(&mut w, &entries)?;
-        total_indexed_seeds += entries.len() as u64;
-        shape_infos.push((file_offset, entries.len() as u64));
+        for (entries, _) in &sb_outputs {
+            if !entries.is_empty() {
+                write_entries(&mut w, entries)?;
+            }
+        }
+        total_indexed_seeds += running;
+        shape_infos.push((file_offset, running));
     }
 
     // Patch shape offsets and entry counts in the header.
@@ -601,25 +705,29 @@ fn write_u64_slice<W: Write>(w: &mut W, data: &[u64]) -> io::Result<()> {
     }
 }
 
-fn read_u32_vec<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<u32>> {
+fn read_u32_vec_into<R: Read>(r: &mut R, len: usize, out: &mut Vec<u32>) -> io::Result<()> {
     #[cfg(target_endian = "little")]
     {
-        let mut out = vec![0u32; len];
+        if out.len() < len {
+            out.resize(len, 0);
+        } else {
+            out.truncate(len);
+        }
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * std::mem::size_of::<u32>())
         };
-        r.read_exact(bytes)?;
-        return Ok(out);
+        return r.read_exact(bytes);
     }
     #[cfg(not(target_endian = "little"))]
     {
         let mut bytes = vec![0u8; len * 4];
         r.read_exact(&mut bytes)?;
-        let mut out = Vec::with_capacity(len);
+        out.clear();
+        out.reserve(len);
         for c in bytes.chunks_exact(4) {
             out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -672,27 +780,31 @@ fn write_entries<W: Write>(w: &mut W, entries: &[SeedEntry]) -> io::Result<()> {
     }
 }
 
-fn read_entries<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<SeedEntry>> {
+fn read_entries_into<R: Read>(r: &mut R, len: usize, out: &mut Vec<SeedEntry>) -> io::Result<()> {
     #[cfg(target_endian = "little")]
     {
         const _: () = assert!(std::mem::size_of::<SeedEntry>() == 8);
-        let mut out = vec![
-            SeedEntry {
-                seq_id: 0,
-                pos: 0,
-                rem: 0,
-            };
-            len
-        ];
+        if out.len() < len {
+            out.resize(
+                len,
+                SeedEntry {
+                    seq_id: 0,
+                    pos: 0,
+                    rem: 0,
+                },
+            );
+        } else {
+            out.truncate(len);
+        }
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 8)
         };
-        r.read_exact(bytes)?;
-        return Ok(out);
+        return r.read_exact(bytes);
     }
     #[cfg(not(target_endian = "little"))]
     {
-        let mut out = Vec::with_capacity(len);
+        out.clear();
+        out.reserve(len);
         let mut buf = vec![0u8; 65536];
         let mut remaining = len;
         while remaining > 0 {
@@ -708,6 +820,6 @@ fn read_entries<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<SeedEntry>> {
             }
             remaining -= take;
         }
-        Ok(out)
+        Ok(())
     }
 }

@@ -28,11 +28,11 @@ Unicycler’s full hybrid assembly pipeline and a complete reproduction of Graph
 | Rust wall time | 0.0079 s (median of 2 warm-cache interleaved replicates) |
 | Reported threads | 4 |
 | Upstream wall time | 153.0400 s (median of 2 warm-cache interleaved replicates) |
-| Speedup | Not directly ratioed (stage vs end-to-end) |
+| Speedup | Not directly ratioed (GFA close stage vs end-to-end Unicycler) |
 
 Interleaved n=2 replicates (n=2 used because single upstream run exceeds 60s) after warm-up pass and OS page-cache warming at 4 threads. Both closed 2/2 replicons to exact ground-truth circular rotations (500,000 bp repeat-bridged chromosome + 100,000 bp self-loop plasmid = 600,000 bp, N50 500,000 bp, 100.000% base identity vs truth and 100.000% head-to-head identity, 0 mismatches/indels, byte-identical across replicates). Algorithmic scope differs: graph-close-rs is a standalone GFA circular closer operating on the pre-built SPAdes k127 graph plus minimap2 long-read PAF (graph-close-rs close: 0.0078-0.0081s, median 0.0079s; paired minimap2 PAF alignment: 0.253-0.398s, median 0.326s), whereas Unicycler 0.5.1 is a full end-to-end hybrid assembler (129.31-176.77s total, median 153.04s; stage breakdown: multi-k SPAdes 70-110s, post-SPAdes graph bridging/closing 31-39s, BLAST replicon rotation 26-27s).
 
-[Benchmark record 32 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L627)
+[Benchmark record 32](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/latest/results/parity_all72_410a575.json#L831)
 
 ## Dependencies: upstream vs Rust
 
