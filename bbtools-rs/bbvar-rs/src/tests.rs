@@ -945,6 +945,194 @@ fn test_bbcms_paired_gzip_and_threads_determinism() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_bbcms_high_contention_threads_determinism() {
+    let dir = temp_dir("bbcms_det_contention");
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let genome = rng.gen_genome(4_000);
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+
+    let in_fq = dir.join("reads.fq");
+    let mut txt = String::new();
+    for i in 0..4_000 {
+        let start = (i * 13) % (genome.len() - 120);
+        let mut s = genome[start..start + 120].to_vec();
+        if i % 5 == 0 {
+            s[60] = flip(s[60]);
+        }
+        let q = "I".repeat(120);
+        txt.push_str(&format!("@r{i}\n{}\n+\n{q}\n", String::from_utf8(s).unwrap()));
+    }
+    fs::write(&in_fq, txt).unwrap();
+
+    let mut outputs: Vec<Vec<u8>> = Vec::new();
+    for (idx, thr) in [(0, "threads=1"), (1, "threads=4"), (2, "threads=4")] {
+        let out_fq = dir.join(format!("out_{idx}.fq"));
+        run_bbcms(&parse_args(&[
+            &format!("in={}", in_fq.display()),
+            &format!("out={}", out_fq.display()),
+            "k=31",
+            "bits=4",
+            "hashes=3",
+            "mem=1m",
+            "mincount=2",
+            "ecc=t",
+            thr,
+            "quiet=t",
+        ]))
+        .unwrap();
+        outputs.push(fs::read(&out_fq).unwrap());
+    }
+    assert_eq!(outputs[0], outputs[1], "bbcms t=1 vs t=4 diverged");
+    assert_eq!(outputs[1], outputs[2], "bbcms t=4 repeated runs diverged");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_callvariants_border_edist_and_upstream_defaults() {
+    let dir = temp_dir("cv_border_edist");
+    let mut rng = Rng(0x7331_cafe_babe_0001);
+    let ref_seq = rng.gen_genome(1200);
+    let ref_fa = dir.join("ref.fa");
+    fs::write(
+        &ref_fa,
+        format!(">c1\n{}\n", String::from_utf8(ref_seq.clone()).unwrap()),
+    )
+    .unwrap();
+
+    let flip = |b: u8| if b == b'A' { b'T' } else { b'A' };
+
+    let mut seqs: Vec<String> = Vec::new();
+    let mut quals: Vec<Vec<u8>> = Vec::new();
+    let mut flags: Vec<u16> = Vec::new();
+    let mut positions: Vec<i32> = Vec::new();
+
+    // 1. Terminal-base artefact at 0-based pos 200 (1-based 201): 12 reads ending at pos 200
+    // with terminal base alt, plus 10 spanning reference reads. Must be completely eliminated by border=5.
+    for r in 0..12 {
+        let mut s = ref_seq[81..201].to_vec();
+        s[119] = flip(ref_seq[200]);
+        seqs.push(String::from_utf8(s).unwrap());
+        quals.push(vec![35u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(81);
+    }
+    for r in 0..10 {
+        seqs.push(String::from_utf8(ref_seq[150..270].to_vec()).unwrap());
+        quals.push(vec![35u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(150);
+    }
+
+    // 2. Near-end artefact at 0-based pos 500 (1-based 501): alt at edist=7 (past border=5,
+    // but below minedist=10 and minedistmax=20) -> must fail with LowEdist, not PASS.
+    for r in 0..12 {
+        let mut s = ref_seq[493..613].to_vec();
+        s[7] = flip(ref_seq[500]);
+        seqs.push(String::from_utf8(s).unwrap());
+        quals.push(vec![35u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(493);
+    }
+
+    // 3. Low max base quality at 0-based pos 750 (1-based 751): all reads have BQ=13
+    // (above minquality=12, below minqualitymax=15) -> must fail with LowQual.
+    for r in 0..12 {
+        let mut s = ref_seq[700..820].to_vec();
+        s[50] = flip(ref_seq[750]);
+        seqs.push(String::from_utf8(s).unwrap());
+        quals.push(vec![13u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(700);
+    }
+
+    // 4. True interior SNP at 0-based pos 950 (1-based 951): 20 interior reads + 4 edge reads
+    // whose alt is within border=5 -> PASS with AD=20, DP=20, BBTools-scale QUAL in [20, 68].
+    for r in 0..20 {
+        let mut s = ref_seq[900..1020].to_vec();
+        s[50] = flip(ref_seq[950]);
+        seqs.push(String::from_utf8(s).unwrap());
+        quals.push(vec![35u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(900);
+    }
+    for r in 0..4 {
+        let mut s = ref_seq[948..1068].to_vec();
+        s[2] = flip(ref_seq[950]);
+        seqs.push(String::from_utf8(s).unwrap());
+        quals.push(vec![35u8; 120]);
+        flags.push(if r % 2 == 0 { 0 } else { 16 });
+        positions.push(948);
+    }
+
+    let cigar = [(CigarOp::Match, 120)];
+    let recs: Vec<SyntheticBamRec<'_>> = (0..seqs.len())
+        .map(|i| SyntheticBamRec {
+            qname: "r",
+            tid: 0,
+            pos: positions[i],
+            mapq: 60,
+            flag: flags[i],
+            cigar: &cigar,
+            seq: &seqs[i],
+            qual: &quals[i],
+        })
+        .collect();
+    let bam_path = dir.join("edge.bam");
+    write_synthetic_bam(&bam_path, &[("c1", 1200)], false, &recs).unwrap();
+
+    let vcf_path = dir.join("edge.vcf");
+    // Run with default filter parameters (no overrides).
+    run_callvariants(&parse_args(&[
+        &format!("in={}", bam_path.display()),
+        &format!("ref={}", ref_fa.display()),
+        &format!("vcf={}", vcf_path.display()),
+        "quiet=t",
+    ]))
+    .unwrap();
+
+    let vcf = fs::read_to_string(&vcf_path).unwrap();
+    assert!(vcf.contains("##rarity=1.00000\n"));
+    let mut rows: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+    for line in vcf.lines().filter(|l| !l.starts_with('#')) {
+        let cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+        rows.insert(cols[1].parse::<u32>().unwrap(), cols);
+    }
+
+    assert!(!rows.contains_key(&201), "terminal-base artefact must be trimmed by border=5");
+    assert!(
+        rows.get(&501).unwrap()[6].contains("LowEdist"),
+        "edist=7 variant must fail LowEdist, got {}",
+        rows.get(&501).unwrap()[6]
+    );
+    assert!(
+        rows.get(&751).unwrap()[6].contains("LowQual"),
+        "bq_max=13 variant must fail LowQual, got {}",
+        rows.get(&751).unwrap()[6]
+    );
+
+    let true_row = rows.get(&951).expect("true SNP at 951 missing");
+    assert_eq!(true_row[6], "PASS");
+    let qual_val: f64 = true_row[5].parse().unwrap();
+    assert!(
+        (20.0..=68.0).contains(&qual_val),
+        "expected BBTools-scale QUAL in [20, 68], got {qual_val}"
+    );
+    assert!(
+        true_row[7].contains("DP=20;AD=20;"),
+        "expected border=5 to exclude 4 edge reads (DP=20, AD=20), got {}",
+        true_row[7]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn count_fq_records(path: &PathBuf) -> usize {
     let mut r = SeqReader::open(path.to_str().unwrap()).unwrap();
     let mut n = 0;

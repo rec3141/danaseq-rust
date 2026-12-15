@@ -773,3 +773,141 @@ fn argv0_multicall_dispatch() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repair_preserves_zero_length_reads_by_default() {
+    let dir = temp_dir("repair_empty_read");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let o1 = dir.join("o1.fq");
+    let o2 = dir.join("o2.fq");
+    let os = dir.join("os.fq");
+
+    // b/1 is a valid 0 bp trimmed FASTQ read; mates are shuffled across r1/r2.
+    fs::write(
+        &r1,
+        "@a/1\nACGTACGT\n+\nIIIIIIII\n@b/1\n\n+\n\n@c/1\nGGGGTTTT\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+    fs::write(
+        &r2,
+        "@c/2\nAAAACCCC\n+\nIIIIIIII\n@b/2\nTTTTGGGG\n+\nIIIIIIII\n@a/2\nTGCATGCA\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+
+    let cfg = RepairConfig {
+        in1: r1.to_str().unwrap().to_string(),
+        in2: r2.to_str().unwrap().to_string(),
+        out1: o1.to_str().unwrap().to_string(),
+        out2: o2.to_str().unwrap().to_string(),
+        outs: os.to_str().unwrap().to_string(),
+        ..Default::default()
+    };
+    assert!(!cfg.toss_broken_reads, "tossbrokenreads default must be false");
+    let stats = run_repair_config(&cfg).unwrap();
+    assert_eq!(stats.paired_reads, 6);
+    assert_eq!(stats.singleton_reads, 0);
+    assert_eq!(stats.broken_reads, 0);
+
+    let out1_recs = read_all_records(o1.to_str().unwrap());
+    let out2_recs = read_all_records(o2.to_str().unwrap());
+    assert_eq!(out1_recs.len(), 3);
+    assert_eq!(out2_recs.len(), 3);
+    let b1 = out1_recs.iter().find(|r| r.header == b"b/1").expect("b/1 missing");
+    assert!(b1.seq.is_empty());
+    assert_eq!(b1.qual.as_deref(), Some(&[][..]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filterbyname_interleaved_minlen_preserves_pair_sync() {
+    let dir = temp_dir("fbn_int_minlen");
+    let inp = dir.join("il.fq");
+    let out = dir.join("out.fq");
+
+    // p1/1 is 10 bp, p1/2 is 3 bp; p2/1 and p2/2 are 10 bp; p3/1 and p3/2 are both 3 bp.
+    fs::write(
+        &inp,
+        "@p1/1\nACGTACGTAC\n+\nIIIIIIIIII\n\
+         @p1/2\nACG\n+\nIII\n\
+         @p2/1\nGGGGTTTTAA\n+\nIIIIIIIIII\n\
+         @p2/2\nCCCCAAAATT\n+\nIIIIIIIIII\n\
+         @p3/1\nAAA\n+\nIII\n\
+         @p3/2\nTTT\n+\nIII\n",
+    )
+    .unwrap();
+
+    let stats = run_filterbyname_config(&FilterByNameConfig {
+        in1: inp.to_str().unwrap().to_string(),
+        out1: out.to_str().unwrap().to_string(),
+        names_spec: vec!["zzz".to_string()],
+        include: false,
+        interleaved: true,
+        min_len: 5,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // p1 kept (mate 1 >= 5), p2 kept (both >= 5), p3 dropped (both < 5) -> 4 reads, synchronized pairs.
+    assert_eq!(stats.reads_out, 4);
+    let recs = read_all_records(out.to_str().unwrap());
+    let headers: Vec<&[u8]> = recs.iter().map(|r| r.header.as_slice()).collect();
+    assert_eq!(headers, vec![&b"p1/1"[..], &b"p1/2"[..], &b"p2/1"[..], &b"p2/2"[..]]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn demuxbyname_colliding_sanitized_keys_do_not_truncate() {
+    let dir = temp_dir("demux_collision");
+    let inp = dir.join("in.fq");
+    let tmpl = dir.join("out_%.fq");
+
+    fs::write(
+        &inp,
+        "@a:b_r1\nACGTACGT\n+\nIIIIIIII\n\
+         @a;b_r2\nTTTTGGGG\n+\nIIIIIIII\n\
+         @a:b_r3\nCCCCAAAA\n+\nIIIIIIII\n\
+         @a;b_r4\nGCTAGCTA\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+
+    let stats = run_demux_config(&DemuxConfig {
+        in1: inp.to_str().unwrap().to_string(),
+        out1: tmpl.to_str().unwrap().to_string(),
+        prefix_mode: true,
+        length: 3,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(stats.matched_reads, 4);
+    assert_eq!(stats.bin_counts.len(), 2);
+
+    // Collect all reads written across every generated out_*.fq file.
+    let mut out_files = Vec::new();
+    let mut all_headers: Vec<Vec<u8>> = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("out_") && name.ends_with(".fq") {
+            out_files.push(entry.path());
+            for rec in read_all_records(entry.path().to_str().unwrap()) {
+                all_headers.push(rec.header);
+            }
+        }
+    }
+    assert_eq!(out_files.len(), 2, "colliding keys must produce two distinct bin files");
+    all_headers.sort();
+    assert_eq!(
+        all_headers,
+        vec![
+            b"a:b_r1".to_vec(),
+            b"a:b_r3".to_vec(),
+            b"a;b_r2".to_vec(),
+            b"a;b_r4".to_vec()
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

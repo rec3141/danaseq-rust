@@ -520,10 +520,9 @@ pub struct SeqRecord {
 }
 
 impl SeqRecord {
+    /// Returns true only when FASTQ sequence and quality lengths disagree.
+    /// Zero-length sequences (common after quality/adapter trimming) are valid reads.
     pub fn is_broken(&self) -> bool {
-        if self.seq.is_empty() {
-            return true;
-        }
         if let Some(ref q) = self.qual {
             if q.len() != self.seq.len() {
                 return true;

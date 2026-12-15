@@ -849,7 +849,7 @@ fn write_seal_stats(
         "#Matched\t{matched_reads}\t{matched_pct:.5}%\t{matched_bases}"
     )
     .map_err(|e| format!("write error: {e}"))?;
-    writeln!(w, "#Name\tReads\tReadsPct\tBases\tBasesPct")
+    writeln!(w, "#Name\tReads\tReadsPct\tBases\tBasesPct\tAmbigReads")
         .map_err(|e| format!("write error: {e}"))?;
 
     let mut order: Vec<usize> = (0..classes.len()).collect();
@@ -872,8 +872,8 @@ fn write_seal_stats(
         let bpct = 100.0 * c.bases as f64 / b_denom;
         writeln!(
             w,
-            "{}\t{}\t{rpct:.5}%\t{}\t{bpct:.5}%",
-            classes[idx].name, c.reads, c.bases
+            "{}\t{}\t{rpct:.5}%\t{}\t{bpct:.5}%\t{}",
+            classes[idx].name, c.reads, c.bases, c.ambig_reads
         )
         .map_err(|e| format!("write error: {e}"))?;
     }
@@ -909,7 +909,7 @@ fn write_seal_rpkm(
     writeln!(w, "#Reads\t{total_reads}").map_err(|e| format!("write error: {e}"))?;
     writeln!(w, "#Mapped\t{matched_reads}").map_err(|e| format!("write error: {e}"))?;
     writeln!(w, "#RefSequences\t{}", classes.len()).map_err(|e| format!("write error: {e}"))?;
-    writeln!(w, "#Name\tLength\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM")
+    writeln!(w, "#Name\tLength\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads")
         .map_err(|e| format!("write error: {e}"))?;
 
     let read_mult = if matched_reads > 0 {
@@ -933,8 +933,8 @@ fn write_seal_rpkm(
         let fpkm = (c.frags as f64 * frag_mult) / len;
         writeln!(
             w,
-            "{}\t{}\t{}\t{cov:.4}\t{}\t{rpkm:.4}\t{}\t{fpkm:.4}",
-            info.name, info.length, c.bases, c.reads, c.frags
+            "{}\t{}\t{}\t{cov:.4}\t{}\t{rpkm:.4}\t{}\t{fpkm:.4}\t{}",
+            info.name, info.length, c.bases, c.reads, c.frags, c.ambig_reads
         )
         .map_err(|e| format!("write error: {e}"))?;
     }
@@ -972,7 +972,7 @@ fn write_seal_refstats(
     writeln!(w, "#References\t{}", files.len()).map_err(|e| format!("write error: {e}"))?;
     writeln!(
         w,
-        "#Name\tLength\tScaffolds\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM"
+        "#Name\tLength\tScaffolds\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads"
     )
     .map_err(|e| format!("write error: {e}"))?;
 
@@ -997,8 +997,8 @@ fn write_seal_refstats(
         let fpkm = (c.frags as f64 * frag_mult) / len;
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{cov:.4}\t{}\t{rpkm:.4}\t{}\t{fpkm:.4}",
-            info.name, info.length, info.scaffolds, c.bases, c.reads, c.frags
+            "{}\t{}\t{}\t{}\t{cov:.4}\t{}\t{rpkm:.4}\t{}\t{fpkm:.4}\t{}",
+            info.name, info.length, info.scaffolds, c.bases, c.reads, c.frags, c.ambig_reads
         )
         .map_err(|e| format!("write error: {e}"))?;
     }

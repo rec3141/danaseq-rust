@@ -204,6 +204,15 @@ pub fn open_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
         let stdout = io::stdout();
         return Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, stdout)));
     }
+    if path.to_ascii_lowercase().ends_with(".bam") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "binary BAM output ({}) is not supported directly; write SAM (e.g. out=stdout.sam) and pipe to `samtools view -bS`",
+                path
+            ),
+        ));
+    }
     if path.ends_with(".gz") {
         let gz = GzWriter::create(path, 3)?;
         Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, gz)))

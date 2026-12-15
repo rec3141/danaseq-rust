@@ -742,3 +742,162 @@ fn test_cli_bbtools_kv_dropin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_cli_fasta_reads_bam_error_unknown_opt_and_ambig_modes() {
+    let dir = temp_dir("cli_edge_cases");
+    let mut rng = Rng(0x3141_5926_5358_9793);
+    let rep = rng.seq(2500);
+
+    let ref_fa = dir.join("ref.fa");
+    {
+        let mut f = std::fs::File::create(&ref_fa).unwrap();
+        writeln!(f, ">contigA").unwrap();
+        f.write_all(&rep).unwrap();
+        writeln!(f).unwrap();
+        writeln!(f, ">contigB").unwrap();
+        f.write_all(&rep).unwrap();
+        writeln!(f).unwrap();
+    }
+
+    // FASTA input reads (multi-line FASTA)
+    let reads_fa = dir.join("reads.fa");
+    {
+        let mut f = std::fs::File::create(&reads_fa).unwrap();
+        for i in 0..30 {
+            let s = &rep[100 + i * 20..250 + i * 20];
+            writeln!(f, ">fa_read_{i}").unwrap();
+            f.write_all(&s[..75]).unwrap();
+            writeln!(f).unwrap();
+            f.write_all(&s[75..]).unwrap();
+            writeln!(f).unwrap();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_bbmap-rs");
+
+    // 1. FASTA read input with ambig=toss leaves all 30 repeat reads unmapped
+    let sam_toss = dir.join("toss.sam");
+    let st = std::process::Command::new(bin)
+        .args([
+            "map",
+            &format!("ref={}", ref_fa.display()),
+            &format!("in={}", reads_fa.display()),
+            &format!("out={}", sam_toss.display()),
+            "ambig=toss",
+            "t=2",
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "map on FASTA input failed");
+    let toss_txt = std::fs::read_to_string(&sam_toss).unwrap();
+    let toss_alns: Vec<&str> = toss_txt.lines().filter(|l| !l.starts_with('@')).collect();
+    assert_eq!(toss_alns.len(), 30);
+    for line in &toss_alns {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let flag: u16 = cols[1].parse().unwrap();
+        assert_ne!(flag & 4, 0, "ambig=toss should mark tied read unmapped: {line}");
+    }
+
+    // 2. ambig=random distributes across contigA and contigB identically for t=1 and t=2
+    let sam_r1 = dir.join("rand_t1.sam");
+    let sam_r2 = dir.join("rand_t2.sam");
+    for (out, thr) in [(&sam_r1, "t=1"), (&sam_r2, "t=2")] {
+        let st = std::process::Command::new(bin)
+            .args([
+                "map",
+                &format!("ref={}", ref_fa.display()),
+                &format!("in={}", reads_fa.display()),
+                &format!("out={}", out.display()),
+                "ambig=random",
+                thr,
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let r1_str = std::fs::read_to_string(&sam_r1).unwrap();
+    let r1_body: Vec<&str> = r1_str.lines().filter(|l| !l.starts_with('@')).collect();
+    let r2_str = std::fs::read_to_string(&sam_r2).unwrap();
+    let r2_body: Vec<&str> = r2_str.lines().filter(|l| !l.starts_with('@')).collect();
+    assert_eq!(r1_body, r2_body, "ambig=random must be identical across thread counts");
+    let cnt_a = r2_body.iter().filter(|l| l.split('\t').nth(2) == Some("contigA")).count();
+    let cnt_b = r2_body.iter().filter(|l| l.split('\t').nth(2) == Some("contigB")).count();
+    assert!(cnt_a > 5 && cnt_b > 5, "ambig=random should spread hits: A={cnt_a} B={cnt_b}");
+
+    // 3. .bam output path fails cleanly instead of writing plain SAM into .bam
+    let bam_out = dir.join("bad.bam");
+    let out_bam = std::process::Command::new(bin)
+        .args([
+            "map",
+            &format!("ref={}", ref_fa.display()),
+            &format!("in={}", reads_fa.display()),
+            &format!("out={}", bam_out.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_bam.status.success(), ".bam output must fail cleanly");
+    assert!(
+        String::from_utf8_lossy(&out_bam.stderr).contains("BAM"),
+        "expected BAM diagnostic on stderr"
+    );
+
+    // 4. Unknown key=value option fails cleanly
+    let out_unk = std::process::Command::new(bin)
+        .args([
+            "map",
+            &format!("ref={}", ref_fa.display()),
+            &format!("in={}", reads_fa.display()),
+            "out=null",
+            "totallyunknownflag=123",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_unk.status.success(), "unknown option must fail cleanly");
+    assert!(
+        String::from_utf8_lossy(&out_unk.stderr).contains("totallyunknownflag"),
+        "expected unknown option name on stderr"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_dehost_bbidx_deterministic_across_threads() {
+    let dir = temp_dir("dehost_det");
+    let mut rng = Rng(0xfeed_face_cafe_babe);
+    // Exceeds the 131_072 bp parallel chunk threshold to exercise multi-threaded minimizer extraction.
+    let mut seq = rng.seq(160_000);
+    // Insert an interior N run crossing potential chunk boundaries.
+    for b in &mut seq[40_000..40_050] {
+        *b = b'N';
+    }
+    let host_fa = dir.join("host.fa");
+    {
+        let mut f = std::fs::File::create(&host_fa).unwrap();
+        writeln!(f, ">chr_long").unwrap();
+        f.write_all(&seq).unwrap();
+        writeln!(f).unwrap();
+    }
+
+    let cfg1 = DehostIndexConfig {
+        k: 31,
+        w: 3,
+        bits_per_kmer: 14,
+        max_ram_bytes: 8 * 1024 * 1024,
+        threads: 1,
+    };
+    let cfg4 = DehostIndexConfig { threads: 4, ..cfg1 };
+
+    let idx1 = BlockedBloomIndex::build_from_fasta(host_fa.to_str().unwrap(), &cfg1).unwrap();
+    let idx4 = BlockedBloomIndex::build_from_fasta(host_fa.to_str().unwrap(), &cfg4).unwrap();
+
+    assert_eq!(idx1.num_kmers_inserted, idx4.num_kmers_inserted);
+    let p1 = dir.join("t1.bbidx");
+    let p4 = dir.join("t4.bbidx");
+    idx1.save(&p1).unwrap();
+    idx4.save(&p4).unwrap();
+    assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p4).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

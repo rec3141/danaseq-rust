@@ -99,9 +99,9 @@ fn test_kmercountexact_vs_naive_bruteforce() {
     assert_eq!(summary.unique_kmers, naive.len() as u64);
     assert_eq!(summary.histogram, naive_hist);
 
-    // Verify khist file header and content.
+    // Verify khist file header and content (default histcolumns=2).
     let khist_txt = fs::read_to_string(&khist).unwrap();
-    assert!(khist_txt.starts_with("#Depth\tRaw_Count\tUnique_Kmers\n"));
+    assert!(khist_txt.starts_with("#Depth\tCount\n"));
     let expected_dumped = naive.values().filter(|&&c| (2..=6).contains(&c)).count();
     let dump_txt = fs::read_to_string(&dump).unwrap();
     let dumped_records = dump_txt.lines().filter(|l| l.starts_with('>')).count();
@@ -171,13 +171,16 @@ fn test_kmercountexact_genome_size_peak_recovery_50kb_30x() {
 
     let peaks_txt = fs::read_to_string(&peaks).unwrap();
     for key in [
-        "#unique",
-        "#haploid_fold_coverage",
+        "#k\t31",
+        "#unique_kmers",
+        "#error_kmers",
+        "#genomic_kmers",
         "#main_peak",
         "#genome_size",
-        "#repeat_size",
-        "#heterozygosity_est",
-        "#error_kmers",
+        "#haploid_genome_size",
+        "#haploid_fold_coverage",
+        "#ploidy",
+        "#percent_repeat",
     ] {
         assert!(peaks_txt.contains(key), "peaks.txt missing {}", key);
     }
@@ -697,6 +700,124 @@ fn test_threads_1_vs_2_determinism() {
     })
     .unwrap();
     assert_eq!(ll1.cardinality, ll2.cardinality);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kmercountexact_canonical_max_strand_and_hist_columns() {
+    let dir = temp_dir("canon_max");
+    let fa = dir.join("one.fa");
+    let dump = dir.join("dump.fa");
+    let khist2 = dir.join("k2.txt");
+    let khist3 = dir.join("k3.txt");
+
+    // 21-mer "AAAAAAAAAAAAAAAAAAAAC" vs its revcomp "GTTTTTTTTTTTTTTTTTTTT":
+    // In 2-bit encoding (A=0, C=1, G=2, T=3), revcomp > fwd, so BBTools canonical is max(fwd, rc).
+    let seq = b"AAAAAAAAAAAAAAAAAAAAC";
+    write_fasta_file(&fa, &[("s1", seq)]);
+
+    run_kmercountexact(&KmerCountExactConfig {
+        inputs: vec![fa.to_str().unwrap().to_string()],
+        k: 21,
+        khist: Some(khist2.to_str().unwrap().to_string()),
+        out: Some(dump.to_str().unwrap().to_string()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let dump_txt = fs::read_to_string(&dump).unwrap();
+    assert_eq!(dump_txt, ">1\nGTTTTTTTTTTTTTTTTTTTT\n");
+    let k2_txt = fs::read_to_string(&khist2).unwrap();
+    assert_eq!(k2_txt, "#Depth\tCount\n1\t1\n");
+
+    run_kmercountexact(&KmerCountExactConfig {
+        inputs: vec![fa.to_str().unwrap().to_string()],
+        k: 21,
+        hist_columns: 3,
+        khist: Some(khist3.to_str().unwrap().to_string()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let k3_txt = fs::read_to_string(&khist3).unwrap();
+    assert_eq!(k3_txt, "#Depth\tRawCount\tCount\n1\t1\t1\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbcountunique_paired_r1_r2_isolation_defaults_and_interleaved_auto() {
+    let dir = temp_dir("cu_paired_iso");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let il = dir.join("il.fq");
+    let out_se = dir.join("se.txt");
+    let out_pe = dir.join("pe.txt");
+    let out_il = dir.join("il.txt");
+
+    // Default config must match BBTools: k=25, interleaved=auto (None), rcomp=false.
+    let def = CountUniqueConfig::default();
+    assert_eq!(def.k, 25);
+    assert_eq!(def.interleaved, None);
+    assert!(!def.rcomp);
+
+    // Construct 100 read pairs where R2 shares sequences with earlier R1 reads
+    // (including reverse-complemented fragments). r1_first must NOT depend on R2!
+    let mut w1 = AutoWriter::create(r1.to_str().unwrap(), true, 2).unwrap();
+    let mut w2 = AutoWriter::create(r2.to_str().unwrap(), true, 2).unwrap();
+    let mut wil = AutoWriter::create(il.to_str().unwrap(), true, 2).unwrap();
+    let qual = "I".repeat(60);
+    let seqs: Vec<Vec<u8>> = (0..100u64).map(|i| random_dna(60, 42_000 + i)).collect();
+    for i in 0..100usize {
+        // R1 uses seqs[i] (100% unique within R1).
+        // R2 reuses seqs[(i + 50) % 100] (100% unique within R2, 100% colliding with R1!).
+        let s1 = String::from_utf8_lossy(&seqs[i]);
+        let s2 = String::from_utf8_lossy(&seqs[(i + 50) % 100]);
+        writeln!(w1, "@p{i}/1\n{s1}\n+\n{qual}").unwrap();
+        writeln!(w2, "@p{i}/2\n{s2}\n+\n{qual}").unwrap();
+        writeln!(wil, "@p{i}/1\n{s1}\n+\n{qual}").unwrap();
+        writeln!(wil, "@p{i}/2\n{s2}\n+\n{qual}").unwrap();
+    }
+    w1.finish().unwrap();
+    w2.finish().unwrap();
+    wil.finish().unwrap();
+
+    let se = run_bbcountunique(&CountUniqueConfig {
+        in1: r1.to_str().unwrap().to_string(),
+        out: out_se.to_str().unwrap().to_string(),
+        interval: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    let pe = run_bbcountunique(&CountUniqueConfig {
+        in1: r1.to_str().unwrap().to_string(),
+        in2: Some(r2.to_str().unwrap().to_string()),
+        out: out_pe.to_str().unwrap().to_string(),
+        interval: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    let il_res = run_bbcountunique(&CountUniqueConfig {
+        in1: il.to_str().unwrap().to_string(),
+        out: out_il.to_str().unwrap().to_string(),
+        interval: 100,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // R1 uniqueness must be 100% both alone and when paired with colliding R2;
+    // R2 uniqueness must also be 100% (each R2 is unique within R2);
+    // combined `first` uniqueness must be 50% (100 unique out of 200 total reads).
+    assert!((se.rows[0].r1_first_pct - 100.0).abs() < 1e-6);
+    assert!((pe.rows[0].r1_first_pct - 100.0).abs() < 1e-6);
+    assert!((pe.rows[0].r2_first_pct - 100.0).abs() < 1e-6);
+    assert!((pe.rows[0].first_pct - 50.0).abs() < 1e-6);
+
+    // Interleaved auto-detection must detect pairing and match twin-file PE output exactly.
+    assert_eq!(il_res.pairs_processed, 100);
+    assert_eq!(fs::read(&out_pe).unwrap(), fs::read(&out_il).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }

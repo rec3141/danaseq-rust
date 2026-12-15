@@ -1,6 +1,6 @@
 //! High-throughput barcode, prefix, suffix, and header-token demultiplexer (`demuxbyname.sh`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
@@ -10,7 +10,7 @@ use crate::cli::{
     check_overwrite, parse_args, parse_bool, parse_delimiter, parse_isize, parse_usize, ArgItem,
     Delimiter,
 };
-use crate::io::{open_input, open_output, write_record, SeqReader, SeqRecord};
+use crate::io::{hash_bytes, open_input, open_output, write_record, SeqReader, SeqRecord};
 
 const MAX_OPEN_WRITERS: usize = 96;
 
@@ -77,6 +77,7 @@ pub struct DemuxStats {
 struct BinMatcher {
     fixed_names: bool,
     names: Vec<String>,
+    used_sanitized: HashSet<String>,
     exact_map: HashMap<Vec<u8>, usize>,
     h1_map: HashMap<Vec<u8>, Option<usize>>,
     name_lengths: Vec<usize>,
@@ -84,16 +85,39 @@ struct BinMatcher {
 }
 
 impl BinMatcher {
-    fn new(names: Vec<String>, hdist: usize) -> Self {
-        let fixed_names = !names.is_empty();
-        let mut exact_map = HashMap::with_capacity(names.len() * 2);
+    fn alloc_unique_sanitized(used: &mut HashSet<String>, key: &[u8]) -> String {
+        let base = sanitize_bin_name(key);
+        if used.insert(base.clone()) {
+            return base;
+        }
+        let h = hash_bytes(key) & 0xffff_ffff;
+        let cand = format!("{base}_{h:08x}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        let mut suffix = 2u32;
+        loop {
+            let next = format!("{base}_{h:08x}_{suffix}");
+            if used.insert(next.clone()) {
+                return next;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn new(raw_names: Vec<String>, hdist: usize) -> Self {
+        let fixed_names = !raw_names.is_empty();
+        let mut exact_map = HashMap::with_capacity(raw_names.len() * 2);
         let mut len_set = Vec::new();
-        for (idx, name) in names.iter().enumerate() {
+        let mut used_sanitized = HashSet::with_capacity(raw_names.len() * 2);
+        let mut names = Vec::with_capacity(raw_names.len());
+        for (idx, name) in raw_names.iter().enumerate() {
             let b = name.as_bytes().to_vec();
             if !len_set.contains(&b.len()) {
                 len_set.push(b.len());
             }
             exact_map.entry(b).or_insert(idx);
+            names.push(Self::alloc_unique_sanitized(&mut used_sanitized, name.as_bytes()));
         }
         // Sort descending so longest prefix/suffix wins first.
         len_set.sort_by(|a, b| b.cmp(a));
@@ -102,7 +126,7 @@ impl BinMatcher {
         if fixed_names && hdist >= 1 {
             // Generate all single-substitution Hamming-1 neighbors with ambiguity detection.
             let alphabet_dna = b"ACGTN";
-            for (idx, name) in names.iter().enumerate() {
+            for (idx, name) in raw_names.iter().enumerate() {
                 let orig = name.as_bytes();
                 let is_dna = orig.iter().all(|c| {
                     matches!(
@@ -147,6 +171,7 @@ impl BinMatcher {
         Self {
             fixed_names,
             names,
+            used_sanitized,
             exact_map,
             h1_map,
             name_lengths: len_set,
@@ -177,7 +202,7 @@ impl BinMatcher {
                 return Some(idx);
             }
             let idx = self.names.len();
-            let s = sanitize_bin_name(key);
+            let s = Self::alloc_unique_sanitized(&mut self.used_sanitized, key);
             self.names.push(s);
             self.exact_map.insert(key.to_vec(), idx);
             Some(idx)
@@ -420,9 +445,9 @@ struct WriterPool {
     paired_twin: bool,
     ziplevel: i32,
     overwrite: bool,
-    created: HashMap<usize, bool>,
-    open_order: VecDeque<usize>,
-    open_writers: HashMap<usize, (Box<dyn Write + Send>, Option<Box<dyn Write + Send>>)>,
+    created: HashSet<(String, Option<String>)>,
+    open_order: VecDeque<(String, Option<String>)>,
+    open_writers: HashMap<(String, Option<String>), (Box<dyn Write + Send>, Option<Box<dyn Write + Send>>)>,
 }
 
 impl WriterPool {
@@ -435,7 +460,7 @@ impl WriterPool {
             paired_twin,
             ziplevel: cfg.ziplevel,
             overwrite: cfg.overwrite,
-            created: HashMap::new(),
+            created: HashSet::new(),
             open_order: VecDeque::new(),
             open_writers: HashMap::new(),
         }
@@ -465,13 +490,14 @@ impl WriterPool {
 
     fn write_bin(
         &mut self,
-        bin_idx: usize,
+        _bin_idx: usize,
         bin_name: &str,
         r1: &SeqRecord,
         r2: Option<&SeqRecord>,
         fasta_wrap: usize,
     ) -> Result<(), String> {
-        if !self.open_writers.contains_key(&bin_idx) {
+        let path_key = self.resolve_paths(bin_name);
+        if !self.open_writers.contains_key(&path_key) {
             let max_slots = if self.paired_twin {
                 MAX_OPEN_WRITERS / 2
             } else {
@@ -487,15 +513,15 @@ impl WriterPool {
                     }
                 }
             }
-            let append = self.created.contains_key(&bin_idx);
-            let (p1, p2) = self.resolve_paths(bin_name);
+            let append = self.created.contains(&path_key);
+            let (ref p1, ref p2) = path_key;
             if !append {
-                check_overwrite(&p1, self.overwrite)?;
+                check_overwrite(p1, self.overwrite)?;
                 if let Some(ref p2s) = p2 {
                     check_overwrite(p2s, self.overwrite)?;
                 }
             }
-            let w1 = open_output(&p1, self.ziplevel, append)
+            let w1 = open_output(p1, self.ziplevel, append)
                 .map_err(|e| format!("failed opening demux output '{p1}': {e}"))?;
             let w2 = match p2 {
                 Some(ref p2s) => Some(
@@ -504,12 +530,12 @@ impl WriterPool {
                 ),
                 None => None,
             };
-            self.created.insert(bin_idx, true);
-            self.open_order.push_back(bin_idx);
-            self.open_writers.insert(bin_idx, (w1, w2));
+            self.created.insert(path_key.clone());
+            self.open_order.push_back(path_key.clone());
+            self.open_writers.insert(path_key.clone(), (w1, w2));
         }
 
-        let (w1, w2) = self.open_writers.get_mut(&bin_idx).unwrap();
+        let (w1, w2) = self.open_writers.get_mut(&path_key).unwrap();
         write_record(&mut **w1, r1, fasta_wrap).map_err(|e| format!("write error: {e}"))?;
         if let Some(rec2) = r2 {
             if let Some(ref mut writer2) = w2 {

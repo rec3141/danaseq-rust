@@ -291,10 +291,11 @@ impl FastqRecord {
     }
 }
 
-/// Streaming FASTQ reader supporting plain and gzipped files.
+/// Streaming FASTQ/FASTA read reader supporting plain and gzipped files.
 pub struct FastqReader {
     reader: Box<dyn BufRead + Send>,
     buf: Vec<u8>,
+    pending_header: Option<Vec<u8>>,
 }
 
 impl FastqReader {
@@ -302,33 +303,66 @@ impl FastqReader {
         Ok(Self {
             reader: open_reader(path)?,
             buf: Vec::with_capacity(512),
+            pending_header: None,
         })
     }
 
-    /// Reads the next FASTQ record, returning `Ok(None)` at EOF.
+    /// Reads the next FASTQ or FASTA record, returning `Ok(None)` at EOF.
+    /// For FASTA inputs, synthetic Phred 40 (`'I'`) qualities are generated.
     pub fn next_record(&mut self) -> io::Result<Option<FastqRecord>> {
-        // Line 1: header (skip any blank lines)
-        loop {
-            self.buf.clear();
-            let n = self.reader.read_until(b'\n', &mut self.buf)?;
-            if n == 0 {
-                return Ok(None);
+        // Line 1: header (reuse peeked FASTA header if present, otherwise skip blank lines)
+        let first_line = if let Some(h) = self.pending_header.take() {
+            h
+        } else {
+            loop {
+                self.buf.clear();
+                let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                strip_eol(&mut self.buf);
+                if !self.buf.is_empty() {
+                    break self.buf.clone();
+                }
             }
-            strip_eol(&mut self.buf);
-            if !self.buf.is_empty() {
-                break;
+        };
+
+        if first_line[0] == b'>' {
+            let header = first_line[1..].to_vec();
+            let mut seq = Vec::with_capacity(256);
+            loop {
+                self.buf.clear();
+                let n = self.reader.read_until(b'\n', &mut self.buf)?;
+                if n == 0 {
+                    break;
+                }
+                strip_eol(&mut self.buf);
+                if self.buf.is_empty() {
+                    continue;
+                }
+                if self.buf[0] == b'>' {
+                    self.pending_header = Some(self.buf.clone());
+                    break;
+                }
+                seq.reserve(self.buf.len());
+                for &b in &self.buf {
+                    seq.push(b.to_ascii_uppercase());
+                }
             }
+            let qual = vec![b'I'; seq.len()];
+            return Ok(Some(FastqRecord { header, seq, qual }));
         }
-        if self.buf[0] != b'@' {
+
+        if first_line[0] != b'@' {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "expected '@' at start of FASTQ record, got {:?}",
-                    String::from_utf8_lossy(&self.buf[..self.buf.len().min(32)])
+                    "expected '@' or '>' at start of FASTQ/FASTA record, got {:?}",
+                    String::from_utf8_lossy(&first_line[..first_line.len().min(32)])
                 ),
             ));
         }
-        let header = self.buf[1..].to_vec();
+        let header = first_line[1..].to_vec();
 
         // Line 2: sequence
         self.buf.clear();

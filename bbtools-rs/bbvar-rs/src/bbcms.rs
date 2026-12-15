@@ -201,49 +201,30 @@ impl PackedCms {
         min_v
     }
 
-    /// Inserts a canonical k-mer using lock-free conservative update.
+    /// Inserts a canonical k-mer using commutative lock-free saturating atomic increments
+    /// across all hash rows so multi-threaded output is deterministic across thread counts.
     #[inline]
     pub fn insert(&self, kmer: u64) {
-        let mut locs = [(0usize, 0u32); 8];
-        let mut vals = [0u8; 8];
-        let mut min_v = self.max_val;
-
         for row in 0..self.hashes {
             let (wi, sh) = self.cell_index(kmer, row);
-            let v = self.load_cell(wi, sh);
-            locs[row] = (wi, sh);
-            vals[row] = v;
-            if v < min_v {
-                min_v = v;
-            }
-        }
-
-        if min_v >= self.max_val {
-            return;
-        }
-
-        let target = min_v + 1;
-        for row in 0..self.hashes {
-            if vals[row] == min_v {
-                let (wi, sh) = locs[row];
-                let slot_mask = self.mask << sh;
-                let cell = &self.words[wi];
-                let mut cur_word = cell.load(Ordering::Relaxed);
-                loop {
-                    let cur_val = ((cur_word >> sh) & self.mask) as u8;
-                    if cur_val >= target {
-                        break;
-                    }
-                    let next_word = (cur_word & !slot_mask) | ((target as u64) << sh);
-                    match cell.compare_exchange_weak(
-                        cur_word,
-                        next_word,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur_word = actual,
-                    }
+            let slot_mask = self.mask << sh;
+            let cell = &self.words[wi];
+            let mut cur_word = cell.load(Ordering::Relaxed);
+            loop {
+                let cur_val = ((cur_word >> sh) & self.mask) as u8;
+                if cur_val >= self.max_val {
+                    break;
+                }
+                let next_val = cur_val + 1;
+                let next_word = (cur_word & !slot_mask) | ((next_val as u64) << sh);
+                match cell.compare_exchange_weak(
+                    cur_word,
+                    next_word,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_word = actual,
                 }
             }
         }

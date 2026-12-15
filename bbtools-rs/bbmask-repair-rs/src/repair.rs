@@ -39,7 +39,7 @@ impl Default for RepairConfig {
             outs: String::new(),
             repair: true,
             fint: false,
-            toss_broken_reads: true,
+            toss_broken_reads: false,
             allow_identical_names: false,
             qin: None,
             qout: Some(33),
@@ -68,6 +68,7 @@ struct ArenaRec {
     h_len: u32,
     s_len: u32,
     q_len: u32,
+    has_qual: bool,
     mate: u8,
     paired: bool,
 }
@@ -95,17 +96,18 @@ impl RecordArena {
         let offset = self.data.len();
         self.data.extend_from_slice(&rec.header);
         self.data.extend_from_slice(&rec.seq);
-        let q_len = if let Some(ref q) = rec.qual {
+        let (has_qual, q_len) = if let Some(ref q) = rec.qual {
             self.data.extend_from_slice(q);
-            q.len() as u32
+            (true, q.len() as u32)
         } else {
-            0
+            (false, 0)
         };
         self.recs.push(ArenaRec {
             offset,
             h_len: rec.header.len() as u32,
             s_len: rec.seq.len() as u32,
             q_len,
+            has_qual,
             mate,
             paired: false,
         });
@@ -128,7 +130,7 @@ impl RecordArena {
         let s_end = h_end + r.s_len as usize;
         let hdr = &self.data[r.offset..h_end];
         let seq = &self.data[h_end..s_end];
-        let qual = if r.q_len > 0 {
+        let qual = if r.has_qual {
             Some(&self.data[s_end..s_end + r.q_len as usize])
         } else {
             None
@@ -625,7 +627,7 @@ fn print_help() {
          Options:\n\
            repair=t (rp)         Full out-of-order pair synchronization by normalized read name\n\
            fint=f                Fix interleaved single-file stream in O(1) memory\n\
-           tossbrokenreads=t     Skip malformed or mismatched-length FASTQ records\n\
+           tossbrokenreads=f     Skip FASTQ records with mismatched base/quality lengths\n\
            ain=f                 Allow identical read names without /1 /2 or 1: 2: hints\n\
            qout=33               Output quality offset (33, 64, or auto)\n\
            ow=t, zl=2            Overwrite output, gzip compression level"

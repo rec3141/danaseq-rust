@@ -730,3 +730,75 @@ fn test_strict_pair_sync_error_and_norm_with_ecc() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_norm_and_correct_deterministic_across_threads_and_runs() {
+    let dir = temp_dir("det_threads");
+    let mut rng = Rng::new(0x55aa_1234_9988);
+    // Compact genome with high k-mer collision contention under mem=1 MB.
+    let genome = random_genome(6_000, 9090);
+    let (pairs, _, _) =
+        sample_paired_reads(&genome, "DET", 3_000, 150, 300, 0.01, true, &mut rng);
+
+    let in_fq = dir.join("in.fq");
+    {
+        let mut w = PairedOutput::create(in_fq.to_str().unwrap(), None, true, 1).unwrap();
+        for (r1, r2) in &pairs {
+            w.write_unit(&ReadUnit::Pair(r1.clone(), r2.clone()))
+                .unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    // 1. Normalization under tight memory (mem=1 MB) must be byte-identical across t=1 and repeated t=4.
+    let mut norm_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut hist_bytes: Vec<Vec<u8>> = Vec::new();
+    for (run_idx, threads) in [(0usize, 1usize), (1, 4), (2, 4)] {
+        let out_fq = dir.join(format!("norm_{run_idx}.fq"));
+        let hist_p = dir.join(format!("hist_{run_idx}.txt"));
+        let cfg = Config {
+            mode: Mode::Norm,
+            in1: vec![in_fq.to_str().unwrap().to_string()],
+            out1: Some(out_fq.to_str().unwrap().to_string()),
+            hist: Some(hist_p.to_str().unwrap().to_string()),
+            k: 31,
+            target: 10,
+            min_depth: 2,
+            mem_mb: 1,
+            threads,
+            quiet: true,
+            ..Default::default()
+        };
+        run_norm::<u64>(&cfg).unwrap();
+        norm_bytes.push(fs::read(&out_fq).unwrap());
+        hist_bytes.push(fs::read(&hist_p).unwrap());
+    }
+    assert_eq!(norm_bytes[0], norm_bytes[1], "norm t=1 vs t=4 diverged");
+    assert_eq!(norm_bytes[1], norm_bytes[2], "norm t=4 repeated runs diverged");
+    assert_eq!(hist_bytes[0], hist_bytes[1], "norm hist t=1 vs t=4 diverged");
+    assert_eq!(hist_bytes[1], hist_bytes[2], "norm hist t=4 repeated runs diverged");
+
+    // 2. Error correction must also be byte-identical across t=1 and repeated t=4.
+    let mut cor_bytes: Vec<Vec<u8>> = Vec::new();
+    for (run_idx, threads) in [(0usize, 1usize), (1, 4), (2, 4)] {
+        let out_fq = dir.join(format!("cor_{run_idx}.fq"));
+        let cfg = Config {
+            mode: Mode::Correct,
+            in1: vec![in_fq.to_str().unwrap().to_string()],
+            out1: Some(out_fq.to_str().unwrap().to_string()),
+            k: 31,
+            min_solid: 4,
+            err_ratio: 4.0,
+            mem_mb: 1,
+            threads,
+            quiet: true,
+            ..Default::default()
+        };
+        run_correct::<u64>(&cfg).unwrap();
+        cor_bytes.push(fs::read(&out_fq).unwrap());
+    }
+    assert_eq!(cor_bytes[0], cor_bytes[1], "correct t=1 vs t=4 diverged");
+    assert_eq!(cor_bytes[1], cor_bytes[2], "correct t=4 repeated runs diverged");
+
+    let _ = fs::remove_dir_all(&dir);
+}

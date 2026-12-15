@@ -223,7 +223,7 @@ impl Default for KmerCountExactConfig {
             k: 31,
             rcomp: true,
             khist: None,
-            hist_columns: 3,
+            hist_columns: 2,
             peaks: None,
             out: None,
             fasta_dump: true,
@@ -339,12 +339,12 @@ pub fn run_kmercountexact(cfg: &KmerCountExactConfig) -> io::Result<KmerCountExa
     if let Some(ref khist_path) = cfg.khist {
         let mut w = AutoWriter::create(khist_path, cfg.overwrite, cfg.ziplevel)?;
         if cfg.hist_columns == 2 {
-            writeln!(w, "#Depth\tUnique_Kmers")?;
+            writeln!(w, "#Depth\tCount")?;
             for (&depth, &cnt) in &histogram {
                 writeln!(w, "{}\t{}", depth, cnt)?;
             }
         } else {
-            writeln!(w, "#Depth\tRaw_Count\tUnique_Kmers")?;
+            writeln!(w, "#Depth\tRawCount\tCount")?;
             for (&depth, &cnt) in &histogram {
                 writeln!(w, "{}\t{}\t{}", depth, depth.saturating_mul(cnt), cnt)?;
             }
@@ -354,21 +354,35 @@ pub fn run_kmercountexact(cfg: &KmerCountExactConfig) -> io::Result<KmerCountExa
 
     if let Some(ref peaks_path) = cfg.peaks {
         let mut w = AutoWriter::create(peaks_path, cfg.overwrite, cfg.ziplevel)?;
-        writeln!(w, "#unique\t{}", estimate.unique_kmers)?;
+        let genomic_kmers = estimate.unique_kmers.saturating_sub(estimate.error_kmers);
+        let ploidy = if estimate.heterozygosity_est > 0.001 { 2 } else { 1 };
+        let pct_repeat = if estimate.genome_size > 0 {
+            100.0 * (estimate.repeat_size as f64) / (estimate.genome_size as f64)
+        } else {
+            0.0
+        };
+        writeln!(w, "#k\t{}", cfg.k)?;
+        writeln!(w, "#unique_kmers\t{}", estimate.unique_kmers)?;
+        writeln!(w, "#error_kmers\t{}", estimate.error_kmers)?;
+        writeln!(w, "#genomic_kmers\t{}", genomic_kmers)?;
+        writeln!(w, "#main_peak\t{}", estimate.main_peak)?;
+        writeln!(w, "#genome_size\t{}", estimate.genome_size)?;
+        writeln!(w, "#haploid_genome_size\t{}", estimate.genome_size)?;
+        writeln!(
+            w,
+            "#fold_coverage\t{}",
+            estimate.haploid_fold_coverage.round() as u64
+        )?;
         writeln!(
             w,
             "#haploid_fold_coverage\t{:.3}",
             estimate.haploid_fold_coverage
         )?;
-        writeln!(w, "#main_peak\t{}", estimate.main_peak)?;
-        writeln!(w, "#genome_size\t{}", estimate.genome_size)?;
-        writeln!(w, "#repeat_size\t{}", estimate.repeat_size)?;
-        writeln!(
-            w,
-            "#heterozygosity_est\t{:.6}",
-            estimate.heterozygosity_est
-        )?;
-        writeln!(w, "#error_kmers\t{}", estimate.error_kmers)?;
+        writeln!(w, "#ploidy\t{}", ploidy)?;
+        if ploidy > 1 {
+            writeln!(w, "#het_rate\t{:.5}", estimate.heterozygosity_est)?;
+        }
+        writeln!(w, "#percent_repeat\t{:.3}", pct_repeat)?;
         writeln!(w, "#start\tcenter\tstop\tmax\tvolume")?;
         for pk in &estimate.peaks {
             writeln!(
@@ -840,7 +854,7 @@ fn stream_plain_fasta_range(
                     rev = (rev >> 2) | ((3u64 - b) << rev_shift);
                     valid += 1;
                     if valid >= k {
-                        let km = if rcomp && rev < fwd { rev } else { fwd };
+                        let km = if rcomp && rev > fwd { rev } else { fwd };
                         let h = hash64(km);
                         let w = ((h >> SHARD_SHIFT) as usize) % threads;
                         let buf = &mut buffers[w];
@@ -962,7 +976,7 @@ pub fn estimate_genome_from_histogram(hist: &BTreeMap<u64, u64>, k: usize) -> Ge
                 let mut max_h = 0u64;
                 let mut best_d = d;
                 for j in left..=right {
-                    vol = vol.saturating_add((j as u64).saturating_mul(raw[j]));
+                    vol = vol.saturating_add(raw[j]);
                     if raw[j] > max_h {
                         max_h = raw[j];
                         best_d = j;
@@ -971,7 +985,7 @@ pub fn estimate_genome_from_histogram(hist: &BTreeMap<u64, u64>, k: usize) -> Ge
                 // Retain peaks that rise meaningfully above the preceding valley.
                 if (best_d as usize) > valley
                     && (smooth[best_d] > smooth[valley] * 1.15 || smooth[valley] == 0.0)
-                    && vol >= 100
+                    && vol >= 5
                 {
                     peaks.push(PeakInfo {
                         start: left as u64,
@@ -1008,7 +1022,7 @@ pub fn estimate_genome_from_histogram(hist: &BTreeMap<u64, u64>, k: usize) -> Ge
             }
             let mut vol = 0u64;
             for j in left..=right {
-                vol = vol.saturating_add((j as u64).saturating_mul(raw[j]));
+                vol = vol.saturating_add(raw[j]);
             }
             peaks.push(PeakInfo {
                 start: left as u64,

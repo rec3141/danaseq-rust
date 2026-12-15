@@ -98,7 +98,7 @@ pub fn for_each_kmer<F: FnMut(u64)>(seq: &[u8], k: usize, rcomp: bool, mut cb: F
             rev = (rev >> 2) | ((3u64 - b) << rev_shift);
             valid += 1;
             if valid >= k {
-                let km = if rcomp && rev < fwd { rev } else { fwd };
+                let km = if rcomp && rev > fwd { rev } else { fwd };
                 cb(km);
             }
         } else {
@@ -145,7 +145,7 @@ pub fn for_each_kmer_minprob<F: FnMut(u64)>(
                 log_p_sum -= log_prob_table[qual[i - k] as usize];
             }
             if valid >= k && log_p_sum >= min_log_prob {
-                let km = if rcomp && rev < fwd { rev } else { fwd };
+                let km = if rcomp && rev > fwd { rev } else { fwd };
                 cb(km);
             }
         } else {
@@ -175,7 +175,7 @@ pub fn encode_kmer_at(seq: &[u8], pos: usize, k: usize, rcomp: bool) -> Option<u
         fwd = (fwd << 2) | b;
         rev = (rev >> 2) | ((3u64 - b) << rev_shift);
     }
-    Some(if rcomp && rev < fwd { rev } else { fwd })
+    Some(if rcomp && rev > fwd { rev } else { fwd })
 }
 
 /// Fast deterministic `Xoshiro256**` PRNG seeded via SplitMix64.

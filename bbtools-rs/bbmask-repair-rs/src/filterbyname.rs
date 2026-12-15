@@ -446,7 +446,8 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
             let hit = matcher.matches(&rec1.header, &mut scratch)
                 || matcher.matches(&rec2.header, &mut scratch);
             let keep = if cfg.include { hit } else { !hit };
-            if keep && rec1.seq.len() >= cfg.min_len && rec2.seq.len() >= cfg.min_len {
+            let len_ok = rec1.seq.len() >= cfg.min_len || rec2.seq.len() >= cfg.min_len;
+            if keep && len_ok {
                 let (s1, q1) = slice_record(&rec1, cfg);
                 let (s2, q2) = slice_record(&rec2, cfg);
                 write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
@@ -476,16 +477,14 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
                 || (has2 && matcher.matches(&rec2.header, &mut scratch));
             let keep = if cfg.include { hit } else { !hit };
             if keep {
-                let (s1, q1) = slice_record(&rec1, cfg);
-                if s1.len() >= cfg.min_len {
-                    write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
-                        .map_err(|e| format!("write error: {e}"))?;
-                    stats.reads_out += 1;
-                    stats.bases_out += s1.len() as u64;
-                }
                 if has2 {
-                    let (s2, q2) = slice_record(&rec2, cfg);
-                    if s2.len() >= cfg.min_len {
+                    // Keep or drop both mates together so interleaved output stays synchronized.
+                    let len_ok = rec1.seq.len() >= cfg.min_len || rec2.seq.len() >= cfg.min_len;
+                    if len_ok {
+                        let (s1, q1) = slice_record(&rec1, cfg);
+                        let (s2, q2) = slice_record(&rec2, cfg);
+                        write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                            .map_err(|e| format!("write error: {e}"))?;
                         if let Some(ref mut writer2) = w2 {
                             write_record_parts(&mut **writer2, &rec2.header, s2, q2, cfg.fasta_wrap)
                                 .map_err(|e| format!("write error: {e}"))?;
@@ -493,9 +492,15 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
                             write_record_parts(&mut *w1, &rec2.header, s2, q2, cfg.fasta_wrap)
                                 .map_err(|e| format!("write error: {e}"))?;
                         }
-                        stats.reads_out += 1;
-                        stats.bases_out += s2.len() as u64;
+                        stats.reads_out += 2;
+                        stats.bases_out += s1.len() as u64 + s2.len() as u64;
                     }
+                } else if rec1.seq.len() >= cfg.min_len {
+                    let (s1, q1) = slice_record(&rec1, cfg);
+                    write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                        .map_err(|e| format!("write error: {e}"))?;
+                    stats.reads_out += 1;
+                    stats.bases_out += s1.len() as u64;
                 }
             }
         }

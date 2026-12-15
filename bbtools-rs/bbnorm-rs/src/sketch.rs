@@ -7,11 +7,11 @@ const BLOCK_SLOTS: usize = 32;
 const BLOCK_MASK: usize = BLOCK_SLOTS - 1;
 
 /// Fixed-memory 4-way cache-line-blocked Count-Min Sketch with lock-free 16-bit
-/// saturating counters and conservative update.
+/// saturating counters and commutative atomic updates.
 ///
 /// Each k-mer maps to 2 counters in cache-line block A (first half) and 2 counters
 /// in cache-line block B (second half), halving DRAM cache-line misses while keeping
-/// independent two-block collision resistance.
+/// independent two-block collision resistance and thread-count-invariant counts.
 pub struct CountMinSketch {
     table: Vec<AtomicU16>,
     blocks_per_half: usize,
@@ -84,37 +84,20 @@ impl CountMinSketch {
     pub fn insert_hash(&self, h0: u64) {
         let offsets = four_offsets(h0, self.blocks_per_half, self.half_slots);
 
-        let c0 = self.table[offsets[0]].load(Ordering::Relaxed);
-        let c1 = self.table[offsets[1]].load(Ordering::Relaxed);
-        let c2 = self.table[offsets[2]].load(Ordering::Relaxed);
-        let c3 = self.table[offsets[3]].load(Ordering::Relaxed);
-
-        let min_val = c0.min(c1).min(c2).min(c3);
-        if min_val == u16::MAX {
-            return;
-        }
-
-        let vals = [c0, c1, c2, c3];
-        // Conservative update: increment only counters currently at the 4-way minimum.
-        for r in 0..4 {
-            if vals[r] == min_val {
-                let cell = &self.table[offsets[r]];
-                let mut cur = min_val;
-                while cur < u16::MAX {
-                    match cell.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => {
-                            if actual > min_val.saturating_add(1) {
-                                break;
-                            }
-                            cur = actual;
-                        }
-                    }
+        // Commutative saturating increment across all four rows guarantees identical
+        // sketch state regardless of thread count or thread scheduling order.
+        for &off in &offsets {
+            let cell = &self.table[off];
+            let mut cur = cell.load(Ordering::Relaxed);
+            while cur < u16::MAX {
+                match cell.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
                 }
             }
         }

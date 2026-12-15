@@ -1,19 +1,22 @@
 //! Seed chaining, fast-path ungapped extension, banded Gotoh affine-gap alignment,
-//! paired-end mate rescue, and ambiguity resolution (`ambig=best|all`).
+//! paired-end mate rescue, and ambiguity resolution (`ambig=best|random|toss|all`).
 
 use crate::minimizer::{extract_minimizers_ascii, unpack_loc, Minimizer, MinimizerIndex};
 use crate::seq::{quality_trim_bounds, revcomp_into, FastqRecord, QTrimMode};
 
-const MATCH_SCORE: i32 = 2;
+const MATCH_SCORE: i32 = 4;
 const MISMATCH_PENALTY: i32 = 4;
-const GAP_OPEN: i32 = 6;
-const GAP_EXT: i32 = 1;
+const AMBIG_PENALTY: i32 = 1;
+const GAP_OPEN: i32 = 18;
+const GAP_EXT: i32 = 2;
 const NEG_INF: i32 = -1_000_000;
 
 /// Ambiguous-mapping policy matching BBMap `ambig=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmbigMode {
     Best,
+    Random,
+    Toss,
     All,
 }
 
@@ -34,7 +37,7 @@ pub struct AlignConfig {
 impl Default for AlignConfig {
     fn default() -> Self {
         Self {
-            minid: 0.90,
+            minid: 0.76,
             maxindel: 200,
             qtrim_mode: QTrimMode::None,
             trimq: 10.0,
@@ -176,10 +179,29 @@ fn compute_mapq(best_score: i32, second_score: Option<i32>, rescued_by_mate: boo
             if diff <= 0 {
                 if rescued_by_mate { 3 } else { 0 }
             } else {
-                ((diff * 3 + 12).min(60)) as u8
+                (((diff * 3) / 2 + 12).min(60)) as u8
             }
         }
     }
+}
+
+/// Deterministic uniform tie-breaker derived from the read name so `ambig=random`
+/// spreads equal-scoring alignments across sites identically regardless of thread count.
+fn deterministic_tie_pick(qname: &[u8], n_ties: usize) -> usize {
+    if n_ties <= 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in qname {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // SplitMix64 finalizer
+    h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) % n_ties
 }
 
 /// Aligns a single read against `index`, returning candidate alignments sorted by descending score.
@@ -276,7 +298,7 @@ pub fn align_single_candidates(
         6
     } else {
         match cfg.ambig {
-            AmbigMode::All => cfg.max_chains.min(20),
+            AmbigMode::All | AmbigMode::Random | AmbigMode::Toss => cfg.max_chains.min(20),
             AmbigMode::Best => cfg.max_chains.min(10),
         }
     };
@@ -391,14 +413,17 @@ fn align_at_location(
             if ov >= min_ov {
                 contig.seq.unpack_slice(r_start, r_start + ov, ref_win);
                 let mut matches = 0u32;
-                let mut mismatches = 0u32;
+                let mut acgt_mismatches = 0u32;
+                let mut n_bases = 0u32;
                 let half = ov / 2;
                 let mut left_matches = 0u32;
                 let mut right_matches = 0u32;
                 for k in 0..ov {
                     let qb = q[q_start + k];
                     let rb = ref_win[k];
-                    if qb == rb && qb != b'N' {
+                    if qb == b'N' || rb == b'N' {
+                        n_bases += 1;
+                    } else if qb == rb {
                         matches += 1;
                         if k < half {
                             left_matches += 1;
@@ -406,13 +431,16 @@ fn align_at_location(
                             right_matches += 1;
                         }
                     } else {
-                        mismatches += 1;
+                        acgt_mismatches += 1;
                     }
                 }
-                let id = matches as f64 / ov as f64;
+                let mismatches = acgt_mismatches + n_bases;
+                let good_eff = matches as f64 + 0.25 * (n_bases as f64);
+                let bad_eff = acgt_mismatches as f64 + 0.75 * (n_bases as f64);
+                let id = good_eff / (good_eff + bad_eff).max(1.0);
                 // Accept ungapped fast path when few mismatches and identity meets minid.
                 let max_fast_mm = ((qlen as f64) * (1.0 - cfg.minid)).floor() as u32;
-                if id >= cfg.minid && mismatches <= max_fast_mm.min(4) {
+                if id >= cfg.minid && acgt_mismatches <= max_fast_mm.min(4) {
                     let mut cigar = Vec::with_capacity(3);
                     if q_start > 0 {
                         cigar.push(CigarOp {
@@ -431,7 +459,9 @@ fn align_at_location(
                             op: b'S',
                         });
                     }
-                    let score = (matches as i32) * MATCH_SCORE - (mismatches as i32) * MISMATCH_PENALTY;
+                    let score = (matches as i32) * MATCH_SCORE
+                        - (acgt_mismatches as i32) * MISMATCH_PENALTY
+                        - (n_bases as i32) * AMBIG_PENALTY;
                     return Some(Alignment {
                         contig_id,
                         pos: r_start as u32,
@@ -526,7 +556,9 @@ fn align_at_location(
             //   (i-1, j)   has band index b_idx + 1
             let h_diag = h_prev[b_idx];
             let sub = h_diag
-                + if qb == rb && qb != b'N' {
+                + if qb == b'N' || rb == b'N' {
+                    -AMBIG_PENALTY
+                } else if qb == rb {
                     MATCH_SCORE
                 } else {
                     -MISMATCH_PENALTY
@@ -606,7 +638,8 @@ fn align_at_location(
     let mut cj = best_j;
     let mut state: u8 = 0;
     let mut matches = 0u32;
-    let mut mismatches = 0u32;
+    let mut acgt_mismatches = 0u32;
+    let mut n_bases = 0u32;
     let mut ins_bases = 0u32;
     let mut del_bases = 0u32;
 
@@ -622,10 +655,14 @@ fn align_at_location(
                 match code & 3 {
                     0 => break,
                     1 => {
-                        if q[ci - 1] == ref_win[cj - 1] && q[ci - 1] != b'N' {
+                        let qb = q[ci - 1];
+                        let rb = ref_win[cj - 1];
+                        if qb == b'N' || rb == b'N' {
+                            n_bases += 1;
+                        } else if qb == rb {
                             matches += 1;
                         } else {
-                            mismatches += 1;
+                            acgt_mismatches += 1;
                         }
                         raw_ops.push(b'M');
                         ci -= 1;
@@ -672,38 +709,12 @@ fn align_at_location(
 
     let r_pos = win_start + cj;
     let r_end = win_start + best_j;
+    let mismatches = acgt_mismatches + n_bases;
     let aligned_cols = matches + mismatches + ins_bases + del_bases;
     let nm = mismatches + ins_bases + del_bases;
-    let local_id = matches as f64 / aligned_cols as f64;
 
-    // Prevent short spurious local matches: a contig edge only excuses clipping on that same end.
-    let touches_left = r_pos <= 4;
-    let touches_right = r_end + 4 >= clen;
-    let interior_clip_left = if touches_left { 0 } else { ci };
-    let interior_clip_right = if touches_right { 0 } else { qlen - best_i };
-    let max_interior_clip = ((qlen as f64) * 0.25).ceil() as usize;
-    if interior_clip_left + interior_clip_right > max_interior_clip {
-        return None;
-    }
-
-    let min_q_cov = if touches_left || touches_right {
-        (qlen / 3).max(30).min(qlen)
-    } else {
-        ((qlen as f64) * 0.75).ceil() as usize
-    };
-    if aligned_q < min_q_cov {
-        return None;
-    }
-
-    // Evaluate identity against aligned columns (and require overall match rate on non-overhang bases).
-    let non_overhang_q = aligned_q + interior_clip_left + interior_clip_right;
-    let eff_denom = (aligned_cols as f64).max((non_overhang_q as f64) * 0.90);
-    let eff_id = matches as f64 / eff_denom;
-    if local_id < cfg.minid || eff_id < (cfg.minid - 0.03) {
-        return None;
-    }
-
-    // Run-length encode CIGAR in forward order.
+    // Run-length encode CIGAR in forward order and compute BBMap-style skewed gap penalty:
+    // each contiguous indel event of length L contributes ceil(sqrt(L)) bad columns instead of L.
     let mut cigar: Vec<CigarOp> = Vec::with_capacity(8);
     if ci > 0 {
         cigar.push(CigarOp {
@@ -726,6 +737,43 @@ fn align_at_location(
             len: trail as u32,
             op: b'S',
         });
+    }
+
+    let mut gap_bad_skewed = 0.0_f64;
+    for op in &cigar {
+        if op.op == b'D' || op.op == b'I' {
+            gap_bad_skewed += (op.len as f64).sqrt().ceil().min(op.len as f64);
+        }
+    }
+    let good_eff = matches as f64 + 0.25 * (n_bases as f64);
+    let bad_eff = acgt_mismatches as f64 + 0.75 * (n_bases as f64) + gap_bad_skewed;
+    let local_id = good_eff / (good_eff + bad_eff).max(1.0);
+
+    // Prevent short spurious local matches: a contig edge only excuses clipping on that same end.
+    let touches_left = r_pos <= 4;
+    let touches_right = r_end + 4 >= clen;
+    let interior_clip_left = if touches_left { 0 } else { ci };
+    let interior_clip_right = if touches_right { 0 } else { qlen - best_i };
+    let max_interior_clip = ((qlen as f64) * 0.25).ceil() as usize;
+    if interior_clip_left + interior_clip_right > max_interior_clip {
+        return None;
+    }
+
+    let min_q_cov = if touches_left || touches_right {
+        (qlen / 3).max(30).min(qlen)
+    } else {
+        ((qlen as f64) * 0.75).ceil() as usize
+    };
+    if aligned_q < min_q_cov {
+        return None;
+    }
+
+    // Evaluate identity with skewed gap length and ensure non-overhang query coverage is adequate.
+    let non_overhang_q = aligned_q + interior_clip_left + interior_clip_right;
+    let eff_denom = (good_eff + bad_eff).max((non_overhang_q as f64) * 0.90);
+    let eff_id = good_eff / eff_denom;
+    if local_id < cfg.minid || eff_id < (cfg.minid - 0.03) {
+        return None;
     }
 
     Some(Alignment {
@@ -935,16 +983,41 @@ pub fn align_single(
         return cands;
     }
     let best_score = cands[0].score;
+    let tie_count = cands.iter().take_while(|a| a.score == best_score).count();
     let second_score = cands.get(1).map(|a| a.score);
-    cands[0].mapq = compute_mapq(best_score, second_score, false);
-    cands[0].is_secondary = false;
 
     match cfg.ambig {
         AmbigMode::Best => {
+            cands[0].mapq = compute_mapq(best_score, second_score, false);
+            cands[0].is_secondary = false;
+            cands.truncate(1);
+        }
+        AmbigMode::Toss => {
+            if tie_count > 1 {
+                cands.clear();
+            } else {
+                cands[0].mapq = compute_mapq(best_score, second_score, false);
+                cands[0].is_secondary = false;
+                cands.truncate(1);
+            }
+        }
+        AmbigMode::Random => {
+            let pick = deterministic_tie_pick(rec.qname(), tie_count);
+            if pick > 0 {
+                cands.swap(0, pick);
+            }
+            cands[0].mapq = if tie_count > 1 {
+                3
+            } else {
+                compute_mapq(best_score, second_score, false)
+            };
+            cands[0].is_secondary = false;
             cands.truncate(1);
         }
         AmbigMode::All => {
-            let tie_cutoff = best_score - 2;
+            cands[0].mapq = compute_mapq(best_score, second_score, false);
+            cands[0].is_secondary = false;
+            let tie_cutoff = best_score - MATCH_SCORE;
             cands.retain(|a| a.score >= tie_cutoff);
             for a in cands.iter_mut().skip(1) {
                 a.is_secondary = true;
@@ -1017,10 +1090,36 @@ pub fn align_pair(
     }
 
     if !pairs.is_empty() {
-        pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let (best_pscore, bi1, bi2) = pairs[0];
+        pairs.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| c1[a.1].contig_id.cmp(&c1[b.1].contig_id))
+                .then_with(|| c1[a.1].pos.cmp(&c1[b.1].pos))
+                .then_with(|| c2[a.2].contig_id.cmp(&c2[b.2].contig_id))
+                .then_with(|| c2[a.2].pos.cmp(&c2[b.2].pos))
+        });
+        let best_pscore = pairs[0].0;
+        let tie_count = pairs.iter().take_while(|p| p.0 == best_pscore).count();
+
+        if cfg.ambig == AmbigMode::Toss && tie_count > 1 {
+            return PairAlignResult {
+                r1_alns: Vec::new(),
+                r2_alns: Vec::new(),
+                proper_pair: false,
+            };
+        }
+
+        let pick = if cfg.ambig == AmbigMode::Random && tie_count > 1 {
+            deterministic_tie_pick(r1.qname(), tie_count)
+        } else {
+            0
+        };
+        let (_, bi1, bi2) = pairs[pick];
         let second_pscore = pairs.get(1).map(|p| p.0);
-        let pair_mapq = compute_mapq(best_pscore, second_pscore, rescued1 || rescued2);
+        let pair_mapq = if cfg.ambig == AmbigMode::Random && tie_count > 1 {
+            3
+        } else {
+            compute_mapq(best_pscore, second_pscore, rescued1 || rescued2)
+        };
 
         let mut p1 = c1[bi1].clone();
         let mut p2 = c2[bi2].clone();
@@ -1033,7 +1132,7 @@ pub fn align_pair(
         let mut out2 = vec![p2];
 
         if cfg.ambig == AmbigMode::All {
-            let cutoff = best_pscore - 2;
+            let cutoff = best_pscore - MATCH_SCORE;
             for &(pscore, i1, i2) in pairs.iter().skip(1) {
                 if pscore < cutoff {
                     break;
@@ -1061,19 +1160,52 @@ pub fn align_pair(
     }
 
     // No concordant pair: finalize R1 and R2 independently.
-    let finalize = |mut cs: Vec<Alignment>| -> Vec<Alignment> {
+    let finalize = |mut cs: Vec<Alignment>, qname: &[u8]| -> Vec<Alignment> {
         if cs.is_empty() {
             return cs;
         }
-        cs.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.nm.cmp(&b.nm)));
+        cs.sort_unstable_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.nm.cmp(&b.nm))
+                .then_with(|| a.contig_id.cmp(&b.contig_id))
+                .then_with(|| a.pos.cmp(&b.pos))
+        });
         let best = cs[0].score;
+        let tie_count = cs.iter().take_while(|a| a.score == best).count();
         let sec = cs.get(1).map(|a| a.score);
-        cs[0].mapq = compute_mapq(best, sec, false);
-        cs[0].is_secondary = false;
         match cfg.ambig {
-            AmbigMode::Best => cs.truncate(1),
+            AmbigMode::Best => {
+                cs[0].mapq = compute_mapq(best, sec, false);
+                cs[0].is_secondary = false;
+                cs.truncate(1);
+            }
+            AmbigMode::Toss => {
+                if tie_count > 1 {
+                    cs.clear();
+                } else {
+                    cs[0].mapq = compute_mapq(best, sec, false);
+                    cs[0].is_secondary = false;
+                    cs.truncate(1);
+                }
+            }
+            AmbigMode::Random => {
+                let pick = deterministic_tie_pick(qname, tie_count);
+                if pick > 0 {
+                    cs.swap(0, pick);
+                }
+                cs[0].mapq = if tie_count > 1 {
+                    3
+                } else {
+                    compute_mapq(best, sec, false)
+                };
+                cs[0].is_secondary = false;
+                cs.truncate(1);
+            }
             AmbigMode::All => {
-                cs.retain(|a| a.score >= best - 2);
+                cs[0].mapq = compute_mapq(best, sec, false);
+                cs[0].is_secondary = false;
+                cs.retain(|a| a.score >= best - MATCH_SCORE);
                 for a in cs.iter_mut().skip(1) {
                     a.is_secondary = true;
                     a.mapq = 0;
@@ -1084,8 +1216,177 @@ pub fn align_pair(
     };
 
     PairAlignResult {
-        r1_alns: finalize(c1),
-        r2_alns: finalize(c2),
+        r1_alns: finalize(c1, r1.qname()),
+        r2_alns: finalize(c2, r2.qname()),
         proper_pair: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seq::{Contig, PackedSeq};
+
+    fn pseudo_seq(len: usize, mut seed: u64) -> Vec<u8> {
+        const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                BASES[(seed & 3) as usize]
+            })
+            .collect()
+    }
+
+    fn mk_read(name: &str, seq: &[u8]) -> FastqRecord {
+        FastqRecord {
+            header: name.as_bytes().to_vec(),
+            seq: seq.to_vec(),
+            qual: vec![b'I'; seq.len()],
+        }
+    }
+
+    #[test]
+    fn unit_default_minid_maps_large_indels() {
+        let ref_seq = pseudo_seq(4000, 0x1111_2222_3333_4444);
+        let idx = MinimizerIndex::build(
+            vec![Contig {
+                name: "c1".into(),
+                seq: PackedSeq::from_ascii(&ref_seq),
+            }],
+            17,
+            7,
+            500,
+            1,
+        );
+        let cfg = AlignConfig::default();
+        assert!((cfg.minid - 0.76).abs() < 1e-9);
+        let mut scratch = AlignScratch::new();
+
+        for del_len in [16usize, 20, 40, 80] {
+            let mut read = Vec::with_capacity(150);
+            read.extend_from_slice(&ref_seq[1000..1075]);
+            read.extend_from_slice(&ref_seq[1075 + del_len..1150 + del_len]);
+            let alns = align_single(&mk_read("del", &read), &idx, &cfg, &mut scratch);
+            assert_eq!(alns.len(), 1, "del{del_len} failed to map");
+            assert_eq!(alns[0].pos, 1000);
+            let cig = format_cigar(&alns[0].cigar);
+            assert!(
+                cig.contains(&format!("{del_len}D")),
+                "del{del_len} expected {del_len}D, got {cig}"
+            );
+        }
+
+        for ins_len in [16usize, 24, 40] {
+            let flank = (150 - ins_len) / 2;
+            let ins_seq = pseudo_seq(ins_len, 0x9999_0000 + ins_len as u64);
+            let mut read = Vec::with_capacity(150);
+            read.extend_from_slice(&ref_seq[2000..2000 + flank]);
+            read.extend_from_slice(&ins_seq);
+            read.extend_from_slice(&ref_seq[2000 + flank..2000 + 150 - ins_len]);
+            let alns = align_single(&mk_read("ins", &read), &idx, &cfg, &mut scratch);
+            assert_eq!(alns.len(), 1, "ins{ins_len} failed to map");
+            assert_eq!(alns[0].pos, 2000);
+            let cig = format_cigar(&alns[0].cigar);
+            assert!(
+                cig.contains(&format!("{ins_len}I")),
+                "ins{ins_len} expected {ins_len}I, got {cig}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_mnp_and_n_runs_produce_ungapped_cigar() {
+        let ref_seq = pseudo_seq(3000, 0xaaaa_bbbb_cccc_dddd);
+        let idx = MinimizerIndex::build(
+            vec![Contig {
+                name: "c1".into(),
+                seq: PackedSeq::from_ascii(&ref_seq),
+            }],
+            17,
+            7,
+            500,
+            1,
+        );
+        let cfg = AlignConfig::default();
+        let mut scratch = AlignScratch::new();
+
+        // 5..9 consecutive substitutions must stay 150M with NM == n, no fake D+I.
+        for n in [5usize, 6, 8, 9] {
+            let mut read = ref_seq[500..650].to_vec();
+            for p in 70..(70 + n) {
+                read[p] = match read[p] {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                };
+            }
+            let alns = align_single(&mk_read("mnp", &read), &idx, &cfg, &mut scratch);
+            assert_eq!(alns.len(), 1, "mnp{n} failed to map");
+            assert_eq!(format_cigar(&alns[0].cigar), "150M", "mnp{n} produced gapped CIGAR");
+            assert_eq!(alns[0].nm, n as u32);
+        }
+
+        // Consecutive N runs of 6, 8, 10, 15 must map as 150M with NM == n.
+        for n in [6usize, 8, 10, 15] {
+            let mut read = ref_seq[1200..1350].to_vec();
+            for p in 60..(60 + n) {
+                read[p] = b'N';
+            }
+            let alns = align_single(&mk_read("nrun", &read), &idx, &cfg, &mut scratch);
+            assert_eq!(alns.len(), 1, "nrun{n} failed to map");
+            assert_eq!(format_cigar(&alns[0].cigar), "150M", "nrun{n} produced gapped CIGAR");
+            assert_eq!(alns[0].nm, n as u32);
+        }
+    }
+
+    #[test]
+    fn unit_ambig_toss_and_random_behavior() {
+        let rep = pseudo_seq(2000, 0x7777_8888_9999_aaaa);
+        let idx = MinimizerIndex::build(
+            vec![
+                Contig {
+                    name: "A".into(),
+                    seq: PackedSeq::from_ascii(&rep),
+                },
+                Contig {
+                    name: "B".into(),
+                    seq: PackedSeq::from_ascii(&rep),
+                },
+            ],
+            17,
+            7,
+            500,
+            1,
+        );
+        let mut scratch = AlignScratch::new();
+
+        // ambig=toss leaves every multi-mapping read unmapped.
+        let mut cfg_toss = AlignConfig::default();
+        cfg_toss.ambig = AmbigMode::Toss;
+        for i in 0..20 {
+            let r = mk_read(&format!("read_{i}"), &rep[200 + i * 10..350 + i * 10]);
+            assert!(align_single(&r, &idx, &cfg_toss, &mut scratch).is_empty());
+        }
+
+        // ambig=random distributes reads across both contigs with MAPQ=3.
+        let mut cfg_rand = AlignConfig::default();
+        cfg_rand.ambig = AmbigMode::Random;
+        let mut on_a = 0usize;
+        let mut on_b = 0usize;
+        for i in 0..50 {
+            let r = mk_read(&format!("rep_read_{i}"), &rep[100 + i * 5..250 + i * 5]);
+            let alns = align_single(&r, &idx, &cfg_rand, &mut scratch);
+            assert_eq!(alns.len(), 1);
+            assert_eq!(alns[0].mapq, 3);
+            if alns[0].contig_id == 0 {
+                on_a += 1;
+            } else {
+                on_b += 1;
+            }
+        }
+        assert!(on_a > 10 && on_b > 10, "expected spread across A and B, got A={on_a}, B={on_b}");
     }
 }

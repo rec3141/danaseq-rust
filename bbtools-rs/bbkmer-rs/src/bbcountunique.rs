@@ -25,7 +25,7 @@ pub struct CountUniqueConfig {
     pub print_last_bin: bool,
     pub max_reads: Option<u64>,
     pub min_prob: f64,
-    pub interleaved: bool,
+    pub interleaved: Option<bool>,
     pub rcomp: bool,
     pub seed: u64,
     pub overwrite: bool,
@@ -38,7 +38,7 @@ impl Default for CountUniqueConfig {
             in1: String::new(),
             in2: None,
             out: "stdout".to_string(),
-            k: 31,
+            k: 25,
             interval: 25_000,
             percent: true,
             count: false,
@@ -46,8 +46,8 @@ impl Default for CountUniqueConfig {
             print_last_bin: false,
             max_reads: None,
             min_prob: 0.0,
-            interleaved: false,
-            rcomp: true,
+            interleaved: None,
+            rcomp: false,
             seed: 42,
             overwrite: true,
             ziplevel: 2,
@@ -79,6 +79,10 @@ pub struct CountUniqueSummary {
 
 #[derive(Default, Clone, Copy)]
 struct BinCounters {
+    both_first_tot: u64,
+    both_first_uniq: u64,
+    both_rand_tot: u64,
+    both_rand_uniq: u64,
     r1_first_tot: u64,
     r1_first_uniq: u64,
     r1_rand_tot: u64,
@@ -105,14 +109,10 @@ impl BinCounters {
     }
 
     fn to_row(&self, count: u64) -> CountUniqueRow {
-        let first_uniq = self.r1_first_uniq + self.r2_first_uniq;
-        let first_tot = self.r1_first_tot + self.r2_first_tot;
-        let rand_uniq = self.r1_rand_uniq + self.r2_rand_uniq;
-        let rand_tot = self.r1_rand_tot + self.r2_rand_tot;
         CountUniqueRow {
             count,
-            first_pct: Self::pct(first_uniq, first_tot),
-            rand_pct: Self::pct(rand_uniq, rand_tot),
+            first_pct: Self::pct(self.both_first_uniq, self.both_first_tot),
+            rand_pct: Self::pct(self.both_rand_uniq, self.both_rand_tot),
             r1_first_pct: Self::pct(self.r1_first_uniq, self.r1_first_tot),
             r1_rand_pct: Self::pct(self.r1_rand_uniq, self.r1_rand_tot),
             r2_first_pct: Self::pct(self.r2_first_uniq, self.r2_first_tot),
@@ -120,6 +120,31 @@ impl BinCounters {
             pair_pct: Self::pct(self.pair_uniq, self.pair_tot),
         }
     }
+}
+
+/// Strips trailing `/1` or `/2` mate suffix from a read ID token for interleaved detection.
+fn base_read_id(id: &[u8]) -> &[u8] {
+    if id.len() >= 2 && id[id.len() - 2] == b'/' && (id[id.len() - 1] == b'1' || id[id.len() - 1] == b'2') {
+        &id[..id.len() - 2]
+    } else {
+        id
+    }
+}
+
+/// Peeks the first two records of a file to auto-detect interleaved paired-end reads.
+fn detect_interleaved(path: &str) -> io::Result<bool> {
+    if path == "-" || path.eq_ignore_ascii_case("stdin") || path.to_ascii_lowercase().starts_with("stdin.") {
+        return Ok(false);
+    }
+    let mut fx = FastxReader::new(open_auto_reader(path)?);
+    let mut r1 = FastxRecord::default();
+    let mut r2 = FastxRecord::default();
+    if !fx.next_record(&mut r1)? || !fx.next_record(&mut r2)? {
+        return Ok(false);
+    }
+    let id1 = base_read_id(r1.id());
+    let id2 = base_read_id(r2.id());
+    Ok(!id1.is_empty() && id1 == id2)
 }
 
 fn kmer_passes_minprob(
@@ -230,7 +255,14 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
         ));
     }
     let interval = cfg.interval.max(1);
-    let paired = cfg.in2.is_some() || cfg.interleaved;
+    let paired = if cfg.in2.is_some() {
+        true
+    } else {
+        match cfg.interleaved {
+            Some(v) => v,
+            None => detect_interleaved(&cfg.in1)?,
+        }
+    };
 
     let mut fx1 = FastxReader::new(open_auto_reader(&cfg.in1)?);
     let mut fx2 = match &cfg.in2 {
@@ -241,8 +273,14 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
     let mut out = AutoWriter::create(&cfg.out, cfg.overwrite, cfg.ziplevel)?;
     writeln!(out, "#count\tfirst\trand\tr1_first\tr1_rand\tr2_first\tr2_rand\tpair")?;
 
-    let mut seen_first = CompactU64Set::with_capacity(65_536);
-    let mut seen_rand = CompactU64Set::with_capacity(65_536);
+    // Separate sets per category match BBTools CalcUniqueness bitmask isolation:
+    // r1_first/r2_first track each mate independently while both_first tracks combined reads.
+    let mut seen_both_first = CompactU64Set::with_capacity(65_536);
+    let mut seen_both_rand = CompactU64Set::with_capacity(65_536);
+    let mut seen_r1_first = CompactU64Set::with_capacity(65_536);
+    let mut seen_r1_rand = CompactU64Set::with_capacity(65_536);
+    let mut seen_r2_first = CompactU64Set::with_capacity(if paired { 65_536 } else { 16 });
+    let mut seen_r2_rand = CompactU64Set::with_capacity(if paired { 65_536 } else { 16 });
     let mut seen_pair = CompactU64Set::with_capacity(if paired { 65_536 } else { 16 });
 
     let log_table = build_phred33_log_prob_table();
@@ -270,14 +308,12 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
      -> io::Result<()> {
         let row = bin.to_row(count);
         if cfg.count && !cfg.percent {
-            let first_u = bin.r1_first_uniq + bin.r2_first_uniq;
-            let rand_u = bin.r1_rand_uniq + bin.r2_rand_uniq;
             writeln!(
                 w,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 count,
-                first_u,
-                rand_u,
+                bin.both_first_uniq,
+                bin.both_rand_uniq,
                 bin.r1_first_uniq,
                 bin.r1_rand_uniq,
                 bin.r2_first_uniq,
@@ -325,14 +361,22 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
         );
         if let Some(km) = r1_first {
             bin.r1_first_tot += 1;
-            if seen_first.insert(km) {
+            if seen_r1_first.insert(km) {
                 bin.r1_first_uniq += 1;
+            }
+            bin.both_first_tot += 1;
+            if seen_both_first.insert(km) {
+                bin.both_first_uniq += 1;
             }
         }
         if let Some(km) = r1_rand {
             bin.r1_rand_tot += 1;
-            if seen_rand.insert(km) {
+            if seen_r1_rand.insert(km) {
                 bin.r1_rand_uniq += 1;
+            }
+            bin.both_rand_tot += 1;
+            if seen_both_rand.insert(km) {
+                bin.both_rand_uniq += 1;
             }
         }
 
@@ -362,14 +406,22 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
             );
             if let Some(km) = r2_first {
                 bin.r2_first_tot += 1;
-                if seen_first.insert(km) {
+                if seen_r2_first.insert(km) {
                     bin.r2_first_uniq += 1;
+                }
+                bin.both_first_tot += 1;
+                if seen_both_first.insert(km) {
+                    bin.both_first_uniq += 1;
                 }
             }
             if let Some(km) = r2_rand {
                 bin.r2_rand_tot += 1;
-                if seen_rand.insert(km) {
+                if seen_r2_rand.insert(km) {
                     bin.r2_rand_uniq += 1;
+                }
+                bin.both_rand_tot += 1;
+                if seen_both_rand.insert(km) {
+                    bin.both_rand_uniq += 1;
                 }
             }
             if let (Some(k1), Some(k2)) = (r1_first, r2_first) {

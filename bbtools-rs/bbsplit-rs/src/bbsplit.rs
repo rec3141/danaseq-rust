@@ -658,11 +658,24 @@ fn verify_candidate(
 #[derive(Clone)]
 enum RouteAction {
     Unmapped,
-    Unambiguous { ref_id: u32, scaf_id: u32 },
-    AmbigSingle { ref_id: u32, scaf_id: u32 },
-    AmbigAll { refs: Vec<(u32, u32)> },
-    AmbigSplit { refs: Vec<(u32, u32)> },
-    AmbigToss { refs: Vec<(u32, u32)> },
+    Unambiguous {
+        ref_id: u32,
+        scaf_id: u32,
+    },
+    AmbigSingle {
+        ref_id: u32,
+        scaf_id: u32,
+        all_refs: Vec<(u32, u32)>,
+    },
+    AmbigAll {
+        refs: Vec<(u32, u32)>,
+    },
+    AmbigSplit {
+        refs: Vec<(u32, u32)>,
+    },
+    AmbigToss {
+        refs: Vec<(u32, u32)>,
+    },
 }
 
 fn classify_unit(
@@ -785,12 +798,14 @@ fn classify_unit(
         Ambig2Mode::Best => RouteAction::AmbigSingle {
             ref_id: pairs[0].0,
             scaf_id: pairs[0].1,
+            all_refs: pairs,
         },
         Ambig2Mode::Random => {
             let pick = (splitmix64(unit.idx ^ 0x517C_C1B7_2722_0A95) as usize) % pairs.len();
             RouteAction::AmbigSingle {
                 ref_id: pairs[pick].0,
                 scaf_id: pairs[pick].1,
+                all_refs: pairs,
             }
         }
         Ambig2Mode::Toss => RouteAction::AmbigToss { refs: pairs },
@@ -1029,17 +1044,29 @@ pub fn run_bbsplit(args: &ParsedArgs) -> Result<(), String> {
                         w.write_unit(unit).map_err(|e| format!("write error: {e}"))?;
                     }
                 }
-                RouteAction::AmbigSingle { ref_id, scaf_id } => {
+                RouteAction::AmbigSingle {
+                    ref_id,
+                    scaf_id,
+                    all_refs,
+                } => {
                     total_mapped_reads += n_reads;
+                    // Credit ambiguous counts to every tied reference and scaffold, matching
+                    // BBTools BBSplitter, while assigning and writing only to the chosen target.
+                    for (rid, sid) in all_refs {
+                        let r = &mut ref_stats[rid as usize];
+                        r.ambig_reads += n_reads;
+                        r.ambig_bases += n_bases;
+
+                        let sc = &mut scaf_stats[sid as usize];
+                        sc.ambig_reads += n_reads;
+                        sc.ambig_bases += n_bases;
+                    }
+
                     let r = &mut ref_stats[ref_id as usize];
-                    r.ambig_reads += n_reads;
-                    r.ambig_bases += n_bases;
                     r.assigned_reads += n_reads;
                     r.assigned_bases += n_bases;
 
                     let sc = &mut scaf_stats[scaf_id as usize];
-                    sc.ambig_reads += n_reads;
-                    sc.ambig_bases += n_bases;
                     sc.assigned_reads += n_reads;
                     sc.assigned_bases += n_bases;
 

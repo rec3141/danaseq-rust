@@ -138,28 +138,49 @@ impl BlockedBloomIndex {
         let n_threads = cfg.threads.max(1);
 
         // Second pass: stream chromosomes/contigs and populate blocks in parallel chunks.
+        // Chunks partition k-mer end positions disjointly with left window context so the
+        // resulting Bloom filter and insertion count are identical for any thread count.
         stream_fasta(fasta_path, |_name, seq| {
             if seq.len() < k {
                 return;
             }
             if n_threads == 1 || seq.len() < 131_072 {
-                let cnt = insert_slice_atomic(seq, k, w, num_blocks, k_probes, &atomic_blocks);
+                let cnt = insert_slice_atomic(
+                    seq,
+                    k,
+                    w,
+                    0,
+                    num_blocks,
+                    k_probes,
+                    &atomic_blocks,
+                );
                 inserted.fetch_add(cnt, Ordering::Relaxed);
             } else {
-                let overlap = k + w - 1;
-                let chunk_len = (seq.len() + n_threads - 1) / n_threads;
+                let n_kmers = seq.len() - k + 1;
+                let chunk_kmers = (n_kmers + n_threads - 1) / n_threads;
                 std::thread::scope(|s| {
                     for tid in 0..n_threads {
-                        let start = tid * chunk_len;
-                        if start >= seq.len() {
+                        let p_lo = tid * chunk_kmers;
+                        if p_lo >= n_kmers {
                             break;
                         }
-                        let end = (start + chunk_len + overlap).min(seq.len());
-                        let sub = &seq[start..end];
+                        let p_hi = (p_lo + chunk_kmers).min(n_kmers);
+                        let scan_start = if w == 1 { p_lo } else { p_lo.saturating_sub(w) };
+                        let scan_end = (p_hi + k - 1).min(seq.len());
+                        let emit_from_kmer = p_lo - scan_start;
+                        let sub = &seq[scan_start..scan_end];
                         let ab = &atomic_blocks;
                         let ins = &inserted;
                         s.spawn(move || {
-                            let cnt = insert_slice_atomic(sub, k, w, num_blocks, k_probes, ab);
+                            let cnt = insert_slice_atomic(
+                                sub,
+                                k,
+                                w,
+                                emit_from_kmer,
+                                num_blocks,
+                                k_probes,
+                                ab,
+                            );
                             ins.fetch_add(cnt, Ordering::Relaxed);
                         });
                     }
@@ -392,6 +413,7 @@ fn insert_slice_atomic(
     seq: &[u8],
     k: usize,
     w: usize,
+    emit_from_kmer: usize,
     num_blocks: usize,
     k_probes: u8,
     atomic_blocks: &[AtomicU64],
@@ -414,7 +436,7 @@ fn insert_slice_atomic(
         let mut fwd: u64 = 0;
         let mut rc: u64 = 0;
         let mut valid = 0usize;
-        for &b in seq {
+        for (i, &b) in seq.iter().enumerate() {
             let code = base_to_2bit(b);
             if code >= 4 {
                 fwd = 0;
@@ -426,17 +448,96 @@ fn insert_slice_atomic(
             rc = (rc >> 2) | (((3 - code) as u64) << rc_shift);
             valid += 1;
             if valid >= k {
-                let canon = fwd.min(rc);
-                set_hash(hash64(canon));
-                count += 1;
+                let start_pos = i + 1 - k;
+                if start_pos >= emit_from_kmer {
+                    let canon = fwd.min(rc);
+                    set_hash(hash64(canon));
+                    count += 1;
+                }
             }
         }
-    } else {
+    } else if emit_from_kmer == 0 {
         let mut mins = Vec::with_capacity(seq.len() / w + 16);
         extract_minimizers_ascii(seq, k, w, &mut mins);
         for m in &mins {
             set_hash(hash64(m.hash ^ 0x517cc1b727220a95));
             count += 1;
+        }
+    } else {
+        // Mirror extract_minimizers_ascii while warming up the deque over [0..emit_from_kmer)
+        // and only inserting minimizers emitted at k-mer end positions >= emit_from_kmer.
+        let mask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+        let rc_shift = 2 * (k - 1);
+        let mut fwd: u64 = 0;
+        let mut rc: u64 = 0;
+        let mut valid_bases: usize = 0;
+        let mut valid_kmers: usize = 0;
+        let mut deque: std::collections::VecDeque<(u64, u32)> =
+            std::collections::VecDeque::with_capacity(w + 2);
+        let mut last_emitted_pos: u32 = u32::MAX;
+
+        for (i, &b) in seq.iter().enumerate() {
+            let code = base_to_2bit(b);
+            if code >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid_bases = 0;
+                valid_kmers = 0;
+                deque.clear();
+                last_emitted_pos = u32::MAX;
+                continue;
+            }
+            fwd = ((fwd << 2) | (code as u64)) & mask;
+            rc = (rc >> 2) | (((3 - code) as u64) << rc_shift);
+            valid_bases += 1;
+            if valid_bases < k {
+                continue;
+            }
+            let start_pos_usize = i + 1 - k;
+            let start_pos = start_pos_usize as u32;
+            valid_kmers += 1;
+            if fwd == rc {
+                continue;
+            }
+            let canon = fwd.min(rc);
+            let h = hash64(canon);
+
+            while let Some(&(_, fpos)) = deque.front() {
+                if fpos + (w as u32) <= start_pos {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(bh, _)) = deque.back() {
+                if bh > h {
+                    deque.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deque.push_back((h, start_pos));
+
+            if valid_kmers >= w {
+                if let Some(&(fh, fpos)) = deque.front() {
+                    if fpos != last_emitted_pos {
+                        if start_pos_usize >= emit_from_kmer {
+                            set_hash(hash64(fh ^ 0x517cc1b727220a95));
+                            count += 1;
+                        }
+                        last_emitted_pos = fpos;
+                    } else if deque.len() > 1 {
+                        if let Some(&(bh, bpos)) = deque.back() {
+                            if bh == fh && bpos == start_pos && bpos != last_emitted_pos {
+                                if start_pos_usize >= emit_from_kmer {
+                                    set_hash(hash64(bh ^ 0x517cc1b727220a95));
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     count

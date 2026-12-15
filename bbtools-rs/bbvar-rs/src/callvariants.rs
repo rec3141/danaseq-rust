@@ -23,8 +23,12 @@ pub struct CallVariantsConfig {
     pub sample_name: String,
     pub minreads: u32,
     pub minquality: f64,
+    pub minqualitymax: u8,
     pub minscore: f64,
     pub minmapq: u8,
+    pub minedist: f64,
+    pub minedistmax: u32,
+    pub border: usize,
     pub minallelefraction: f64,
     pub minstrandratio: f64,
     pub rarity: f64,
@@ -78,24 +82,39 @@ impl CallVariantsConfig {
         )?;
         let minquality = args.get_f64(
             &["minquality", "minqual", "minavgquality"],
-            if clearfilters { 0.0 } else { 15.0 },
+            if clearfilters { 0.0 } else { 12.0 },
         )?;
-        let minscore = args.get_f64(&["minscore"], minquality)?;
+        let minqualitymax = args
+            .get_usize(
+                &["minqualitymax", "minqualmax", "minmaxquality"],
+                if clearfilters { 0 } else { 15 },
+            )?
+            .min(93) as u8;
+        let minscore = args.get_f64(&["minscore"], if clearfilters { 0.0 } else { 20.0 })?;
         let minmapq = args
             .get_usize(
                 &["minmapq", "minreadmapq", "minavgmapq"],
                 if clearfilters { 0 } else { 10 },
             )?
             .min(255) as u8;
+        let minedist = args.get_f64(
+            &["minedist", "minavgedist"],
+            if clearfilters { 0.0 } else { 10.0 },
+        )?;
+        let minedistmax = args.get_u32(
+            &["minedistmax", "minmaxedist"],
+            if clearfilters { 0 } else { 20 },
+        )?;
+        let border = args.get_usize(&["border"], if clearfilters { 0 } else { 5 })?;
         let minallelefraction = args.get_f64(
             &["minallelefraction", "minaf", "maf"],
             if clearfilters { 0.0 } else { 0.10 },
         )?;
         let minstrandratio = args.get_f64(
             &["minstrandratio", "msr"],
-            if clearfilters { 0.0 } else { 0.05 },
+            if clearfilters { 0.0 } else { 0.10 },
         )?;
-        let rarity = args.get_f64(&["rarity"], 0.05)?;
+        let rarity = args.get_f64(&["rarity"], 1.0)?;
         let ploidy = args.get_u32(&["ploidy"], 1)?.max(1);
         let callsnps = args.get_bool(&["callsnps", "callsub"], true)?;
         let calldel = args.get_bool(&["calldel"], true)?;
@@ -113,8 +132,12 @@ impl CallVariantsConfig {
             sample_name,
             minreads,
             minquality,
+            minqualitymax,
             minscore,
             minmapq,
+            minedist,
+            minedistmax,
+            border,
             minallelefraction,
             minstrandratio,
             rarity,
@@ -326,13 +349,52 @@ fn accumulate_record(
     let mut rpos = rec.pos as usize;
     let mut qpos = 0usize;
 
-    // Estimate read identity in permille (0..=1000) from NM or aligned span.
+    // Compute aligned query length, aligned reference span, and read identity in permille.
+    let ref_start = rpos;
     let mut aligned_span = 0u32;
+    let mut aln_q_len = 0usize;
+    let mut ref_span = 0usize;
     for &(op, l) in &rec.cigar {
-        if matches!(op, CigarOp::Match | CigarOp::Equal | CigarOp::Diff | CigarOp::Ins | CigarOp::Del) {
-            aligned_span += l;
+        match op {
+            CigarOp::Match | CigarOp::Equal | CigarOp::Diff => {
+                aligned_span += l;
+                aln_q_len += l as usize;
+                ref_span += l as usize;
+            }
+            CigarOp::Ins => {
+                aligned_span += l;
+                aln_q_len += l as usize;
+            }
+            CigarOp::Del => {
+                aligned_span += l;
+                ref_span += l as usize;
+            }
+            CigarOp::RefSkip => {
+                ref_span += l as usize;
+            }
+            CigarOp::SoftClip | CigarOp::HardClip | CigarOp::Pad => {}
         }
     }
+    let ref_end = ref_start.saturating_add(ref_span);
+
+    // Apply BBTools border trimming on both aligned read ends unless adjacent to a contig end.
+    let skip_trim_range = 10usize.max(cfg.border + 5);
+    let left_trim = if cfg.border > 0 && ref_start < skip_trim_range {
+        0
+    } else {
+        cfg.border
+    };
+    let right_trim = if cfg.border > 0 && ref_end > ref_len.saturating_sub(skip_trim_range) {
+        0
+    } else {
+        cfg.border
+    };
+    if aln_q_len <= left_trim + right_trim {
+        return;
+    }
+    let trim_q_start = left_trim;
+    let trim_q_end = aln_q_len - right_trim;
+
     let id_permille = if let Some(nm) = rec.nm {
         if aligned_span > 0 {
             1000u32.saturating_sub((nm.min(aligned_span) * 1000) / aligned_span)
@@ -344,78 +406,92 @@ fn accumulate_record(
     };
 
     let mut seg_start: Option<usize> = None;
+    let mut seg_end: usize = rpos;
+    let mut aln_q_idx = 0usize;
 
     for &(op, op_len) in &rec.cigar {
         let len = op_len as usize;
         match op {
             CigarOp::Match | CigarOp::Equal | CigarOp::Diff => {
-                if seg_start.is_none() {
-                    seg_start = Some(rpos);
-                }
-                if cfg.callsnps && op != CigarOp::Equal {
-                    let max_i = len
-                        .min(ref_len.saturating_sub(rpos))
-                        .min(qlen.saturating_sub(qpos));
-                    for i in 0..max_i {
-                        let rb = ref_seq[rpos + i];
-                        let qb = rec.seq[qpos + i];
-                        if rb != qb && is_acgt(rb) && is_acgt(qb) {
-                            let bq = rec.qual.get(qpos + i).copied().unwrap_or(30);
-                            if bq < cfg.minbaseq {
-                                continue;
+                let lo = trim_q_start.saturating_sub(aln_q_idx).min(len);
+                let hi = trim_q_end.saturating_sub(aln_q_idx).min(len);
+                if lo < hi {
+                    let span_start = rpos + lo;
+                    let span_end = rpos + hi;
+                    if seg_start.is_none() {
+                        seg_start = Some(span_start);
+                    }
+                    seg_end = span_end;
+                    if cfg.callsnps && op != CigarOp::Equal {
+                        let max_i = hi
+                            .min(ref_len.saturating_sub(rpos))
+                            .min(qlen.saturating_sub(qpos));
+                        for i in lo..max_i {
+                            let rb = ref_seq[rpos + i];
+                            let qb = rec.seq[qpos + i];
+                            if rb != qb && is_acgt(rb) && is_acgt(qb) {
+                                let bq = rec.qual.get(qpos + i).copied().unwrap_or(30);
+                                if bq < cfg.minbaseq {
+                                    continue;
+                                }
+                                let qp = qpos + i;
+                                let edist = qp.min(qlen.saturating_sub(1 + qp)) as u32;
+                                let key = VarKey::Sub {
+                                    pos: (rpos + i) as u32,
+                                    alt: qb,
+                                };
+                                pileup.vars.entry(key).or_default().add_obs(
+                                    rec.flag,
+                                    rec.mapq,
+                                    bq,
+                                    edist,
+                                    qlen as u32,
+                                    id_permille,
+                                );
                             }
-                            let qp = qpos + i;
-                            let edist = qp.min(qlen.saturating_sub(1 + qp)) as u32;
-                            let key = VarKey::Sub {
-                                pos: (rpos + i) as u32,
-                                alt: qb,
-                            };
-                            pileup.vars.entry(key).or_default().add_obs(
-                                rec.flag,
-                                rec.mapq,
-                                bq,
-                                edist,
-                                qlen as u32,
-                                id_permille,
-                            );
                         }
                     }
                 }
                 rpos = rpos.saturating_add(len);
                 qpos = qpos.saturating_add(len);
+                aln_q_idx = aln_q_idx.saturating_add(len);
             }
             CigarOp::Del => {
-                // Include deletion span in coverage so DP at deleted loci includes deletion-carrying reads.
-                if seg_start.is_none() {
-                    seg_start = Some(rpos);
-                }
-                if cfg.calldel && len > 0 && rpos > 0 && rpos + len <= ref_len {
-                    let norm_pos = left_normalize_del(ref_seq, rpos, len);
-                    let bq_l = qpos.checked_sub(1).and_then(|i| rec.qual.get(i).copied());
-                    let bq_r = rec.qual.get(qpos).copied();
-                    let bq = match (bq_l, bq_r) {
-                        (Some(a), Some(b)) => ((a as u16 + b as u16) / 2) as u8,
-                        (Some(a), None) | (None, Some(a)) => a,
-                        (None, None) => 30,
-                    };
-                    let edist = qpos.min(qlen.saturating_sub(qpos)) as u32;
-                    let key = VarKey::Del {
-                        pos: norm_pos as u32,
-                        len: len as u32,
-                    };
-                    pileup.vars.entry(key).or_default().add_obs(
-                        rec.flag,
-                        rec.mapq,
-                        bq,
-                        edist,
-                        qlen as u32,
-                        id_permille,
-                    );
+                let inside = aln_q_idx > trim_q_start && aln_q_idx < trim_q_end;
+                if inside {
+                    if seg_start.is_none() {
+                        seg_start = Some(rpos);
+                    }
+                    seg_end = rpos.saturating_add(len);
+                    if cfg.calldel && len > 0 && rpos > 0 && rpos + len <= ref_len {
+                        let norm_pos = left_normalize_del(ref_seq, rpos, len);
+                        let bq_l = qpos.checked_sub(1).and_then(|i| rec.qual.get(i).copied());
+                        let bq_r = rec.qual.get(qpos).copied();
+                        let bq = match (bq_l, bq_r) {
+                            (Some(a), Some(b)) => ((a as u16 + b as u16) / 2) as u8,
+                            (Some(a), None) | (None, Some(a)) => a,
+                            (None, None) => 30,
+                        };
+                        let edist = qpos.min(qlen.saturating_sub(qpos)) as u32;
+                        let key = VarKey::Del {
+                            pos: norm_pos as u32,
+                            len: len as u32,
+                        };
+                        pileup.vars.entry(key).or_default().add_obs(
+                            rec.flag,
+                            rec.mapq,
+                            bq,
+                            edist,
+                            qlen as u32,
+                            id_permille,
+                        );
+                    }
                 }
                 rpos = rpos.saturating_add(len);
             }
             CigarOp::Ins => {
-                if cfg.callins && len > 0 && rpos > 0 && rpos <= ref_len && qpos + len <= qlen {
+                let inside = aln_q_idx >= trim_q_start && aln_q_idx.saturating_add(len) <= trim_q_end;
+                if inside && cfg.callins && len > 0 && rpos > 0 && rpos <= ref_len && qpos + len <= qlen {
                     let ins_slice = &rec.seq[qpos..qpos + len];
                     if ins_slice.iter().all(|&b| is_acgt(b)) {
                         let mut ins_vec = ins_slice.to_vec();
@@ -441,10 +517,11 @@ fn accumulate_record(
                     }
                 }
                 qpos = qpos.saturating_add(len);
+                aln_q_idx = aln_q_idx.saturating_add(len);
             }
             CigarOp::RefSkip => {
                 if let Some(s) = seg_start.take() {
-                    add_cov_span(diff, ref_len, s, rpos);
+                    add_cov_span(diff, ref_len, s, seg_end);
                 }
                 rpos = rpos.saturating_add(len);
             }
@@ -455,7 +532,7 @@ fn accumulate_record(
         }
     }
     if let Some(s) = seg_start {
-        add_cov_span(diff, ref_len, s, rpos);
+        add_cov_span(diff, ref_len, s, seg_end);
     }
 }
 
@@ -613,14 +690,18 @@ fn call_contig_variants(
             bq,
             mq,
             sb,
+            edist_avg,
             cfg.rarity,
             cfg.ploidy,
         );
 
         let mut fail_reasons: Vec<&'static str> = Vec::new();
         if !cfg.clearfilters {
-            if bq < cfg.minquality || qual < cfg.minscore {
+            if bq < cfg.minquality || acc.bq_max < cfg.minqualitymax || qual < cfg.minscore {
                 fail_reasons.push("LowQual");
+            }
+            if edist_avg < cfg.minedist || acc.edist_max < cfg.minedistmax {
+                fail_reasons.push("LowEdist");
             }
             if af < cfg.minallelefraction {
                 fail_reasons.push("LowAF");
@@ -703,7 +784,10 @@ fn call_contig_variants(
     out
 }
 
-/// Computes Phred-scaled variant quality from binomial log-likelihood ratio, MQ, SB, and rarity.
+/// Computes BBTools-calibrated composite Phred score in `[0, ~67.5]`.
+/// Combines coverage/AF, base quality, mapping quality, strand balance, end distance,
+/// and rarity via geometric mean mapped through `2.5 * (-10 * log10(1 - 0.998 * score))`.
+#[allow(clippy::too_many_arguments)]
 fn compute_phred_qual(
     ad: u32,
     dp: u32,
@@ -711,40 +795,43 @@ fn compute_phred_qual(
     bq: f64,
     mq: f64,
     sb: f64,
+    edist_avg: f64,
     rarity: f64,
     ploidy: u32,
 ) -> f64 {
+    if ad == 0 || dp == 0 {
+        return 0.0;
+    }
     let err = 10.0f64.powf(-bq.clamp(2.0, 45.0) / 10.0).clamp(1e-4, 0.25);
     let err_alt = err / 3.0;
     let p_alt = af.clamp(err_alt * 1.01, 1.0 - 1e-6);
     let k = ad as f64;
     let r = dp.saturating_sub(ad) as f64;
 
-    // Binomial log-likelihood ratio of H1 (true allele fraction p_alt) vs H0 (sequencing error err_alt).
-    let llr = k * (p_alt / err_alt).ln() + r * ((1.0 - p_alt) / (1.0 - err_alt)).ln();
-    let phred_raw = (10.0 / std::f64::consts::LN_10) * llr.max(0.0);
-
-    // Modulate by mapping quality, strand balance, and rarity penalty for sub-clonal alleles.
-    let mq_factor = (mq / 30.0).clamp(0.15, 1.0);
-    let sb_factor = if sb <= 0.0 {
-        0.55
-    } else {
-        (0.75 + 0.25 * sb.sqrt()).min(1.0)
-    };
-    let expected_copy_af = 0.5 / ploidy.max(1) as f64;
-    let rarity_factor = if af < rarity && af < expected_copy_af && rarity > 0.0 {
-        (af / rarity).clamp(0.25, 1.0)
+    // Normalized likelihood support in (0, 1) that saturates smoothly with depth and AF.
+    let llr = (k * (p_alt / err_alt).ln() + r * ((1.0 - p_alt) / (1.0 - err_alt)).ln()).max(0.0);
+    let cov_score = (1.0 - (-llr / 12.0).exp()).clamp(1e-4, 0.999);
+    let expected_copy_af = 1.0 / (ploidy.max(1) as f64);
+    let af_target = expected_copy_af.min(rarity.clamp(1e-4, 1.0));
+    let rarity_score = if af < af_target {
+        (0.5 + 0.5 * (af / af_target)).clamp(0.2, 1.0)
     } else {
         1.0
     };
-
-    // Soft-cap extreme depths to keep Phred scores in standard VCF/BBTools range while preserving rank.
-    let raw = phred_raw * mq_factor * sb_factor * rarity_factor;
-    if raw <= 60.0 {
-        raw
+    let bq_score = (1.0 - 10.0f64.powf(-bq.clamp(2.0, 45.0) / 10.0)).clamp(0.1, 0.9999);
+    let mq_score = (1.0 - 10.0f64.powf(-mq.clamp(1.0, 60.0) / 10.0)).clamp(0.1, 0.9999);
+    let sb_score = if sb <= 0.0 {
+        0.5
     } else {
-        60.0 + 40.0 * (1.0 + (raw - 60.0) / 40.0).ln()
-    }
+        (0.65 + 0.35 * sb.sqrt()).clamp(0.5, 1.0)
+    };
+    let edist_score = (edist_avg / (edist_avg + 3.0)).clamp(0.1, 0.995);
+
+    let composite = (cov_score * rarity_score * bq_score * mq_score * sb_score * edist_score)
+        .powf(0.25)
+        .clamp(0.0, 1.0);
+    let scaled = composite * 0.998;
+    (2.5 * (-10.0 * (1.0 - scaled).log10())).max(0.0)
 }
 
 /// Computes the two-sided exact binomial p-value for `(plus, minus)` under symmetric `p = 0.5`.
@@ -1028,7 +1115,11 @@ fn write_vcf_file(
     writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
     writeln!(
         w,
-        "##FILTER=<ID=LowQual,Description=\"Phred quality or average base quality below threshold\">"
+        "##FILTER=<ID=LowQual,Description=\"Phred quality, average base quality, or max base quality below threshold\">"
+    )?;
+    writeln!(
+        w,
+        "##FILTER=<ID=LowEdist,Description=\"Average or max distance from read ends below threshold\">"
     )?;
     writeln!(
         w,
@@ -1106,6 +1197,6 @@ fn print_help() {
     eprintln!(
         "bbvar-rs callvariants (callvariants.sh) - Pure-Rust reference-guided SNP & indel caller\n\
          Usage: callvariants in=<bam|sam> ref=<fa[.gz]> [out=<variants.var>] [vcf=<out.vcf>]\n\
-         Options: minreads=2 minquality=15 minmapq=10 minallelefraction=0.10 minstrandratio=0.05 rarity=0.05 ploidy=1 callsnps=t calldel=t callins=t threads=<N>"
+         Options: border=5 minreads=2 minquality=12 minqualitymax=15 minscore=20 minedist=10 minedistmax=20 minmapq=10 minallelefraction=0.10 minstrandratio=0.10 rarity=1.0 ploidy=1 callsnps=t calldel=t callins=t threads=<N>"
     );
 }

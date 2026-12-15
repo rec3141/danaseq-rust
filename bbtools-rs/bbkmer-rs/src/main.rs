@@ -315,9 +315,11 @@ fn handle_bbcountunique(args: &[String]) -> Result<(), String> {
                 cfg.min_prob = v.parse().map_err(|_| format!("invalid minprob '{}'", v))?;
             }
             "interleaved" | "int" => {
-                if !v.eq_ignore_ascii_case("auto") {
-                    cfg.interleaved = parse_bool(&v)?;
-                }
+                cfg.interleaved = if v.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(parse_bool(&v)?)
+                };
             }
             "rcomp" => cfg.rcomp = parse_bool(&v)?,
             "seed" => cfg.seed = v.parse().map_err(|_| format!("invalid seed '{}'", v))?,

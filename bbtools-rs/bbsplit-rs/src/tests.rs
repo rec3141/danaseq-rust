@@ -799,3 +799,95 @@ fn test_bloomfilter_threads_determinism() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_bbsplit_refstats_tied_ambiguous_and_seal_ambig_reads_column() {
+    let dir = temp_dir("ambig_stats");
+    let shared = gen_dna(9101, 1500);
+    let uniq_a = gen_dna(9102, 1500);
+    let uniq_b = gen_dna(9103, 1500);
+
+    let mut seq_a = shared.clone();
+    seq_a.extend_from_slice(&uniq_a);
+    let ref_a = dir.join("refA.fa");
+    let ref_b = dir.join("refB.fa");
+    let ref_c = dir.join("refC.fa");
+    write_fasta(&ref_a, &[("A1", &seq_a)]);
+    write_fasta(&ref_b, &[("B1", &uniq_b)]);
+    // refC shares 1500 bp identically with refA and has no unique reads of its own.
+    write_fasta(&ref_c, &[("C1", &shared)]);
+
+    let mut reads = Vec::new();
+    for i in 0..10 {
+        reads.push((format!("s_{i}"), shared[i * 100..i * 100 + 100].to_vec()));
+    }
+    for i in 0..6 {
+        reads.push((format!("a_{i}"), uniq_a[i * 150..i * 150 + 100].to_vec()));
+        reads.push((format!("b_{i}"), uniq_b[i * 150..i * 150 + 100].to_vec()));
+    }
+    let in_fq = dir.join("reads.fq");
+    write_fastq(&in_fq, &reads);
+
+    // 1. BBSplit with ambiguous2=best: shared reads assign to refA, but BOTH refA and refC
+    // must report ambiguousReads=10 in refstats (so refC appears in refstats even with nzo=t).
+    let refstats_p = dir.join("refstats.txt");
+    run_bbsplit(&parse_str_args(&[
+        format!("ref={},{},{}", ref_a.display(), ref_b.display(), ref_c.display()),
+        format!("in={}", in_fq.display()),
+        format!("basename={}", dir.join("bs_%.fq").display()),
+        format!("refstats={}", refstats_p.display()),
+        "ambiguous2=best".to_string(),
+        "t=2".to_string(),
+    ]))
+    .unwrap();
+
+    let rs_txt = fs::read_to_string(&refstats_p).unwrap();
+    let mut rs_map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for line in rs_txt.lines().filter(|l| !l.starts_with('#')) {
+        let cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+        rs_map.insert(cols[0].clone(), cols);
+    }
+    let row_a = rs_map.get("refA").expect("refA row missing");
+    let row_c = rs_map.get("refC").expect("refC row missing from refstats");
+    // Columns: name, %unambig, unambigMB, %ambig, ambigMB, unambigReads, ambigReads, assignedReads, assignedBases
+    assert_eq!(row_a[5], "6", "refA unambigReads");
+    assert_eq!(row_a[6], "10", "refA ambiguousReads");
+    assert_eq!(row_a[7], "16", "refA assignedReads");
+    assert_eq!(row_c[5], "0", "refC unambigReads");
+    assert_eq!(row_c[6], "10", "refC ambiguousReads");
+    assert_eq!(row_c[7], "0", "refC assignedReads");
+
+    // 2. Seal stats/rpkm/refstats must emit the AmbigReads column with exact counts.
+    let seal_stats = dir.join("seal_stats.txt");
+    let seal_rpkm = dir.join("seal_rpkm.txt");
+    let seal_refstats = dir.join("seal_refstats.txt");
+    run_seal(&parse_str_args(&[
+        format!("ref={},{},{}", ref_a.display(), ref_b.display(), ref_c.display()),
+        format!("in={}", in_fq.display()),
+        format!("stats={}", seal_stats.display()),
+        format!("rpkm={}", seal_rpkm.display()),
+        format!("refstats={}", seal_refstats.display()),
+        "ambig=first".to_string(),
+        "k=31".to_string(),
+        "t=2".to_string(),
+    ]))
+    .unwrap();
+
+    let st_txt = fs::read_to_string(&seal_stats).unwrap();
+    assert!(st_txt.contains("#Name\tReads\tReadsPct\tBases\tBasesPct\tAmbigReads\n"));
+    let a1_line = st_txt
+        .lines()
+        .find(|l| l.starts_with("A1\t"))
+        .expect("A1 row missing in seal stats");
+    let a1_cols: Vec<&str> = a1_line.split('\t').collect();
+    assert_eq!(a1_cols.len(), 6);
+    assert_eq!(a1_cols[1], "16", "A1 total reads");
+    assert_eq!(a1_cols[5], "10", "A1 AmbigReads");
+
+    let rpkm_txt = fs::read_to_string(&seal_rpkm).unwrap();
+    assert!(rpkm_txt.contains("#Name\tLength\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads\n"));
+    let refst_txt = fs::read_to_string(&seal_refstats).unwrap();
+    assert!(refst_txt.contains("#Name\tLength\tScaffolds\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

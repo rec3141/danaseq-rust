@@ -25,17 +25,17 @@ fn print_usage() {
          \n\
          MAP OPTIONS (both --flag val and BBTools key=val accepted):\n\
            --ref / ref=            Reference assembly FASTA (.fa/.fasta/.gz)\n\
-           --in / in= / in1=       Input FASTQ (interleaved or single, or R1 if in2 given)\n\
-           --in2 / in2=            Paired R2 FASTQ\n\
+           --in / in= / in1=       Input FASTQ/FASTA (interleaved or single, or R1 if in2 given)\n\
+           --in2 / in2=            Paired R2 FASTQ/FASTA\n\
            --out / out=            Output SAM path (default: stdout.sam; use null to skip SAM)\n\
            --covstats / covstats=  BBMap-format per-contig coverage stats TSV\n\
            --covhist / covhist=    BBMap-format coverage histogram TSV\n\
-           --minid / minid=        Minimum alignment identity (0.90 or 90; default: 0.90)\n\
+           --minid / minid=        Minimum alignment identity (0.76 or 76; default: 0.76)\n\
            --maxindel / maxindel=  Maximum indel length (default: 200)\n\
            --qtrim / qtrim=        Quality trim mode/threshold (e.g. 10, rl, r, l, f)\n\
            --trimq / trimq=        Quality trim Phred threshold (default: 10)\n\
            --untrim / untrim       Restore soft-clipped untrimmed sequence in SAM\n\
-           --ambig / ambig=        Ambiguous mapping policy: best | all (default: best)\n\
+           --ambig / ambig=        Ambiguous mapping policy: best | random | toss | all (default: best)\n\
            --k / k=                Minimizer k-mer size 17..21 (default: 17)\n\
            --w / w=                Minimizer window size 5..10 (default: 7)\n\
            --maxinsert / maxinsert= Max concordant paired insert size (default: 1500)\n\
@@ -99,6 +99,29 @@ impl ParsedArgs {
             }
         }
         false
+    }
+
+    fn validate_keys(&self, mode: &str, allowed_kv: &[&str], allowed_flags: &[&str]) -> Result<(), String> {
+        let mut unknown: Vec<String> = Vec::new();
+        for k in self.kv.keys() {
+            if !allowed_kv.contains(&k.as_str()) {
+                unknown.push(format!("{k}=..."));
+            }
+        }
+        for k in self.flags.keys() {
+            if !allowed_flags.contains(&k.as_str()) {
+                unknown.push(k.clone());
+            }
+        }
+        if !unknown.is_empty() {
+            unknown.sort();
+            return Err(format!(
+                "unknown {} option(s): {}",
+                mode,
+                unknown.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -266,6 +289,58 @@ fn resolve_dehost_index(
 }
 
 fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
+    parsed.validate_keys(
+        "map",
+        &[
+            "ref",
+            "reference",
+            "in",
+            "in1",
+            "in2",
+            "out",
+            "covstats",
+            "covhist",
+            "k",
+            "w",
+            "max-occ",
+            "maxocc",
+            "threads",
+            "t",
+            "minid",
+            "min-id",
+            "maxindel",
+            "max-indel",
+            "maxinsert",
+            "max-insert",
+            "maxinsertsize",
+            "mininsert",
+            "min-insert",
+            "qtrim",
+            "trimq",
+            "untrim",
+            "ambig",
+            "sort",
+            "interleaved",
+            "int",
+            "nodisk",
+            "ow",
+            "overwrite",
+            "pigz",
+            "unpigz",
+            "usejni",
+        ],
+        &[
+            "untrim",
+            "nodisk",
+            "interleaved",
+            "int",
+            "single",
+            "ow",
+            "overwrite",
+            "help",
+            "version",
+        ],
+    )?;
     let ref_path = parsed
         .get(&["ref", "reference"])
         .ok_or("map requires ref=<assembly.fa>")?
@@ -303,7 +378,7 @@ fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
         .get(&["minid", "min-id"])
         .map(parse_minid)
         .transpose()?
-        .unwrap_or(0.90);
+        .unwrap_or(0.76);
     let maxindel: usize = parsed
         .get(&["maxindel", "max-indel"])
         .map(|s| s.parse().map_err(|_| format!("invalid maxindel: {}", s)))
@@ -348,7 +423,9 @@ fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
     let untrim = parsed.has_flag(&["untrim"]);
     let ambig = match parsed.get(&["ambig"]).unwrap_or("best").to_ascii_lowercase().as_str() {
         "all" => AmbigMode::All,
-        "best" | "random" | "toss" => AmbigMode::Best,
+        "best" => AmbigMode::Best,
+        "random" => AmbigMode::Random,
+        "toss" => AmbigMode::Toss,
         other => return Err(format!("invalid ambig mode: {}", other)),
     };
     let sort_order = match parsed.get(&["sort"]).unwrap_or("query").to_ascii_lowercase().as_str() {
@@ -422,6 +499,28 @@ fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
 }
 
 fn cmd_index(parsed: &ParsedArgs) -> Result<(), String> {
+    parsed.validate_keys(
+        "index",
+        &[
+            "ref",
+            "reference",
+            "in",
+            "out",
+            "index",
+            "path",
+            "k",
+            "w",
+            "bits",
+            "bits-per-kmer",
+            "max-ram",
+            "maxram",
+            "threads",
+            "t",
+            "ow",
+            "overwrite",
+        ],
+        &["ow", "overwrite", "help", "version"],
+    )?;
     let ref_path = parsed
         .get(&["ref", "reference", "in"])
         .ok_or("index requires ref=<host.fa>")?;
@@ -481,6 +580,57 @@ fn cmd_index(parsed: &ParsedArgs) -> Result<(), String> {
 }
 
 fn cmd_dehost(parsed: &ParsedArgs) -> Result<(), String> {
+    parsed.validate_keys(
+        "dehost",
+        &[
+            "path",
+            "index",
+            "ref",
+            "reference",
+            "in",
+            "in1",
+            "in2",
+            "outu",
+            "outu1",
+            "out",
+            "outu2",
+            "outm",
+            "outm1",
+            "outm2",
+            "k",
+            "w",
+            "bits",
+            "bits-per-kmer",
+            "max-ram",
+            "maxram",
+            "threads",
+            "t",
+            "min-hits",
+            "minhits",
+            "min-id",
+            "minid",
+            "save-index",
+            "saveindex",
+            "interleaved",
+            "int",
+            "ow",
+            "overwrite",
+            "nodisk",
+            "pigz",
+            "unpigz",
+            "usejni",
+        ],
+        &[
+            "interleaved",
+            "int",
+            "single",
+            "ow",
+            "overwrite",
+            "nodisk",
+            "help",
+            "version",
+        ],
+    )?;
     let ref_or_idx = parsed
         .get(&["path", "index", "ref", "reference"])
         .ok_or("dehost requires path=<host.bbidx|host.fa> or ref=<host.fa>")?;
