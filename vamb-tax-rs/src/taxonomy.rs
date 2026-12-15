@@ -673,7 +673,6 @@ pub fn build_taxon_table(
 /// True when two lineages have a confident deep-clade conflict at domain (`0`),
 /// phylum (`1`), or class (`2`). Returns `false` whenever either contig is missing
 /// the compared rank (preserving unclassified neutrality).
-#[allow(dead_code)]
 #[inline]
 pub fn is_deep_tax_conflict(lin_a: &LineageIds, lin_b: &LineageIds) -> bool {
     for r in 0..=2usize {
@@ -698,7 +697,6 @@ pub fn is_deep_tax_conflict(lin_a: &LineageIds, lin_b: &LineageIds) -> bool {
 ///   - Blends `d_feat` with the compact SVD taxonomy embedding distance and soft rank
 ///     conflict penalties so distinct clades form a sharp bimodal valley wall inside
 ///     `[0, max_radius]` without wiping out the inter-genome background.
-#[allow(dead_code)]
 #[inline]
 pub fn blend_tax_distance(
     d_feat: f32,

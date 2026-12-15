@@ -66,6 +66,34 @@ pub fn finalize_sketch_u64(hashes: &mut Vec<u64>) {
     hashes.dedup();
 }
 
+/// Accumulate canonical 25-mer FracMinHash values from `seq`, skipping sorted half-open
+/// intervals in `excluded` (such as conserved rRNA operons).
+pub fn sketch_dna_25mers_excluding_into(
+    seq: &[u8],
+    scale: u32,
+    excluded: &[(usize, usize)],
+    out: &mut Vec<u64>,
+) {
+    if excluded.is_empty() {
+        sketch_dna_25mers_into(seq, scale, out);
+        return;
+    }
+    let mut cur = 0usize;
+    for &(a, b) in excluded {
+        let start = a.min(seq.len());
+        let end = b.min(seq.len());
+        if start > cur {
+            sketch_dna_25mers_into(&seq[cur..start], scale, out);
+        }
+        if end > cur {
+            cur = end;
+        }
+    }
+    if cur < seq.len() {
+        sketch_dna_25mers_into(&seq[cur..], scale, out);
+    }
+}
+
 /// Extract all canonical 15-mers (exact 30-bit codes) from an SSU rRNA sequence.
 pub fn sketch_ssu_15mers_into(seq: &[u8], out: &mut Vec<u32>) {
     if seq.len() < SSU_SKETCH_K {

@@ -3,8 +3,8 @@
 //! and strict cross-domain/phylum/class conflict splitting.
 
 use crate::rng::Rng;
-use crate::taxonomy::{TaxonTable, N_RANKS};
-use std::collections::{HashMap, HashSet};
+use crate::taxonomy::{blend_tax_distance, is_deep_tax_conflict, TaxonTable, N_RANKS};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
@@ -48,16 +48,31 @@ struct ValleyEstimate {
     found_valley: bool,
 }
 
-/// Compute cosine distances `1.0 - dot(q_vec, v_i)` in `[0, 2]` to all `n` active contigs.
-fn compute_feature_distances(
+/// Compute taxonomy-blended cosine distances in `[0, 2]` from query `q_orig` to all `n` active contigs.
+/// When `tax_weight <= 1e-6`, this reduces to pure feature cosine distance `1.0 - dot(q_vec, v_i)`.
+fn compute_blended_distances(
+    q_orig: usize,
     q_vec: &[f32],
     active_vecs: &[f32],
+    active_ids: &[usize],
     n: usize,
     dim: usize,
+    tax: &TaxonTable,
+    tax_weight: f32,
     threads: usize,
     out: &mut [f32],
 ) {
     debug_assert_eq!(out.len(), n);
+    let use_tax = tax_weight > 1e-6 && (tax.has_tax[q_orig] || tax.lineages[q_orig].ranks[0] != 0);
+    let q_lin = &tax.lineages[q_orig];
+    let q_has_tax = tax.has_tax[q_orig];
+    let tax_dim = tax.tax_dim;
+    let q_tax_emb: &[f32] = if use_tax && tax_dim > 0 && q_has_tax {
+        &tax.embeddings[q_orig * tax_dim..(q_orig + 1) * tax_dim]
+    } else {
+        &[]
+    };
+
     if n < 4096 || threads <= 1 {
         for i in 0..n {
             let v = &active_vecs[i * dim..(i + 1) * dim];
@@ -65,7 +80,28 @@ fn compute_feature_distances(
             for j in 0..dim {
                 dot += q_vec[j] * v[j];
             }
-            out[i] = (1.0 - dot).clamp(0.0, 2.0);
+            let d_feat = (1.0 - dot).clamp(0.0, 2.0);
+            out[i] = if use_tax {
+                let s_orig = active_ids[i];
+                let s_has = tax.has_tax[s_orig];
+                let s_emb: &[f32] = if tax_dim > 0 && s_has {
+                    &tax.embeddings[s_orig * tax_dim..(s_orig + 1) * tax_dim]
+                } else {
+                    &[]
+                };
+                blend_tax_distance(
+                    d_feat,
+                    q_lin,
+                    q_has_tax,
+                    q_tax_emb,
+                    &tax.lineages[s_orig],
+                    s_has,
+                    s_emb,
+                    tax_weight,
+                )
+            } else {
+                d_feat
+            };
         }
         return;
     }
@@ -77,6 +113,7 @@ fn compute_feature_distances(
             let start = t_idx * chunk;
             let len = out_chunk.len();
             let sub_vecs = &active_vecs[start * dim..(start + len) * dim];
+            let sub_ids = &active_ids[start..start + len];
             s.spawn(move || {
                 for i in 0..len {
                     let v = &sub_vecs[i * dim..(i + 1) * dim];
@@ -84,7 +121,28 @@ fn compute_feature_distances(
                     for j in 0..dim {
                         dot += q_vec[j] * v[j];
                     }
-                    out_chunk[i] = (1.0 - dot).clamp(0.0, 2.0);
+                    let d_feat = (1.0 - dot).clamp(0.0, 2.0);
+                    out_chunk[i] = if use_tax {
+                        let s_orig = sub_ids[i];
+                        let s_has = tax.has_tax[s_orig];
+                        let s_emb: &[f32] = if tax_dim > 0 && s_has {
+                            &tax.embeddings[s_orig * tax_dim..(s_orig + 1) * tax_dim]
+                        } else {
+                            &[]
+                        };
+                        blend_tax_distance(
+                            d_feat,
+                            q_lin,
+                            q_has_tax,
+                            q_tax_emb,
+                            &tax.lineages[s_orig],
+                            s_has,
+                            s_emb,
+                            tax_weight,
+                        )
+                    } else {
+                        d_feat
+                    };
                 }
             });
         }
@@ -314,11 +372,15 @@ pub fn cluster_tax_medoid(
         let mut best_pos = seed_pos;
         let q_vec = active_vecs[best_pos * dim..(best_pos + 1) * dim].to_vec();
 
-        compute_feature_distances(
+        compute_blended_distances(
+            active_ids[best_pos],
             &q_vec,
             &active_vecs,
+            &active_ids,
             n_active,
             dim,
+            tax,
+            cfg.tax_weight,
             cfg.threads,
             &mut dists[..n_active],
         );
@@ -341,8 +403,15 @@ pub fn cluster_tax_medoid(
             if inner_neighbors.len() <= 2 {
                 let mut members = Vec::with_capacity(inner_neighbors.len());
                 to_remove.clear();
+                let medoid_lin = &tax.lineages[active_ids[best_pos]];
                 for &slot in &inner_neighbors {
                     if dists[slot] <= r_wander {
+                        if slot != best_pos
+                            && cfg.tax_weight > 1e-6
+                            && is_deep_tax_conflict(medoid_lin, &tax.lineages[active_ids[slot]])
+                        {
+                            continue;
+                        }
                         members.push(active_ids[slot]);
                         to_remove.push(slot);
                     }
@@ -390,11 +459,15 @@ pub fn cluster_tax_medoid(
 
             let c_vec = active_vecs[cand * dim..(cand + 1) * dim].to_vec();
 
-            compute_feature_distances(
+            compute_blended_distances(
+                active_ids[cand],
                 &c_vec,
                 &active_vecs,
+                &active_ids,
                 n_active,
                 dim,
+                tax,
+                cfg.tax_weight,
                 cfg.threads,
                 &mut cand_dists[..n_active],
             );
@@ -430,8 +503,15 @@ pub fn cluster_tax_medoid(
 
             to_remove.clear();
             let mut members = Vec::new();
+            let medoid_lin = &tax.lineages[active_ids[best_pos]];
             for slot in 0..n_active {
                 if dists[slot] <= cut {
+                    if slot != best_pos
+                        && cfg.tax_weight > 1e-6
+                        && is_deep_tax_conflict(medoid_lin, &tax.lineages[active_ids[slot]])
+                    {
+                        continue;
+                    }
                     members.push(active_ids[slot]);
                     to_remove.push(slot);
                 }
@@ -871,35 +951,35 @@ fn split_taxonomic_conflicts(
             }
         }
 
-        // Minor conflicting contigs stay in residual instead of contaminating pure clades.
-        residual.extend(minor_conflict);
-
+        // Partition minor conflicting contigs by their taxon at `rank` so every contig is
+        // preserved for downstream `--minfasta` filtering without forming chimeric residuals.
         for grp in groups {
             if !grp.is_empty() {
                 queue.push(grp);
             }
         }
-        // Re-queue residual only when it contains coherent genome-scale signal rather than
-        // scattered multi-taxon chimera debris.
-        if !residual.is_empty() && residual.len() < cluster.len() {
+
+        let mut minor_by_tid: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for cid in minor_conflict {
+            let tid = tax.lineages[cid].ranks[rank];
+            minor_by_tid.entry(tid).or_default().push(cid);
+        }
+        for (_, sub) in minor_by_tid {
+            let sub_bp: usize = sub.iter().map(|&c| lengths[c]).sum();
+            if sub.len() < cluster.len() && sub.len() >= 2 && sub_bp >= 40_000 {
+                queue.push(sub);
+            } else if !sub.is_empty() {
+                out.push(sub);
+            }
+        }
+
+        // Preserve unassigned outlier contigs instead of discarding them by a hard-coded size floor.
+        if !residual.is_empty() {
             let res_bp: usize = residual.iter().map(|&c| lengths[c]).sum();
-            if res_bp >= 200_000 {
-                let mut res_by_tid: HashMap<u32, usize> = HashMap::new();
-                let mut res_class_bp = 0usize;
-                for &cid in &residual {
-                    let t = tax.lineages[cid].ranks[rank];
-                    if t != 0 {
-                        *res_by_tid.entry(t).or_insert(0) += lengths[cid];
-                        res_class_bp += lengths[cid];
-                    }
-                }
-                let max_tid_bp = res_by_tid.values().copied().max().unwrap_or(0);
-                let coherent = res_class_bp == 0
-                    || max_tid_bp * 2 >= res_class_bp
-                    || res_bp >= 1_000_000;
-                if coherent {
-                    queue.push(residual);
-                }
+            if residual.len() < cluster.len() && residual.len() >= 2 && res_bp >= 40_000 {
+                queue.push(residual);
+            } else {
+                out.push(residual);
             }
         }
     }

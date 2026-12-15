@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
@@ -310,10 +311,6 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
     const BATCH_MAX_ITEMS: usize = 2048;
     const BATCH_MAX_BP: usize = 2 * 1024 * 1024;
 
-    let (work_tx, work_rx) = mpsc::sync_channel::<WorkBatch>(threads * 2);
-    let (res_tx, res_rx) = mpsc::sync_channel::<BatchOutput>(threads * 2);
-    let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
-
     let window = (db.config.k - db.config.l + 1) as usize;
     let query_protein = opts.query_protein;
     let confidence = opts.confidence;
@@ -321,10 +318,16 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
     let use_names = opts.use_names;
 
     let io_result: io::Result<()> = thread::scope(|s| {
+        let (work_tx, work_rx) = mpsc::sync_channel::<WorkBatch>(threads * 2);
+        let (res_tx, res_rx) = mpsc::sync_channel::<BatchOutput>(threads * 2);
+        let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
+        let cancelled = Arc::new(AtomicBool::new(false));
+
         // Producer thread: stream single or paired-end sequences in bounded batches.
         let inputs = opts.inputs.clone();
         let paired = opts.paired;
         let max_reads = opts.max_reads;
+        let cancel_prod = Arc::clone(&cancelled);
         let producer = s.spawn(move || -> io::Result<()> {
             let mut batch_id: u64 = 0;
             let mut items: Vec<WorkItem> = Vec::with_capacity(BATCH_MAX_ITEMS);
@@ -333,27 +336,39 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
 
             let flush_batch = |batch_id: &mut u64,
                                items: &mut Vec<WorkItem>,
-                               batch_bp: &mut usize| {
+                               batch_bp: &mut usize|
+             -> bool {
                 if !items.is_empty() {
                     let send_items = std::mem::replace(items, Vec::with_capacity(BATCH_MAX_ITEMS));
-                    let _ = work_tx.send(WorkBatch {
-                        batch_id: *batch_id,
-                        items: send_items,
-                    });
+                    if work_tx
+                        .send(WorkBatch {
+                            batch_id: *batch_id,
+                            items: send_items,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
                     *batch_id += 1;
                     *batch_bp = 0;
                 }
+                true
             };
 
             if paired {
                 let mut r1 = SeqReader::open(&inputs[0])?;
                 let mut r2 = SeqReader::open(&inputs[1])?;
-                while let (Some(rec1), Some(rec2)) = (r1.next_record()?, r2.next_record()?) {
+                while !cancel_prod.load(Ordering::Relaxed) {
+                    let (Some(rec1), Some(rec2)) = (r1.next_record()?, r2.next_record()?) else {
+                        break;
+                    };
                     batch_bp += rec1.seq.len() + rec2.seq.len();
                     items.push(WorkItem::Pair(rec1, rec2));
                     emitted += 1;
                     if items.len() >= BATCH_MAX_ITEMS || batch_bp >= BATCH_MAX_BP {
-                        flush_batch(&mut batch_id, &mut items, &mut batch_bp);
+                        if !flush_batch(&mut batch_id, &mut items, &mut batch_bp) {
+                            return Ok(());
+                        }
                     }
                     if let Some(lim) = max_reads {
                         if emitted >= lim {
@@ -363,13 +378,21 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                 }
             } else {
                 'outer: for path in &inputs {
+                    if cancel_prod.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut reader = SeqReader::open(path)?;
-                    while let Some(rec) = reader.next_record()? {
+                    while !cancel_prod.load(Ordering::Relaxed) {
+                        let Some(rec) = reader.next_record()? else {
+                            break;
+                        };
                         batch_bp += rec.seq.len();
                         items.push(WorkItem::Single(rec));
                         emitted += 1;
                         if items.len() >= BATCH_MAX_ITEMS || batch_bp >= BATCH_MAX_BP {
-                            flush_batch(&mut batch_id, &mut items, &mut batch_bp);
+                            if !flush_batch(&mut batch_id, &mut items, &mut batch_bp) {
+                                return Ok(());
+                            }
                         }
                         if let Some(lim) = max_reads {
                             if emitted >= lim {
@@ -379,7 +402,9 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                     }
                 }
             }
-            flush_batch(&mut batch_id, &mut items, &mut batch_bp);
+            if !cancel_prod.load(Ordering::Relaxed) {
+                let _ = flush_batch(&mut batch_id, &mut items, &mut batch_bp);
+            }
             drop(work_tx);
             Ok(())
         });
@@ -390,10 +415,14 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
             let rx_w = Arc::clone(&work_rx);
             let tx_w = res_tx.clone();
             let db_w = Arc::clone(&db);
+            let cancel_w = Arc::clone(&cancelled);
             workers.push(s.spawn(move || {
                 let mut scratch = MinimizerScratch::new(window);
                 let mut hit_map: HashMap<u32, u32> = HashMap::with_capacity(64);
                 loop {
+                    if cancel_w.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let batch = {
                         let guard = rx_w.lock().unwrap();
                         guard.recv()
@@ -402,6 +431,9 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                         Ok(b) => b,
                         Err(_) => break,
                     };
+                    if cancel_w.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut lines = if emit_lines {
                         Vec::with_capacity(batch.items.len())
                     } else {
@@ -442,13 +474,17 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                 }
             }));
         }
+        // Drop main-thread copies so closing `res_rx` allows workers to drop `work_rx`
+        // and unblock the producer immediately on downstream write errors.
+        drop(work_rx);
         drop(res_tx);
 
         // Collector on main thread: preserve exact input order and accumulate report counts.
         let mut next_batch_id: u64 = 0;
         let mut pending: BTreeMap<u64, BatchOutput> = BTreeMap::new();
+        let mut write_err: Option<io::Error> = None;
 
-        while let Ok(bout) = res_rx.recv() {
+        'collect: while let Ok(bout) = res_rx.recv() {
             pending.insert(bout.batch_id, bout);
             while let Some(ready) = pending.remove(&next_batch_id) {
                 stats.total_bp += ready.total_bp;
@@ -463,23 +499,38 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                 }
                 if let Some(ref mut w) = out_writer {
                     for line in &ready.lines {
-                        write_classified_line(w, line, &db.taxonomy, use_names)?;
+                        if let Err(e) = write_classified_line(w, line, &db.taxonomy, use_names) {
+                            write_err = Some(e);
+                            cancelled.store(true, Ordering::Relaxed);
+                            break 'collect;
+                        }
                     }
                 }
                 if let Some(ref mut cw) = contig_writer {
                     for line in &ready.lines {
-                        write_contig_tsv_line(cw, line, &db.taxonomy)?;
+                        if let Err(e) = write_contig_tsv_line(cw, line, &db.taxonomy) {
+                            write_err = Some(e);
+                            cancelled.store(true, Ordering::Relaxed);
+                            break 'collect;
+                        }
                     }
                 }
                 next_batch_id += 1;
             }
         }
 
+        // Drop `res_rx` before joining so workers blocked in `tx_w.send` wake immediately.
+        drop(res_rx);
+
         for w in workers {
             w.join().unwrap();
         }
-        producer.join().unwrap()?;
-        Ok(())
+        let prod_res = producer.join().unwrap();
+        if let Some(e) = write_err {
+            Err(e)
+        } else {
+            prod_res
+        }
     });
 
     io_result?;

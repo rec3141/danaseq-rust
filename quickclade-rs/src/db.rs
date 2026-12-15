@@ -9,13 +9,14 @@ use std::thread;
 
 use crate::fastx::{collect_input_paths, read_all_records, stem_id};
 use crate::sketch::{
-    finalize_sketch_u32, finalize_sketch_u64, sketch_dna_25mers_into, sketch_ssu_15mers_into,
-    InvertedIndexU32, InvertedIndexU64, DEFAULT_SCALE, DNA_SKETCH_K, SSU_SKETCH_K,
+    finalize_sketch_u32, finalize_sketch_u64, sketch_dna_25mers_excluding_into,
+    sketch_ssu_15mers_into, InvertedIndexU32, InvertedIndexU64, DEFAULT_SCALE, DNA_SKETCH_K,
+    SSU_SKETCH_K,
 };
 use crate::spectra::{
     comp_distance, CladeSpectrum, SpectrumCounter, K2_DIM, K3_DIM, K4_DIM, K5_DIM,
 };
-use crate::ssu::{extract_ssu_from_contig, SsuDomain};
+use crate::ssu::{extract_ssu_from_contig, rrna_operon_intervals, SsuDomain};
 
 pub const QCDB_MAGIC: &[u8; 8] = b"QCDB0001";
 pub const QCDB_VERSION: u32 = 1;
@@ -23,17 +24,31 @@ pub const N_RANKS: usize = 7;
 pub const RANK_PREFIXES: [&str; N_RANKS] = ["d__", "p__", "c__", "o__", "f__", "g__", "s__"];
 pub const RANK_LETTERS: [&str; N_RANKS] = ["d", "p", "c", "o", "f", "g", "s"];
 
-/// Parse a 7-rank semicolon-delimited taxonomy string into normalized prefixed ranks.
+/// Parse a semicolon-delimited taxonomy string into normalized prefixed ranks (`d__..s__`).
+/// Prefixed fields (`d__`, `k__`, `sk__`, `p__`, `c__`, `o__`, `f__`, `g__`, `s__`) are placed
+/// by their rank prefix regardless of missing intermediate ranks; unprefixed fields fall back
+/// to positional order.
 pub fn parse_taxonomy(raw: &str) -> [String; N_RANKS] {
     let mut out = std::array::from_fn(|i| RANK_PREFIXES[i].to_string());
-    for (i, part) in raw.trim().split(';').take(N_RANKS).enumerate() {
+    for (i, part) in raw.trim().split(';').enumerate() {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
-        if p.starts_with(RANK_PREFIXES[i]) {
-            out[i] = p.to_string();
-        } else {
+        if let Some(rest) = p.strip_prefix("k__") {
+            out[0] = format!("d__{rest}");
+            continue;
+        }
+        if let Some(rest) = p.strip_prefix("sk__") {
+            out[0] = format!("d__{rest}");
+            continue;
+        }
+        if p.starts_with("t__") {
+            continue;
+        }
+        if let Some(rank_idx) = RANK_PREFIXES.iter().position(|pref| p.starts_with(pref)) {
+            out[rank_idx] = p.to_string();
+        } else if i < N_RANKS {
             out[i] = format!("{}{}", RANK_PREFIXES[i], p);
         }
     }
@@ -105,6 +120,7 @@ pub fn load_manifest<P: AsRef<Path>>(path: P) -> io::Result<Vec<BuildEntry>> {
     let f = File::open(path)?;
     let reader = BufReader::new(f);
     let mut entries = Vec::new();
+    let mut first_record = true;
     for (line_idx, line) in reader.lines().enumerate() {
         let line = line?;
         let trimmed = line.trim();
@@ -118,10 +134,11 @@ pub fn load_manifest<P: AsRef<Path>>(path: P) -> io::Result<Vec<BuildEntry>> {
                 format!("manifest line {} has fewer than 3 tab-separated columns", line_idx + 1),
             ));
         }
-        if line_idx == 0
-            && (cols[0].eq_ignore_ascii_case("genome_id") || cols[0].eq_ignore_ascii_case("id"))
-        {
-            continue;
+        if first_record {
+            first_record = false;
+            if cols[0].eq_ignore_ascii_case("genome_id") || cols[0].eq_ignore_ascii_case("id") {
+                continue;
+            }
         }
         entries.push(BuildEntry {
             genome_id: cols[0].trim().to_string(),
@@ -132,15 +149,79 @@ pub fn load_manifest<P: AsRef<Path>>(path: P) -> io::Result<Vec<BuildEntry>> {
     Ok(entries)
 }
 
+fn extract_ncbi_accession(stem: &str) -> Option<&str> {
+    let bare = stem
+        .strip_prefix("RS_")
+        .or_else(|| stem.strip_prefix("GB_"))
+        .unwrap_or(stem);
+    let rest = bare.strip_prefix("GCF_").or_else(|| bare.strip_prefix("GCA_"))?;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let dot = i;
+        i += 1;
+        let mut frac = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac += 1;
+        }
+        if frac == 0 {
+            i = dot;
+        }
+    }
+    if i < bytes.len() && bytes[i] != b'_' {
+        return None;
+    }
+    Some(&bare[..4 + i])
+}
+
+fn candidate_genome_keys(stem: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |s: &str| {
+        if !s.is_empty() && !keys.iter().any(|k: &String| k == s) {
+            keys.push(s.to_string());
+        }
+    };
+    push_unique(stem);
+    if let Some(stripped) = stem.strip_prefix("RS_").or_else(|| stem.strip_prefix("GB_")) {
+        push_unique(stripped);
+    }
+    for suf in [
+        "_cds_from_genomic",
+        "_rna_from_genomic",
+        "_translated_cds",
+        "_genomic",
+        "_protein",
+    ] {
+        if let Some(stripped) = stem.strip_suffix(suf) {
+            push_unique(stripped);
+        }
+    }
+    if let Some(acc) = extract_ncbi_accession(stem) {
+        push_unique(acc);
+    }
+    keys
+}
+
 /// Build manifest entries from a genome directory + two-column taxonomy TSV (`genome_id\ttaxonomy`).
+/// Fails if any genome FASTA has no matching taxonomy entry unless `allow_unmatched` is true.
 pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
     genomes_dir: &str,
     taxonomy_tsv: P,
+    allow_unmatched: bool,
 ) -> io::Result<Vec<BuildEntry>> {
     let f = File::open(taxonomy_tsv)?;
     let reader = BufReader::new(f);
-    let mut tax_map: HashMap<String, String> = HashMap::new();
-    for (idx, line) in reader.lines().enumerate() {
+    let mut exact_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut fallback_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut first_record = true;
+    for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -150,23 +231,72 @@ pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
         if cols.len() < 2 {
             continue;
         }
-        if idx == 0 && cols[0].eq_ignore_ascii_case("genome_id") {
-            continue;
+        if first_record {
+            first_record = false;
+            if cols[0].eq_ignore_ascii_case("genome_id") || cols[0].eq_ignore_ascii_case("id") {
+                continue;
+            }
         }
-        tax_map.insert(cols[0].trim().to_string(), cols[1].trim().to_string());
+        let gid = cols[0].trim().to_string();
+        let tax = cols[1].trim().to_string();
+        for key in candidate_genome_keys(&gid) {
+            fallback_map
+                .entry(key)
+                .or_insert_with(|| (gid.clone(), tax.clone()));
+        }
+        exact_map.insert(gid.clone(), (gid, tax));
     }
 
     let paths = collect_input_paths(&[genomes_dir.to_string()])?;
     let mut entries = Vec::new();
+    let mut unmatched: Vec<String> = Vec::new();
     for p in paths {
         let gid = stem_id(&p);
-        if let Some(tax) = tax_map.get(&gid) {
+        let keys = candidate_genome_keys(&gid);
+        let matched = keys
+            .iter()
+            .find_map(|k| exact_map.get(k))
+            .or_else(|| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|n| exact_map.get(n))
+            })
+            .or_else(|| keys.iter().find_map(|k| fallback_map.get(k)));
+        if let Some((canon_id, tax)) = matched {
             entries.push(BuildEntry {
-                genome_id: gid,
+                genome_id: canon_id.clone(),
                 fasta_path: p,
                 taxonomy: tax.clone(),
             });
+        } else if allow_unmatched {
+            eprintln!(
+                "[quickclade-rs] warning: skipping genome {} (stem '{}' not found in taxonomy TSV)",
+                p.display(),
+                gid
+            );
+        } else {
+            unmatched.push(format!("{} (stem '{}')", p.display(), gid));
         }
+    }
+    if !unmatched.is_empty() {
+        let preview = unmatched
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = if unmatched.len() > 5 {
+            format!(" (and {} more)", unmatched.len() - 5)
+        } else {
+            String::new()
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} genome file(s) had no matching entry in taxonomy TSV: {preview}{extra}. Pass --allow-unmatched to warn and skip",
+                unmatched.len()
+            ),
+        ));
     }
     Ok(entries)
 }
@@ -201,8 +331,9 @@ pub fn build_db(entries: &[BuildEntry], scale: u32, threads: usize) -> io::Resul
                     for rec in &records {
                         n_contigs = n_contigs.saturating_add(1);
                         counter.accumulate(&rec.seq);
-                        sketch_dna_25mers_into(&rec.seq, scale, &mut dna_hashes);
                         let ssus = extract_ssu_from_contig(&rec.seq);
+                        let rrna_mask = rrna_operon_intervals(&ssus, rec.seq.len());
+                        sketch_dna_25mers_excluding_into(&rec.seq, scale, &rrna_mask, &mut dna_hashes);
                         for ssu in ssus {
                             if ssu.score > best_ssu_score {
                                 best_ssu_score = ssu.score;

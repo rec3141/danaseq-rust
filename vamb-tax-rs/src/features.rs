@@ -78,7 +78,9 @@ pub fn normalize_abundances(
             })
             .sum::<f64>()
             * inv_n;
-        let inv_std = if var > 1e-12 { (1.0 / var.sqrt()) as f32 } else { 0.0 };
+        // Variance floor prevents single-genome depth jitter from being blown up to unit variance.
+        const LOG10_DEPTH_VAR_FLOOR: f64 = 0.0225;
+        let inv_std = (1.0 / (var + LOG10_DEPTH_VAR_FLOOR).sqrt()) as f32;
         let mean_f = mean as f32;
         for v in &mut log_tot {
             *v = (*v - mean_f) * inv_std;
@@ -103,7 +105,8 @@ pub fn normalize_abundances(
             })
             .sum::<f64>()
             / (n_contigs as f64);
-        let inv_std = if var > 1e-12 { (1.0 / var.sqrt()) as f32 } else { 0.0 };
+        const LN_DEPTH_VAR_FLOOR: f64 = 0.1225;
+        let inv_std = (1.0 / (var + LN_DEPTH_VAR_FLOOR).sqrt()) as f32;
         let mean_f = mean as f32;
         for v in &mut ab {
             *v = (*v - mean_f) * inv_std;
@@ -114,16 +117,58 @@ pub fn normalize_abundances(
 }
 
 /// Build features from FASTA contigs and a JGI or VAMB depth table.
+/// Fails if any contig is absent from `depth_table` unless `allow_missing_depths` is true
+/// (still fails if zero contigs match).
 pub fn build_features_from_fasta(
     contigs: &[ContigRecord],
     depth_table: &DepthTable,
     threads: usize,
+    allow_missing_depths: bool,
 ) -> Result<FeatureDataset, String> {
     let n_contigs = contigs.len();
     if n_contigs == 0 {
         return Err("No contigs passed minimum length filter".to_string());
     }
     let n_samples = depth_table.n_samples.max(1);
+
+    let mut raw_depths = vec![0.0f32; n_contigs * n_samples];
+    let mut names = Vec::with_capacity(n_contigs);
+    let mut lengths = Vec::with_capacity(n_contigs);
+    let mut missing_count = 0usize;
+    let mut missing_examples: Vec<String> = Vec::new();
+    for (i, rec) in contigs.iter().enumerate() {
+        names.push(rec.name.clone());
+        lengths.push(rec.seq.len());
+        if let Some(vals) = depth_table.depths.get(&rec.name) {
+            let copy_len = vals.len().min(n_samples);
+            raw_depths[i * n_samples..i * n_samples + copy_len].copy_from_slice(&vals[..copy_len]);
+        } else {
+            missing_count += 1;
+            if missing_examples.len() < 5 {
+                missing_examples.push(rec.name.clone());
+            }
+        }
+    }
+
+    if missing_count == n_contigs {
+        return Err(format!(
+            "0/{n_contigs} FASTA contigs matched the depth/abundance table (e.g. {}). Verify contig identifiers match",
+            missing_examples.join(", ")
+        ));
+    }
+    if missing_count > 0 {
+        let preview = missing_examples.join(", ");
+        if allow_missing_depths {
+            eprintln!(
+                "[vamb-tax-rs] Warning: {missing_count}/{n_contigs} FASTA contigs are missing from the depth table (e.g. {preview}); zero-filling missing depths"
+            );
+        } else {
+            return Err(format!(
+                "{missing_count}/{n_contigs} FASTA contigs are missing from the depth/abundance table (e.g. {preview}). Verify contig identifiers match, or pass --allow-missing-depths to zero-fill missing contigs"
+            ));
+        }
+    }
+
     let lut4 = build_canon4_lut();
     let kernel_103 = build_tnf_kernel_103();
 
@@ -148,19 +193,6 @@ pub fn build_features_from_fasta(
     });
 
     let tnf = project_and_zscore_tnf(&tnf_136, n_contigs, false, &kernel_103, threads);
-
-    let mut raw_depths = vec![0.0f32; n_contigs * n_samples];
-    let mut names = Vec::with_capacity(n_contigs);
-    let mut lengths = Vec::with_capacity(n_contigs);
-    for (i, rec) in contigs.iter().enumerate() {
-        names.push(rec.name.clone());
-        lengths.push(rec.seq.len());
-        if let Some(vals) = depth_table.depths.get(&rec.name) {
-            let copy_len = vals.len().min(n_samples);
-            raw_depths[i * n_samples..i * n_samples + copy_len].copy_from_slice(&vals[..copy_len]);
-        }
-    }
-
     let (abundance, log_total_depth) = normalize_abundances(&raw_depths, n_contigs, n_samples);
 
     Ok(FeatureDataset {
@@ -290,25 +322,38 @@ pub fn encode_joint_features(
 
     let trace: f64 = eigvals.iter().map(|&v| v.max(0.0)).sum();
     let lam_max = order.first().map(|&i| eigvals[i].max(0.0)).unwrap_or(1.0);
-    let reg = 0.03 * lam_max + 1e-6;
+    // Estimate Marchenko-Pastur within-genome 4-mer noise edge from contig lengths and sample count
+    // so pure sampling noise on homogeneous or 1-2 genome inputs is shrunk toward zero while
+    // true inter-genome TNF axes pass through cleanly.
+    const TNF_VAR_FLOOR: f64 = 0.04;
+    let mean_poisson_var: f64 = dataset
+        .lengths
+        .iter()
+        .map(|&len| 136.0 / (len as f64 + 136.0))
+        .sum::<f64>()
+        * inv_n;
+    let sigma0_sq = (1.6 * mean_poisson_var / (mean_poisson_var + TNF_VAR_FLOOR)).clamp(0.14, 0.70);
+    let mp_edge = sigma0_sq * (1.0 + ((N_TNF_KERNEL as f64) / (n as f64)).sqrt()).powi(2);
+    let reg = (0.03 * lam_max + 1e-6).max(0.60);
 
-    // Gentle shrinkage whitening equalizes informative TNF directions while dampening noise PCs.
     let mut tnf_proj = vec![0.0f32; k_tnf * N_TNF_KERNEL];
     let mut proj_var_sum = 0.0f64;
     for (out_j, &eig_idx) in order.iter().take(k_tnf).enumerate() {
         let lam = eigvals[eig_idx].max(0.0);
-        let scale = (lam.sqrt() / (lam + reg).powf(0.70)) as f32;
+        let lam_sig = (lam - mp_edge).max(0.0);
+        let scale = if lam_sig > 0.0 {
+            ((lam_sig * lam_sig / lam.max(1e-12)).sqrt() / (lam + reg).powf(0.70)) as f32
+        } else {
+            0.0f32
+        };
         proj_var_sum += lam * (scale as f64) * (scale as f64);
         for col in 0..N_TNF_KERNEL {
             tnf_proj[out_j * N_TNF_KERNEL + col] =
                 (eigvecs[col * N_TNF_KERNEL + eig_idx] as f32) * scale;
         }
     }
-    let tnf_norm_factor = if proj_var_sum > 1e-12 {
-        ((alpha as f64) / proj_var_sum).sqrt() as f32
-    } else {
-        1.0f32
-    };
+    const MIN_TNF_PROJ_VAR: f64 = 1.0;
+    let tnf_norm_factor = ((alpha as f64) / proj_var_sum.max(MIN_TNF_PROJ_VAR)).sqrt() as f32;
     for v in &mut tnf_proj {
         *v *= tnf_norm_factor;
     }
@@ -345,14 +390,18 @@ pub fn encode_joint_features(
             }
         }
         tot_var *= inv_n;
-        w_coab = (((1.0 - alpha) * 0.80) as f64 / tot_var.max(1e-8)).sqrt() as f32;
+        const COAB_VAR_FLOOR: f64 = 0.02;
+        w_coab = (((1.0 - alpha) * 0.80) as f64 / (tot_var + COAB_VAR_FLOOR)).sqrt() as f32;
         w_tot = ((1.0 - alpha) * 0.20).sqrt();
     } else {
         w_tot = (1.0 - alpha).sqrt();
     }
 
-    // Step 3: Project TNF + concatenate abundance into `(n, k_tnf + ab_dim)` in parallel.
-    let out_dim = k_tnf + ab_dim;
+    // Step 3: Project TNF + concatenate abundance + 1 homogeneous anchor slot into `(n, out_dim)`.
+    // The anchor slot is zero on diverse metagenomes (`mean_norm2 >= 0.70`) and lifts
+    // low-variance single-genome inputs so centering does not scatter one genome onto the unit sphere.
+    let feat_dim = k_tnf + ab_dim;
+    let out_dim = feat_dim + 1;
     let mut embeddings = vec![0.0f32; n * out_dim];
     let proj_ref = &tnf_proj;
     let ab_ref = &dataset.abundance;
@@ -386,12 +435,13 @@ pub fn encode_joint_features(
                     } else {
                         dst[k_tnf] = ab_ref[i] * w_tot;
                     }
+                    dst[feat_dim] = 0.0;
                 }
             });
         }
     });
 
-    center_and_l2_normalize(&mut embeddings, n, out_dim);
+    center_anchor_and_l2_normalize(&mut embeddings, n, feat_dim, out_dim);
 
     LatentFeatures {
         embeddings,
@@ -400,7 +450,57 @@ pub fn encode_joint_features(
     }
 }
 
+/// Center feature columns `[0..feat_dim)`, add an isotropic low-variance anchor in slot `feat_dim`
+/// when dataset energy `mean_norm2` is below `0.70`, and L2-normalize each row.
+fn center_anchor_and_l2_normalize(mat: &mut [f32], n_rows: usize, feat_dim: usize, out_dim: usize) {
+    if n_rows == 0 || out_dim == 0 {
+        return;
+    }
+    let mut mean = vec![0.0f64; feat_dim];
+    for i in 0..n_rows {
+        let row = &mat[i * out_dim..i * out_dim + feat_dim];
+        for j in 0..feat_dim {
+            mean[j] += row[j] as f64;
+        }
+    }
+    let inv_n = 1.0 / (n_rows as f64);
+    let mean_f: Vec<f32> = mean.iter().map(|&m| (m * inv_n) as f32).collect();
+
+    let mut sum_norm2 = 0.0f64;
+    for i in 0..n_rows {
+        let row = &mut mat[i * out_dim..i * out_dim + feat_dim];
+        let mut n2 = 0.0f64;
+        for j in 0..feat_dim {
+            row[j] -= mean_f[j];
+            n2 += (row[j] as f64) * (row[j] as f64);
+        }
+        sum_norm2 += n2;
+    }
+    let mean_norm2 = sum_norm2 * inv_n;
+    // Diverse metagenomes have mean_norm2 ~ 0.85..1.0 -> anchor == 0 (pure centered cosine).
+    // Homogeneous single-genome inputs have mean_norm2 << 0.3 -> anchor keeps contigs in one tight cluster.
+    let anchor = if mean_norm2 < 0.70 {
+        ((0.70 - mean_norm2) * 3.0).sqrt() as f32
+    } else {
+        0.0f32
+    };
+
+    for i in 0..n_rows {
+        let row = &mut mat[i * out_dim..(i + 1) * out_dim];
+        row[feat_dim] = anchor;
+        let mut n2 = 0.0f32;
+        for &v in row.iter() {
+            n2 += v * v;
+        }
+        let inv = if n2 > 1e-12 { 1.0 / n2.sqrt() } else { 0.0 };
+        for v in row.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
 /// Center every coordinate across contigs and L2-normalize each row to unit length.
+#[cfg(test)]
 pub fn center_and_l2_normalize(mat: &mut [f32], n_rows: usize, dim: usize) {
     if n_rows == 0 || dim == 0 {
         return;

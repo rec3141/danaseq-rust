@@ -1,4 +1,6 @@
-//! vamb-tax-rs: Zero-dependency pure-Rust taxonomy-guided metagenomic binner (TaxVAMB).
+//! vamb-tax-rs: Zero-dependency pure-Rust taxonomy-guided metagenomic binner
+//! (whitened PCA + taxonomy-blended iterative medoid clustering + hierarchical conflict splitting,
+//! inspired by TaxVAMB).
 
 mod cluster;
 mod features;
@@ -32,6 +34,7 @@ struct CliConfig {
     bin_prefix: String,
     min_len: usize,
     min_bin_bp: usize,
+    allow_missing_depths: bool,
     tax_weight: f32,
     threads: usize,
     seed: u64,
@@ -44,7 +47,11 @@ struct CliConfig {
 
 fn print_usage() {
     eprintln!(
-        "vamb-tax-rs 0.1.0 — Pure-Rust Taxonomy-Guided Metagenomic Binner (TaxVAMB)\n\n\
+        "vamb-tax-rs 0.1.0 — Pure-Rust Taxonomy-Guided Metagenomic Binner (TaxVAMB-inspired)\n\n\
+         NOTES:\n\
+         \tUses regularized whitened PCA + taxonomy-blended iterative medoid clustering + post-hoc\n\
+         \thierarchical conflict splitting (not a neural VAE). --minfasta filters both -o TSV and\n\
+         \t--bins-dir FASTA output (pass --minfasta 0 to emit every cluster in -o).\n\n\
          USAGE:\n\
          \tvamb-tax-rs --fasta assembly.fa --depths jgi_depths.txt [--taxonomy tax.tsv] -o vamb_tax_bins.tsv [OPTIONS]\n\
          \tvamb-tax-rs --features features.tsv [--taxonomy tax.tsv] -o vamb_tax_bins.tsv [OPTIONS]\n\n\
@@ -54,8 +61,9 @@ fn print_usage() {
          \t--abundance <PATH>      VAMB abundance TSV (contigname\\ts1\\ts2...)\n\
          \t--features <PATH>       Precomputed 136-TNF + depth features TSV (plain or .gz)\n\
          \t--taxonomy <PATH>       Taxonomy TSV (sketch-rs 5-col, VAMB 2-col, or 9-col rank-split)\n\
+         \t--allow-missing-depths  Warn and zero-fill contigs absent from depth table (default: error)\n\
          \t-m, --min-len <INT>     Minimum contig length in bp (default: 2000)\n\
-         \t--minfasta <INT>        Minimum total bin size in bp (default: 200000)\n\
+         \t--minfasta <INT>        Minimum total bin size in bp for TSV and FASTA output (default: 200000)\n\
          \t--min-bin-bp <INT>      Alias for --minfasta\n\
          \t--tax-weight <FLOAT>    Taxonomy guidance weight in [0, 1] (default: 0.35; 0 = ablation)\n\
          \t--threads, -t <INT>     Worker threads (default: 2)\n\
@@ -65,7 +73,7 @@ fn print_usage() {
          \t--bin-prefix <STR>      Bin ID prefix (default: vamb_tax_rs)\n\
          \t--tnf-dim <INT>         Whitened PCA TNF latent dimension (default: 24)\n\
          \t--tax-dim <INT>         Compact SVD taxonomy embedding dimension (default: 24)\n\
-         \t--alpha <FLOAT>         TNF vs abundance balance override (default: 0.30 multi, 0.65 single)\n\
+         \t--alpha <FLOAT>         TNF vs abundance balance override (default: 0.24 multi, 0.65 single)\n\
          \t--medoid-radius <FLOAT> Medoid KDE wandering radius (default: 0.05)\n\
          \t--max-radius <FLOAT>    Max cluster radius (default: 0.30)\n\
          \t-h, --help              Print this help message"
@@ -90,6 +98,7 @@ fn parse_args() -> Result<CliConfig, String> {
         bin_prefix: "vamb_tax_rs".to_string(),
         min_len: 2000,
         min_bin_bp: 200_000,
+        allow_missing_depths: false,
         tax_weight: 0.35,
         threads: 2,
         seed: 42,
@@ -115,6 +124,7 @@ fn parse_args() -> Result<CliConfig, String> {
             "--abundance" => cfg.abundance = Some(PathBuf::from(next_val(&mut i, flag)?)),
             "--features" => cfg.features = Some(PathBuf::from(next_val(&mut i, flag)?)),
             "--taxonomy" => cfg.taxonomy = Some(PathBuf::from(next_val(&mut i, flag)?)),
+            "--allow-missing-depths" => cfg.allow_missing_depths = true,
             "-o" | "--out" => cfg.out = PathBuf::from(next_val(&mut i, flag)?),
             "--bins-dir" | "--out-bins-dir" => {
                 cfg.bins_dir = Some(PathBuf::from(next_val(&mut i, flag)?))
@@ -211,7 +221,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         } else {
             read_abundance_tsv(cfg.abundance.as_ref().unwrap())?
         };
-        build_features_from_fasta(&contigs, &depth_table, cfg.threads)?
+        build_features_from_fasta(&contigs, &depth_table, cfg.threads, cfg.allow_missing_depths)?
     };
     let s1_sec = t1.elapsed().as_secs_f64();
     eprintln!(
@@ -682,6 +692,7 @@ mod tests {
             bin_prefix: "vamb_tax_rs".to_string(),
             min_len: 2000,
             min_bin_bp: 200_000,
+            allow_missing_depths: false,
             tax_weight: 0.35,
             threads: 2,
             seed: 42,
@@ -724,6 +735,7 @@ mod tests {
             bin_prefix: "vamb_tax_rs".to_string(),
             min_len: 2000,
             min_bin_bp: 200_000,
+            allow_missing_depths: false,
             tax_weight: 0.35,
             threads: 2,
             seed: 42,
@@ -862,5 +874,337 @@ mod tests {
         assert_eq!(tmap["ctg_gz_1"].ranks[2], "Gammaproteobacteria");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_depths_rejected_and_opt_in_warning() {
+        let dir = env::temp_dir().join(format!("vamb_tax_rs_test_missing_d_{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let fasta_path = dir.join("asm.fa");
+        let half_depths = dir.join("depths_half.txt");
+        let mismatch_depths = dir.join("depths_mismatch.txt");
+        {
+            let mut fa = fs::File::create(&fasta_path).unwrap();
+            let mut dh = fs::File::create(&half_depths).unwrap();
+            let mut dm = fs::File::create(&mismatch_depths).unwrap();
+            writeln!(dh, "contigName\tcontigLen\ttotalAvgDepth\ts1\ts1-var\ts2\ts2-var").unwrap();
+            writeln!(dm, "contigName\tcontigLen\ttotalAvgDepth\ts1\ts1-var\ts2\ts2-var").unwrap();
+            for i in 0..8usize {
+                let seq = make_synthetic_dna(300 + i as u64, 5000, 0.5, 0);
+                writeln!(fa, ">ctg_{i}\n{}", std::str::from_utf8(&seq).unwrap()).unwrap();
+                if i % 2 == 0 {
+                    writeln!(dh, "ctg_{i}\t5000\t50.0\t40.0\t1.0\t10.0\t1.0").unwrap();
+                }
+                writeln!(dm, "other_{i}\t5000\t50.0\t40.0\t1.0\t10.0\t1.0").unwrap();
+            }
+        }
+
+        let contigs = read_fasta(&fasta_path, 2000).unwrap();
+        let d_half = read_depths_jgi(&half_depths).unwrap();
+        let d_mis = read_depths_jgi(&mismatch_depths).unwrap();
+
+        // Missing depth rows fail by default.
+        let err = build_features_from_fasta(&contigs, &d_half, 1, false);
+        assert!(err.is_err(), "partial missing depths must fail by default");
+
+        // Opt-in allow_missing_depths succeeds for partial overlap.
+        let ok = build_features_from_fasta(&contigs, &d_half, 1, true);
+        assert!(ok.is_ok(), "partial missing depths should succeed with allow_missing_depths");
+
+        // Complete mismatch fails even with allow_missing_depths=true.
+        let err_all = build_features_from_fasta(&contigs, &d_mis, 1, true);
+        assert!(err_all.is_err(), "100% mismatched contig names must always fail");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_low_diversity_single_and_identical_tnf_genomes() {
+        let dir = env::temp_dir().join(format!("vamb_tax_rs_test_lowdiv_{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // Helper to write synthetic genomes and run full CLI pipeline without taxonomy.
+        let run_case = |tag: &str, specs: &[(f64, usize, [f64; 3], usize)]| -> Vec<(String, String)> {
+            let fa_p = dir.join(format!("{tag}.fa"));
+            let dp_p = dir.join(format!("{tag}_depths.txt"));
+            let out_p = dir.join(format!("{tag}_out.tsv"));
+            let mut rng = Rng::seed_from_u64(12345);
+            {
+                let mut fa = fs::File::create(&fa_p).unwrap();
+                let mut dp = fs::File::create(&dp_p).unwrap();
+                writeln!(dp, "contigName\tcontigLen\ttotalAvgDepth\ts1\ts1-var\ts2\ts2-var\ts3\ts3-var").unwrap();
+                for (g, &(gc, bias, mcov, n_ctg)) in specs.iter().enumerate() {
+                    for c in 0..n_ctg {
+                        let cid = format!("g{g}_c{c}");
+                        let seq = make_synthetic_dna((g * 1000 + c + 7) as u64, 25_000, gc, bias);
+                        writeln!(fa, ">{cid}\n{}", std::str::from_utf8(&seq).unwrap()).unwrap();
+                        let jitter = |base: f64, r: &mut Rng| -> f64 {
+                            let u = (r.next_u64() as f64) / (u64::MAX as f64) - 0.5;
+                            (base * (1.0 + 0.12 * u)).max(0.1)
+                        };
+                        let d0 = jitter(mcov[0], &mut rng);
+                        let d1 = jitter(mcov[1], &mut rng);
+                        let d2 = jitter(mcov[2], &mut rng);
+                        writeln!(
+                            dp,
+                            "{cid}\t25000\t{:.2}\t{:.2}\t1.0\t{:.2}\t1.0\t{:.2}\t1.0",
+                            d0 + d1 + d2,
+                            d0,
+                            d1,
+                            d2
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            let cfg = CliConfig {
+                fasta: Some(fa_p),
+                depths: Some(dp_p),
+                abundance: None,
+                features: None,
+                taxonomy: None,
+                out: out_p.clone(),
+                bins_dir: None,
+                bin_prefix: "bin".to_string(),
+                min_len: 2000,
+                min_bin_bp: 100_000,
+                allow_missing_depths: false,
+                tax_weight: 0.0,
+                threads: 2,
+                seed: 42,
+                tnf_dim: 24,
+                tax_dim: 16,
+                alpha: None,
+                medoid_radius: 0.05,
+                max_radius: 0.30,
+            };
+            run(cfg).unwrap();
+            let txt = fs::read_to_string(&out_p).unwrap();
+            txt.lines()
+                .map(|l| {
+                    let mut it = l.split('\t');
+                    (it.next().unwrap().to_string(), it.next().unwrap().to_string())
+                })
+                .collect()
+        };
+
+        // Case 1: Single-genome isolate (24 contigs) -> 1 bin with >= 22/24 contigs binned.
+        let r1 = run_case("iso1", &[(0.48, 0, [50.0, 20.0, 30.0], 24)]);
+        let bins1: std::collections::HashSet<&str> = r1.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bins1.len(), 1, "1-genome isolate must yield 1 bin, got {bins1:?}");
+        assert!(r1.len() >= 22, "expected >= 22/24 contigs binned for isolate, got {}", r1.len());
+
+        // Case 2: Two distinct genomes -> 2 pure bins with >= 44/48 contigs binned.
+        let r2 = run_case(
+            "two_gen",
+            &[(0.36, 0, [80.0, 10.0, 5.0], 24), (0.64, 1, [8.0, 85.0, 12.0], 24)],
+        );
+        let mut b2: HashMap<&str, std::collections::HashSet<&str>> = HashMap::new();
+        for (cid, bid) in &r2 {
+            b2.entry(bid.as_str())
+                .or_default()
+                .insert(cid.split('_').next().unwrap());
+        }
+        assert_eq!(b2.len(), 2, "2-genome input must yield 2 bins, got {b2:?}");
+        assert!(r2.len() >= 44, "expected >= 44/48 contigs binned, got {}", r2.len());
+        for gs in b2.values() {
+            assert_eq!(gs.len(), 1, "bins must be pure");
+        }
+
+        // Case 3: Two compositionally IDENTICAL genomes separated by abundance -> 2 pure bins.
+        let r_ident = run_case(
+            "ident_tnf",
+            &[(0.50, 0, [85.0, 8.0, 5.0], 24), (0.50, 0, [6.0, 88.0, 9.0], 24)],
+        );
+        let mut bi: HashMap<&str, std::collections::HashSet<&str>> = HashMap::new();
+        for (cid, bid) in &r_ident {
+            bi.entry(bid.as_str())
+                .or_default()
+                .insert(cid.split('_').next().unwrap());
+        }
+        assert_eq!(bi.len(), 2, "2 compositionally identical genomes must yield 2 bins, got {bi:?}");
+        assert!(
+            r_ident.len() >= 44,
+            "expected >= 44/48 contigs binned for identical-TNF pair, got {}",
+            r_ident.len()
+        );
+        for gs in bi.values() {
+            assert_eq!(gs.len(), 1, "identical-TNF bins must be pure");
+        }
+
+        // Case 4: Diverse 9-genome metagenome still recovers 9 pure bins with high recall.
+        let specs9 = [
+            (0.32, 0, [90.0, 5.0, 5.0], 18),
+            (0.38, 1, [5.0, 90.0, 5.0], 18),
+            (0.44, 2, [5.0, 5.0, 90.0], 18),
+            (0.50, 0, [60.0, 40.0, 5.0], 18),
+            (0.54, 1, [5.0, 60.0, 40.0], 18),
+            (0.58, 2, [40.0, 5.0, 60.0], 18),
+            (0.62, 0, [30.0, 30.0, 30.0], 18),
+            (0.67, 1, [80.0, 20.0, 20.0], 18),
+            (0.72, 2, [15.0, 75.0, 30.0], 18),
+        ];
+        let r9 = run_case("nine_gen", &specs9);
+        let mut b9: HashMap<&str, std::collections::HashSet<&str>> = HashMap::new();
+        for (cid, bid) in &r9 {
+            b9.entry(bid.as_str())
+                .or_default()
+                .insert(cid.split('_').next().unwrap());
+        }
+        assert_eq!(b9.len(), 9, "9-genome metagenome must yield 9 bins, got {}", b9.len());
+        assert!(r9.len() >= 150, "expected >= 150/162 contigs binned for 9 genomes, got {}", r9.len());
+        for gs in b9.values() {
+            assert_eq!(gs.len(), 1, "9-genome bins must be pure");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tax_weight_live_in_medoid_clustering_and_residual_preservation() {
+        let dim = 8usize;
+
+        // Part A: Order-level conflict on a < 1.5 Mb dataset (where post-hoc Tier 2B does NOT fire)
+        // with feature cosine distance ~0.04 between two orders:
+        // at tax_weight=0.0 they merge into 1 raw cluster; at tax_weight=1.0 blend_tax_distance
+        // pushes them past medoid_radius / valley so they separate during medoid clustering.
+        let n = 16usize;
+        let names: Vec<String> = (0..n).map(|i| format!("o{i}")).collect();
+        let mut raw_map: HashMap<String, RawLineage> = HashMap::new();
+        for i in 0..8 {
+            raw_map.insert(
+                format!("o{i}"),
+                parse_lineage_str("d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Escherichia"),
+            );
+        }
+        for i in 8..16 {
+            raw_map.insert(
+                format!("o{i}"),
+                parse_lineage_str("d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Pseudomonadales;f__Pseudomonadaceae;g__Pseudomonas"),
+            );
+        }
+        let tax = build_taxon_table(&names, &raw_map, 16, 42, 1);
+
+        // Two overlapping clusters with intra-cluster angle spread ~0.12 and center separation 0.22
+        // (feature cosine distance ~0.024 between centers, no valley at tax_weight=0.0).
+        let mut embs = vec![0.0f32; n * dim];
+        let mut rng = Rng::seed_from_u64(88);
+        for i in 0..n {
+            let base_angle = if i < 8 { 0.0f32 } else { 0.22f32 };
+            let jitter = ((rng.next_u64() % 1000) as f32 / 1000.0 - 0.5) * 0.16;
+            let angle = base_angle + jitter;
+            embs[i * dim] = angle.cos();
+            embs[i * dim + 1] = angle.sin();
+            for d in 2..dim {
+                embs[i * dim + d] = ((rng.next_u64() % 1000) as f32 / 1000.0 - 0.5) * 0.05;
+            }
+            let norm: f32 = embs[i * dim..(i + 1) * dim].iter().map(|&x| x * x).sum::<f32>().sqrt();
+            for d in 0..dim {
+                embs[i * dim + d] /= norm;
+            }
+        }
+        let lengths = vec![20_000usize; n]; // 320 kb total (< 1.5 Mb, so post-hoc Tier 2B inactive)
+
+        let (cl_w0, st_w0) = cluster_tax_medoid(
+            &embs,
+            &lengths,
+            n,
+            dim,
+            &tax,
+            &ClusterConfig {
+                seed: 42,
+                threads: 1,
+                tax_weight: 0.0,
+                ..Default::default()
+            },
+        );
+        let (cl_w1, st_w1) = cluster_tax_medoid(
+            &embs,
+            &lengths,
+            n,
+            dim,
+            &tax,
+            &ClusterConfig {
+                seed: 42,
+                threads: 1,
+                tax_weight: 1.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(st_w0.n_raw_clusters, 1, "at tax_weight=0 close orders should merge");
+        assert_eq!(cl_w0.len(), 1);
+        assert!(
+            st_w1.n_raw_clusters >= 2,
+            "at tax_weight=1.0 blended medoid clustering must separate conflicting orders (got {} raw clusters)",
+            st_w1.n_raw_clusters
+        );
+        assert_eq!(st_w1.n_tax_splits, 0, "separation must occur in medoid clustering, not post-hoc");
+        for members in &cl_w1 {
+            let ord0 = tax.lineages[members[0]].ranks[3];
+            for &m in members {
+                assert_eq!(tax.lineages[m].ranks[3], ord0);
+            }
+        }
+
+        // Part B: Residual preservation during post-hoc split (Finding #13).
+        // Two major phyla (400 kb each) + one minor phylum (150 kb, 6x25 kb) all seeded by an
+        // unclassified medoid so post-hoc split executes and places the 150 kb phylum into minor_conflict.
+        let n_res = 23usize; // 1 unclassified medoid + 8 P1 (200k) + 8 P2 (200k) + 6 P3 (150k) -> wait: make P1/P2 400k each
+        let names_r: Vec<String> = (0..n_res).map(|i| format!("r{i}")).collect();
+        let mut raw_r: HashMap<String, RawLineage> = HashMap::new();
+        for i in 1..9 {
+            raw_r.insert(
+                format!("r{i}"),
+                parse_lineage_str("d__Bacteria;p__Bacillota;c__Clostridia"),
+            );
+        }
+        for i in 9..17 {
+            raw_r.insert(
+                format!("r{i}"),
+                parse_lineage_str("d__Bacteria;p__Bacteroidota;c__Bacteroidia"),
+            );
+        }
+        for i in 17..23 {
+            raw_r.insert(
+                format!("r{i}"),
+                parse_lineage_str("d__Bacteria;p__Actinomycetota;c__Actinomycetes"),
+            );
+        }
+        let tax_r = build_taxon_table(&names_r, &raw_r, 16, 42, 1);
+        let mut embs_r = vec![0.0f32; n_res * dim];
+        for i in 0..n_res {
+            embs_r[i * dim] = 1.0;
+        }
+        let mut lengths_r = vec![50_000usize; n_res];
+        lengths_r[0] = 60_000;
+        for i in 17..23 {
+            lengths_r[i] = 25_000; // 6 * 25 kb = 150 kb (< 200 kb default --minfasta, >= 50 kb custom --minfasta)
+        }
+        let (cl_r, _) = cluster_tax_medoid(
+            &embs_r,
+            &lengths_r,
+            n_res,
+            dim,
+            &tax_r,
+            &ClusterConfig {
+                seed: 42,
+                threads: 1,
+                tax_weight: 0.35,
+                ..Default::default()
+            },
+        );
+        // Every single input contig must be preserved (zero silent drops).
+        let total_out: usize = cl_r.iter().map(|c| c.len()).sum();
+        assert_eq!(total_out, n_res, "no contigs may be discarded during taxonomic splits");
+        // Verify the 150 kb Actinomycetota minor group survives as a 150 kb pure bin.
+        let p3_tid = tax_r.lineages[17].ranks[1];
+        let p3_bp: usize = cl_r
+            .iter()
+            .filter(|c| c.iter().all(|&m| tax_r.lineages[m].ranks[1] == p3_tid))
+            .map(|c| c.iter().map(|&m| lengths_r[m]).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(p3_bp, 150_000, "150 kb minor-phylum residual must be preserved intact");
     }
 }

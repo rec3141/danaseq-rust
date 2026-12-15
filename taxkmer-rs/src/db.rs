@@ -1,16 +1,17 @@
 //! `.tkdb` binary database serialization, loading, and multi-threaded builder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 
 use crate::hashtable::{CompactHashTable, HllSketch, TableFull};
 use crate::minimizer::{
-    for_each_aa_minimizer_hash, for_each_dna6_protein_hash, for_each_dna_minimizer_hash, DbMode,
-    MinimizerConfig, MinimizerScratch,
+    codon_table, for_each_aa_minimizer_hash, for_each_dna6_protein_hash,
+    for_each_dna_minimizer_hash, DbMode, MinimizerConfig, MinimizerScratch,
 };
 use crate::seqio::SeqReader;
 use crate::taxonomy::Taxonomy;
@@ -77,6 +78,12 @@ impl Database {
             spaced_mask,
             toggle_mask,
         };
+        if config.mode == DbMode::Protein && codon_table(config.gcode).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported genetic code {} in .tkdb header", config.gcode),
+            ));
+        }
         let taxonomy = Taxonomy::read_binary(&mut r)?;
         let table = CompactHashTable::read_binary(&mut r)?;
         Ok(Self {
@@ -99,6 +106,7 @@ pub struct BuildOptions {
     pub seqid2taxid: Option<PathBuf>,
     pub config: MinimizerConfig,
     pub translate_refs: bool,
+    pub allow_unmatched: bool,
     pub threads: usize,
     pub max_load: f64,
     pub capacity_override: Option<usize>,
@@ -178,10 +186,90 @@ fn load_seqid2taxid(path: &Path) -> io::Result<HashMap<String, u32>> {
     Ok(map)
 }
 
+/// Extract an NCBI assembly accession prefix (`GCF_000005845.2` / `GCA_000005845.2`)
+/// from a genome stem such as `GCF_000005845.2_ASM584v2_genomic`.
+fn extract_ncbi_accession(stem: &str) -> Option<&str> {
+    let bare = stem
+        .strip_prefix("RS_")
+        .or_else(|| stem.strip_prefix("GB_"))
+        .unwrap_or(stem);
+    let rest = bare.strip_prefix("GCF_").or_else(|| bare.strip_prefix("GCA_"))?;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let dot = i;
+        i += 1;
+        let mut frac = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac += 1;
+        }
+        if frac == 0 {
+            i = dot;
+        }
+    }
+    if i < bytes.len() && bytes[i] != b'_' {
+        return None;
+    }
+    Some(&bare[..4 + i])
+}
+
+/// Generate candidate lineage/taxid lookup keys for a genome filename stem in priority order.
+pub fn candidate_genome_keys(stem: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |s: &str| {
+        if !s.is_empty() && !keys.iter().any(|k: &String| k == s) {
+            keys.push(s.to_string());
+        }
+    };
+    push_unique(stem);
+    if let Some(stripped) = stem.strip_prefix("RS_").or_else(|| stem.strip_prefix("GB_")) {
+        push_unique(stripped);
+    }
+    for suf in [
+        "_cds_from_genomic",
+        "_rna_from_genomic",
+        "_translated_cds",
+        "_genomic",
+        "_protein",
+    ] {
+        if let Some(stripped) = stem.strip_suffix(suf) {
+            push_unique(stripped);
+        }
+    }
+    if let Some(acc) = extract_ncbi_accession(stem) {
+        push_unique(acc);
+    }
+    keys
+}
+
+/// Heuristic nucleotide alphabet detector used to guard `--protein` builds without `--translate-refs`.
+fn looks_like_nucleotide(seq: &[u8]) -> bool {
+    let mut valid_letters = 0usize;
+    let mut nt_letters = 0usize;
+    for &b in seq {
+        let up = b.to_ascii_uppercase();
+        if up.is_ascii_alphabetic() && up != b'N' && up != b'X' {
+            valid_letters += 1;
+            if matches!(up, b'A' | b'C' | b'G' | b'T' | b'U') {
+                nt_letters += 1;
+            }
+        }
+    }
+    valid_letters >= 60 && (nt_letters * 100 >= valid_letters * 95)
+}
+
 #[derive(Debug)]
 pub struct BuildStats {
     pub num_files: usize,
     pub num_seqs: u64,
+    pub skipped_seqs: u64,
     pub total_residues: u64,
     pub taxonomy_nodes: usize,
     pub hll_estimate: u64,
@@ -189,6 +277,13 @@ pub struct BuildStats {
     pub occupied_slots: u64,
     pub load_factor: f64,
     pub max_psl: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileScanCounts {
+    indexed: u64,
+    skipped: u64,
+    residues: u64,
 }
 
 fn scan_file_hashes<F: FnMut(u64, u32)>(
@@ -199,10 +294,9 @@ fn scan_file_hashes<F: FnMut(u64, u32)>(
     seqid_map: &HashMap<String, u32>,
     scratch: &mut MinimizerScratch,
     mut emit: F,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<FileScanCounts> {
     let mut reader = SeqReader::open(&job.path)?;
-    let mut seqs: u64 = 0;
-    let mut residues: u64 = 0;
+    let mut counts = FileScanCounts::default();
 
     while let Some(rec) = reader.next_record()? {
         // Resolve dense node ID: kraken:taxid header > seqid2taxid > file-level lineage match.
@@ -213,11 +307,25 @@ fn scan_file_hashes<F: FnMut(u64, u32)>(
 
         let dense_id = match dense_id {
             Some(id) if id != 0 => id,
-            _ => continue,
+            _ => {
+                counts.skipped += 1;
+                continue;
+            }
         };
 
-        seqs += 1;
-        residues += rec.seq.len() as u64;
+        if cfg.mode == DbMode::Protein && !translate_refs && looks_like_nucleotide(&rec.seq) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "reference sequence '{}' in {} appears to be nucleotide sequence, not amino acids; pass --translate-refs to translate DNA references in 6 frames",
+                    rec.id,
+                    job.path.display()
+                ),
+            ));
+        }
+
+        counts.indexed += 1;
+        counts.residues += rec.seq.len() as u64;
 
         match cfg.mode {
             DbMode::Dna => {
@@ -232,11 +340,62 @@ fn scan_file_hashes<F: FnMut(u64, u32)>(
             }
         }
     }
-    Ok((seqs, residues))
+    Ok(counts)
+}
+
+fn check_unmatched_files(
+    jobs: &[ReferenceJob],
+    per_file: &[FileScanCounts],
+    allow_unmatched: bool,
+) -> io::Result<u64> {
+    let mut total_skipped = 0u64;
+    let mut total_indexed = 0u64;
+    let mut unmatched_msgs: Vec<String> = Vec::new();
+    for (job, fc) in jobs.iter().zip(per_file.iter()) {
+        total_skipped += fc.skipped;
+        total_indexed += fc.indexed;
+        if fc.skipped > 0 {
+            let total_in_file = fc.indexed + fc.skipped;
+            let msg = format!(
+                "{} ({}/{} sequences without resolvable taxon)",
+                job.path.display(),
+                fc.skipped,
+                total_in_file
+            );
+            if allow_unmatched {
+                eprintln!("[taxkmer-rs] warning: skipped unmatched reference sequences in {msg}");
+            } else {
+                unmatched_msgs.push(msg);
+            }
+        }
+    }
+    if !unmatched_msgs.is_empty() {
+        let preview: String = unmatched_msgs.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+        let suffix = if unmatched_msgs.len() > 5 {
+            format!(" (and {} more files)", unmatched_msgs.len() - 5)
+        } else {
+            String::new()
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unmatched reference sequences ({total_skipped} skipped across {} file(s)): {preview}{suffix}. Provide matching genome IDs in --lineage-tsv, --seqid2taxid, or kraken:taxid| headers, or pass --allow-unmatched to warn and skip",
+                unmatched_msgs.len()
+            ),
+        ));
+    }
+    if total_indexed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no reference sequences with a resolvable taxon were indexed",
+        ));
+    }
+    Ok(total_skipped)
 }
 
 pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)> {
     let mut stem_to_dense: HashMap<String, u32> = HashMap::new();
+    let mut fallback_to_dense: HashMap<String, u32> = HashMap::new();
     let mut manifest_jobs: Vec<ReferenceJob> = Vec::new();
 
     let taxonomy = match &opts.taxonomy_source {
@@ -244,6 +403,9 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
             let (tax, entries) = Taxonomy::from_lineage_tsv(path)?;
             for e in entries {
                 stem_to_dense.insert(e.genome_id.clone(), e.dense_id);
+                for key in candidate_genome_keys(&e.genome_id) {
+                    fallback_to_dense.entry(key).or_insert(e.dense_id);
+                }
                 if let Some(fp) = e.fasta_path {
                     manifest_jobs.push(ReferenceJob {
                         path: PathBuf::from(fp),
@@ -265,16 +427,21 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
     let mut jobs: Vec<ReferenceJob> = manifest_jobs;
     for file_path in collect_fasta_files(&opts.genomes)? {
         let stem = genome_stem(&file_path);
-        let default_dense = stem_to_dense
-            .get(&stem)
-            .copied()
+        let keys = candidate_genome_keys(&stem);
+        let default_dense = keys
+            .iter()
+            .find_map(|k| stem_to_dense.get(k).copied())
             .or_else(|| {
                 file_path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .and_then(|n| stem_to_dense.get(n).copied())
             })
-            .or_else(|| seqid_map.get(&stem).and_then(|&ext| taxonomy.dense_of(ext)));
+            .or_else(|| keys.iter().find_map(|k| fallback_to_dense.get(k).copied()))
+            .or_else(|| {
+                keys.iter()
+                    .find_map(|k| seqid_map.get(k).and_then(|&ext| taxonomy.dense_of(ext)))
+            });
         jobs.push(ReferenceJob {
             path: file_path,
             default_dense_id: default_dense,
@@ -291,41 +458,53 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
     let threads = opts.threads.max(1).min(jobs.len());
     let window = (opts.config.k - opts.config.l + 1) as usize;
 
-    // Pass 1: Parallel HyperLogLog cardinality estimation for optimal single-allocation sizing.
+    // Pass 1: Parallel HyperLogLog cardinality estimation for single-allocation sizing.
+    let mut validated_unmatched = false;
     let hll_estimate = if let Some(cap) = opts.capacity_override {
         ((cap as f64) * opts.max_load) as u64
     } else {
         let chunk_size = (jobs.len() + threads - 1) / threads;
         let mut merged = HllSketch::new();
-        let results: Vec<io::Result<HllSketch>> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in jobs.chunks(chunk_size) {
-                let tax_ref = &taxonomy;
-                let seqid_ref = &seqid_map;
-                let cfg = opts.config;
-                let translate_refs = opts.translate_refs;
-                handles.push(s.spawn(move || -> io::Result<HllSketch> {
-                    let mut hll = HllSketch::new();
-                    let mut scratch = MinimizerScratch::new(window);
-                    for job in chunk {
-                        scan_file_hashes(
-                            job,
-                            &cfg,
-                            translate_refs,
-                            tax_ref,
-                            seqid_ref,
-                            &mut scratch,
-                            |h, _| hll.add_hash(h),
-                        )?;
-                    }
-                    Ok(hll)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+        let results: Vec<io::Result<(HllSketch, Vec<(usize, FileScanCounts)>)>> =
+            thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (c_idx, chunk) in jobs.chunks(chunk_size).enumerate() {
+                    let base = c_idx * chunk_size;
+                    let tax_ref = &taxonomy;
+                    let seqid_ref = &seqid_map;
+                    let cfg = opts.config;
+                    let translate_refs = opts.translate_refs;
+                    handles.push(s.spawn(move || -> io::Result<(HllSketch, Vec<(usize, FileScanCounts)>)> {
+                        let mut hll = HllSketch::new();
+                        let mut scratch = MinimizerScratch::new(window);
+                        let mut local_counts = Vec::with_capacity(chunk.len());
+                        for (off, job) in chunk.iter().enumerate() {
+                            let fc = scan_file_hashes(
+                                job,
+                                &cfg,
+                                translate_refs,
+                                tax_ref,
+                                seqid_ref,
+                                &mut scratch,
+                                |h, _| hll.add_hash(h),
+                            )?;
+                            local_counts.push((base + off, fc));
+                        }
+                        Ok((hll, local_counts))
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        let mut per_file = vec![FileScanCounts::default(); jobs.len()];
         for r in results {
-            merged.merge(&r?);
+            let (hll, counts) = r?;
+            merged.merge(&hll);
+            for (idx, fc) in counts {
+                per_file[idx] = fc;
+            }
         }
+        check_unmatched_files(&jobs, &per_file, opts.allow_unmatched)?;
+        validated_unmatched = true;
         merged.estimate()
     };
 
@@ -337,75 +516,177 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
         needed.max(1024).next_power_of_two()
     };
 
-    // Pass 2: Extract minimizer hashes in worker threads and insert with online LCA.
-    let (table, total_seqs, total_residues) = loop {
+    // Pass 2: Extract minimizer hashes in worker threads and insert in deterministic
+    // job/sequence order so `.tkdb` output is byte-identical across thread counts.
+    enum JobMsg {
+        Batch {
+            job_idx: usize,
+            seq: u64,
+            pairs: Vec<(u64, u32)>,
+        },
+        Done {
+            job_idx: usize,
+            seq: u64,
+        },
+    }
+
+    const BATCH_PAIRS: usize = 65536;
+    const MAX_AHEAD_BATCHES: u64 = 4;
+
+    let (table, total_seqs, total_skipped, total_residues) = loop {
         let mut table = CompactHashTable::with_capacity_pow2(cap);
-        let mut total_seqs: u64 = 0;
-        let mut total_residues: u64 = 0;
+        let mut per_file_counts = vec![FileScanCounts::default(); jobs.len()];
+
+        let next_job_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let turn = (Mutex::new(0usize), Condvar::new());
 
         let build_result: Result<io::Result<()>, TableFull> = thread::scope(|s| {
-            let (tx, rx) = mpsc::sync_channel::<Vec<(u64, u32)>>(threads * 4);
-            let chunk_size = (jobs.len() + threads - 1) / threads;
+            let (tx, rx) = mpsc::channel::<JobMsg>();
             let mut handles = Vec::new();
 
-            for chunk in jobs.chunks(chunk_size) {
+            for _ in 0..threads {
                 let tx_w = tx.clone();
+                let jobs_ref = &jobs;
                 let tax_ref = &taxonomy;
                 let seqid_ref = &seqid_map;
+                let next_ref = &next_job_idx;
+                let abort_ref = &abort;
+                let turn_ref = &turn;
                 let cfg = opts.config;
                 let translate_refs = opts.translate_refs;
-                handles.push(s.spawn(move || -> io::Result<(u64, u64)> {
+                handles.push(s.spawn(move || -> io::Result<Vec<(usize, FileScanCounts)>> {
                     let mut scratch = MinimizerScratch::new(window);
-                    let mut batch: Vec<(u64, u32)> = Vec::with_capacity(65536);
-                    let mut seqs: u64 = 0;
-                    let mut res: u64 = 0;
-                    for job in chunk {
-                        let (ns, nr) = scan_file_hashes(
-                            job,
+                    let mut local_counts = Vec::new();
+                    loop {
+                        if abort_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let job_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if job_idx >= jobs_ref.len() {
+                            break;
+                        }
+                        let mut batch: Vec<(u64, u32)> = Vec::with_capacity(BATCH_PAIRS);
+                        let mut seq: u64 = 0;
+
+                        let scan_res = scan_file_hashes(
+                            &jobs_ref[job_idx],
                             &cfg,
                             translate_refs,
                             tax_ref,
                             seqid_ref,
                             &mut scratch,
                             |h, dense_id| {
+                                if abort_ref.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 batch.push((h, dense_id));
-                                if batch.len() >= 65536 {
+                                if batch.len() >= BATCH_PAIRS {
+                                    if seq >= MAX_AHEAD_BATCHES {
+                                        let (lock, cv) = turn_ref;
+                                        let mut cur = lock.lock().unwrap();
+                                        while *cur < job_idx && !abort_ref.load(Ordering::Relaxed) {
+                                            cur = cv.wait(cur).unwrap();
+                                        }
+                                    }
+                                    if abort_ref.load(Ordering::Relaxed) {
+                                        batch.clear();
+                                        return;
+                                    }
                                     let send_buf =
-                                        std::mem::replace(&mut batch, Vec::with_capacity(65536));
-                                    let _ = tx_w.send(send_buf);
+                                        std::mem::replace(&mut batch, Vec::with_capacity(BATCH_PAIRS));
+                                    if tx_w
+                                        .send(JobMsg::Batch {
+                                            job_idx,
+                                            seq,
+                                            pairs: send_buf,
+                                        })
+                                        .is_err()
+                                    {
+                                        abort_ref.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    seq += 1;
                                 }
                             },
-                        )?;
-                        seqs += ns;
-                        res += nr;
+                        );
+
+                        let fc = match scan_res {
+                            Ok(fc) => fc,
+                            Err(e) => {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                turn_ref.1.notify_all();
+                                return Err(e);
+                            }
+                        };
+
+                        if !abort_ref.load(Ordering::Relaxed) {
+                            if !batch.is_empty() {
+                                let _ = tx_w.send(JobMsg::Batch {
+                                    job_idx,
+                                    seq,
+                                    pairs: batch,
+                                });
+                                seq += 1;
+                            }
+                            let _ = tx_w.send(JobMsg::Done { job_idx, seq });
+                            local_counts.push((job_idx, fc));
+                        }
                     }
-                    if !batch.is_empty() {
-                        let _ = tx_w.send(batch);
-                    }
-                    Ok((seqs, res))
+                    Ok(local_counts)
                 }));
             }
             drop(tx);
 
             let mut overflowed = false;
-            while let Ok(batch) = rx.recv() {
-                if overflowed {
-                    continue;
+            let mut cur_job: usize = 0;
+            let mut cur_seq: u64 = 0;
+            let mut pending: BTreeMap<(usize, u64), Option<Vec<(u64, u32)>>> = BTreeMap::new();
+
+            'recv_loop: while let Ok(msg) = rx.recv() {
+                match msg {
+                    JobMsg::Batch {
+                        job_idx,
+                        seq,
+                        pairs,
+                    } => {
+                        pending.insert((job_idx, seq), Some(pairs));
+                    }
+                    JobMsg::Done { job_idx, seq } => {
+                        pending.insert((job_idx, seq), None);
+                    }
                 }
-                for (h, dense_id) in batch {
-                    if table.insert_lca(h, dense_id, &taxonomy).is_err() {
-                        overflowed = true;
-                        break;
+                while let Some(entry) = pending.remove(&(cur_job, cur_seq)) {
+                    match entry {
+                        Some(batch) => {
+                            for (h, dense_id) in batch {
+                                if table.insert_lca(h, dense_id, &taxonomy).is_err() {
+                                    overflowed = true;
+                                    abort.store(true, Ordering::Relaxed);
+                                    turn.1.notify_all();
+                                    break 'recv_loop;
+                                }
+                            }
+                            cur_seq += 1;
+                        }
+                        None => {
+                            cur_job += 1;
+                            cur_seq = 0;
+                            *turn.0.lock().unwrap() = cur_job;
+                            turn.1.notify_all();
+                        }
                     }
                 }
             }
+            drop(rx);
 
             let mut io_err: Option<io::Error> = None;
             for h in handles {
                 match h.join().unwrap() {
-                    Ok((ns, nr)) => {
-                        total_seqs += ns;
-                        total_residues += nr;
+                    Ok(counts) => {
+                        for (idx, fc) in counts {
+                            per_file_counts[idx] = fc;
+                        }
                     }
                     Err(e) => {
                         if io_err.is_none() {
@@ -425,7 +706,16 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
         });
 
         match build_result {
-            Ok(Ok(())) => break (table, total_seqs, total_residues),
+            Ok(Ok(())) => {
+                let total_skipped = if !validated_unmatched {
+                    check_unmatched_files(&jobs, &per_file_counts, opts.allow_unmatched)?
+                } else {
+                    per_file_counts.iter().map(|c| c.skipped).sum()
+                };
+                let total_seqs: u64 = per_file_counts.iter().map(|c| c.indexed).sum();
+                let total_residues: u64 = per_file_counts.iter().map(|c| c.residues).sum();
+                break (table, total_seqs, total_skipped, total_residues);
+            }
             Ok(Err(e)) => return Err(e),
             Err(TableFull) => {
                 cap *= 2;
@@ -437,6 +727,7 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
     let stats = BuildStats {
         num_files: jobs.len(),
         num_seqs: total_seqs,
+        skipped_seqs: total_skipped,
         total_residues,
         taxonomy_nodes: taxonomy.num_nodes(),
         hll_estimate,

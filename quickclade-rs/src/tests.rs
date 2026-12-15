@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::classify::{check_bin_consistency, classify_sequences, ClassifyConfig, ClassifyMode};
-use crate::db::{build_db, BuildEntry, QuickCladeDb};
+use crate::db::{
+    build_db, load_dir_with_taxonomy, parse_taxonomy, BuildEntry, QuickCladeDb,
+};
 use crate::fastx::SeqRecord;
 use crate::sketch::{
     containment_to_ani, finalize_sketch_u64, sketch_dna_25mers_into, DEFAULT_SCALE,
@@ -569,6 +571,161 @@ fn test_gc_prefilter_and_shortlist_on_many_refs() {
     let res = classify_sequences(&db, "q42", &[target_seq.as_slice()], &cfg);
     assert_eq!(res.nearest_ref_id, "Ref_42");
     assert!(res.comp_dist < 1e-4);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_rrna_operon_does_not_trigger_false_species_call() {
+    let tmp = std::env::temp_dir().join("quickclade_test_rrna_operon_guard");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let p_g1 = [
+        [0.42, 0.14, 0.14, 0.30],
+        [0.34, 0.16, 0.14, 0.36],
+        [0.36, 0.14, 0.16, 0.34],
+        [0.38, 0.14, 0.16, 0.32],
+    ];
+    let p_g4 = [
+        [0.14, 0.36, 0.36, 0.14],
+        [0.16, 0.34, 0.34, 0.16],
+        [0.14, 0.38, 0.34, 0.14],
+        [0.16, 0.34, 0.36, 0.14],
+    ];
+
+    // Construct a 5 kb bacterial rRNA operon: 16S (1850 bp) + ITS (450 bp) + 23S (2900 bp).
+    let ssu_16s = synth_ssu_gene(SsuDomain::Bacteria, 811);
+    let its_23s = gen_markov_dna(3350, &[[0.25; 4]; 4], 812);
+    let mut operon = Vec::with_capacity(ssu_16s.len() + its_23s.len());
+    operon.extend_from_slice(&ssu_16s);
+    operon.extend_from_slice(&its_23s);
+
+    let mut ref_g1 = gen_markov_dna(80_000, &p_g1, 801);
+    ref_g1.extend_from_slice(&operon);
+    let ref_g4 = gen_markov_dna(80_000, &p_g4, 804);
+
+    let fa1 = tmp.join("g1.fa");
+    let fa4 = tmp.join("g4.fa");
+    write_fasta(&fa1, &[("c1", &ref_g1)]);
+    write_fasta(&fa4, &[("c1", &ref_g4)]);
+
+    let entries = vec![
+        BuildEntry {
+            genome_id: "G1a".to_string(),
+            fasta_path: fa1,
+            taxonomy: "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 a".to_string(),
+        },
+        BuildEntry {
+            genome_id: "G4a".to_string(),
+            fasta_path: fa4,
+            taxonomy: "d__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G4;s__G4 a".to_string(),
+        },
+    ];
+    let db = build_db(&entries, DEFAULT_SCALE, 2).unwrap();
+    let cfg = ClassifyConfig {
+        mode: ClassifyMode::Contig,
+        ..ClassifyConfig::default()
+    };
+
+    // Case A: 7 kb contig = 1 kb random flank + 3%-diverged operon + 1 kb random flank.
+    let mut q_div3 = gen_markov_dna(1000, &[[0.25; 4]; 4], 820);
+    q_div3.extend_from_slice(&mutate_dna(&operon, 0.03, 821));
+    q_div3.extend_from_slice(&gen_markov_dna(1000, &[[0.25; 4]; 4], 822));
+    let r_div3 = classify_sequences(&db, "q_div3", &[q_div3.as_slice()], &cfg);
+    assert_eq!(r_div3.sketch_hits, 0, "operon 25-mers must be excluded from sketch");
+    assert_eq!(
+        r_div3.assigned_ranks[6], "s__",
+        "3%-diverged rRNA operon contig must not get species call (got {}, conf_s={})",
+        r_div3.assigned_taxonomy,
+        r_div3.conf[6]
+    );
+    assert!(r_div3.conf[6] < 0.50);
+
+    // Case B: 13.8 kb contig = 8.6 kb unrelated genus G4 + identical G1 operon (both + and - strands).
+    for (tag, op_seq) in [("fwd", operon.clone()), ("rev", revcomp(&operon))] {
+        let mut q_novel = gen_markov_dna(8600, &p_g4, 830);
+        q_novel.extend_from_slice(&op_seq);
+        let r_nov = classify_sequences(&db, tag, &[q_novel.as_slice()], &cfg);
+        assert_eq!(
+            r_nov.sketch_hits, 0,
+            "operon ({tag}) 25-mers must not anchor unrelated genus contig"
+        );
+        assert_ne!(
+            r_nov.assigned_ranks[6], "s__G1 a",
+            "unrelated genus carrying identical rRNA operon ({tag}) must not be assigned s__G1 a"
+        );
+        assert!(r_nov.conf[6] < 0.50);
+    }
+
+    // Case C: Genuine non-operon 15 kb contig from G1a still gets species call via 25-mer sketch.
+    let r_true = classify_sequences(&db, "q_true_g1", &[&ref_g1[0..15_000]], &cfg);
+    assert_eq!(r_true.assigned_ranks[6], "s__G1 a");
+    assert!(r_true.sketch_hits >= 10);
+    assert!(r_true.conf[6] >= 0.70);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_parse_taxonomy_missing_ranks_and_unmatched_genomes() {
+    let parsed = parse_taxonomy("d__Bacteria;c__C1;o__O1;f__F2;g__G3;s__G3 a");
+    assert_eq!(
+        parsed,
+        [
+            "d__Bacteria",
+            "p__",
+            "c__C1",
+            "o__O1",
+            "f__F2",
+            "g__G3",
+            "s__G3 a",
+        ]
+    );
+
+    let parsed_k = parse_taxonomy("k__Archaea;p__Halobacteriota;s__Halo sp;t__strain1");
+    assert_eq!(parsed_k[0], "d__Archaea");
+    assert_eq!(parsed_k[1], "p__Halobacteriota");
+    assert_eq!(parsed_k[2], "c__");
+    assert_eq!(parsed_k[6], "s__Halo sp");
+
+    let parsed_pos = parse_taxonomy("Bacteria;Bacillota;Bacilli");
+    assert_eq!(parsed_pos[0], "d__Bacteria");
+    assert_eq!(parsed_pos[1], "p__Bacillota");
+    assert_eq!(parsed_pos[2], "c__Bacilli");
+    assert_eq!(parsed_pos[3], "o__");
+
+    // Verify GTDB/NCBI filename matching and strict unmatched rejection.
+    let tmp = std::env::temp_dir().join("quickclade_test_dir_tax");
+    let _ = fs::remove_dir_all(&tmp);
+    let gdir = tmp.join("genomes");
+    fs::create_dir_all(&gdir).unwrap();
+
+    let dna = gen_markov_dna(5000, &[[0.25; 4]; 4], 901);
+    write_fasta(&gdir.join("GCF_000005845.2_ASM584v2_genomic.fna"), &[("c1", &dna)]);
+    write_fasta(&gdir.join("GCF_B_genomic.fna"), &[("c1", &dna)]);
+
+    let tsv = tmp.join("tax.tsv");
+    fs::write(
+        &tsv,
+        "# comment line\n\
+         genome_id\ttaxonomy\n\
+         RS_GCF_000005845.2\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 a\n\
+         GCF_B\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__G2 b\n",
+    )
+    .unwrap();
+
+    let entries = load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv, false).unwrap();
+    assert_eq!(entries.len(), 2);
+
+    // Add an unmatched genome: must fail when allow_unmatched=false, succeed when true.
+    write_fasta(&gdir.join("unmatched_org.fna"), &[("c1", &dna)]);
+    assert!(
+        load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv, false).is_err(),
+        "expected error when a genome has no taxonomy entry"
+    );
+    let entries_allow = load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv, true).unwrap();
+    assert_eq!(entries_allow.len(), 2);
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -262,12 +262,16 @@ pub fn project_and_zscore_tnf(
             var[r] += d * d;
         }
     }
+    // Regularized z-scoring of the 103 projected columns across contigs.
+    // The variance floor prevents within-genome sampling noise from being
+    // amplified to unit variance on low-diversity (1-2 genome) assemblies.
+    const TNF_VAR_FLOOR: f64 = 0.04;
     let mut mean_f = [0.0f32; N_TNF_KERNEL];
     let mut inv_std = [0.0f32; N_TNF_KERNEL];
     for r in 0..N_TNF_KERNEL {
         mean_f[r] = mean[r] as f32;
         let v = var[r] * inv_n;
-        inv_std[r] = if v > 1e-12 { (1.0 / v.sqrt()) as f32 } else { 0.0 };
+        inv_std[r] = (1.0 / (v + TNF_VAR_FLOOR).sqrt()) as f32;
     }
 
     for i in 0..n_contigs {

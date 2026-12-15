@@ -1,4 +1,9 @@
 //! `quickclade-rs`: 100% offline zero-dependency pure-Rust multi-signal taxonomic classifier.
+//!
+//! Inspired by BBTools QuickClade k=1..5 composition spectra, with custom offline binary `.qcdb`
+//! databases (not compatible with `.spectra`), a 28-column calibrated TSV output, rRNA-masked
+//! 25-mer FracMinHash sketching, built-in 16S/18S SSU rRNA detection, and default `--mode contig`
+//! granularity (pass `--mode bin` for per-file/MAG classification matching upstream `perfile`).
 
 mod classify;
 mod db;
@@ -31,12 +36,19 @@ fn print_usage() {
          \n\
          USAGE:\n\
            quickclade-rs build    --manifest <tsv> --out <ref.qcdb> [--scale 500] [--threads 2]\n\
-           quickclade-rs build    --genomes <dir> --taxonomy <tsv> --out <ref.qcdb> [--scale 500] [--threads 2]\n\
+           quickclade-rs build    --genomes <dir> --taxonomy <tsv> --out <ref.qcdb> [--allow-unmatched] [--scale 500] [--threads 2]\n\
            quickclade-rs classify --db <ref.qcdb> --in <fasta_or_dir>... --out <tsv> [OPTIONS]\n\
            quickclade-rs inspect  --db <ref.qcdb>\n\
          \n\
+         NOTES (differences from BBTools quickclade.sh):\n\
+           - Default granularity is --mode contig (upstream defaults to perfile; pass --mode bin for per-file/MAG mode).\n\
+           - Uses custom offline binary .qcdb indexes (cannot read BBTools .spectra files) and a 28-column calibrated TSV.\n\
+         \n\
+         BUILD OPTIONS:\n\
+           --allow-unmatched            Warn and skip genomes missing from --taxonomy TSV (default: error)\n\
+         \n\
          CLASSIFY OPTIONS:\n\
-           --mode <contig|bin>          Classification mode (default: contig)\n\
+           --mode <contig|bin>          Classification mode (default: contig; use bin for per-file MAGs)\n\
            --c2b <contig_to_bin.tsv>    Group assembly contigs into bins (bin mode)\n\
            --min-len <bp>               Minimum contig length in contig mode (default: 0)\n\
            --threads <N>                Worker threads (default: 2)\n\
@@ -55,6 +67,7 @@ fn cmd_build(args: &[String]) -> io::Result<()> {
     let mut genomes_dir: Option<String> = None;
     let mut taxonomy_tsv: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut allow_unmatched = false;
     let mut scale: u32 = DEFAULT_SCALE;
     let mut threads: usize = 2;
 
@@ -76,6 +89,9 @@ fn cmd_build(args: &[String]) -> io::Result<()> {
             "--out" | "-o" => {
                 i += 1;
                 out_path = args.get(i).map(PathBuf::from);
+            }
+            "--allow-unmatched" => {
+                allow_unmatched = true;
             }
             "--scale" => {
                 i += 1;
@@ -109,7 +125,7 @@ fn cmd_build(args: &[String]) -> io::Result<()> {
     let entries = if let Some(mp) = manifest {
         load_manifest(mp)?
     } else if let (Some(gdir), Some(ttsv)) = (genomes_dir, taxonomy_tsv) {
-        load_dir_with_taxonomy(&gdir, ttsv)?
+        load_dir_with_taxonomy(&gdir, ttsv, allow_unmatched)?
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

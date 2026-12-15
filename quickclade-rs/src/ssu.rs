@@ -49,7 +49,6 @@ pub struct ExtractedSsu {
     pub domain: SsuDomain,
     pub start: usize,
     pub end: usize,
-    #[allow(dead_code)]
     pub strand: char,
     pub score: f32,
     pub n_blocks: usize,
@@ -487,4 +486,36 @@ pub fn extract_ssu_from_contig(seq: &[u8]) -> Vec<ExtractedSsu> {
         }
     }
     kept
+}
+
+/// Compute merged half-open `[start, end)` intervals covering each detected SSU rRNA gene
+/// and its linked operon (`16S-ITS-23S-5S` / `18S-ITS-28S`) on a contig of length `seq_len`.
+/// Used to exclude conserved rRNA operons from genome-wide 25-mer ANI sketching.
+pub fn rrna_operon_intervals(ssus: &[ExtractedSsu], seq_len: usize) -> Vec<(usize, usize)> {
+    let mut ivs: Vec<(usize, usize)> = Vec::with_capacity(ssus.len());
+    for ssu in ssus {
+        let (a, b) = if ssu.strand == '-' {
+            (ssu.start.saturating_sub(5000), (ssu.end + 500).min(seq_len))
+        } else {
+            (ssu.start.saturating_sub(500), (ssu.end + 5000).min(seq_len))
+        };
+        if a < b {
+            ivs.push((a, b));
+        }
+    }
+    if ivs.len() <= 1 {
+        return ivs;
+    }
+    ivs.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ivs.len());
+    for (a, b) in ivs {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
 }

@@ -15,13 +15,13 @@ use crate::db::{
 };
 use crate::fastx::{collect_input_paths, read_all_records, stem_id, SeqRecord};
 use crate::sketch::{
-    containment_to_ani, finalize_sketch_u32, finalize_sketch_u64, sketch_dna_25mers_into,
-    sketch_ssu_15mers_into,
+    containment_to_ani, finalize_sketch_u32, finalize_sketch_u64,
+    sketch_dna_25mers_excluding_into, sketch_ssu_15mers_into,
 };
 use crate::spectra::{
     coarse_k4_dist, comp_distance, expected_length_noise, CladeSpectrum, SpectrumCounter,
 };
-use crate::ssu::{extract_ssu_from_contig, ExtractedSsu, SsuDomain};
+use crate::ssu::{extract_ssu_from_contig, rrna_operon_intervals, ExtractedSsu, SsuDomain};
 
 /// Classification granularity mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -136,11 +136,16 @@ fn extract_query_features(
 
     for seq in records {
         counter.accumulate(seq);
+        let ssus: Vec<ExtractedSsu> = if use_ssu || use_sketch {
+            extract_ssu_from_contig(seq)
+        } else {
+            Vec::new()
+        };
         if use_sketch {
-            sketch_dna_25mers_into(seq, scale, &mut dna_hashes);
+            let rrna_mask = rrna_operon_intervals(&ssus, seq.len());
+            sketch_dna_25mers_excluding_into(seq, scale, &rrna_mask, &mut dna_hashes);
         }
         if use_ssu {
-            let ssus: Vec<ExtractedSsu> = extract_ssu_from_contig(seq);
             for ssu in ssus {
                 if ssu.score > best_ssu_score {
                     best_ssu_score = ssu.score;
@@ -234,7 +239,7 @@ fn classify_from_features(
     } else {
         vec![0u32; n_refs]
     };
-    let min_sketch_hits: u32 = if q.dna_hashes.len() <= 10 { 2 } else { 3 };
+    let min_sketch_hits: u32 = if q.dna_hashes.len() < 6 { 3 } else { 4 };
     if cfg.use_sketch && !q.dna_hashes.is_empty() {
         for (i, &hits) in sketch_counts.iter().enumerate() {
             if hits > best_sketch_hits {
@@ -256,7 +261,8 @@ fn classify_from_features(
             }
         }
     }
-    let strong_sketch = best_sketch_hits >= min_sketch_hits && best_sketch_ani >= 0.93;
+    let strong_sketch =
+        q.dna_hashes.len() >= 4 && best_sketch_hits >= min_sketch_hits && best_sketch_ani >= 0.93;
 
     // Signal 2: Built-in 16S/18S SSU rRNA 15-mer lookup + zero-DB domain anchor.
     let mut best_ssu_idx: Option<usize> = None;
@@ -670,9 +676,16 @@ fn classify_bin_single_pass(
         c_counter.accumulate(&rec.seq);
         bin_counter.merge_from(&c_counter);
 
+        let ssus = if cfg.use_ssu || cfg.use_sketch {
+            extract_ssu_from_contig(&rec.seq)
+        } else {
+            Vec::new()
+        };
+
         let mut c_hashes = Vec::new();
         if cfg.use_sketch {
-            sketch_dna_25mers_into(&rec.seq, db.scale, &mut c_hashes);
+            let rrna_mask = rrna_operon_intervals(&ssus, rec.seq.len());
+            sketch_dna_25mers_excluding_into(&rec.seq, db.scale, &rrna_mask, &mut c_hashes);
             bin_dna_hashes.extend_from_slice(&c_hashes);
         }
 
@@ -681,7 +694,7 @@ fn classify_bin_single_pass(
         let mut c_ssu_score = 0.0f32;
         let mut c_ssu_blocks = 0usize;
         if cfg.use_ssu {
-            for ssu in extract_ssu_from_contig(&rec.seq) {
+            for ssu in ssus {
                 if ssu.score > c_ssu_score {
                     c_ssu_score = ssu.score;
                     c_ssu_domain = ssu.domain;

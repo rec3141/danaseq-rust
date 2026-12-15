@@ -1,5 +1,10 @@
 //! `taxkmer-rs` — Zero-dependency pure-Rust exact minimizer + spaced-seed
-//! Kraken2-essence taxonomic classifier (DNA & 6-frame translated protein).
+//! Kraken2-inspired taxonomic classifier (DNA & 6-frame translated protein).
+//!
+//! Uses a custom binary `.tkdb` index (not binary-compatible with Kraken2 `hash.k2d`),
+//! a strand-palindromic pre-canonicalization spaced-seed mask for exact reverse-complement
+//! invariance, and 6-frame translated protein minimizer lookup (not Kaiju MEM search or
+//! Bracken Bayesian re-estimation).
 
 mod classify;
 mod db;
@@ -23,13 +28,20 @@ use report_diff::run_report_diff;
 
 fn print_usage() {
     eprintln!(
-        "taxkmer-rs {} — pure-Rust Kraken2-essence minimizer taxonomic classifier
+        "taxkmer-rs {} — pure-Rust Kraken2-inspired minimizer taxonomic classifier
 
 USAGE:
   taxkmer-rs build [OPTIONS] <GENOMES...>
   taxkmer-rs classify --db <DB.tkdb> [OPTIONS] <INPUTS...>
   taxkmer-rs report-diff <REPORT_A> <REPORT_B> [--top N]
   taxkmer-rs inspect <DB.tkdb>
+
+NOTES:
+  - Uses a custom .tkdb index (cannot load Kraken2 hash.k2d) and a palindromic
+    pre-canonicalization spaced-seed mask (defaults: k=31, l=25, s=2; Kraken2 uses
+    k=35, l=31, s=7).
+  - Protein mode uses 6-frame translated amino-acid minimizers (not Kaiju MEM search).
+  - Bracken Bayesian abundance re-estimation is not implemented.
 
 BUILD OPTIONS:
   --out, -o <PATH>          Output .tkdb database path (required)
@@ -39,12 +51,13 @@ BUILD OPTIONS:
   --ktaxonomy <PATH>        Kraken2 ktaxonomy.tsv
   --seqid2taxid <PATH>      Optional seqid/stem -> taxid TSV
   --genomes <PATH>          Reference genome FASTA file or directory (repeatable)
-  --protein                 Build protein k-mer index (Kaiju-style 6-frame mode)
+  --allow-unmatched         Warn and skip reference sequences with no resolvable taxon (default: error)
+  --protein                 Build protein k-mer index (6-frame amino-acid minimizer mode)
   --translate-refs          Translate DNA references in 6 frames when building --protein DB
-  --kmer, -k <N>            k-mer length (default: 31 DNA, 15 protein)
-  --minimizer, -l <N>       Minimizer length (default: 25 DNA, 11 protein)
-  --spaces, -s <N>          Palindromic spaced-seed gaps in DNA minimizer (default: 2)
-  --gcode <N>               Genetic code table for protein mode (default: 11)
+  --kmer, -k <N>            k-mer length (default: 31 DNA, 15 protein; Kraken2 uses 35 DNA)
+  --minimizer, -l <N>       Minimizer length (default: 25 DNA, 11 protein; Kraken2 uses 31 DNA)
+  --spaces, -s <N>          Palindromic spaced-seed gaps in DNA minimizer (default: 2; Kraken2 uses 7)
+  --gcode <N>               NCBI genetic code table for protein mode (default: 11; e.g. 1, 4, 6, 11, 15, 25)
   --max-load <F>            Target Robin-Hood hash table load factor (default: 0.65)
   --capacity <N>            Optional fixed power-of-2 hash table slot count
   --threads, -t <N>         Worker threads (default: 2)
@@ -83,6 +96,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut ktaxonomy: Option<PathBuf> = None;
     let mut seqid2taxid: Option<PathBuf> = None;
     let mut genomes: Vec<PathBuf> = Vec::new();
+    let mut allow_unmatched = false;
     let mut protein = false;
     let mut translate_refs = false;
     let mut k_opt: Option<u8> = None;
@@ -113,6 +127,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 seqid2taxid = Some(PathBuf::from(next_arg(args, &mut i, "--seqid2taxid")?))
             }
             "--genomes" | "-i" => genomes.push(PathBuf::from(next_arg(args, &mut i, "--genomes")?)),
+            "--allow-unmatched" => allow_unmatched = true,
             "--protein" => protein = true,
             "--translate-refs" => translate_refs = true,
             "-k" | "--kmer" => {
@@ -178,6 +193,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         seqid2taxid,
         config,
         translate_refs,
+        allow_unmatched,
         threads,
         max_load,
         capacity_override,
@@ -190,11 +206,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         DbMode::Protein => "Protein",
     };
     eprintln!(
-        "[taxkmer-rs] built {mode_str} DB {} in {:.3}s | files={} seqs={} residues={:.2}M | nodes={} | slots={}/{} (load={:.3}, max_psl={}, hll={})",
+        "[taxkmer-rs] built {mode_str} DB {} in {:.3}s | files={} seqs={} skipped={} residues={:.2}M | nodes={} | slots={}/{} (load={:.3}, max_psl={}, hll={})",
         out_db.display(),
         elapsed,
         stats.num_files,
         stats.num_seqs,
+        stats.skipped_seqs,
         stats.total_residues as f64 / 1e6,
         stats.taxonomy_nodes,
         stats.occupied_slots,
@@ -621,6 +638,7 @@ mod tests {
             seqid2taxid: None,
             config: cfg,
             translate_refs: false,
+            allow_unmatched: false,
             threads: 2,
             max_load: 0.65,
             capacity_override: None,
@@ -757,6 +775,7 @@ mod tests {
             seqid2taxid: None,
             config: cfg,
             translate_refs: true,
+            allow_unmatched: false,
             threads: 2,
             max_load: 0.65,
             capacity_override: None,
@@ -898,6 +917,7 @@ mod tests {
             seqid2taxid: None,
             config: cfg,
             translate_refs: false,
+            allow_unmatched: false,
             threads: 2,
             max_load: 0.65,
             capacity_override: None,
@@ -1003,6 +1023,7 @@ mod tests {
             seqid2taxid: None,
             config: cfg,
             translate_refs: false,
+            allow_unmatched: false,
             threads: 2,
             max_load: 0.65,
             capacity_override: Some(1024),
@@ -1011,6 +1032,363 @@ mod tests {
         .unwrap();
         assert!(stats.table_capacity >= 2048);
         assert!(stats.occupied_slots > 1000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_classify_write_failure_does_not_hang() {
+        let dir = temp_dir("write_fail_no_hang");
+        let seq = make_synthetic_dna(1337, 4000);
+        let fa = dir.join("ref_a.fasta");
+        fs::write(&fa, format!(">c1\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+        let lineage_tsv = dir.join("lineage.tsv");
+        fs::write(
+            &lineage_tsv,
+            format!(
+                "ref_a\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__G one\t{}\n",
+                fa.display()
+            ),
+        )
+        .unwrap();
+        let db_path = dir.join("wf.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lineage_tsv),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 2,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_path.clone(),
+        })
+        .unwrap();
+
+        // Emit 35,000 reads (> 17 batches of 2048) so both bounded channels fill completely.
+        let reads_path = dir.join("many_reads.fasta");
+        {
+            let mut f = std::io::BufWriter::new(fs::File::create(&reads_path).unwrap());
+            let read_str = std::str::from_utf8(&seq[0..80]).unwrap();
+            for i in 0..35_000usize {
+                writeln!(f, ">r{i}\n{read_str}").unwrap();
+            }
+        }
+
+        let dev_full = PathBuf::from("/dev/full");
+        if dev_full.exists() {
+            let t0 = Instant::now();
+            let res = run_classify(&ClassifyOptions {
+                db_path,
+                inputs: vec![reads_path],
+                paired: false,
+                query_protein: false,
+                threads: 2,
+                confidence: 0.0,
+                min_hit_groups: 1,
+                use_names: false,
+                output: Some(dev_full),
+                report: None,
+                report_zero_counts: false,
+                contig_tsv: None,
+                max_reads: None,
+            });
+            assert!(res.is_err(), "expected write error to /dev/full");
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "classify took too long on write error: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_gtdb_ncbi_stem_matching_and_unmatched_rejection() {
+        let dir = temp_dir("stem_match");
+        let fa1 = dir.join("GCF_000005845.2_ASM584v2_genomic.fna");
+        let fa2 = dir.join("GCF_C_genomic.fna");
+        let fa_unmatched = dir.join("mystery_genome.fna");
+        fs::write(
+            &fa1,
+            format!(">c1\n{}\n", String::from_utf8_lossy(&make_synthetic_dna(11, 1500))),
+        )
+        .unwrap();
+        fs::write(
+            &fa2,
+            format!(">c2\n{}\n", String::from_utf8_lossy(&make_synthetic_dna(22, 1500))),
+        )
+        .unwrap();
+        fs::write(
+            &fa_unmatched,
+            format!(">c3\n{}\n", String::from_utf8_lossy(&make_synthetic_dna(33, 1500))),
+        )
+        .unwrap();
+
+        let lineage_tsv = dir.join("lin.tsv");
+        fs::write(
+            &lineage_tsv,
+            "RS_GCF_000005845.2\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 one\n\
+             GCF_C\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__G2 two\n",
+        )
+        .unwrap();
+
+        // NCBI/GTDB assembly stems resolve automatically without dropping files.
+        let db_ok = dir.join("ok.tkdb");
+        let (_db, stats) = build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lineage_tsv.clone()),
+            genomes: vec![fa1.clone(), fa2.clone()],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 2,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_ok,
+        })
+        .unwrap();
+        assert_eq!(stats.num_files, 2);
+        assert_eq!(stats.num_seqs, 2);
+        assert_eq!(stats.skipped_seqs, 0);
+
+        // Unmatched genome file fails loudly by default.
+        let db_fail = dir.join("fail.tkdb");
+        let err = build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lineage_tsv.clone()),
+            genomes: vec![fa1.clone(), fa_unmatched.clone()],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 2,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_fail,
+        });
+        assert!(err.is_err(), "expected error on unmatched reference file");
+
+        // Explicit allow_unmatched warns and records skipped_seqs.
+        let db_allow = dir.join("allow.tkdb");
+        let (_db, stats2) = build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lineage_tsv),
+            genomes: vec![fa1, fa_unmatched],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: true,
+            threads: 2,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_allow,
+        })
+        .unwrap();
+        assert_eq!(stats2.num_seqs, 1);
+        assert_eq!(stats2.skipped_seqs, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_protein_gcode_4_and_25_translation_and_rejection() {
+        assert!(MinimizerConfig::protein(10, 7, 99).is_err());
+
+        let dir = temp_dir("gcode_4_25");
+        // 18 codons with internal TGA at codon positions 6 and 12:
+        // Under table 11, every contiguous ORF segment is <= 6 aa (< k=10), so 0 protein k-mers exist.
+        // Under table 4 (TGA->W) and table 25 (TGA->G), full 18-aa peptide is continuous.
+        let dna = b"ATGAAACTGATTGCTGTTTGAGAACTGGCGAAAGATTGACTGTTTACCGTTCAG";
+        let aa_g4 = "MKLIAVWELAKDWLFTVQ";
+        let aa_g25 = "MKLIAVGELAKDGLFTVQ";
+
+        let fa = dir.join("myco.fna");
+        fs::write(&fa, format!(">m1\n{}\n", std::str::from_utf8(dna).unwrap())).unwrap();
+        let lin = dir.join("lin.tsv");
+        fs::write(
+            &lin,
+            format!(
+                "myco\td__Bacteria;p__P;c__C;o__O;f__F;g__Mycoplasma;s__Mycoplasma sp\t{}\n",
+                fa.display()
+            ),
+        )
+        .unwrap();
+
+        let q4 = dir.join("q4.faa");
+        let q25 = dir.join("q25.faa");
+        fs::write(&q4, format!(">q4\n{aa_g4}\n")).unwrap();
+        fs::write(&q25, format!(">q25\n{aa_g25}\n")).unwrap();
+
+        let db4 = dir.join("g4.tkdb");
+        let (_d4, s4) = build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin.clone()),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::protein(10, 7, 4).unwrap(),
+            translate_refs: true,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db4.clone(),
+        })
+        .unwrap();
+        assert!(s4.occupied_slots > 0);
+
+        let c4_hit = run_classify(&ClassifyOptions {
+            db_path: db4.clone(),
+            inputs: vec![q4.clone()],
+            paired: false,
+            query_protein: true,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dir.join("c4_hit.out")),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        })
+        .unwrap();
+        assert_eq!(c4_hit.classified_items, 1, "gcode 4 must translate TGA as W");
+
+        let c4_miss = run_classify(&ClassifyOptions {
+            db_path: db4,
+            inputs: vec![q25.clone()],
+            paired: false,
+            query_protein: true,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dir.join("c4_miss.out")),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        })
+        .unwrap();
+        assert_eq!(c4_miss.classified_items, 0, "gcode 4 must not match G translation");
+
+        let db25 = dir.join("g25.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::protein(10, 7, 25).unwrap(),
+            translate_refs: true,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db25.clone(),
+        })
+        .unwrap();
+
+        let c25_hit = run_classify(&ClassifyOptions {
+            db_path: db25,
+            inputs: vec![q25],
+            paired: false,
+            query_protein: true,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dir.join("c25_hit.out")),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        })
+        .unwrap();
+        assert_eq!(c25_hit.classified_items, 1, "gcode 25 must translate TGA as G");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_protein_without_translate_refs_rejects_nucleotide_fasta() {
+        let dir = temp_dir("prot_reject_dna");
+        let fa_dna = dir.join("dna_ref.fna");
+        fs::write(
+            &fa_dna,
+            format!(">dna1\n{}\n", String::from_utf8_lossy(&make_synthetic_dna(555, 500))),
+        )
+        .unwrap();
+        let lin = dir.join("lin.tsv");
+        fs::write(
+            &lin,
+            format!(
+                "dna_ref\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__G one\t{}\n",
+                fa_dna.display()
+            ),
+        )
+        .unwrap();
+
+        let res = build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::protein(12, 9, 11).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: dir.join("bad.tkdb"),
+        });
+        assert!(res.is_err(), "DNA FASTA without --translate-refs must fail in protein mode");
+        let msg = res.err().unwrap().to_string();
+        assert!(
+            msg.contains("--translate-refs"),
+            "error should advise --translate-refs, got: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tkdb_byte_reproducible_across_threads() {
+        let dir = temp_dir("tkdb_repro");
+        let mut lin_body = String::new();
+        for g in 0..6usize {
+            let fa = dir.join(format!("gen_{g}.fna"));
+            let seq = make_synthetic_dna(9000 + g as u64, 12_000);
+            fs::write(&fa, format!(">c{g}\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+            lin_body.push_str(&format!(
+                "gen_{g}\td__Bacteria;p__P;c__C;o__O;f__F;g__G{g};s__G{g} sp\t{}\n",
+                fa.display()
+            ));
+        }
+        let lin = dir.join("lin.tsv");
+        fs::write(&lin, lin_body).unwrap();
+
+        let db_t1 = dir.join("t1.tkdb");
+        let db_t4a = dir.join("t4a.tkdb");
+        let db_t4b = dir.join("t4b.tkdb");
+        for (path, thr) in [(&db_t1, 1usize), (&db_t4a, 4usize), (&db_t4b, 4usize)] {
+            build_database(&BuildOptions {
+                taxonomy_source: TaxonomySource::LineageTsv(lin.clone()),
+                genomes: vec![],
+                seqid2taxid: None,
+                config: MinimizerConfig::dna(31, 21, 2).unwrap(),
+                translate_refs: false,
+                allow_unmatched: false,
+                threads: thr,
+                max_load: 0.65,
+                capacity_override: None,
+                out_db: path.clone(),
+            })
+            .unwrap();
+        }
+
+        let b1 = fs::read(&db_t1).unwrap();
+        let b4a = fs::read(&db_t4a).unwrap();
+        let b4b = fs::read(&db_t4b).unwrap();
+        assert_eq!(b1, b4a, ".tkdb differed between -t 1 and -t 4");
+        assert_eq!(b4a, b4b, ".tkdb differed between repeated -t 4 runs");
 
         let _ = fs::remove_dir_all(&dir);
     }
