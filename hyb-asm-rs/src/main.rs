@@ -72,7 +72,7 @@ OPTIONS:
   -o, --output <FILE>       Output gap-closed FASTA path
   --min-gap <INT>           Minimum consecutive N bases to close (default: 10)
   -k, --kmer <INT>          Local de Bruijn k-mer size (15..31, default: 25)
-  --flank <INT>             Flank window around gaps for anchoring mate pairs (default: 500)
+  --flank <INT>             Flank window around gaps for anchoring mate pairs (1..=1000000, default: 500)
   --max-gap-len <INT>       Maximum assembled closure length in bp (default: 2000)
   --min-kmer-depth <INT>    Minimum local k-mer coverage to traverse (default: 2)
   -t, --threads <INT>       Worker threads (default: 2)
@@ -120,24 +120,36 @@ fn run_polish(args: &[String]) {
             "-o" | "--output" => output = Some(PathBuf::from(next_val(args, &mut i, "-o"))),
             "--min-depth" => {
                 let v = next_val(args, &mut i, "--min-depth");
-                cfg.min_depth = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --min-depth '{v}'");
-                    process::exit(2);
-                });
+                cfg.min_depth = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --min-depth '{v}' (must be a finite number >= 0)");
+                        process::exit(2);
+                    });
             }
             "--min-frac" => {
                 let v = next_val(args, &mut i, "--min-frac");
-                cfg.min_frac = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --min-frac '{v}'");
-                    process::exit(2);
-                });
+                cfg.min_frac = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --min-frac '{v}' (must be a finite number in 0..=1)");
+                        process::exit(2);
+                    });
             }
             "--max-ref-frac" => {
                 let v = next_val(args, &mut i, "--max-ref-frac");
-                cfg.max_ref_frac = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --max-ref-frac '{v}'");
-                    process::exit(2);
-                });
+                cfg.max_ref_frac = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --max-ref-frac '{v}' (must be a finite number in 0..=1)");
+                        process::exit(2);
+                    });
             }
             "--max-indel" => {
                 let v = next_val(args, &mut i, "--max-indel");
@@ -157,17 +169,25 @@ fn run_polish(args: &[String]) {
             "--no-insert-filter" => cfg.insert_filter = false,
             "--low-percentile" => {
                 let v = next_val(args, &mut i, "--low-percentile");
-                cfg.low_percentile = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --low-percentile '{v}'");
-                    process::exit(2);
-                });
+                cfg.low_percentile = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --low-percentile '{v}' (must be a finite number in 0..=100)");
+                        process::exit(2);
+                    });
             }
             "--high-percentile" => {
                 let v = next_val(args, &mut i, "--high-percentile");
-                cfg.high_percentile = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --high-percentile '{v}'");
-                    process::exit(2);
-                });
+                cfg.high_percentile = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --high-percentile '{v}' (must be a finite number in 0..=100)");
+                        process::exit(2);
+                    });
             }
             "-t" | "--threads" => {
                 let v = next_val(args, &mut i, "--threads");
@@ -189,6 +209,14 @@ fn run_polish(args: &[String]) {
             }
         }
         i += 1;
+    }
+
+    if cfg.low_percentile > cfg.high_percentile {
+        eprintln!(
+            "error: --low-percentile ({}) must not exceed --high-percentile ({})",
+            cfg.low_percentile, cfg.high_percentile
+        );
+        process::exit(2);
     }
 
     let Some(draft_p) = draft else {
@@ -311,10 +339,15 @@ fn run_gapclose(args: &[String]) {
             }
             "--flank" => {
                 let v = next_val(args, &mut i, "--flank");
-                cfg.flank = v.parse().unwrap_or_else(|_| {
+                let parsed: usize = v.parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid --flank '{v}'");
                     process::exit(2);
                 });
+                if !(1..=1_000_000).contains(&parsed) {
+                    eprintln!("error: --flank must be in 1..=1000000, got {parsed}");
+                    process::exit(2);
+                }
+                cfg.flank = parsed;
             }
             "--max-gap-len" => {
                 let v = next_val(args, &mut i, "--max-gap-len");

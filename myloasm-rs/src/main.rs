@@ -19,7 +19,7 @@ fn print_usage() {
          \t-o, --out <dir>          Output directory (writes assembly_primary.fa & assembly_graph.gfa)\n\
          \t    --min-overlap <int>  Minimum overlap length in bp [default: 2000]\n\
          \t    --min-id <float>     Minimum overlap base identity [default: 0.97]\n\
-         \t    --contain-id <float> Minimum identity for containment removal [default: 0.97]\n\
+         \t    --contain-id <float> Minimum identity for containment removal [default: --min-id (0.97)]\n\
          \t    --snp-filter         Enable informative-SNP strain-phasing overlap filter\n\
          \t    --no-snp-filter      Disable informative-SNP overlap filter\n\
          \t    --min-contig <int>   Minimum output contig length in bp [default: 5000]\n\
@@ -39,6 +39,20 @@ fn write_stats_json(
     cfg: &AssemblyConfig,
     r: &AssemblyReport,
 ) -> std::io::Result<()> {
+    let floats_ok = cfg.drop_top_frac.is_finite()
+        && cfg.min_id.is_finite()
+        && cfg.contain_id.is_finite()
+        && r.stage_index_sec.is_finite()
+        && r.stage_overlap_sec.is_finite()
+        && r.stage_graph_sec.is_finite()
+        && r.stage_consensus_sec.is_finite()
+        && r.total_sec.is_finite();
+    if !floats_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot emit stats JSON with nonfinite floating-point values",
+        ));
+    }
     let mut f = File::create(path)?;
     writeln!(
         f,
@@ -196,9 +210,10 @@ fn main() {
                 i += 1;
                 cfg.min_id = args
                     .get(i)
-                    .and_then(|s| s.parse().ok())
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     .unwrap_or_else(|| {
-                        eprintln!("error: invalid --min-id");
+                        eprintln!("error: invalid --min-id (must be a finite number in 0..=1)");
                         process::exit(2);
                     });
             }
@@ -206,9 +221,10 @@ fn main() {
                 i += 1;
                 cfg.contain_id = args
                     .get(i)
-                    .and_then(|s| s.parse().ok())
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     .unwrap_or_else(|| {
-                        eprintln!("error: invalid --contain-id");
+                        eprintln!("error: invalid --contain-id (must be a finite number in 0..=1)");
                         process::exit(2);
                     });
                 contain_id_explicit = true;

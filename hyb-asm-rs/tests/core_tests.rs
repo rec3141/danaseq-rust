@@ -2175,3 +2175,378 @@ fn test_gapclose_other_contig_reverse_mate_orientation_and_invalid_k() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_equal_seq_conflicting_qual_is_order_independent_sam_and_bam() {
+    let dir = temp_dir("conflicting_qual");
+    let contigs = vec![
+        Contig { name: "c1".into(), desc: String::new(), seq: b"AAAA".to_vec() },
+        Contig { name: "c2".into(), desc: String::new(), seq: b"AAAA".to_vec() },
+    ];
+    let cigar = vec![4u32 << 4 | (CIGAR_M as u32)];
+    let low_q = vec![0u8; 4]; // '!' (Phred 0, below min_base_qual=10)
+    let high_q = vec![40u8; 4]; // 'I' (Phred 40, above min_base_qual=10)
+
+    let build_records = |high_first: bool| -> Vec<Alignment> {
+        let mut recs = Vec::new();
+        for idx in 0..20usize {
+            let qname = format!("r{idx:02}");
+            let qh = hash_qname(qname.as_bytes());
+            let (q_a, q_b) = if high_first {
+                (&high_q, &low_q)
+            } else {
+                (&low_q, &high_q)
+            };
+            for q in [q_a, q_b] {
+                recs.push(Alignment {
+                    qname: qname.clone(),
+                    qname_hash: qh,
+                    flag: 0,
+                    contig_idx: Some(0),
+                    pos: 0,
+                    ref_end: 4,
+                    mapq: 60,
+                    cigar: cigar.clone(),
+                    mate_contig_idx: None,
+                    mate_pos: 0,
+                    tlen: 0,
+                    seq: b"CCCC".to_vec(),
+                    qual: q.clone(),
+                });
+            }
+            recs.push(Alignment {
+                qname,
+                qname_hash: qh,
+                flag: FLAG_SECONDARY,
+                contig_idx: Some(1),
+                pos: 0,
+                ref_end: 4,
+                mapq: 60,
+                cigar: cigar.clone(),
+                mate_contig_idx: None,
+                mate_pos: 0,
+                tlen: 0,
+                seq: Vec::new(),
+                qual: Vec::new(),
+            });
+        }
+        recs
+    };
+
+    let cfg = PolishConfig {
+        insert_filter: false,
+        quiet: true,
+        ..Default::default()
+    };
+
+    for use_bam in [false, true] {
+        let mut outputs = Vec::new();
+        for high_first in [false, true] {
+            let recs = build_records(high_first);
+            let p = dir.join(format!(
+                "conflict_{}_{}.{}",
+                if use_bam { "bam" } else { "sam" },
+                if high_first { "hi" } else { "lo" },
+                if use_bam { "bam" } else { "sam" }
+            ));
+            if use_bam {
+                write_bam(&p, &contigs, &recs).unwrap();
+            } else {
+                write_sam(&p, &contigs, &recs);
+            }
+            let fmt = if use_bam { AlignFormat::Bam } else { AlignFormat::Sam };
+            let (polished, edits, _) = polish_contigs(&contigs, &p, Some(fmt), &cfg).unwrap();
+            // Conflicting QUAL on equal SEQ evicts the ambiguous key, so c2 remains unedited.
+            assert_eq!(polished[1].seq, b"AAAA");
+            assert!(edits.iter().all(|e| e.contig_idx != 1));
+            outputs.push(polished);
+        }
+        assert_eq!(outputs[0][0].seq, outputs[1][0].seq);
+        assert_eq!(outputs[0][1].seq, outputs[1][1].seq);
+    }
+
+    // Matching forward-oriented SEQ and QUAL (including opposite-strand RC + reversed QUAL) resolves cleanly.
+    let fwd_seq = b"ACGT".to_vec();
+    let rc_seq = reverse_complement(&fwd_seq);
+    let fwd_qual = vec![30u8, 35, 38, 40];
+    let rev_qual: Vec<u8> = fwd_qual.iter().rev().copied().collect();
+    let mut recs_a = Vec::new();
+    let mut recs_b = Vec::new();
+    for idx in 0..20usize {
+        let qname = format!("m{idx:02}");
+        let qh = hash_qname(qname.as_bytes());
+        let p_fwd = Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: 0,
+            contig_idx: Some(0),
+            pos: 0,
+            ref_end: 4,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: fwd_seq.clone(),
+            qual: fwd_qual.clone(),
+        };
+        let p_rev = Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: FLAG_REVERSE,
+            contig_idx: Some(0),
+            pos: 0,
+            ref_end: 4,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: rc_seq.clone(),
+            qual: rev_qual.clone(),
+        };
+        let sec = Alignment {
+            qname,
+            qname_hash: qh,
+            flag: FLAG_SECONDARY,
+            contig_idx: Some(1),
+            pos: 0,
+            ref_end: 4,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: Vec::new(),
+            qual: Vec::new(),
+        };
+        recs_a.push(p_fwd.clone());
+        recs_a.push(p_rev.clone());
+        recs_a.push(sec.clone());
+        recs_b.push(p_rev);
+        recs_b.push(p_fwd);
+        recs_b.push(sec);
+    }
+    for use_bam in [false, true] {
+        let pa = dir.join(format!("match_a.{}", if use_bam { "bam" } else { "sam" }));
+        let pb = dir.join(format!("match_b.{}", if use_bam { "bam" } else { "sam" }));
+        if use_bam {
+            write_bam(&pa, &contigs, &recs_a).unwrap();
+            write_bam(&pb, &contigs, &recs_b).unwrap();
+        } else {
+            write_sam(&pa, &contigs, &recs_a);
+            write_sam(&pb, &contigs, &recs_b);
+        }
+        let fmt = if use_bam { AlignFormat::Bam } else { AlignFormat::Sam };
+        let (pol_a, _, _) = polish_contigs(&contigs, &pa, Some(fmt), &cfg).unwrap();
+        let (pol_b, _, _) = polish_contigs(&contigs, &pb, Some(fmt), &cfg).unwrap();
+        assert_eq!(pol_a[1].seq, b"ACGT");
+        assert_eq!(pol_b[1].seq, b"ACGT");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bgzf_framing_error_and_crc_corruption_single_and_parallel() {
+    use hyb_asm_rs::zlib::BgzfReader;
+    use std::io::Read;
+
+    let dir = temp_dir("bgzf_integrity");
+    let contigs = vec![Contig {
+        name: "c1".into(),
+        desc: String::new(),
+        seq: b"ACGTACGT".to_vec(),
+    }];
+    let intact_bam = dir.join("intact.bam");
+    write_bam(&intact_bam, &contigs, &[]).unwrap();
+    let intact_bytes = std::fs::read(&intact_bam).unwrap();
+    // Standard BGZF EOF block is 28 bytes at the end.
+    assert!(intact_bytes.len() > 28);
+    let first_block_len = intact_bytes.len() - 28;
+
+    // Intact control passes at both thread counts.
+    for threads in [1usize, 2] {
+        let mut r = BgzfReader::open(&intact_bam, threads).unwrap();
+        let mut raw = Vec::new();
+        r.read_to_end(&mut raw).unwrap();
+        assert!(raw.starts_with(b"BAM\x01"));
+        let cfg = PolishConfig {
+            threads,
+            quiet: true,
+            ..Default::default()
+        };
+        polish_contigs(&contigs, &intact_bam, Some(AlignFormat::Bam), &cfg).unwrap();
+    }
+
+    // Valid first BGZF block followed by 1 byte of a truncated next BGZF header.
+    let mut trunc_bytes = intact_bytes[..first_block_len].to_vec();
+    trunc_bytes.push(31);
+    let trunc_bam = dir.join("trunc_hdr.bam");
+    std::fs::write(&trunc_bam, &trunc_bytes).unwrap();
+    for threads in [1usize, 2] {
+        let mut r = BgzfReader::open(&trunc_bam, threads).unwrap();
+        let mut raw = Vec::new();
+        assert!(
+            r.read_to_end(&mut raw).is_err(),
+            "truncated BGZF header must fail at threads={threads}"
+        );
+        let cfg = PolishConfig {
+            threads,
+            quiet: true,
+            ..Default::default()
+        };
+        assert!(
+            polish_contigs(&contigs, &trunc_bam, Some(AlignFormat::Bam), &cfg).is_err(),
+            "polish_contigs must reject truncated BGZF header at threads={threads}"
+        );
+    }
+
+    // Complete BAM with one bit flipped in the first block's CRC32 trailer.
+    let mut bad_crc_bytes = intact_bytes.clone();
+    let crc_offset = first_block_len - 8;
+    bad_crc_bytes[crc_offset] ^= 0x01;
+    let bad_crc_bam = dir.join("bad_crc.bam");
+    std::fs::write(&bad_crc_bam, &bad_crc_bytes).unwrap();
+    for threads in [1usize, 2] {
+        let mut r = BgzfReader::open(&bad_crc_bam, threads).unwrap();
+        let mut raw = Vec::new();
+        assert!(
+            r.read_to_end(&mut raw).is_err(),
+            "corrupt first-block CRC32 must fail at threads={threads}"
+        );
+        let cfg = PolishConfig {
+            threads,
+            quiet: true,
+            ..Default::default()
+        };
+        assert!(
+            polish_contigs(&contigs, &bad_crc_bam, Some(AlignFormat::Bam), &cfg).is_err(),
+            "polish_contigs must reject corrupt CRC32 at threads={threads}"
+        );
+    }
+
+    // Complete BAM with one bit flipped in the empty EOF block's CRC32 trailer.
+    let mut bad_eof_crc = intact_bytes;
+    let eof_crc_offset = bad_eof_crc.len() - 8;
+    bad_eof_crc[eof_crc_offset] ^= 0x01;
+    let bad_eof_bam = dir.join("bad_eof_crc.bam");
+    std::fs::write(&bad_eof_bam, &bad_eof_crc).unwrap();
+    for threads in [1usize, 2] {
+        let mut r = BgzfReader::open(&bad_eof_bam, threads).unwrap();
+        let mut raw = Vec::new();
+        assert!(
+            r.read_to_end(&mut raw).is_err(),
+            "corrupt EOF-block CRC32 must fail at threads={threads}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gapclose_flank_overflow_and_missing_input_validation() {
+    use std::process::Command;
+
+    let dir = temp_dir("gapclose_cli_checks");
+    let n12_fa = dir.join("n12.fa");
+    let nogap_fa = dir.join("nogap.fa");
+    let empty_sam = dir.join("empty.sam");
+    let missing_bam = dir.join("does_not_exist.bam");
+    let out_fa = dir.join("out.fa");
+
+    let n12_contigs = vec![Contig {
+        name: "n12".into(),
+        desc: String::new(),
+        seq: b"NNNNNNNNNNNN".to_vec(),
+    }];
+    let nogap_contigs = vec![Contig {
+        name: "c1".into(),
+        desc: String::new(),
+        seq: b"ACGTACGT".to_vec(),
+    }];
+    write_fasta(&n12_fa, &n12_contigs).unwrap();
+    write_fasta(&nogap_fa, &nogap_contigs).unwrap();
+    write_sam(&empty_sam, &n12_contigs, &[]);
+
+    // Library API handles usize::MAX flank without arithmetic overflow or slice panic.
+    let huge_flank_cfg = GapCloseConfig {
+        flank: usize::MAX,
+        quiet: true,
+        ..Default::default()
+    };
+    let (closed, _, _) =
+        close_gaps(&n12_contigs, &empty_sam, Some(AlignFormat::Sam), None, &huge_flank_cfg)
+            .unwrap();
+    assert_eq!(closed[0].seq, b"NNNNNNNNNNNN");
+
+    // Library API rejects missing alignment input even when there are no N-gaps.
+    let err = close_gaps(
+        &nogap_contigs,
+        &missing_bam,
+        Some(AlignFormat::Bam),
+        None,
+        &GapCloseConfig {
+            quiet: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    let bin = env!("CARGO_BIN_EXE_hyb-asm-rs");
+
+    // CLI rejects out-of-range --flank with exit code 2 (never panics).
+    let status = Command::new(bin)
+        .args([
+            "gapclose",
+            "--draft",
+            n12_fa.to_str().unwrap(),
+            "--sam",
+            empty_sam.to_str().unwrap(),
+            "--flank",
+            "18446744073709551615",
+            "-o",
+            out_fa.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(2));
+    assert!(!out_fa.exists());
+
+    // CLI rejects missing --bam even on a gap-free draft with exit code 1 and writes no output.
+    let status = Command::new(bin)
+        .args([
+            "gapclose",
+            "--draft",
+            nogap_fa.to_str().unwrap(),
+            "--bam",
+            missing_bam.to_str().unwrap(),
+            "-o",
+            out_fa.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1));
+    assert!(!out_fa.exists());
+
+    // CLI polish rejects nonfinite numeric option with exit code 2.
+    let status = Command::new(bin)
+        .args([
+            "polish",
+            "--draft",
+            nogap_fa.to_str().unwrap(),
+            "--sam",
+            empty_sam.to_str().unwrap(),
+            "--min-depth",
+            "inf",
+            "-o",
+            out_fa.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(2));
+    assert!(!out_fa.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

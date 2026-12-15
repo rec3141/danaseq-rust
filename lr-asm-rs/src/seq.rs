@@ -135,6 +135,15 @@ impl SeqReader {
                     break;
                 }
             }
+            if self.line_buf[0] != b'@' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected FASTQ header byte: 0x{:02x} (expected '@')",
+                        self.line_buf[0]
+                    ),
+                ));
+            }
             self.read_body(seq_out)
         } else {
             if self.pending_header.is_none() {
@@ -161,17 +170,51 @@ impl SeqReader {
             self.line_buf.clear();
             let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
             if n == 0 {
-                return Ok(false);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FASTQ record at sequence line",
+                ));
             }
             trim_newline(&mut self.line_buf);
             seq_out.extend_from_slice(&self.line_buf);
             normalize_dna_in_place(seq_out);
 
-            // Skip `+` separator line and quality line.
+            // Validate '+' separator line and quality line length.
             self.line_buf.clear();
-            self.reader.read_until(b'\n', &mut self.line_buf)?;
+            let n_plus = self.reader.read_until(b'\n', &mut self.line_buf)?;
+            if n_plus == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FASTQ record at '+' line",
+                ));
+            }
+            trim_newline(&mut self.line_buf);
+            if !self.line_buf.starts_with(b"+") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed FASTQ record: separator line must start with '+'",
+                ));
+            }
+
             self.line_buf.clear();
-            self.reader.read_until(b'\n', &mut self.line_buf)?;
+            let n_qual = self.reader.read_until(b'\n', &mut self.line_buf)?;
+            if n_qual == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FASTQ record at quality line",
+                ));
+            }
+            trim_newline(&mut self.line_buf);
+            if self.line_buf.len() != seq_out.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTQ record: sequence length ({}) != quality length ({})",
+                        seq_out.len(),
+                        self.line_buf.len()
+                    ),
+                ));
+            }
             Ok(true)
         } else {
             loop {

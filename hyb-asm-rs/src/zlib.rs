@@ -90,6 +90,9 @@ extern "C" {
 
 /// Computes IEEE CRC32 via system libz.
 pub fn zlib_crc32(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
     unsafe { crc32(0, data.as_ptr(), data.len() as c_uint) as u32 }
 }
 
@@ -201,9 +204,6 @@ impl RawInflater {
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
         dst.clear();
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::new(
@@ -211,6 +211,7 @@ impl RawInflater {
                 format!("zlib inflateReset failed: {}", rc),
             ));
         }
+        // Allocate at least 1 byte so `next_out` is non-null and unexpected output is detected.
         dst.resize(expected_len.max(1), 0);
         self.strm.next_in = src.as_ptr();
         self.strm.avail_in = src.len() as c_uint;
@@ -225,6 +226,15 @@ impl RawInflater {
         }
         let written = dst.len() - self.strm.avail_out as usize;
         dst.truncate(written);
+        if written != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF ISIZE mismatch (expected {}, inflated {})",
+                    expected_len, written
+                ),
+            ));
+        }
         Ok(())
     }
 }
@@ -278,14 +288,49 @@ pub fn deflate_raw(src: &[u8], level: c_int) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-struct CompressedBlock {
-    seq: u64,
+const BGZF_MAX_ISIZE: usize = 65_536;
+
+struct RawBgzfBlock {
     cdata: Vec<u8>,
+    crc32: u32,
     isize: usize,
 }
 
+struct CompressedBlock {
+    seq: u64,
+    cdata: Vec<u8>,
+    crc32: u32,
+    isize: usize,
+}
+
+enum ParallelMsg {
+    Block(u64, io::Result<Vec<u8>>),
+    Fatal(io::Error),
+}
+
+fn inflate_and_verify_bgzf(
+    inflater: &mut RawInflater,
+    cdata: &[u8],
+    expected_crc: u32,
+    expected_len: usize,
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    inflater.inflate_raw(cdata, expected_len, dst)?;
+    let actual_crc = zlib_crc32(dst);
+    if actual_crc != expected_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BGZF CRC32 mismatch (expected 0x{:08x}, got 0x{:08x})",
+                expected_crc, actual_crc
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Reads a single raw BGZF block from `reader`. Returns `Ok(None)` at EOF.
-fn read_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<(Vec<u8>, usize)>> {
+fn read_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlock>> {
     let mut hdr = [0u8; 18];
     let mut filled = 0usize;
     while filled < 18 {
@@ -350,8 +395,19 @@ fn read_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<(Vec<u8>, usize
     reader.read_exact(&mut cdata)?;
     let mut trailer = [0u8; 8];
     reader.read_exact(&mut trailer)?;
+    let crc32 = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]) as usize;
-    Ok(Some((cdata, isize)))
+    if isize > BGZF_MAX_ISIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid BGZF ISIZE {} (> {})", isize, BGZF_MAX_ISIZE),
+        ));
+    }
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        crc32,
+        isize,
+    }))
 }
 
 enum BgzfSource {
@@ -360,10 +416,11 @@ enum BgzfSource {
         inflater: RawInflater,
     },
     Parallel {
-        rx: Receiver<io::Result<(u64, Vec<u8>)>>,
+        rx: Receiver<ParallelMsg>,
         next_seq: u64,
-        pending: BTreeMap<u64, Vec<u8>>,
+        pending: BTreeMap<u64, io::Result<Vec<u8>>>,
         done: bool,
+        failed: bool,
         _handles: Vec<JoinHandle<()>>,
     },
 }
@@ -389,7 +446,7 @@ impl BgzfReader {
             });
         }
         let workers = threads.clamp(2, 8);
-        let (out_tx, out_rx) = mpsc::sync_channel::<io::Result<(u64, Vec<u8>)>>(workers * 8);
+        let (out_tx, out_rx) = mpsc::sync_channel::<ParallelMsg>(workers * 10 + 2);
         let mut worker_txs: Vec<SyncSender<CompressedBlock>> = Vec::with_capacity(workers);
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(workers + 1);
 
@@ -401,26 +458,36 @@ impl BgzfReader {
                 let mut inflater = match RawInflater::new() {
                     Ok(i) => i,
                     Err(e) => {
-                        let _ = out_tx_clone.send(Err(e));
+                        let _ = out_tx_clone.send(ParallelMsg::Fatal(e));
                         return;
                     }
                 };
                 while let Ok(blk) = in_rx.recv() {
                     let mut out = Vec::with_capacity(blk.isize);
-                    match inflater.inflate_raw(&blk.cdata, blk.isize, &mut out) {
+                    match inflate_and_verify_bgzf(
+                        &mut inflater,
+                        &blk.cdata,
+                        blk.crc32,
+                        blk.isize,
+                        &mut out,
+                    ) {
                         Ok(()) => {
-                            if out_tx_clone.send(Ok((blk.seq, out))).is_err() {
+                            if out_tx_clone
+                                .send(ParallelMsg::Block(blk.seq, Ok(out)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
                         Err(e) => {
-                            let _ = out_tx_clone.send(Err(e));
+                            let _ = out_tx_clone.send(ParallelMsg::Block(blk.seq, Err(e)));
                             break;
                         }
                     }
                 }
             }));
         }
+        let producer_out_tx = out_tx.clone();
         drop(out_tx);
 
         handles.push(thread::spawn(move || {
@@ -428,16 +495,25 @@ impl BgzfReader {
             let mut seq = 0u64;
             loop {
                 match read_bgzf_block(&mut reader) {
-                    Ok(Some((cdata, isize))) => {
+                    Ok(Some(raw)) => {
                         let target = (seq as usize) % worker_txs.len();
-                        let blk = CompressedBlock { seq, cdata, isize };
+                        let blk = CompressedBlock {
+                            seq,
+                            cdata: raw.cdata,
+                            crc32: raw.crc32,
+                            isize: raw.isize,
+                        };
                         if worker_txs[target].send(blk).is_err() {
                             break;
                         }
                         seq += 1;
                     }
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(e) => {
+                        drop(worker_txs);
+                        let _ = producer_out_tx.send(ParallelMsg::Block(seq, Err(e)));
+                        break;
+                    }
                 }
             }
         }));
@@ -448,6 +524,7 @@ impl BgzfReader {
                 next_seq: 0,
                 pending: BTreeMap::new(),
                 done: false,
+                failed: false,
                 _handles: handles,
             },
             buf: Vec::new(),
@@ -460,57 +537,94 @@ impl BgzfReader {
         self.pos = 0;
         loop {
             match &mut self.source {
-                BgzfSource::Single { reader, inflater } => {
-                    match read_bgzf_block(reader)? {
-                        Some((cdata, isize)) => {
-                            if isize == 0 {
-                                continue;
-                            }
-                            inflater.inflate_raw(&cdata, isize, &mut self.buf)?;
-                            if !self.buf.is_empty() {
-                                return Ok(true);
-                            }
+                BgzfSource::Single { reader, inflater } => match read_bgzf_block(reader)? {
+                    Some(blk) => {
+                        inflate_and_verify_bgzf(
+                            inflater,
+                            &blk.cdata,
+                            blk.crc32,
+                            blk.isize,
+                            &mut self.buf,
+                        )?;
+                        if !self.buf.is_empty() {
+                            return Ok(true);
                         }
-                        None => return Ok(false),
                     }
-                }
+                    None => return Ok(false),
+                },
                 BgzfSource::Parallel {
                     rx,
                     next_seq,
                     pending,
                     done,
+                    failed,
                     ..
                 } => {
-                    if let Some(chunk) = pending.remove(next_seq) {
+                    if *failed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "BGZF stream already failed",
+                        ));
+                    }
+                    if let Some(res) = pending.remove(next_seq) {
                         *next_seq += 1;
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        self.buf = chunk;
-                        return Ok(true);
-                    }
-                    if *done {
-                        return Ok(false);
-                    }
-                    match rx.recv() {
-                        Ok(Ok((seq, chunk))) => {
-                            if seq == *next_seq {
-                                *next_seq += 1;
+                        match res {
+                            Ok(chunk) => {
                                 if chunk.is_empty() {
                                     continue;
                                 }
                                 self.buf = chunk;
                                 return Ok(true);
-                            } else {
-                                pending.insert(seq, chunk);
+                            }
+                            Err(e) => {
+                                *failed = true;
+                                return Err(e);
                             }
                         }
-                        Ok(Err(e)) => return Err(e),
+                    }
+                    if *done {
+                        return Ok(false);
+                    }
+                    match rx.recv() {
+                        Ok(ParallelMsg::Block(seq, res)) => {
+                            if seq == *next_seq {
+                                *next_seq += 1;
+                                match res {
+                                    Ok(chunk) => {
+                                        if chunk.is_empty() {
+                                            continue;
+                                        }
+                                        self.buf = chunk;
+                                        return Ok(true);
+                                    }
+                                    Err(e) => {
+                                        *failed = true;
+                                        return Err(e);
+                                    }
+                                }
+                            } else {
+                                pending.insert(seq, res);
+                            }
+                        }
+                        Ok(ParallelMsg::Fatal(e)) => {
+                            *failed = true;
+                            return Err(e);
+                        }
                         Err(_) => {
                             *done = true;
-                            if pending.is_empty() {
-                                return Ok(false);
+                            if !pending.is_empty() {
+                                *failed = true;
+                                while let Some((_, res)) = pending.pop_first() {
+                                    if let Err(e) = res {
+                                        return Err(e);
+                                    }
+                                }
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Other,
+                                    "parallel BGZF worker terminated prematurely",
+                                ));
                             }
+                            return Ok(false);
                         }
                     }
                 }

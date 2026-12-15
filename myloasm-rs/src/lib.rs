@@ -227,6 +227,33 @@ pub fn run_pipeline<P: AsRef<Path>, Q: AsRef<Path>>(
     out_dir: Q,
     cfg: &AssemblyConfig,
 ) -> std::io::Result<AssemblyReport> {
+    if !cfg.min_id.is_finite() || !(0.0..=1.0).contains(&cfg.min_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid min_id {} (must be a finite number in 0..=1)",
+                cfg.min_id
+            ),
+        ));
+    }
+    if !cfg.contain_id.is_finite() || !(0.0..=1.0).contains(&cfg.contain_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid contain_id {} (must be a finite number in 0..=1)",
+                cfg.contain_id
+            ),
+        ));
+    }
+    if !cfg.drop_top_frac.is_finite() || !(0.0..=1.0).contains(&cfg.drop_top_frac) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid drop_top_frac {} (must be a finite number in 0..=1)",
+                cfg.drop_top_frac
+            ),
+        ));
+    }
     fs::create_dir_all(out_dir.as_ref())?;
     let (reads, total_in) = load_reads(input_path, cfg.min_overlap)?;
     let (contigs, links, report) = assemble_reads(&reads, total_in, cfg);

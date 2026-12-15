@@ -751,3 +751,49 @@ fn test_circular_fasta_trimmed_with_flag_isolated_errors_pruned_and_small_gap() 
         res_small_gap.assembly_stats.n_bases
     );
 }
+
+#[test]
+fn test_malformed_fastq_rejected() {
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!("dbg_asm_bad_fq_{}", std::process::id()));
+    let _ = fs::create_dir_all(&base);
+
+    // 1. Quality length mismatch on second record (4 bp seq, 1 char qual).
+    let mismatch_fq = base.join("mismatch.fq");
+    fs::write(
+        &mismatch_fq,
+        "@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nI\n",
+    )
+    .unwrap();
+    let err = ReadStore::load_interleaved(&mismatch_fq, None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Truncated record ending immediately after '+' separator.
+    let trunc_fq = base.join("trunc.fq");
+    fs::write(&trunc_fq, "@r1\nACGT\n+\n").unwrap();
+    let err = ReadStore::load_interleaved(&trunc_fq, None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // 3. Invalid separator line (not starting with '+').
+    let bad_sep_fq = base.join("bad_sep.fq");
+    fs::write(&bad_sep_fq, "@r1\nACGT\n-\nIIII\n@r2\nTGCA\n+\nIIII\n").unwrap();
+    let err = ReadStore::load_interleaved(&bad_sep_fq, None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4. Valid 2-record control succeeds.
+    let ok_fq = base.join("ok.fq");
+    fs::write(&ok_fq, "@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nIIII\n").unwrap();
+    let store = ReadStore::load_interleaved(&ok_fq, None).unwrap();
+    assert_eq!(store.num_reads(), 2);
+
+    // 5. CLI rejects mismatched FASTQ with nonzero exit code.
+    let bin = env!("CARGO_BIN_EXE_dbg-asm-rs");
+    let out = Command::new(bin)
+        .args(["--interleaved", mismatch_fq.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let _ = fs::remove_dir_all(&base);
+}

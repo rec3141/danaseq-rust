@@ -141,6 +141,9 @@ pub fn load_reads<P: AsRef<Path>>(path: P, min_len: usize) -> io::Result<(Vec<Re
         }
     } else if first_byte == b'@' {
         // First header is already in `buf`.
+        let mut seq_buf = Vec::new();
+        let mut plus_buf = Vec::new();
+        let mut qual_buf = Vec::new();
         loop {
             let header = trim_line(&buf);
             if header.is_empty() {
@@ -150,21 +153,63 @@ pub fn load_reads<P: AsRef<Path>>(path: P, min_len: usize) -> io::Result<(Vec<Re
                 }
                 continue;
             }
+            if header[0] != b'@' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected FASTQ header byte: 0x{:02x} (expected '@')",
+                        header[0]
+                    ),
+                ));
+            }
             let name = extract_name(header, b'@');
 
-            let mut seq_buf = Vec::new();
+            seq_buf.clear();
             if reader.read_until(b'\n', &mut seq_buf)? == 0 {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated FASTQ record '{}' at sequence line", name),
+                ));
             }
             let seq_line = trim_line(&seq_buf);
 
-            // Skip '+' line and quality line.
-            let mut skip = Vec::new();
-            if reader.read_until(b'\n', &mut skip)? == 0 {
-                break;
+            plus_buf.clear();
+            if reader.read_until(b'\n', &mut plus_buf)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated FASTQ record '{}' at '+' line", name),
+                ));
             }
-            skip.clear();
-            let _ = reader.read_until(b'\n', &mut skip)?;
+            let plus_line = trim_line(&plus_buf);
+            if !plus_line.starts_with(b"+") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTQ record '{}': separator line must start with '+'",
+                        name
+                    ),
+                ));
+            }
+
+            qual_buf.clear();
+            if reader.read_until(b'\n', &mut qual_buf)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated FASTQ record '{}' at quality line", name),
+                ));
+            }
+            let qual_line = trim_line(&qual_buf);
+            if qual_line.len() != seq_line.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTQ record '{}': sequence length ({}) != quality length ({})",
+                        name,
+                        seq_line.len(),
+                        qual_line.len()
+                    ),
+                ));
+            }
 
             total_input_reads += 1;
             if seq_line.len() >= min_len {

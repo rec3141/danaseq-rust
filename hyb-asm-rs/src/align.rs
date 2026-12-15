@@ -163,12 +163,18 @@ pub fn parse_cigar_str(s: &str, out: &mut Vec<u32>) {
     }
 }
 
-/// Detects BAM vs SAM format by inspecting magic bytes and file extension.
+/// Detects BAM vs SAM format by inspecting magic bytes and verifying the file is readable.
 pub fn detect_format<P: AsRef<Path>>(path: P, explicit: Option<AlignFormat>) -> io::Result<AlignFormat> {
+    let mut f = File::open(&path)?;
+    if f.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("alignment path '{}' is a directory", path.as_ref().display()),
+        ));
+    }
     if let Some(fmt) = explicit {
         return Ok(fmt);
     }
-    let mut f = File::open(&path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
     if n >= 2 && magic[0] == 31 && magic[1] == 139 {
@@ -542,11 +548,29 @@ fn scan_bam_metadata_fast<P: AsRef<Path>>(
     }
 }
 
-/// Builds primary read sequence cache only for `(qname_hash, is_read2)` keys in `needed`.
-/// Collects primary read sequences for all `(qname_hash, is_read2)` keys present in `needed`.
+#[inline]
+fn same_oriented_seq_and_qual(
+    prev_rev: bool,
+    prev_seq: &[u8],
+    prev_qual: &[u8],
+    is_rev: bool,
+    seq: &[u8],
+    qual: &[u8],
+) -> bool {
+    if prev_rev == is_rev {
+        prev_seq == seq && prev_qual == qual
+    } else {
+        reverse_complement(prev_seq).as_slice() == seq
+            && prev_qual.len() == qual.len()
+            && prev_qual.iter().rev().eq(qual.iter())
+    }
+}
+
+/// Collects primary read sequences and qualities for all `(qname_hash, is_read2)` keys in `needed`.
 ///
-/// Keys with multiple distinct primary sequences (e.g., concatenated single-end R1 and R2 SAMs
-/// lacking 0x40/0x80 mate flags) are excluded so secondary alignments never receive the wrong mate.
+/// Keys with multiple distinct forward-oriented primary SEQ or QUAL values (e.g., concatenated
+/// single-end R1 and R2 streams lacking 0x40/0x80 mate flags, or duplicate primaries with
+/// conflicting base qualities) are excluded so secondary alignments resolve order-independently.
 pub fn collect_primary_seq_cache<P: AsRef<Path>>(
     path: P,
     format: AlignFormat,
@@ -571,13 +595,15 @@ pub fn collect_primary_seq_cache<P: AsRef<Path>>(
         if !needed.contains(&key) || ambiguous.contains(&key) {
             return;
         }
-        if let Some((prev_rev, prev_seq, _)) = cache.get(&key) {
-            let same = if *prev_rev == aln.is_reverse() {
-                prev_seq.as_slice() == aln.seq.as_slice()
-            } else {
-                reverse_complement(prev_seq).as_slice() == aln.seq.as_slice()
-            };
-            if !same {
+        if let Some((prev_rev, prev_seq, prev_qual)) = cache.get(&key) {
+            if !same_oriented_seq_and_qual(
+                *prev_rev,
+                prev_seq,
+                prev_qual,
+                aln.is_reverse(),
+                &aln.seq,
+                &aln.qual,
+            ) {
                 cache.remove(&key);
                 ambiguous.insert(key);
             }
@@ -587,7 +613,7 @@ pub fn collect_primary_seq_cache<P: AsRef<Path>>(
     })?;
     if !ambiguous.is_empty() {
         eprintln!(
-            "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary sequences (set 0x40/0x80 mate flags when merging R1/R2)",
+            "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary SEQ/QUAL values (set 0x40/0x80 mate flags when merging R1/R2)",
             ambiguous.len()
         );
     }
@@ -625,9 +651,15 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
         while got < 4 {
             let n = reader.read(&mut sz_buf[got..])?;
             if n == 0 {
+                if got != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BAM record length",
+                    ));
+                }
                 if !ambiguous.is_empty() {
                     eprintln!(
-                        "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary sequences (set 0x40/0x80 mate flags when merging R1/R2)",
+                        "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary SEQ/QUAL values (set 0x40/0x80 mate flags when merging R1/R2)",
                         ambiguous.len()
                     );
                 }
@@ -678,25 +710,21 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
             seq.push(BAM_BASE_DECODE[nibble as usize]);
         }
         let is_rev = (flag & FLAG_REVERSE) != 0;
-        if let Some((prev_rev, prev_seq, _)) = cache.get(&key) {
-            let same = if *prev_rev == is_rev {
-                prev_seq.as_slice() == seq.as_slice()
-            } else {
-                reverse_complement(prev_seq).as_slice() == seq.as_slice()
-            };
-            if !same {
+        let qual_raw = &rec_buf[seq_off + seq_bytes..seq_off + seq_bytes + l_seq];
+        let qual_slice: &[u8] = if qual_raw.first().copied() != Some(255) {
+            qual_raw
+        } else {
+            &[]
+        };
+        if let Some((prev_rev, prev_seq, prev_qual)) = cache.get(&key) {
+            if !same_oriented_seq_and_qual(*prev_rev, prev_seq, prev_qual, is_rev, &seq, qual_slice)
+            {
                 cache.remove(&key);
                 ambiguous.insert(key);
             }
             continue;
         }
-        let qual_slice = &rec_buf[seq_off + seq_bytes..seq_off + seq_bytes + l_seq];
-        let qual = if qual_slice.first().copied() != Some(255) {
-            qual_slice.to_vec()
-        } else {
-            Vec::new()
-        };
-        cache.insert(key, (is_rev, seq, qual));
+        cache.insert(key, (is_rev, seq, qual_slice.to_vec()));
     }
 }
 

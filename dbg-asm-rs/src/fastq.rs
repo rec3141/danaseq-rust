@@ -132,6 +132,7 @@ struct SeqReader {
     inner: Box<dyn BufRead + Send>,
     line: Vec<u8>,
     pending_header: Option<Vec<u8>>,
+    is_fastq: Option<bool>,
 }
 
 fn read_trimmed_line(inner: &mut dyn BufRead, dst: &mut Vec<u8>) -> io::Result<usize> {
@@ -149,6 +150,7 @@ impl SeqReader {
             inner: open_maybe_gz(path)?,
             line: Vec::with_capacity(512),
             pending_header: None,
+            is_fastq: None,
         })
     }
 
@@ -173,6 +175,13 @@ impl SeqReader {
 
         match header.first().copied() {
             Some(b'@') => {
+                if self.is_fastq == Some(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected FASTQ '@' header in FASTA stream",
+                    ));
+                }
+                self.is_fastq = Some(true);
                 // FASTQ: 4-line record (header, seq, +, qual).
                 let n_seq = read_trimmed_line(&mut *self.inner, out)?;
                 if n_seq == 0 {
@@ -188,6 +197,12 @@ impl SeqReader {
                         "truncated FASTQ record at '+' line",
                     ));
                 }
+                if !self.line.starts_with(b"+") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed FASTQ record: separator line must start with '+'",
+                    ));
+                }
                 let n_qual = read_trimmed_line(&mut *self.inner, &mut self.line)?;
                 if n_qual == 0 {
                     return Err(io::Error::new(
@@ -195,9 +210,26 @@ impl SeqReader {
                         "truncated FASTQ record at quality line",
                     ));
                 }
+                if self.line.len() != out.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed FASTQ record: sequence length ({}) != quality length ({})",
+                            out.len(),
+                            self.line.len()
+                        ),
+                    ));
+                }
                 Ok(true)
             }
             Some(b'>') => {
+                if self.is_fastq == Some(true) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected FASTA '>' header in FASTQ stream",
+                    ));
+                }
+                self.is_fastq = Some(false);
                 // FASTA: multi-line sequence until next '>'.
                 loop {
                     let n = read_trimmed_line(&mut *self.inner, &mut self.line)?;

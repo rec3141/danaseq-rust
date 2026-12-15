@@ -755,3 +755,63 @@ fn test_determinism_across_thread_counts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_malformed_fastq_rejected() {
+    use lr_asm_rs::seq::SeqReader;
+    use std::process::Command;
+
+    let dir = temp_test_dir("bad_fq");
+
+    // 1. Quality length mismatch on second record (4 bp seq, 1 char qual).
+    let mismatch_fq = dir.join("mismatch.fq");
+    fs::write(&mismatch_fq, "@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nI\n").unwrap();
+    let mut reader = SeqReader::open(&mismatch_fq).unwrap();
+    let mut buf = Vec::new();
+    assert!(reader.next_seq(&mut buf).unwrap());
+    assert_eq!(buf, b"ACGT");
+    let err = reader.next_seq(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Single record ending immediately after '+' separator line.
+    let trunc_qual_fq = dir.join("trunc_qual.fq");
+    fs::write(&trunc_qual_fq, "@r1\nACGT\n+\n").unwrap();
+    let mut reader = SeqReader::open(&trunc_qual_fq).unwrap();
+    let err = reader.next_seq(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // 3. Single record truncated right after header line.
+    let trunc_seq_fq = dir.join("trunc_seq.fq");
+    fs::write(&trunc_seq_fq, "@r1\n").unwrap();
+    let mut reader = SeqReader::open(&trunc_seq_fq).unwrap();
+    let err = reader.next_seq(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // 4. Invalid separator line not starting with '+'.
+    let bad_sep_fq = dir.join("bad_sep.fq");
+    fs::write(&bad_sep_fq, "@r1\nACGT\n?\nIIII\n").unwrap();
+    let mut reader = SeqReader::open(&bad_sep_fq).unwrap();
+    let err = reader.next_seq(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 5. Invalid second header not starting with '@'.
+    let bad_hdr_fq = dir.join("bad_hdr.fq");
+    fs::write(&bad_hdr_fq, "@r1\nACGT\n+\nIIII\nnot_a_header\nTGCA\n+\nIIII\n").unwrap();
+    let mut reader = SeqReader::open(&bad_hdr_fq).unwrap();
+    assert!(reader.next_seq(&mut buf).unwrap());
+    let err = reader.next_seq(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 6. CLI rejects both quality mismatch and missing quality line.
+    let bin = env!("CARGO_BIN_EXE_lr-asm-rs");
+    for bad in [&mismatch_fq, &trunc_qual_fq] {
+        let out_dir = dir.join("cli_out");
+        let out = Command::new(bin)
+            .args(["--in", bad.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "CLI must reject {}", bad.display());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

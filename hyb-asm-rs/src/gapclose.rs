@@ -568,7 +568,7 @@ pub fn close_gaps<P: AsRef<Path>>(
                         let g = &n_gaps_ref[gid];
                         let seq = &draft_contigs[g.contig_idx].seq;
                         let lf_start = g.start.saturating_sub(cfg.flank);
-                        let rf_end = (g.end + cfg.flank).min(seq.len());
+                        let rf_end = g.end.saturating_add(cfg.flank).min(seq.len());
                         *slot = close_flank_pair(
                             &seq[lf_start..g.start],
                             &seq[g.end..rf_end],
@@ -585,7 +585,7 @@ pub fn close_gaps<P: AsRef<Path>>(
         for (gid, g) in n_gaps.iter().enumerate() {
             let seq = &draft_contigs[g.contig_idx].seq;
             let lf_start = g.start.saturating_sub(cfg.flank);
-            let rf_end = (g.end + cfg.flank).min(seq.len());
+            let rf_end = g.end.saturating_add(cfg.flank).min(seq.len());
             solved[gid] = close_flank_pair(
                 &seq[lf_start..g.start],
                 &seq[g.end..rf_end],
@@ -617,7 +617,7 @@ pub fn close_gaps<P: AsRef<Path>>(
             let bridging_reads = gap_reads[gid].len();
             if let Some((dl, dr, ref walk, bot_cov)) = solved[gid] {
                 let left_cut = g.start.saturating_sub(dl);
-                let right_resume = (g.end + dr + k).min(orig.len());
+                let right_resume = g.end.saturating_add(dr).saturating_add(k).min(orig.len());
                 if left_cut >= cursor && right_resume <= orig.len() {
                     out_seq.extend_from_slice(&orig[cursor..left_cut]);
                     out_seq.extend_from_slice(walk);
@@ -751,7 +751,7 @@ pub fn close_gaps<P: AsRef<Path>>(
                 close_flank_pair(lf, rf, &reads, k, cfg.max_gap_len, cfg.min_kmer_depth)
             {
                 let cut_a = seq_a_oriented.len().saturating_sub(dl);
-                let resume_b = (dr + k).min(seq_b_oriented.len());
+                let resume_b = dr.saturating_add(k).min(seq_b_oriented.len());
                 let mut joined =
                     Vec::with_capacity(cut_a + walk.len() + (seq_b_oriented.len() - resume_b));
                 joined.extend_from_slice(&seq_a_oriented[..cut_a]);
