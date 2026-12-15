@@ -292,50 +292,76 @@ fn split_single_paralog_cluster(
             continue;
         }
 
-        // Count AA sequence frequencies within this identical-flank bucket so tandem duplicates
-        // place the consensus copy in the primary orthologous layer.
-        let mut aa_freq: HashMap<&[u8], usize> = HashMap::new();
-        let mut by_genome: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // First group by exact AA sequence across distinct genomes so exact matches always
+        // merge before any non-exact pairs within the same identical-flank bucket.
+        let mut by_aa: BTreeMap<&[u8], BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
         for &li in &locals {
             let g = &genes[cl.members[li]];
-            *aa_freq.entry(g.aa.as_slice()).or_insert(0) += 1;
-            by_genome.entry(g.genome_id).or_default().push(li);
+            by_aa
+                .entry(g.aa.as_slice())
+                .or_default()
+                .entry(g.genome_id)
+                .or_default()
+                .push(li);
         }
 
-        let mut max_layers = 0usize;
-        for copies in by_genome.values_mut() {
-            if copies.len() > 1 {
-                copies.sort_by(|&a, &b| {
-                    let ga = &genes[cl.members[a]];
-                    let gb = &genes[cl.members[b]];
-                    let fa = aa_freq.get(ga.aa.as_slice()).copied().unwrap_or(0);
-                    let fb = aa_freq.get(gb.aa.as_slice()).copied().unwrap_or(0);
-                    fb.cmp(&fa)
-                        .then_with(|| gb.aa.len().cmp(&ga.aa.len()))
-                        .then_with(|| a.cmp(&b))
-                });
+        let mut provisional: Vec<(Vec<usize>, HashSet<usize>, usize)> = Vec::new();
+        for by_genome in by_aa.into_values() {
+            let max_layers = by_genome.values().map(|v| v.len()).max().unwrap_or(0);
+            let base = provisional.len();
+            for _ in 0..max_layers {
+                provisional.push((Vec::new(), HashSet::new(), usize::MAX));
             }
-            if copies.len() > max_layers {
-                max_layers = copies.len();
-            }
-        }
-
-        let base_cid = comp_members.len();
-        for _ in 0..max_layers {
-            comp_members.push(Vec::new());
-            comp_genomes.push(HashSet::new());
-            comp_rep_local.push(usize::MAX);
-        }
-        for (genome_id, copies) in by_genome {
-            for (layer, li) in copies.into_iter().enumerate() {
-                let cid = base_cid + layer;
-                comp_of[li] = cid;
-                comp_members[cid].push(li);
-                comp_genomes[cid].insert(genome_id);
-                if comp_rep_local[cid] == usize::MAX || li < comp_rep_local[cid] {
-                    comp_rep_local[cid] = li;
+            for (genome_id, mut copies) in by_genome {
+                copies.sort_unstable();
+                for (layer, li) in copies.into_iter().enumerate() {
+                    let entry = &mut provisional[base + layer];
+                    entry.0.push(li);
+                    entry.1.insert(genome_id);
+                    if li < entry.2 {
+                        entry.2 = li;
+                    }
                 }
             }
+        }
+
+        // Merge remaining disjoint components within this identical-flank bucket (sim == 1.0),
+        // keeping larger exact-match cores ahead of singletons and breaking ties by local index.
+        provisional.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.2.cmp(&b.2)));
+        let mut active: Vec<(Vec<usize>, HashSet<usize>, usize)> = Vec::new();
+        for (mems, gs, rep) in provisional {
+            let mut merged = false;
+            for target in &mut active {
+                let disjoint = if gs.len() <= target.1.len() {
+                    gs.iter().all(|g| !target.1.contains(g))
+                } else {
+                    target.1.iter().all(|g| !gs.contains(g))
+                };
+                if disjoint {
+                    target.0.extend_from_slice(&mems);
+                    for g in gs.iter().copied() {
+                        target.1.insert(g);
+                    }
+                    if rep < target.2 {
+                        target.2 = rep;
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                active.push((mems, gs, rep));
+            }
+        }
+
+        for (mems, gs, rep) in active {
+            let cid = comp_members.len();
+            for &li in &mems {
+                comp_of[li] = cid;
+            }
+            comp_members.push(mems);
+            comp_genomes.push(gs);
+            comp_rep_local.push(rep);
         }
     }
 
@@ -466,11 +492,12 @@ fn split_single_paralog_cluster(
         })
         .collect();
 
-    // Order sub-clusters deterministically: largest genome span first, then earliest locus tag.
+    // Order sub-clusters deterministically: largest genome span first, then earliest locus tag and gene ID.
     groups.sort_by(|a, b| {
         b.len()
             .cmp(&a.len())
             .then_with(|| genes[a[0]].locus_tag.cmp(&genes[b[0]].locus_tag))
+            .then_with(|| a[0].cmp(&b[0]))
     });
     groups
 }

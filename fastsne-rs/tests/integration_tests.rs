@@ -438,5 +438,20 @@ fn test_randomized_pca_matrix_depths_and_umap_ab() {
     assert_eq!(stats.matched_rows, 2);
     assert_eq!(stats.total_rows, 3);
 
+    // Invalid (non-numeric, NaN, negative) depth cells are rejected instead of zero-filled.
+    for (name, content) in [
+        ("bad_str.txt", "contig\tdepth\nc1\tbad\nc2\tbad\nc3\tbad\n"),
+        ("bad_nan.txt", "contig\tdepth\nc1\tNaN\nc2\t10.0\nc3\t20.0\n"),
+        ("bad_neg.txt", "contig\tdepth\nc1\t-5.0\nc2\t10.0\nc3\t20.0\n"),
+    ] {
+        let p = tmp_dir.join(name);
+        fs::write(&p, content).unwrap();
+        let mut ds_bad = load_matrix_tsv(&mat_path, Transform::None).unwrap();
+        assert!(
+            append_depths_with_stats(&mut ds_bad, &p, 1.0).is_err(),
+            "{name} should be rejected"
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -20,6 +20,8 @@ pub struct ConcatConfig {
     pub min_markers: usize,
     /// Optional delimiter used to strip gene suffix from sequence ID (e.g. `"__"` turns `genomeA__gene1` into `genomeA`).
     pub id_delim: Option<String>,
+    /// Optional output path to exclude from marker discovery so reruns do not ingest their own supermatrix.
+    pub exclude_path: Option<PathBuf>,
 }
 
 /// Summary statistics for a single marker family in `concat`.
@@ -117,6 +119,27 @@ struct AlignedMarker {
     seqs_by_genome: BTreeMap<String, Vec<u8>>,
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| -> Option<(PathBuf, std::ffi::OsString)> {
+        let fname = p.file_name()?.to_os_string();
+        let parent = p
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Some((fs::canonicalize(parent).ok()?, fname))
+    };
+    match (norm(a), norm(b)) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
+}
+
 /// Aligns all marker FASTA files in `markers_dir` in parallel, trims gap-heavy columns,
 /// pads missing markers with `'-'`, and concatenates all genomes into a supermatrix.
 pub fn run_concat(markers_dir: &Path, cfg: &ConcatConfig) -> io::Result<ConcatOutput> {
@@ -126,6 +149,13 @@ pub fn run_concat(markers_dir: &Path, cfg: &ConcatConfig) -> io::Result<ConcatOu
         let entry = entry?;
         let path = entry.path();
         if path.is_file() && is_fasta_file(&path) {
+            if cfg
+                .exclude_path
+                .as_deref()
+                .is_some_and(|ex| same_file_path(&path, ex))
+            {
+                continue;
+            }
             files.push(path);
         }
     }

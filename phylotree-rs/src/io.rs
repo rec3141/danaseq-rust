@@ -375,6 +375,11 @@ impl DistanceMatrix {
             return Self::parse_sketch_rs_dist(&first_cols, &lines[1..]);
         }
 
+        // Check square TSV matrix using shape and row/column label agreement before 3-column pairwise detection.
+        if let Some(has_header) = Self::detect_square_tsv(&lines) {
+            return Self::parse_square_tsv_with_header(&lines, has_header);
+        }
+
         // Check 3-column pairwise TSV (taxon_a \t taxon_b \t dist).
         if first_cols.len() == 3 && lines.len() >= 2 {
             let second_cols: Vec<&str> = lines[1].split('\t').map(|s| s.trim()).collect();
@@ -568,6 +573,12 @@ impl DistanceMatrix {
             let d = cols[2]
                 .parse::<f64>()
                 .map_err(|_| format!("invalid distance '{}' in pairwise TSV", cols[2]))?;
+            if !d.is_finite() || d < 0.0 {
+                return Err(format!(
+                    "non-finite or negative distance '{}' in pairwise TSV",
+                    cols[2]
+                ));
+            }
             let ia = *name_to_idx.entry(a.clone()).or_insert_with(|| {
                 let id = names.len();
                 names.push(a);
@@ -581,24 +592,171 @@ impl DistanceMatrix {
             edges.push((ia, ib, d));
         }
         let n = names.len();
+        if n < 2 {
+            return Err("pairwise distance TSV requires at least 2 taxa".to_string());
+        }
         let mut dm = Self {
             names,
-            data: vec![1.0; n * n],
+            data: vec![0.0; n * n],
         };
+        let mut seen = vec![false; n * n];
         for i in 0..n {
-            dm.set(i, i, 0.0);
+            seen[i * n + i] = true;
         }
         for (i, j, d) in edges {
-            dm.set_sym(i, j, d);
+            if i == j {
+                continue;
+            }
+            dm.set(i, j, d);
+            if !seen[j * n + i] {
+                dm.set(j, i, d);
+            }
+            seen[i * n + j] = true;
         }
+
+        let mut missing = 0usize;
+        let mut first_missing: Option<(usize, usize)> = None;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if !seen[i * n + j] && !seen[j * n + i] {
+                    missing += 1;
+                    if first_missing.is_none() {
+                        first_missing = Some((i, j));
+                    }
+                }
+            }
+        }
+        if let Some((fi, fj)) = first_missing {
+            let total_pairs = n * (n - 1) / 2;
+            return Err(format!(
+                "incomplete pairwise distance TSV: missing {} of {} taxon pair(s) (e.g. '{}' -- '{}')",
+                missing, total_pairs, dm.names[fi], dm.names[fj]
+            ));
+        }
+
         dm.symmetrize();
         Ok(dm)
     }
 
-    fn parse_square_tsv(lines: &[String]) -> Result<Self, String> {
-        // Detect if line 0 is a header row (entries are non-numeric column names).
+    /// Detects whether `lines` forms a square TSV distance matrix (with or without a header row).
+    fn detect_square_tsv(lines: &[String]) -> Option<bool> {
         let first_cols: Vec<&str> = lines[0].split('\t').map(|s| s.trim()).collect();
-        let has_header = first_cols.len() >= 2 && first_cols[1].parse::<f64>().is_err();
+
+        // Candidate 1: Square TSV with header (`n = lines.len() - 1 >= 2`).
+        if lines.len() >= 3 {
+            let n = lines.len() - 1;
+            let header_names: Option<&[&str]> = if first_cols.len() == n + 1 {
+                Some(&first_cols[1..])
+            } else if first_cols.len() == n {
+                Some(&first_cols[..])
+            } else {
+                None
+            };
+            if let Some(col_names) = header_names {
+                let mut col_set: HashMap<&str, usize> = HashMap::with_capacity(n);
+                let mut unique_cols = true;
+                for (j, &c) in col_names.iter().enumerate() {
+                    if c.is_empty() || col_set.insert(c, j).is_some() {
+                        unique_cols = false;
+                        break;
+                    }
+                }
+                if unique_cols {
+                    let mut seen_rows = vec![false; n];
+                    let mut all_valid = true;
+                    for line in &lines[1..] {
+                        let cols: Vec<&str> = line.split('\t').map(|s| s.trim()).collect();
+                        if cols.len() != n + 1 {
+                            all_valid = false;
+                            break;
+                        }
+                        match col_set.get(cols[0]) {
+                            Some(&r_idx) if !seen_rows[r_idx] => seen_rows[r_idx] = true,
+                            _ => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                        if !cols[1..=n]
+                            .iter()
+                            .all(|s| s.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false))
+                        {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid && seen_rows.iter().all(|&b| b) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+
+        // Candidate 2: Headerless square TSV (`n = lines.len() >= 2`, each row has `n + 1` columns).
+        if lines.len() >= 2 {
+            let n = lines.len();
+            let mut row_names: HashMap<&str, usize> = HashMap::with_capacity(n);
+            let mut all_valid = true;
+            let mut diag_zero = true;
+            for (i, line) in lines.iter().enumerate() {
+                let cols: Vec<&str> = line.split('\t').map(|s| s.trim()).collect();
+                if cols.len() != n + 1 || cols[0].is_empty() || row_names.insert(cols[0], i).is_some() {
+                    all_valid = false;
+                    break;
+                }
+                for j in 0..n {
+                    match cols[j + 1].parse::<f64>() {
+                        Ok(v) if v.is_finite() => {
+                            if i == j && v.abs() > 1e-12 {
+                                diag_zero = false;
+                            }
+                        }
+                        _ => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_valid {
+                    break;
+                }
+            }
+            // For n == 2 (width 3), require zero diagonal to distinguish from 2-row headerless pairwise TSV.
+            if all_valid && (n >= 3 || diag_zero) {
+                return Some(false);
+            }
+        }
+
+        None
+    }
+
+    fn parse_square_tsv(lines: &[String]) -> Result<Self, String> {
+        let first_cols: Vec<&str> = lines[0].split('\t').map(|s| s.trim()).collect();
+        let has_header = if first_cols.len() >= 2 && first_cols[1].parse::<f64>().is_err() {
+            true
+        } else if lines.len() >= 3 {
+            let n = lines.len() - 1;
+            let col_names: Option<&[&str]> = if first_cols.len() == n + 1 {
+                Some(&first_cols[1..])
+            } else if first_cols.len() == n {
+                Some(&first_cols[..])
+            } else {
+                None
+            };
+            col_names.is_some_and(|hdr| {
+                lines[1..].iter().all(|l| {
+                    let c = l.split('\t').next().map(|s| s.trim()).unwrap_or("");
+                    hdr.contains(&c)
+                })
+            })
+        } else {
+            false
+        };
+        Self::parse_square_tsv_with_header(lines, has_header)
+    }
+
+    fn parse_square_tsv_with_header(lines: &[String], has_header: bool) -> Result<Self, String> {
+        let first_cols: Vec<&str> = lines[0].split('\t').map(|s| s.trim()).collect();
         let data_lines = if has_header { &lines[1..] } else { lines };
         let n = data_lines.len();
         if n < 2 {
@@ -660,12 +818,19 @@ impl DistanceMatrix {
                 }
                 seen_row[r_idx] = true;
                 for j in 0..n {
-                    data[r_idx * n + j] = cols[j + 1].parse::<f64>().map_err(|_| {
+                    let v = cols[j + 1].parse::<f64>().map_err(|_| {
                         format!(
                             "invalid float '{}' at row '{}' col '{}'",
                             cols[j + 1], rname, col_names[j]
                         )
                     })?;
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "non-finite distance '{}' at row '{}' col '{}'",
+                            cols[j + 1], rname, col_names[j]
+                        ));
+                    }
+                    data[r_idx * n + j] = v;
                 }
             }
             let mut dm = Self::from_data(col_names, data)?;
@@ -688,9 +853,18 @@ impl DistanceMatrix {
             }
             names.push(cols[0].to_string());
             for j in 0..n {
-                data[i * n + j] = cols[j + 1]
+                let v = cols[j + 1]
                     .parse::<f64>()
                     .map_err(|_| format!("invalid float '{}' at row {} col {}", cols[j + 1], i + 1, j + 1))?;
+                if !v.is_finite() {
+                    return Err(format!(
+                        "non-finite distance '{}' at row {} col {}",
+                        cols[j + 1],
+                        i + 1,
+                        j + 1
+                    ));
+                }
+                data[i * n + j] = v;
             }
         }
         let mut dm = Self::from_data(names, data)?;

@@ -128,8 +128,13 @@ fn anova_f_scalar(z: &[f64], group_ids: &[usize], group_counts: &[usize], n_grou
         let diff = z[i] - g_means[group_ids[i]];
         ss_within += diff * diff;
     }
-    if ss_within <= 1e-18 {
-        return if ss_between > 1e-18 { f64::INFINITY } else { 0.0 };
+    let z_scale_sq: f64 = z.iter().map(|&v| v * v).sum();
+    let ss_total = ss_between + ss_within;
+    if ss_total == 0.0 || ss_total <= 1e-24 * z_scale_sq || ss_between <= 1e-12 * ss_total {
+        return 0.0;
+    }
+    if ss_within <= 1e-12 * ss_total {
+        return f64::INFINITY;
     }
     let df1 = (n_groups - 1) as f64;
     let df2 = (n - n_groups) as f64;
@@ -158,9 +163,21 @@ fn spatial_median(pts: &[&[f64]], dim: usize) -> Vec<f64> {
         return y;
     }
 
+    let mut rad_sq = 0.0_f64;
+    for p in pts {
+        for d in 0..dim {
+            let diff = p[d] - y[d];
+            rad_sq += diff * diff;
+        }
+    }
+    let scale = (rad_sq / (m as f64)).sqrt();
+    if scale == 0.0 {
+        return y;
+    }
+
     let mut y_next = vec![0.0_f64; dim];
     let mut r_vec = vec![0.0_f64; dim];
-    let eps = 1e-12_f64;
+    let eps = 1e-12_f64 * scale;
 
     for _ in 0..200 {
         y_next.fill(0.0);
@@ -208,14 +225,12 @@ fn spatial_median(pts: &[&[f64]], dim: usize) -> Vec<f64> {
         }
 
         let mut step_sq = 0.0_f64;
-        let mut norm_sq = 0.0_f64;
         for d in 0..dim {
             let diff = y_next[d] - y[d];
             step_sq += diff * diff;
-            norm_sq += y[d] * y[d];
             y[d] = y_next[d];
         }
-        if step_sq.sqrt() <= 1e-10 * (1.0 + norm_sq.sqrt()) {
+        if step_sq.sqrt() <= 1e-10 * scale {
             break;
         }
     }
@@ -321,12 +336,27 @@ pub fn run_permanova(
     let n_strata = strata_blocks.len();
     let has_strata = strata_labels.is_some() && n_strata > 1;
 
-    // Precompute squared distance matrix `d2` (flat n x n).
+    // Validate finite non-negative distances and precompute squared distance matrix `d2` (flat n x n).
     let mut d2 = vec![0.0_f64; n * n];
     let mut sum_upper_d2 = 0.0_f64;
     for i in 0..n {
+        if !dist.get(i, i).is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-finite diagonal distance at sample '{}'", dist.samples[i]),
+            ));
+        }
         for j in (i + 1)..n {
             let v = dist.get(i, j);
+            if !v.is_finite() || v < 0.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "non-finite or negative distance ({v}) between '{}' and '{}'",
+                        dist.samples[i], dist.samples[j]
+                    ),
+                ));
+            }
             let sq = v * v;
             d2[i * n + j] = sq;
             d2[j * n + i] = sq;
@@ -347,16 +377,16 @@ pub fn run_permanova(
     } else {
         0.0
     };
-    let pseudo_f = if ms_within > 1e-18 {
+    let pseudo_f = if ss_within > 1e-12 * ss_total {
         ms_between / ms_within
-    } else if ms_between > 1e-18 {
+    } else if ss_between > 1e-12 * ss_total {
         f64::INFINITY
     } else {
         0.0
     };
 
-    // Parallel deterministic PERMANOVA permutations.
-    let ss_w_tol = ss_within + 1e-12 * ss_total.max(1.0);
+    // Parallel deterministic PERMANOVA permutations with scale-relative tolerance.
+    let ss_w_tol = ss_within + 1e-12 * ss_total;
     let n_threads = threads.max(1).min(n_perms.max(1));
 
     let run_perm_range = |start_p: usize, end_p: usize| -> usize {
@@ -434,7 +464,12 @@ pub fn run_permanova(
     // Stage 2: Anderson (2006) `betadisper` multivariate homogeneity of group dispersions.
     let b_mat = double_center_neg_half_d2(dist);
     let eig = symmetric_eigen(&b_mat, n);
-    let eps = 1e-10_f64;
+    let max_abs_lam = eig
+        .values
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let eps = 1e-10_f64 * max_abs_lam;
     let pos_axes: Vec<usize> = eig
         .values
         .iter()
@@ -520,7 +555,11 @@ pub fn run_permanova(
 
     // Parallel deterministic permutation test for `betadisper` (seed domain offset for independence).
     let bd_seed = seed ^ 0x55aa_55aa_55aa_55aa;
-    let f_tol = betadisper_f - 1e-12 * betadisper_f.abs().max(1.0);
+    let f_tol = if betadisper_f.is_finite() {
+        betadisper_f - 1e-12 * betadisper_f.abs().max(1.0)
+    } else {
+        f64::INFINITY
+    };
     let run_bd_range = |start_p: usize, end_p: usize| -> usize {
         let mut ge = 0usize;
         let mut perm_g = group_ids.clone();
@@ -543,7 +582,12 @@ pub fn run_permanova(
                 }
             }
             let fp = anova_f_scalar(&z_dist, &perm_g, &group_counts, n_groups);
-            if fp >= f_tol {
+            let is_ge = if betadisper_f.is_infinite() {
+                fp.is_infinite() && fp.is_sign_positive()
+            } else {
+                fp >= f_tol
+            };
+            if is_ge {
                 ge += 1;
             }
         }

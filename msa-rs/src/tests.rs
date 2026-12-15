@@ -681,6 +681,7 @@ ACDEFGHIKLMNPQ---VWYACDEF
         trim_gap: 0.5,
         min_markers: 1,
         id_delim: Some("__".to_string()),
+        exclude_path: None,
     };
 
     let out = run_concat(&tmp_dir, &cfg).unwrap();
@@ -754,6 +755,7 @@ ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWA
         trim_gap: 0.5,
         min_markers: 1,
         id_delim: Some("_".to_string()),
+        exclude_path: None,
     };
 
     let out = run_concat(&tmp_dir, &cfg).unwrap();
@@ -803,6 +805,39 @@ fn gzip_roundtrip_fasta_io() {
     for (a, b) in reloaded.iter().zip(loaded.iter()) {
         assert_eq!(a.header, b.header);
         assert_eq!(a.seq, b.seq);
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn concat_excludes_output_path_across_repeated_runs() {
+    let tmp_dir = std::env::temp_dir().join(format!("msa_rs_test_self_excl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    fs::write(tmp_dir.join("m1.fa"), ">G1\nACGT\n>G2\nACGT\n").unwrap();
+    let out_path = tmp_dir.join("merged.fa");
+
+    let cfg = ConcatConfig {
+        align_cfg: AlignConfig {
+            alphabet: Some(Alphabet::Dna),
+            mode: AlignMode::Iterative,
+            refine_iters: 1,
+            threads: 1,
+            ..AlignConfig::default()
+        },
+        trim_gap: 0.5,
+        min_markers: 1,
+        id_delim: None,
+        exclude_path: Some(out_path.clone()),
+    };
+
+    for run in 0..3 {
+        let res = run_concat(&tmp_dir, &cfg).unwrap();
+        assert_eq!(res.markers.len(), 1, "run {run} should only discover m1.fa");
+        assert_eq!(res.total_cols, 4, "run {run} supermatrix width must remain 4");
+        write_aligned_fasta(&out_path, &res.genome_ids, &res.supermatrix_seqs, 80).unwrap();
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);

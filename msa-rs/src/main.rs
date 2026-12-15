@@ -244,6 +244,7 @@ fn run() -> Result<(), String> {
             trim_gap: eff_trim,
             min_markers,
             id_delim,
+            exclude_path: Some(out.clone()),
         };
 
         let res = run_concat(&dir, &concat_cfg).map_err(|e| format!("concat failed: {}", e))?;

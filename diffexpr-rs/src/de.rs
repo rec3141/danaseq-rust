@@ -4,8 +4,8 @@
 //! optional `limma-voom` precision-weighted linear modeling (`voom`), and per-MAG activity rollup.
 
 use crate::io::{
-    fx_hashmap_with_capacity, json_escape, json_f64, open_reader, open_writer, trim_line_end,
-    FxHashMap,
+    fx_hashmap_with_capacity, fx_hashset_with_capacity, json_escape, json_f64, open_reader,
+    open_writer, trim_line_end, FxHashMap,
 };
 use crate::math::{
     bh_adjust, cholesky_decompose, cholesky_logdet, cholesky_quad_inv, cholesky_solve_in_place,
@@ -169,6 +169,7 @@ pub fn parse_metadata(path: &str) -> Result<Vec<SampleMeta>, String> {
     let mut reader = open_reader(path)?;
     let mut line = String::with_capacity(256);
     let mut rows = Vec::new();
+    let mut seen_samples = fx_hashset_with_capacity(16);
     let mut sample_col = 0usize;
     let mut cond_col = 1usize;
     let mut batch_col: Option<usize> = None;
@@ -233,6 +234,11 @@ pub fn parse_metadata(path: &str) -> Result<Vec<SampleMeta>, String> {
         if sample.is_empty() || condition.is_empty() {
             continue;
         }
+        if !seen_samples.insert(sample.clone()) {
+            return Err(format!(
+                "Duplicate sample ID '{sample}' in metadata file {path}"
+            ));
+        }
         rows.push(SampleMeta {
             sample,
             condition,
@@ -281,30 +287,72 @@ pub fn parse_counts(path: &str, meta: &[SampleMeta]) -> Result<CountMatrix, Stri
         && header_cols[5].eq_ignore_ascii_case("length");
 
     let first_sample_col = if is_featurecounts { 6 } else { 1 };
-    let mut col_map: FxHashMap<String, usize> =
+    let mut exact_map: FxHashMap<String, Option<usize>> =
         fx_hashmap_with_capacity(header_cols.len().saturating_sub(first_sample_col));
+    let mut alias_map: FxHashMap<String, Option<usize>> =
+        fx_hashmap_with_capacity(header_cols.len().saturating_sub(first_sample_col) * 2);
+
+    let insert_unique = |map: &mut FxHashMap<String, Option<usize>>, key: String, idx: usize| {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, Some(idx));
+            }
+            Some(slot) => {
+                if *slot != Some(idx) {
+                    *slot = None;
+                }
+            }
+        }
+    };
+
     for (idx, name) in header_cols.iter().enumerate().skip(first_sample_col) {
-        col_map.insert(name.clone(), idx);
-        // Also index basename without path or `.bam`/`.cram` suffix for featureCounts compatibility.
+        insert_unique(&mut exact_map, name.clone(), idx);
+        // Also index basename without path or `.bam`/`.cram`/`.sam` suffix for featureCounts compatibility.
         let base = name.rsplit('/').next().unwrap_or(name);
         let stripped = base
             .strip_suffix(".bam")
             .or_else(|| base.strip_suffix(".cram"))
             .or_else(|| base.strip_suffix(".sam"))
             .unwrap_or(base);
-        col_map.entry(base.to_string()).or_insert(idx);
-        col_map.entry(stripped.to_string()).or_insert(idx);
+        insert_unique(&mut alias_map, base.to_string(), idx);
+        insert_unique(&mut alias_map, stripped.to_string(), idx);
     }
 
     let mut sample_col_indices = Vec::with_capacity(meta.len());
     let mut sample_names = Vec::with_capacity(meta.len());
+    let mut used_cols: FxHashMap<usize, &str> = fx_hashmap_with_capacity(meta.len());
     for m in meta {
-        let &col_idx = col_map.get(&m.sample).ok_or_else(|| {
-            format!(
-                "Sample '{}' from metadata not found in counts header of {}",
-                m.sample, path
-            )
-        })?;
+        let col_idx = match exact_map.get(&m.sample) {
+            Some(Some(idx)) => *idx,
+            Some(None) => {
+                return Err(format!(
+                    "Duplicate counts header column '{}' matched by metadata sample in {}",
+                    m.sample, path
+                ));
+            }
+            None => match alias_map.get(&m.sample) {
+                Some(Some(idx)) => *idx,
+                Some(None) => {
+                    return Err(format!(
+                        "Ambiguous sample alias '{}' matches multiple counts columns in {}",
+                        m.sample, path
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "Sample '{}' from metadata not found in counts header of {}",
+                        m.sample, path
+                    ));
+                }
+            },
+        };
+        if let Some(&prev) = used_cols.get(&col_idx) {
+            return Err(format!(
+                "Metadata samples '{}' and '{}' map to the same counts column '{}' in {}",
+                prev, m.sample, header_cols[col_idx], path
+            ));
+        }
+        used_cols.insert(col_idx, m.sample.as_str());
         sample_col_indices.push(col_idx);
         sample_names.push(m.sample.clone());
     }
@@ -358,6 +406,13 @@ pub fn parse_counts(path: &str, meta: &[SampleMeta]) -> Result<CountMatrix, Stri
                     cidx + 1
                 )
             })?;
+            if !val.is_finite() {
+                return Err(format!(
+                    "Non-finite count '{}' at line {row_num} col {} in {path}",
+                    fields[cidx],
+                    cidx + 1
+                ));
+            }
             counts.push(val.max(0.0));
         }
     }
@@ -385,6 +440,13 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
         return Err(format!(
             "Invalid --contrast '{contrast}'; treat and control must be non-empty and distinct"
         ));
+    }
+
+    let mut seen_meta_samples = fx_hashset_with_capacity(meta.len());
+    for m in meta {
+        if !seen_meta_samples.insert(m.sample.as_str()) {
+            return Err(format!("Duplicate sample ID '{}' in metadata", m.sample));
+        }
     }
 
     let mut cond_list = vec![control_name.clone(), treat_name.clone()];
@@ -415,9 +477,16 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
 
     let n_samples = meta.len();
 
-    // Collect distinct batch levels if present across all samples.
+    // Collect distinct batch levels if present; reject partial batch annotations.
     let mut batch_levels: Vec<String> = Vec::new();
+    let has_any_batch = meta.iter().any(|m| m.batch.is_some());
     let has_all_batch = meta.iter().all(|m| m.batch.is_some());
+    if has_any_batch && !has_all_batch {
+        return Err(
+            "Incomplete batch metadata: batch must be specified for either all samples or none"
+                .to_string(),
+        );
+    }
     if has_all_batch {
         for m in meta {
             if let Some(ref b) = m.batch {
@@ -428,7 +497,7 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
         }
     }
 
-    // Build condition columns first, then add each non-collinear batch indicator column.
+    // Build condition columns and supplied batch indicator columns to verify estimability and df.
     let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n_conditions + batch_levels.len());
     for c in 0..n_conditions {
         let mut col = vec![0.0; n_samples];
@@ -440,7 +509,7 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
         cols.push(col);
     }
 
-    let mut n_batches_used = 0usize;
+    let mut batch_cols: Vec<Vec<f64>> = Vec::new();
     if batch_levels.len() >= 2 {
         for b_lvl in batch_levels.iter().skip(1) {
             let mut candidate = vec![0.0; n_samples];
@@ -449,20 +518,48 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
                     candidate[i] = 1.0;
                 }
             }
-            cols.push(candidate);
-            let p_try = cols.len();
-            if p_try < n_samples && is_full_rank(&cols, n_samples) {
-                n_batches_used += 1;
-            } else {
-                cols.pop();
-            }
+            batch_cols.push(candidate);
+        }
+    }
+
+    let mut full_supplied: Vec<Vec<f64>> = cols.clone();
+    full_supplied.extend(batch_cols.iter().cloned());
+
+    let mut null_supplied: Vec<Vec<f64>> = Vec::with_capacity(full_supplied.len().saturating_sub(1));
+    let merged_ct: Vec<f64> = (0..n_samples).map(|i| cols[0][i] + cols[1][i]).collect();
+    null_supplied.push(merged_ct);
+    for col in cols.iter().skip(2) {
+        null_supplied.push(col.clone());
+    }
+    null_supplied.extend(batch_cols.iter().cloned());
+
+    let rank_full = matrix_rank(&full_supplied);
+    let rank_null = matrix_rank(&null_supplied);
+    if rank_full <= rank_null {
+        return Err(format!(
+            "Contrast '{treat_name}:{control_name}' is not estimable in the supplied design (confounded with batch)"
+        ));
+    }
+    if n_samples <= rank_full {
+        return Err(format!(
+            "Design is saturated with 0 residual degrees of freedom ({n_samples} samples for {rank_full} estimable parameters); replicates are required"
+        ));
+    }
+
+    let mut n_batches_used = 0usize;
+    for candidate in batch_cols {
+        cols.push(candidate);
+        if is_full_rank(&cols, n_samples) {
+            n_batches_used += 1;
+        } else {
+            cols.pop();
         }
     }
 
     let n_params = cols.len();
-    if n_samples < n_params {
+    if n_samples <= n_params {
         return Err(format!(
-            "Not enough samples ({n_samples}) for design with {n_params} parameters"
+            "Design has 0 residual degrees of freedom ({n_samples} samples for {n_params} parameters); replicates are required"
         ));
     }
 
@@ -506,6 +603,34 @@ pub fn build_design(meta: &[SampleMeta], contrast: &str) -> Result<Design, Strin
     })
 }
 
+fn matrix_rank(cols: &[Vec<f64>]) -> usize {
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+    for col in cols {
+        let mut v = col.clone();
+        let orig_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if orig_norm <= 1e-12 {
+            continue;
+        }
+        for _ in 0..2 {
+            for b in &basis {
+                let dot: f64 = v.iter().zip(b.iter()).map(|(a, b)| a * b).sum();
+                for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                    *vi -= dot * bi;
+                }
+            }
+        }
+        let rem_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if rem_norm > 1e-8 * orig_norm {
+            let inv = 1.0 / rem_norm;
+            for vi in &mut v {
+                *vi *= inv;
+            }
+            basis.push(v);
+        }
+    }
+    basis.len()
+}
+
 fn is_full_rank(cols: &[Vec<f64>], n: usize) -> bool {
     let p = cols.len();
     let mut xtx = vec![0.0; p * p];
@@ -536,12 +661,29 @@ fn is_full_rank(cols: &[Vec<f64>], n: usize) -> bool {
 /// Computes per-gene geometric means across samples where all counts are positive
 /// (falling back to positive-count geometric means on sparse matrices), takes the
 /// per-sample median ratio `K_ij / gm_i`, and scales so the geometric mean of size factors is 1.
-pub fn estimate_size_factors(counts: &[f64], n_genes: usize, n_samples: usize) -> Vec<f64> {
+/// Returns an error naming any sample with no estimable normalization factor.
+pub fn estimate_size_factors(counts: &[f64], n_genes: usize, n_samples: usize) -> Result<Vec<f64>, String> {
+    estimate_size_factors_named(counts, n_genes, n_samples, None)
+}
+
+/// Named variant of `estimate_size_factors` that includes sample IDs in error diagnostics.
+pub fn estimate_size_factors_named(
+    counts: &[f64],
+    n_genes: usize,
+    n_samples: usize,
+    sample_names: Option<&[String]>,
+) -> Result<Vec<f64>, String> {
     if n_samples == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let sample_label = |s: usize| -> String {
+        sample_names
+            .and_then(|names| names.get(s))
+            .cloned()
+            .unwrap_or_else(|| format!("sample_{s}"))
+    };
     if n_genes == 0 {
-        return vec![1.0; n_samples];
+        return Err("Cannot estimate normalization factors: count matrix has 0 genes".to_string());
     }
 
     // Primary DESeq2 pass: genes with strictly positive counts in every sample.
@@ -583,45 +725,51 @@ pub fn estimate_size_factors(counts: &[f64], n_genes: usize, n_samples: usize) -
         }
     }
 
-    let mut sf = vec![1.0; n_samples];
-    if !log_gms.is_empty() {
-        let mut ratios = Vec::with_capacity(log_gms.len());
-        for s in 0..n_samples {
-            ratios.clear();
-            for &(g, lgm) in &log_gms {
-                let k = counts[g * n_samples + s];
-                if k > 0.0 {
-                    ratios.push(k.ln() - lgm);
-                }
-            }
-            if !ratios.is_empty() {
-                sf[s] = median_in_place(&mut ratios).exp();
-            }
-        }
-    } else {
-        // Total-count fallback for completely degenerate matrices.
-        let mut totals = vec![0.0; n_samples];
-        for g in 0..n_genes {
-            let row = &counts[g * n_samples..(g + 1) * n_samples];
-            for s in 0..n_samples {
-                totals[s] += row[s];
+    if log_gms.is_empty() {
+        let all_names: Vec<String> = (0..n_samples).map(sample_label).collect();
+        return Err(format!(
+            "Cannot estimate normalization factors: all samples have zero counts ({})",
+            all_names.join(", ")
+        ));
+    }
+
+    let mut sf = vec![0.0; n_samples];
+    let mut missing_samples: Vec<String> = Vec::new();
+    let mut ratios = Vec::with_capacity(log_gms.len());
+    for s in 0..n_samples {
+        ratios.clear();
+        for &(g, lgm) in &log_gms {
+            let k = counts[g * n_samples + s];
+            if k > 0.0 {
+                ratios.push(k.ln() - lgm);
             }
         }
-        let mean_tot: f64 = totals.iter().sum::<f64>() / (n_samples as f64);
-        if mean_tot > 0.0 {
-            for s in 0..n_samples {
-                sf[s] = (totals[s] / mean_tot).max(1e-6);
+        if ratios.is_empty() {
+            missing_samples.push(sample_label(s));
+        } else {
+            let factor = median_in_place(&mut ratios).exp();
+            if !factor.is_finite() || factor <= 0.0 {
+                missing_samples.push(sample_label(s));
+            } else {
+                sf[s] = factor;
             }
         }
     }
 
+    if !missing_samples.is_empty() {
+        return Err(format!(
+            "Cannot estimate normalization factors: sample(s) have no positive counts/ratios: {}",
+            missing_samples.join(", ")
+        ));
+    }
+
     // Normalize size factors so their geometric mean equals 1.0.
-    let log_mean: f64 = sf.iter().map(|v| v.max(1e-12).ln()).sum::<f64>() / (n_samples as f64);
+    let log_mean: f64 = sf.iter().map(|v| v.ln()).sum::<f64>() / (n_samples as f64);
     let scale = (-log_mean).exp();
     for v in &mut sf {
-        *v = (*v * scale).max(1e-12);
+        *v *= scale;
     }
-    sf
+    Ok(sf)
 }
 
 /// Negative binomial unit deviance contribution for a single observation.
@@ -1283,10 +1431,17 @@ pub fn run_de_core(
     lfc_thresh: f64,
     threads: usize,
     method: DeMethod,
-) -> (Vec<GeneDeResult>, DeModelStats) {
+) -> Result<(Vec<GeneDeResult>, DeModelStats), String> {
+    if design.n_samples <= design.n_params {
+        return Err(format!(
+            "Design has 0 residual degrees of freedom ({} samples for {} parameters); replicates are required",
+            design.n_samples, design.n_params
+        ));
+    }
     let n_genes = matrix.n_genes();
     let n_samples = matrix.n_samples();
-    let size_factors = estimate_size_factors(&matrix.counts, n_genes, n_samples);
+    let size_factors =
+        estimate_size_factors_named(&matrix.counts, n_genes, n_samples, Some(&matrix.sample_names))?;
     let log_sf: Vec<f64> = size_factors.iter().map(|s| s.ln()).collect();
 
     // Identify tested genes passing `--min-count`.
@@ -1423,7 +1578,7 @@ pub fn run_de_core(
         n_filtered: n_genes - n_tested,
     };
 
-    (results, stats)
+    Ok((results, stats))
 }
 
 /// Negative Binomial Quasi-Likelihood GLM + Cox-Reid APL + Mean-Dispersion Trend + Smyth EB.
@@ -2434,7 +2589,7 @@ pub fn run_de(cfg: &DeConfig) -> Result<DeModelStats, String> {
         cfg.lfc_thresh,
         cfg.threads,
         cfg.method,
-    );
+    )?;
 
     write_de_results(&cfg.output_path, &results)?;
 
@@ -2669,7 +2824,7 @@ mod tests {
             }
         }
 
-        let est = estimate_size_factors(&counts, n_genes, n_samples);
+        let est = estimate_size_factors(&counts, n_genes, n_samples).unwrap();
         for s in 0..n_samples {
             let rel_err = (est[s] - true_sf[s]).abs() / true_sf[s];
             assert!(
@@ -2727,7 +2882,7 @@ mod tests {
                 sample_names: sample_names.clone(),
                 counts,
             };
-            let (results, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl);
+            let (results, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl).unwrap();
             let mut scores = Vec::with_capacity(n_genes);
             let mut labels = Vec::with_capacity(n_genes);
             let mut called = 0usize;
@@ -2819,7 +2974,7 @@ mod tests {
             sample_names: meta.iter().map(|m| m.sample.clone()).collect(),
             counts,
         };
-        let (res, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl);
+        let (res, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl).unwrap();
         let mut scores = Vec::new();
         let mut labels = Vec::new();
         let mut tp = 0usize;
@@ -2877,7 +3032,7 @@ mod tests {
             counts,
         };
 
-        let (results, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl);
+        let (results, stats) = run_de_core(&matrix, &design, 10.0, 0.05, 0.0, 2, DeMethod::NbQl).unwrap();
         let fp = results
             .iter()
             .filter(|r| r.tested && r.padj.unwrap_or(1.0) <= 0.05)
@@ -2931,10 +3086,10 @@ mod tests {
             counts,
         };
 
-        let (res_nb, stats_nb) = run_de_core(&matrix, &design, 10.0, 0.05, 1.0, 2, DeMethod::NbQl);
+        let (res_nb, stats_nb) = run_de_core(&matrix, &design, 10.0, 0.05, 1.0, 2, DeMethod::NbQl).unwrap();
         assert!(stats_nb.n_up >= 38 && stats_nb.n_down == 0, "nb-ql batch: up={} down={}", stats_nb.n_up, stats_nb.n_down);
 
-        let (res_voom, stats_voom) = run_de_core(&matrix, &design, 10.0, 0.05, 1.0, 2, DeMethod::Voom);
+        let (res_voom, stats_voom) = run_de_core(&matrix, &design, 10.0, 0.05, 1.0, 2, DeMethod::Voom).unwrap();
         assert!(stats_voom.n_up >= 38 && stats_voom.n_down == 0, "voom batch: up={} down={}", stats_voom.n_up, stats_voom.n_down);
         let _ = res_voom;
 
@@ -3005,7 +3160,7 @@ mod tests {
             0.0,  0.0,  0.0,  0.0,  0.0,  0.0, // all zero
         ];
         let n_genes = counts.len() / n_samples;
-        let sf = estimate_size_factors(&counts, n_genes, n_samples);
+        let sf = estimate_size_factors(&counts, n_genes, n_samples).unwrap();
 
         // Reference DESeq2 `poscounts` formula: geoMeanNZ(row) = exp(sum(log(x[x>0])) / n_samples).
         let mut ref_lgm = Vec::new();
@@ -3041,5 +3196,72 @@ mod tests {
                 ref_sf[s]
             );
         }
+    }
+
+    #[test]
+    fn test_rejects_saturated_confounded_duplicate_and_empty_samples() {
+        // 1. Saturated 2-sample design (0 residual df) is rejected.
+        let sat_meta = vec![
+            SampleMeta { sample: "s1".into(), condition: "A".into(), batch: None },
+            SampleMeta { sample: "s2".into(), condition: "B".into(), batch: None },
+        ];
+        assert!(build_design(&sat_meta, "B:A").is_err());
+
+        // 2. Confounded batch design (A,A,B,B with batches x,x,y,y) is rejected.
+        let conf_meta = vec![
+            SampleMeta { sample: "s1".into(), condition: "A".into(), batch: Some("x".into()) },
+            SampleMeta { sample: "s2".into(), condition: "A".into(), batch: Some("x".into()) },
+            SampleMeta { sample: "s3".into(), condition: "B".into(), batch: Some("y".into()) },
+            SampleMeta { sample: "s4".into(), condition: "B".into(), batch: Some("y".into()) },
+        ];
+        let conf_err = build_design(&conf_meta, "B:A").unwrap_err();
+        assert!(conf_err.contains("confounded") || conf_err.contains("estimable"), "{conf_err}");
+
+        // 3. Duplicate metadata sample IDs and filename alias collisions are rejected.
+        let dir = std::env::temp_dir().join(format!("diffexpr_rs_test_dup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dup_meta = dir.join("dup_meta.tsv");
+        std::fs::write(&dup_meta, "sample\tcondition\ns1\tA\ns1\tA\ns2\tB\ns2\tB\n").unwrap();
+        assert!(parse_metadata(dup_meta.to_str().unwrap()).is_err());
+
+        let alias_counts = dir.join("alias_counts.tsv");
+        std::fs::write(
+            &alias_counts,
+            "gene_id\t/bam/s1.bam\t/bam/s2.bam\ng1\t100\t200\n",
+        )
+        .unwrap();
+        let alias_meta = vec![
+            SampleMeta { sample: "s1".into(), condition: "A".into(), batch: None },
+            SampleMeta { sample: "/bam/s1.bam".into(), condition: "A".into(), batch: None },
+            SampleMeta { sample: "s2".into(), condition: "B".into(), batch: None },
+            SampleMeta { sample: "s2.bam".into(), condition: "B".into(), batch: None },
+        ];
+        assert!(parse_counts(alias_counts.to_str().unwrap(), &alias_meta).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Empty samples with no positive ratios are rejected and named in the error.
+        let meta4 = vec![
+            SampleMeta { sample: "a1".into(), condition: "A".into(), batch: None },
+            SampleMeta { sample: "a2".into(), condition: "A".into(), batch: None },
+            SampleMeta { sample: "b1".into(), condition: "B".into(), batch: None },
+            SampleMeta { sample: "b2".into(), condition: "B".into(), batch: None },
+        ];
+        let design4 = build_design(&meta4, "B:A").unwrap();
+        let mut counts = Vec::with_capacity(20 * 4);
+        for _ in 0..20 {
+            counts.extend_from_slice(&[0.0, 0.0, 100.0, 100.0]);
+        }
+        let mat4 = CountMatrix {
+            gene_ids: (0..20).map(|i| format!("row{i}")).collect(),
+            gene_contigs: Vec::new(),
+            sample_names: meta4.iter().map(|m| m.sample.clone()).collect(),
+            counts,
+        };
+        let err_nb = run_de_core(&mat4, &design4, 10.0, 0.05, 1.0, 1, DeMethod::NbQl).unwrap_err();
+        assert!(err_nb.contains("a1") && err_nb.contains("a2"), "{err_nb}");
+        let err_voom = run_de_core(&mat4, &design4, 10.0, 0.05, 1.0, 1, DeMethod::Voom).unwrap_err();
+        assert!(err_voom.contains("a1") && err_voom.contains("a2"), "{err_voom}");
     }
 }

@@ -1228,4 +1228,130 @@ mod tests {
             openness.heaps_alpha
         );
     }
+
+    #[test]
+    fn test_paralog_split_preserves_exact_matches_under_reversed_copy_order() {
+        let make_gene = |gid: usize, genome_id: usize, pos: usize, aa: &[u8]| io::Gene {
+            global_id: gid,
+            genome_id,
+            contig_id: "c1".to_string(),
+            contig_gene_idx: pos,
+            start: pos * 100 + 1,
+            end: pos * 100 + 50,
+            strand: 1,
+            locus_tag: format!("L{gid}"),
+            gene_name: String::new(),
+            product: String::new(),
+            aa: aa.to_vec(),
+        };
+
+        let genomes = vec![
+            io::Genome {
+                id: 0,
+                name: "G0".to_string(),
+                source_path: PathBuf::new(),
+                genes: Vec::new(),
+                contigs: vec![("c1".to_string(), vec![0, 1, 2])],
+            },
+            io::Genome {
+                id: 1,
+                name: "G1".to_string(),
+                source_path: PathBuf::new(),
+                genes: Vec::new(),
+                contigs: vec![("c1".to_string(), vec![3, 4, 5])],
+            },
+        ];
+        let genes = vec![
+            make_gene(0, 0, 0, &[0]),
+            make_gene(1, 0, 1, &[1]),
+            make_gene(2, 0, 2, &[2]),
+            make_gene(3, 1, 0, &[0]),
+            make_gene(4, 1, 1, &[2]),
+            make_gene(5, 1, 2, &[1]),
+        ];
+        let clusters = vec![
+            cluster::GeneCluster {
+                id: 0,
+                name: "anchor".to_string(),
+                annotation: String::new(),
+                members: vec![0, 3],
+                rep_gene_id: 0,
+            },
+            cluster::GeneCluster {
+                id: 1,
+                name: "paralog".to_string(),
+                annotation: String::new(),
+                members: vec![1, 2, 4, 5],
+                rep_gene_id: 1,
+            },
+        ];
+        let gene_to_cluster = vec![0, 1, 1, 0, 1, 1];
+
+        let split = split_paralogs_by_synteny(&genomes, &genes, &clusters, &gene_to_cluster);
+        let mut member_sets: Vec<Vec<usize>> = split
+            .clusters
+            .iter()
+            .map(|c| {
+                let mut m = c.members.clone();
+                m.sort_unstable();
+                m
+            })
+            .collect();
+        member_sets.sort();
+        assert_eq!(member_sets, vec![vec![0, 3], vec![1, 5], vec![2, 4]]);
+    }
+
+    #[test]
+    fn test_cluster_ids_deterministic_on_tied_singletons() {
+        let genes = vec![
+            io::Gene {
+                global_id: 0,
+                genome_id: 0,
+                contig_id: "c1".to_string(),
+                contig_gene_idx: 0,
+                start: 1,
+                end: 30,
+                strand: 1,
+                locus_tag: "SAME".to_string(),
+                gene_name: String::new(),
+                product: String::new(),
+                aa: vec![b'A'],
+            },
+            io::Gene {
+                global_id: 1,
+                genome_id: 1,
+                contig_id: "c1".to_string(),
+                contig_gene_idx: 0,
+                start: 1,
+                end: 30,
+                strand: 1,
+                locus_tag: "SAME".to_string(),
+                gene_name: String::new(),
+                product: String::new(),
+                aa: vec![b'C'],
+            },
+        ];
+        let baseline = cluster_proteins(&genes, 0.95, 0.80, 1).gene_to_cluster;
+        for _ in 0..20 {
+            let cur = cluster_proteins(&genes, 0.95, 0.80, 1).gene_to_cluster;
+            assert_eq!(cur, baseline, "cluster IDs must be invariant across runs");
+        }
+    }
+
+    #[test]
+    fn test_deduplicate_cluster_name_avoids_suffix_collisions() {
+        let mut used = std::collections::HashMap::new();
+        let out1: Vec<String> = ["a", "a", "a_2"]
+            .iter()
+            .map(|s| cluster::deduplicate_cluster_name(s, &mut used))
+            .collect();
+        assert_eq!(out1, vec!["a", "a_2", "a_2_2"]);
+
+        let mut used2 = std::collections::HashMap::new();
+        let out2: Vec<String> = ["a_2", "a", "a"]
+            .iter()
+            .map(|s| cluster::deduplicate_cluster_name(s, &mut used2))
+            .collect();
+        assert_eq!(out2, vec!["a_2", "a", "a_3"]);
+    }
 }

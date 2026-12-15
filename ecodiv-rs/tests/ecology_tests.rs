@@ -871,3 +871,60 @@ fn test_mann_whitney_exact_small_sample_pvalues() {
     // Verify against exact C(12,6) = 924: 2 * pwilcox(14, 6, 6) = 2 * 272 / 924 = 0.58874458874...
     assert!((p6 - 544.0 / 924.0).abs() < 1e-12, "6v6 exact p mismatch: got {p6}");
 }
+
+#[test]
+fn test_permanova_nan_rejection_scale_invariance_and_infinite_dispersion_ties() {
+    let make_abs_dist = |vals: &[f64], scale: f64| -> DistanceMatrix {
+        let n = vals.len();
+        let samples = (0..n).map(|i| format!("id{i}")).collect();
+        let mut values = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                values[i * n + j] = scale * (vals[i] - vals[j]).abs();
+            }
+        }
+        DistanceMatrix { samples, values }
+    };
+
+    // 1. Scale invariance across 1e-8 rescaling.
+    let vals8: Vec<f64> = (0..8).map(|i| i as f64).collect();
+    let groups8: Vec<String> = (0..8).map(|i| if i < 4 { "0".into() } else { "1".into() }).collect();
+    let dm_unit = make_abs_dist(&vals8, 1.0);
+    let dm_scaled = make_abs_dist(&vals8, 1e-8);
+    let r_unit = run_permanova(&dm_unit, &groups8, None, 9999, 42, BetadisperCenter::SpatialMedian, 1).unwrap();
+    let r_scaled = run_permanova(&dm_scaled, &groups8, None, 9999, 42, BetadisperCenter::SpatialMedian, 1).unwrap();
+    assert!((r_unit.pseudo_f - r_scaled.pseudo_f).abs() < 1e-9);
+    assert!((r_unit.r_squared - r_scaled.r_squared).abs() < 1e-12);
+    assert_eq!(r_unit.n_perm_ge_obs, r_scaled.n_perm_ge_obs);
+    assert_eq!(r_unit.p_value.to_bits(), r_scaled.p_value.to_bits());
+    assert_eq!(
+        r_unit.betadisper_p_perm.to_bits(),
+        r_scaled.betadisper_p_perm.to_bits()
+    );
+    assert_eq!(r_unit.diagnostic, r_scaled.diagnostic);
+
+    // 2. Non-finite distances are rejected both at TSV parse and in `run_permanova`.
+    let mut dm_nan = dm_unit.clone();
+    dm_nan.values[1] = f64::NAN;
+    dm_nan.values[8] = f64::NAN;
+    assert!(run_permanova(&dm_nan, &groups8, None, 999, 42, BetadisperCenter::SpatialMedian, 1).is_err());
+
+    let dir = temp_test_dir("nan_dist");
+    let nan_path = dir.join("nan.tsv");
+    fs::write(&nan_path, "sample\ta\tb\na\t0\tNaN\nb\tNaN\t0\n").unwrap();
+    assert!(DistanceMatrix::from_tsv(&nan_path).is_err());
+    let _ = fs::remove_dir_all(&dir);
+
+    // 3. Infinite observed betadisper F counts exact infinite ties (exact tail 2/6 = 1/3).
+    let dm_disp = make_abs_dist(&[0.0, 1.0, 3.0, 5.0], 1.0);
+    let groups4: Vec<String> = vec!["0".into(), "0".into(), "1".into(), "1".into()];
+    let r_disp = run_permanova(&dm_disp, &groups4, None, 9999, 42, BetadisperCenter::SpatialMedian, 1).unwrap();
+    assert!(r_disp.betadisper_f.is_infinite() && r_disp.betadisper_f.is_sign_positive());
+    assert!(
+        (r_disp.betadisper_p_perm - (1.0 / 3.0)).abs() < 0.02,
+        "expected betadisper_p_perm near 1/3, got {}",
+        r_disp.betadisper_p_perm
+    );
+    assert_eq!(r_disp.betadisper_p_anova, 0.0);
+    assert_eq!(r_disp.diagnostic, "no_significant_difference");
+}

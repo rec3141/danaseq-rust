@@ -621,20 +621,23 @@ pub fn append_depths_with_stats<P: AsRef<Path>>(
         return Err("depths file must have at least 2 tab-separated columns".into());
     }
 
+    let path_display = path.as_ref().display().to_string();
     let n_depth_cols = depth_cols.len();
     let mut map: HashMap<String, Vec<f64>> = HashMap::new();
 
     if !is_header {
-        parse_depth_line(&header, &depth_cols, &mut map);
+        parse_depth_line(&header, &depth_cols, 1, &path_display, &mut map)?;
     }
+    let mut line_num = 1usize;
     for line_res in lines {
+        line_num += 1;
         let line = line_res.map_err(|e| format!("depths read error: {e}"))?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        parse_depth_line(&cols, &depth_cols, &mut map);
+        parse_depth_line(&cols, &depth_cols, line_num, &path_display, &mut map)?;
     }
 
     // Compute average per-column standard deviation of existing features for balanced scaling.
@@ -726,24 +729,55 @@ pub fn append_depths_with_stats<P: AsRef<Path>>(
     })
 }
 
-fn parse_depth_line(cols: &[&str], depth_cols: &[usize], map: &mut HashMap<String, Vec<f64>>) {
+fn parse_depth_line(
+    cols: &[&str],
+    depth_cols: &[usize],
+    line_num: usize,
+    path_display: &str,
+    map: &mut HashMap<String, Vec<f64>>,
+) -> Result<(), String> {
     if cols.is_empty() {
-        return;
+        return Ok(());
     }
     let key = cols[0].trim();
     if key.is_empty() {
-        return;
+        return Ok(());
     }
     let mut vals = Vec::with_capacity(depth_cols.len());
     for &idx in depth_cols {
-        let v = cols
+        let raw = cols
             .get(idx)
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
+            .ok_or_else(|| {
+                format!(
+                    "missing depth column {} at line {} in '{}'",
+                    idx + 1,
+                    line_num,
+                    path_display
+                )
+            })?
+            .trim();
+        let v = raw.parse::<f64>().map_err(|_| {
+            format!(
+                "invalid depth value '{}' at line {} column {} in '{}'",
+                raw,
+                line_num,
+                idx + 1,
+                path_display
+            )
+        })?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!(
+                "non-finite or negative depth value '{}' at line {} column {} in '{}'",
+                raw,
+                line_num,
+                idx + 1,
+                path_display
+            ));
+        }
         vals.push(v);
     }
     map.insert(key.to_string(), vals);
+    Ok(())
 }
 
 /// Writes an embedding table with columns: `id contig_id start end length_bp gc x y`.

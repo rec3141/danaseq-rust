@@ -376,7 +376,7 @@ pub fn cluster_proteins(
             .extend_from_slice(&uniq_members[u as usize]);
     }
 
-    // Sort clusters deterministically by `(member_count desc, rep_len desc, rep_locus_tag asc)`.
+    // Sort clusters deterministically by `(member_count desc, rep_len desc, rep_locus_tag asc, rep_uid asc)`.
     let mut raw_clusters: Vec<(u32, Vec<usize>)> = root_to_members.into_iter().collect();
     for (_, mems) in &mut raw_clusters {
         mems.sort_unstable();
@@ -386,6 +386,7 @@ pub fn cluster_proteins(
             .cmp(&a.1.len())
             .then_with(|| uniq_seqs[b.0 as usize].len().cmp(&uniq_seqs[a.0 as usize].len()))
             .then_with(|| genes[a.1[0]].locus_tag.cmp(&genes[b.1[0]].locus_tag))
+            .then_with(|| a.0.cmp(&b.0))
     });
 
     let mut clusters = Vec::with_capacity(raw_clusters.len());
@@ -451,13 +452,21 @@ pub fn pick_cluster_name_and_annotation(
     (name, annotation)
 }
 
-/// Ensures every cluster name is unique across the pangenome.
+/// Ensures every emitted cluster name is unique across the pangenome, reserving both
+/// base names and suffixed names so generated suffixes cannot collide with literal names.
 pub fn deduplicate_cluster_name(base: &str, used: &mut HashMap<String, usize>) -> String {
-    let cnt = used.entry(base.to_string()).or_insert(0);
-    *cnt += 1;
-    if *cnt == 1 {
-        base.to_string()
-    } else {
-        format!("{}_{}", base, *cnt)
+    if !used.contains_key(base) {
+        used.insert(base.to_string(), 1);
+        return base.to_string();
+    }
+    let mut suffix = used.get(base).copied().unwrap_or(1) + 1;
+    loop {
+        let candidate = format!("{}_{}", base, suffix);
+        if !used.contains_key(&candidate) {
+            used.insert(base.to_string(), suffix);
+            used.insert(candidate.clone(), 1);
+            return candidate;
+        }
+        suffix += 1;
     }
 }

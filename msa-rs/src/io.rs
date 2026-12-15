@@ -1,6 +1,6 @@
 //! FASTA I/O with native `libz` gzip streaming and alphabet auto-detection.
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -13,6 +13,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzwrite(file: *mut c_void, buf: *const c_void, len: c_uint) -> c_int;
+    fn gzflush(file: *mut c_void, flush: c_int) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
     fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
@@ -112,6 +113,35 @@ impl GzWriter {
         }
         Ok(Self { handle })
     }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::new(io::ErrorKind::Other, format!("zlib error ({errnum}): {msg}"))
+    }
+
+    /// Explicitly close the gzip stream and propagate any flush or close error.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            let rc = unsafe { gzclose(h) };
+            if rc != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("gzclose failed with status {rc}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Write for GzWriter {
@@ -119,17 +149,32 @@ impl Write for GzWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        if self.handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gzip writer is already closed",
+            ));
+        }
         let len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzwrite(self.handle, buf.as_ptr() as *const c_void, len) };
         if n <= 0 {
-            Err(io::Error::new(io::ErrorKind::Other, "gzwrite error"))
+            Err(self.last_gz_error())
         } else {
             Ok(n as usize)
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        if self.handle.is_null() {
+            return Ok(());
+        }
+        // Z_SYNC_FLUSH (2) pushes pending compressed output to the OS descriptor so errors surface on flush.
+        let rc = unsafe { gzflush(self.handle, 2) };
+        if rc != 0 {
+            Err(self.last_gz_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -249,7 +294,9 @@ pub fn write_aligned_fasta(
     if is_gz {
         let mut w = BufWriter::with_capacity(256 * 1024, GzWriter::create(path)?);
         write_aligned_to_writer(&mut w, headers, aligned_seqs, wrap)?;
-        w.flush()
+        w.flush()?;
+        let gz = w.into_inner().map_err(|e| e.into_error())?;
+        gz.finish()
     } else {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

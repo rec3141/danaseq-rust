@@ -685,3 +685,51 @@ fn protein_wag_and_scoredist_and_genome_mash_calibration() {
         d01
     );
 }
+
+#[test]
+fn square_two_label_numeric_labels_and_incomplete_pairwise_rejection() {
+    let dir = std::env::temp_dir().join(format!("phylotree_rs_test_4b_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Two-label square TSV with header must not be misread as 3-column pairwise.
+    let sq2 = dir.join("sq2.tsv");
+    std::fs::write(&sq2, "taxon\tA\tB\nA\t0\t2\nB\t2\t0\n").unwrap();
+    let dm2 = DistanceMatrix::read_auto(&sq2).unwrap();
+    assert_eq!(dm2.names, vec!["A", "B"]);
+    assert!((dm2.get(0, 1) - 2.0).abs() < 1e-12);
+
+    // 2. Headerless two-label square TSV is also recognized cleanly.
+    let sq2_nohdr = dir.join("sq2_nohdr.tsv");
+    std::fs::write(&sq2_nohdr, "A\t0\t2\nB\t2\t0\n").unwrap();
+    let dm2_nh = DistanceMatrix::read_auto(&sq2_nohdr).unwrap();
+    assert_eq!(dm2_nh.names, vec!["A", "B"]);
+    assert!((dm2_nh.get(0, 1) - 2.0).abs() < 1e-12);
+
+    // 3. Three-label square TSV with purely numeric taxon labels parses cleanly.
+    let sq_num = dir.join("sq_num.tsv");
+    std::fs::write(
+        &sq_num,
+        "taxon\t1\t2\t3\n1\t0\t0.1\t0.4\n2\t0.1\t0\t0.5\n3\t0.4\t0.5\t0\n",
+    )
+    .unwrap();
+    let dm_num = DistanceMatrix::read_auto(&sq_num).unwrap();
+    assert_eq!(dm_num.names, vec!["1", "2", "3"]);
+    assert!((dm_num.get(0, 2) - 0.4).abs() < 1e-12);
+    assert!((dm_num.get(1, 2) - 0.5).abs() < 1e-12);
+
+    // 4. Complete 3-column pairwise TSV succeeds.
+    let pw_ok = dir.join("pw_ok.tsv");
+    std::fs::write(&pw_ok, "a\tb\td\nA\tB\t99\nB\tC\t100\nA\tC\t150\n").unwrap();
+    let dm_ok = DistanceMatrix::read_auto(&pw_ok).unwrap();
+    assert_eq!(dm_ok.names, vec!["A", "B", "C"]);
+    assert!((dm_ok.get(0, 2) - 150.0).abs() < 1e-12);
+
+    // 5. Incomplete 3-column pairwise TSV is rejected instead of silently filling 1.0.
+    let pw_inc = dir.join("pw_inc.tsv");
+    std::fs::write(&pw_inc, "a\tb\td\nA\tB\t99\nB\tC\t100\n").unwrap();
+    let err = DistanceMatrix::read_auto(&pw_inc).unwrap_err();
+    assert!(err.contains("incomplete") && err.contains("A") && err.contains("C"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -302,11 +302,11 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
 /// F-distribution upper-tail p-value `P(F_{df1, df2} >= f)`.
 #[inline]
 pub fn f_sf(f: f64, df1: f64, df2: f64) -> f64 {
-    if !f.is_finite() || f <= 0.0 {
+    if df1 <= 0.0 || df2 <= 0.0 || f.is_nan() || f <= 0.0 {
         return 1.0;
     }
-    if df1 <= 0.0 || df2 <= 0.0 {
-        return 1.0;
+    if f.is_infinite() {
+        return 0.0;
     }
     let x = df2 / (df2 + df1 * f);
     betai(0.5 * df2, 0.5 * df1, x)

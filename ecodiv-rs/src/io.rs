@@ -82,6 +82,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzwrite(file: *mut c_void, buf: *const c_void, len: c_uint) -> c_int;
+    fn gzflush(file: *mut c_void, flush: c_int) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
     fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
@@ -205,12 +206,31 @@ impl GzWriter {
         };
         io::Error::other(format!("zlib error ({errnum}): {msg}"))
     }
+
+    /// Explicitly close the gzip stream and propagate any flush or close error.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            let rc = unsafe { gzclose(h) };
+            if rc != 0 {
+                return Err(io::Error::other(format!("gzclose failed with status {rc}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Write for GzWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if self.handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gzip writer is already closed",
+            ));
         }
         let chunk_len = buf.len().min(c_uint::MAX as usize) as c_uint;
         let ret = unsafe { gzwrite(self.handle, buf.as_ptr() as *const c_void, chunk_len) };
@@ -222,7 +242,16 @@ impl Write for GzWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        if self.handle.is_null() {
+            return Ok(());
+        }
+        // Z_SYNC_FLUSH (2) pushes pending compressed output to the OS descriptor so errors surface on flush.
+        let rc = unsafe { gzflush(self.handle, 2) };
+        if rc != 0 {
+            Err(self.last_gz_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -951,6 +980,17 @@ impl DistanceMatrix {
                             format!("invalid float '{}' in distance matrix", fields[j + 1]),
                         )
                     })?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-finite or negative distance '{}' at row '{}' column '{}'",
+                            fields[j + 1].trim(),
+                            row_label,
+                            cols[j]
+                        ),
+                    ));
+                }
                 values[r * n + j] = v;
             }
         }
