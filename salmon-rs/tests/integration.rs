@@ -1133,3 +1133,216 @@ fn test_single_end_fld_prior_and_vbem_per_nucleotide_prior() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_gff_disambiguated_id_preserves_source_contig_and_rejects_ambiguous_fallback() {
+    let dir = temp_dir("gff_source_contig");
+    let asm_fa = dir.join("blank.fa");
+    let seq = vec![b'N'; 40];
+    write_fasta(&asm_fa, &[("u", &seq), ("v", &seq)]);
+
+    let gff = dir.join("labels.gff");
+    fs::write(
+        &gff,
+        "u\ttest\tCDS\t1\t40\t.\t+\t0\tID=one;locus_tag=L\n\
+         v\ttest\tCDS\t1\t40\t.\t+\t0\tID=two;locus_tag=L\n",
+    )
+    .unwrap();
+    let bins = dir.join("bins.tsv");
+    fs::write(&bins, "u\tleft\nv\tright\n").unwrap();
+    let empty_fq = dir.join("empty.fq");
+    fs::write(&empty_fq, "").unwrap();
+
+    // Indexed with --gff: source contigs survive save/load and disambiguation (`L` -> u/left, `L#CDS#2` -> v/right).
+    let idx_path = dir.join("labels.sqi");
+    let (idx, _) = SqiIndex::build_from_fasta(&asm_fa, Some(&gff), "CDS", &IndexConfig::default())
+        .unwrap();
+    assert_eq!(idx.tx_names, vec!["L", "L#CDS#2"]);
+    assert_eq!(idx.tx_contigs, vec!["u", "v"]);
+    idx.save(&idx_path).unwrap();
+
+    let out_dir = dir.join("rowcount");
+    let summary = run_quant(&QuantConfig {
+        index_path: idx_path,
+        input: ReadInput::Single {
+            reads: empty_fq.clone(),
+        },
+        out_dir: out_dir.clone(),
+        libtype: LibType::U,
+        threads: 1,
+        max_frag_len: 1000,
+        allow_orphans: true,
+        em: EmConfig::default(),
+        bins_path: Some(bins.clone()),
+        gff_path: Some(gff.clone()),
+    })
+    .unwrap();
+    assert_eq!(summary.mag_rows, 2);
+
+    let mag_txt = fs::read_to_string(out_dir.join("mag_tpm.tsv")).unwrap();
+    assert!(mag_txt.contains("left\t1\t0\t"), "{mag_txt}");
+    assert!(mag_txt.contains("right\t1\t0\t"), "{mag_txt}");
+    assert!(!mag_txt.contains("unbinned"), "{mag_txt}");
+
+    // Indexed from a plain FASTA (no source contig metadata): ambiguous GFF lookup for `L` must error.
+    let plain_fa = dir.join("plain.fa");
+    write_fasta(&plain_fa, &[("L", &seq)]);
+    let plain_idx = dir.join("plain.sqi");
+    let (pidx, _) =
+        SqiIndex::build_from_fasta(&plain_fa, None, "CDS", &IndexConfig::default()).unwrap();
+    pidx.save(&plain_idx).unwrap();
+    let err = run_quant(&QuantConfig {
+        index_path: plain_idx,
+        input: ReadInput::Single { reads: empty_fq },
+        out_dir: dir.join("ambig_out"),
+        libtype: LibType::U,
+        threads: 1,
+        max_frag_len: 1000,
+        allow_orphans: true,
+        em: EmConfig::default(),
+        bins_path: Some(bins),
+        gff_path: Some(gff),
+    })
+    .unwrap_err();
+    assert!(err.contains("Ambiguous GFF3 contig association"), "{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_quant_rejects_non_finite_numeric_options() {
+    let dir = temp_dir("non_finite_opts");
+    let fa = dir.join("tx.fa");
+    write_fasta(&fa, &[("t1", &[b'A'; 40])]);
+    let idx_path = dir.join("tx.sqi");
+    let (idx, _) = SqiIndex::build_from_fasta(&fa, None, "CDS", &IndexConfig::default()).unwrap();
+    idx.save(&idx_path).unwrap();
+    let empty_fq = dir.join("empty.fq");
+    fs::write(&empty_fq, "").unwrap();
+
+    for bad_em in [
+        EmConfig {
+            fld_mean_prior: f64::INFINITY,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            fld_mean_prior: f64::NAN,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            fld_mean_prior: 0.0,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            fld_sd_prior: f64::INFINITY,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            fld_sd_prior: -1.0,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            tol: f64::NAN,
+            ..EmConfig::default()
+        },
+        EmConfig {
+            vb_prior: f64::INFINITY,
+            ..EmConfig::default()
+        },
+    ] {
+        let out_dir = dir.join("bad_out");
+        let err = run_quant(&QuantConfig {
+            index_path: idx_path.clone(),
+            input: ReadInput::Single {
+                reads: empty_fq.clone(),
+            },
+            out_dir: out_dir.clone(),
+            libtype: LibType::U,
+            threads: 1,
+            max_frag_len: 1000,
+            allow_orphans: true,
+            em: bad_em,
+            bins_path: None,
+            gff_path: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("Invalid"), "{err}");
+        assert!(!out_dir.join("meta_info.json").exists());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_quant_matrix_rejects_sample_and_output_collisions() {
+    let dir = temp_dir("matrix_collisions");
+    let a = dir.join("a").join("common").join("quant.sf");
+    let b = dir.join("b").join("common").join("quant.sf");
+    fs::create_dir_all(a.parent().unwrap()).unwrap();
+    fs::create_dir_all(b.parent().unwrap()).unwrap();
+    fs::write(&a, "Name\tLength\tEffectiveLength\tTPM\tNumReads\nr1\t4\t3\t42\t6\n").unwrap();
+    fs::write(&b, "Name\tLength\tEffectiveLength\tTPM\tNumReads\nr1\t4\t3\t42\t12\n").unwrap();
+
+    // Colliding inferred sample names (`common` vs `common`) must fail before writing.
+    let err_dup_inferred = run_quant_matrix(&MatrixConfig {
+        inputs: vec![a.clone(), b.clone()],
+        sample_names: Vec::new(),
+        out_dir: Some(dir.join("both")),
+        counts_out: None,
+        tpm_out: None,
+        round_counts: false,
+    })
+    .unwrap_err();
+    assert!(err_dup_inferred.contains("Duplicate sample column name"), "{err_dup_inferred}");
+    assert!(!dir.join("both").join("counts_matrix.tsv").exists());
+
+    // Explicit duplicate --samples must fail.
+    let err_dup_explicit = run_quant_matrix(&MatrixConfig {
+        inputs: vec![a.clone(), b.clone()],
+        sample_names: vec!["S1".into(), "S1".into()],
+        out_dir: Some(dir.join("dup_exp")),
+        counts_out: None,
+        tpm_out: None,
+        round_counts: false,
+    })
+    .unwrap_err();
+    assert!(err_dup_explicit.contains("Duplicate sample column name"), "{err_dup_explicit}");
+
+    // Identical --counts and --tpm destinations must fail without creating the file.
+    let shared_out = dir.join("out.tsv");
+    let err_same_out = run_quant_matrix(&MatrixConfig {
+        inputs: vec![a.clone()],
+        sample_names: Vec::new(),
+        out_dir: None,
+        counts_out: Some(shared_out.clone()),
+        tpm_out: Some(dir.join(".").join("out.tsv")),
+        round_counts: false,
+    })
+    .unwrap_err();
+    assert!(err_same_out.contains("same destination"), "{err_same_out}");
+    assert!(!shared_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gz_writer_finish_surfaces_dev_full_error() {
+    use salmon_rs::io::GzWriter;
+
+    let dir = temp_dir("gz_finish");
+    let ok_gz = dir.join("ok.gz");
+    let mut w = GzWriter::create(&ok_gz).unwrap();
+    w.write_all(b"salmon-rs-gz-finish-test").unwrap();
+    w.flush().unwrap();
+    w.finish().unwrap();
+
+    let dev_full = Path::new("/dev/full");
+    if dev_full.exists() {
+        let mut wf = GzWriter::create(dev_full).unwrap();
+        let _ = wf.write_all(b"example");
+        let _ = wf.flush();
+        assert!(wf.finish().is_err(), "GzWriter::finish must fail on /dev/full");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

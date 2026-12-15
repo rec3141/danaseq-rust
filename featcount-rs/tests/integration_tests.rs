@@ -893,3 +893,58 @@ fn test_multicontig_metafeature_and_empty_annotation_error() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_saf_mixed_strand_order_invariance_and_per_interval_metadata() {
+    let dir = temp_dir("saf_order_invariant");
+    let ab_saf = "GeneID\tChr\tStart\tEnd\tStrand\nf\tc1\t1\t4\t+\nf\tc2\t5\t8\t-\n";
+    let ba_saf = "GeneID\tChr\tStart\tEnd\tStrand\nf\tc2\t5\t8\t-\nf\tc1\t1\t4\t+\n";
+
+    let ann_ab = parse_annotation_reader(
+        Cursor::new(ab_saf),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        true,
+    )
+    .unwrap();
+    let ann_ba = parse_annotation_reader(
+        Cursor::new(ba_saf),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        true,
+    )
+    .unwrap();
+
+    let sam = dir.join("ab.sam");
+    fs::write(
+        &sam,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:c1\tLN:12\n\
+         @SQ\tSN:c2\tLN:12\n\
+         r\t16\tc2\t5\t60\t4M\t*\t0\t0\tNNNN\tIIII\n",
+    )
+    .unwrap();
+
+    let mut cfg = CountConfig::default();
+    cfg.strand_mode = StrandMode::Forward;
+
+    let res_ab = count_bams(&ann_ab, &[sam.clone()], None, &cfg, false).unwrap();
+    let res_ba = count_bams(&ann_ba, &[sam], None, &cfg, false).unwrap();
+
+    assert_eq!(res_ab[0].counts, vec![1.0]);
+    assert_eq!(res_ba[0].counts, vec![1.0]);
+    assert_eq!(res_ab[0].summary.assigned, 1);
+    assert_eq!(res_ba[0].summary.assigned, 1);
+
+    let out_ab = dir.join("ab.tsv");
+    let out_ba = dir.join("ba.tsv");
+    let norms_ab = compute_normalizations(&ann_ab, &res_ab, None);
+    let norms_ba = compute_normalizations(&ann_ba, &res_ba, None);
+    write_count_outputs(&out_ab, &ann_ab, &res_ab, &norms_ab, false, None).unwrap();
+    write_count_outputs(&out_ba, &ann_ba, &res_ba, &norms_ba, false, None).unwrap();
+
+    let txt_ab = fs::read_to_string(&out_ab).unwrap();
+    let txt_ba = fs::read_to_string(&out_ba).unwrap();
+    assert_eq!(txt_ab, txt_ba);
+    assert!(txt_ab.contains("f\tc1;c2\t1;5\t4;8\t+;-\t8\t1\n"), "{txt_ab}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

@@ -27,6 +27,7 @@ struct ConsensusOpts {
     fasta_ref: String,
     output: Option<String>,
     haplotype: Option<HaplotypeMode>,
+    explicit_haplotype: bool,
     sample: Option<String>,
     mask_bed: Option<String>,
     mask_char: u8,
@@ -43,6 +44,7 @@ impl Default for ConsensusOpts {
             fasta_ref: String::new(),
             output: None,
             haplotype: None,
+            explicit_haplotype: false,
             sample: None,
             mask_bed: None,
             mask_char: b'N',
@@ -81,6 +83,7 @@ fn parse_args(args: &[String]) -> io::Result<ConsensusOpts> {
             "-H" | "--haplotype" => {
                 i += 1;
                 let v = next_arg(args, i, a)?;
+                opts.explicit_haplotype = true;
                 opts.haplotype = Some(match v.as_str() {
                     "1" | "p1" => HaplotypeMode::Hap1,
                     "2" | "p2" => HaplotypeMode::Hap2,
@@ -100,7 +103,7 @@ fn parse_args(args: &[String]) -> io::Result<ConsensusOpts> {
             "-I" | "--iupac-codes" => {
                 opts.haplotype = Some(HaplotypeMode::Iupac);
             }
-            "-s" | "--sample" => {
+            "-s" | "--sample" | "--samples" => {
                 i += 1;
                 opts.sample = Some(next_arg(args, i, a)?);
             }
@@ -247,11 +250,11 @@ fn build_iupac_seq(rec: &VcfRecordRef<'_>, called: &[usize]) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// Selects the allele (or IUPAC code) directly from a borrowed VCF record.
+/// Selects the allele (or IUPAC code) directly from a borrowed VCF record across `sample_indices`.
 #[inline]
 fn select_allele_ref(
     rec: &VcfRecordRef<'_>,
-    sample_idx: Option<usize>,
+    sample_indices: &[usize],
     hap: HaplotypeMode,
 ) -> Option<SelectedAllele> {
     if rec.alt_raw == "." || rec.alt_raw.is_empty() {
@@ -260,8 +263,42 @@ fn select_allele_ref(
     if hap == HaplotypeMode::SiteAlt {
         return Some(SelectedAllele::Index(1));
     }
-    let si = sample_idx?;
+    if sample_indices.is_empty() {
+        return None;
+    }
     let gt_pos = rec.format_idx("GT")?;
+
+    // Multi-sample IUPAC consensus pools called alleles across every selected sample.
+    if sample_indices.len() > 1 {
+        let mut called: Vec<usize> = Vec::new();
+        for (si, sample_s) in rec.samples_iter().enumerate() {
+            if !sample_indices.contains(&si) {
+                continue;
+            }
+            if let Some(gt_s) = sample_sub(sample_s, gt_pos) {
+                for a in parse_gt_alleles(gt_s).into_iter().flatten() {
+                    if !called.contains(&a) {
+                        called.push(a);
+                    }
+                }
+            }
+        }
+        if called.is_empty() {
+            return None;
+        }
+        if called.len() == 1 {
+            return Some(SelectedAllele::Index(called[0]));
+        }
+        if let Some(seq) = build_iupac_seq(rec, &called) {
+            return Some(SelectedAllele::Literal(seq));
+        }
+        if let Some(a) = called.iter().copied().find(|&a| a > 0) {
+            return Some(SelectedAllele::Index(a));
+        }
+        return Some(SelectedAllele::Index(0));
+    }
+
+    let si = sample_indices[0];
     let sample_s = rec.samples_iter().nth(si)?;
     let gt_s = sample_sub(sample_s, gt_pos)?;
     let is_phased = gt_s.contains('|');
@@ -391,23 +428,47 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut reader = open_input(&opts.input, opts.threads)?;
     let (header, first_line) = VcfHeader::read_from(&mut reader)?;
 
-    // Respect sample genotypes whenever samples exist in the header; fall back to site ALT for site-only VCFs.
-    let (sample_idx, hap_mode) = if header.samples.is_empty() {
-        (None, HaplotypeMode::SiteAlt)
+    // Respect sample genotypes whenever samples exist in the header; `-s -` or site-only VCFs use site ALT.
+    let (sample_indices, hap_mode) = if header.samples.is_empty()
+        || opts.sample.as_deref() == Some("-")
+    {
+        (Vec::new(), HaplotypeMode::SiteAlt)
     } else {
-        let si = if let Some(s) = &opts.sample {
-            header.samples.iter().position(|x| x == s).ok_or_else(|| {
-                io::Error::new(
+        let selected: Vec<usize> = if let Some(s_list) = &opts.sample {
+            let mut idxs = Vec::new();
+            for s in s_list.split(',').filter(|x| !x.is_empty()) {
+                let si = header.samples.iter().position(|x| x == s).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("sample '{s}' not found in VCF header"),
+                    )
+                })?;
+                if !idxs.contains(&si) {
+                    idxs.push(si);
+                }
+            }
+            if idxs.is_empty() {
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("sample '{s}' not found in VCF header"),
-                )
-            })?
+                    "empty sample list for -s/--samples",
+                ));
+            }
+            idxs
         } else {
-            0
+            (0..header.samples.len()).collect()
         };
-        // Default to IUPAC codes for heterozygous genotypes when samples are present (matching bcftools consensus).
+        if opts.explicit_haplotype && selected.len() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "too many samples ({}), only one can be used with -H; select a single sample with -s",
+                    selected.len()
+                ),
+            ));
+        }
+        // Default to IUPAC codes across selected samples when samples are present (matching bcftools consensus).
         let hm = opts.haplotype.unwrap_or(HaplotypeMode::Iupac);
-        (Some(si), hm)
+        (selected, hm)
     };
 
     // Stream VCF directly into minimal per-contig edit vectors (only selected non-ref edits stored).
@@ -427,7 +488,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 return Ok(());
             }
         }
-        let Some(selected) = select_allele_ref(&rec, sample_idx, hap_mode) else {
+        let Some(selected) = select_allele_ref(&rec, &sample_indices, hap_mode) else {
             return Ok(());
         };
         if rec.pos == 0 {

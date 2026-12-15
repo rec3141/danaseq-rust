@@ -916,7 +916,12 @@ fn eval_val(expr: &ValExpr, rec: &VcfRecordRef<'_>, active_sample: Option<usize>
         ValExpr::Str(s) => Value::Str(s.clone()),
         ValExpr::Field(f) => eval_field(f, rec, active_sample),
         ValExpr::Func(func, inner) => {
-            let v = eval_val(inner, rec, active_sample);
+            // Site-wide aggregates always operate over the full site vector regardless of same-sample `&`/`|` scope.
+            let arg_sample = match func {
+                AggFn::Strlen => active_sample,
+                AggFn::Min | AggFn::Max | AggFn::Sum | AggFn::Avg => None,
+            };
+            let v = eval_val(inner, rec, arg_sample);
             match func {
                 AggFn::Strlen => {
                     let ss = v.as_strs();

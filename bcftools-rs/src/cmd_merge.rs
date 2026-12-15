@@ -257,7 +257,7 @@ fn merge_site_group(
     samples_per_file: &[usize],
     missing_to_ref: bool,
     header: &VcfHeader,
-) -> VcfRecord {
+) -> io::Result<VcfRecord> {
     // Longest REF determines the common reference span at this position.
     let longest_ref = present
         .iter()
@@ -266,6 +266,22 @@ fn merge_site_group(
         .unwrap()
         .to_string();
     let max_ref_len = longest_ref.len();
+
+    // Every participating record's REF must match the prefix of `longest_ref`.
+    for (_, rec) in present {
+        let rlen = rec.ref_allele.len();
+        if rlen == 0
+            || !longest_ref.as_bytes()[..rlen].eq_ignore_ascii_case(rec.ref_allele.as_bytes())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "incompatible REF alleles at {}:{}: '{}' vs '{}'",
+                    rec.chrom, rec.pos, rec.ref_allele, longest_ref
+                ),
+            ));
+        }
+    }
 
     let mut merged_alts: Vec<String> = Vec::new();
     let mut file_to_present_idx: Vec<Option<usize>> = vec![None; n_files];
@@ -573,7 +589,7 @@ fn merge_site_group(
         info_parts.join(";")
     };
 
-    VcfRecord {
+    Ok(VcfRecord {
         chrom: first.chrom.clone(),
         pos: first.pos,
         id: merged_id,
@@ -589,7 +605,7 @@ fn merge_site_group(
             format_keys.join(":")
         },
         samples: merged_samples,
-    }
+    })
 }
 
 /// Runs `bcftools-rs merge`.
@@ -611,6 +627,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
         let (hdr, first_line) = VcfHeader::read_from(&mut reader)?;
         if fi == 0 {
             merged_header.meta_lines = hdr.meta_lines.clone();
+            merged_header.contigs = hdr.contigs.clone();
+            merged_header.info_number = hdr.info_number.clone();
+            merged_header.format_number = hdr.format_number.clone();
         } else {
             for m in &hdr.meta_lines {
                 if !m.starts_with("##fileformat=") {
@@ -718,7 +737,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             &samples_per_file,
             opts.missing_to_ref,
             &merged_header,
-        );
+        )?;
         merged.write_to(&mut *writer)?;
     }
 

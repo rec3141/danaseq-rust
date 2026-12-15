@@ -247,33 +247,57 @@ fn cmd_quant(args: &[String]) -> Result<(), String> {
             }
             "--em-tol" => {
                 let v = next_arg(args, &mut i, "--em-tol")?;
-                em.tol = v
+                let parsed: f64 = v
                     .parse()
                     .map_err(|_| format!("Invalid float for --em-tol: {v}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "Invalid --em-tol value '{v}': must be a finite non-negative number"
+                    ));
+                }
+                em.tol = parsed;
             }
             "--vbem" => {
                 em.vbem = true;
             }
             "--vb-prior" | "--vbPrior" => {
                 let v = next_arg(args, &mut i, "--vb-prior")?;
-                em.vb_prior = v
+                let parsed: f64 = v
                     .parse()
                     .map_err(|_| format!("Invalid float for --vb-prior: {v}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "Invalid --vb-prior value '{v}': must be a finite non-negative number"
+                    ));
+                }
+                em.vb_prior = parsed;
             }
             "--perTranscriptPrior" | "--per-transcript-prior" => {
                 em.per_transcript_prior = true;
             }
             "--fldMean" | "--fld-mean" => {
                 let v = next_arg(args, &mut i, "--fldMean")?;
-                em.fld_mean_prior = v
+                let parsed: f64 = v
                     .parse()
                     .map_err(|_| format!("Invalid float for --fldMean: {v}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!(
+                        "Invalid --fldMean value '{v}': must be a finite positive number"
+                    ));
+                }
+                em.fld_mean_prior = parsed;
             }
             "--fldSD" | "--fld-sd" => {
                 let v = next_arg(args, &mut i, "--fldSD")?;
-                em.fld_sd_prior = v
+                let parsed: f64 = v
                     .parse()
                     .map_err(|_| format!("Invalid float for --fldSD: {v}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!(
+                        "Invalid --fldSD value '{v}': must be a finite non-negative number"
+                    ));
+                }
+                em.fld_sd_prior = parsed;
             }
             "--gc-bias" => {
                 em.gc_bias = true;

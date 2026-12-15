@@ -1,7 +1,7 @@
 //! Compact binary `.sqi` k-mer index supporting fast parallel partitioned construction,
 //! repeat-kmer capping, bulk save/load, and O(1) prefix-bucket lookup.
 
-use crate::io::{extract_cds_from_assembly_gff, FastaReader, FastaRecord};
+use crate::io::{extract_cds_with_contigs_from_assembly_gff, FastaReader, FastaRecord};
 use crate::kmer::{extract_minimizers, gc_fraction, Minimizer, MinimizerScratch};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::thread;
 
 const SQI_MAGIC: &[u8; 8] = b"SQI1\0\0\0\0";
-const SQI_VERSION: u32 = 1;
+const SQI_VERSION: u32 = 2;
 const NUM_SHARDS: usize = 64;
 const SHARD_SHIFT: u32 = 58; // Top 6 bits of 64-bit bijective hash select shard 0..64.
 const MULTI_FLAG: u64 = 1u64 << 63;
@@ -87,6 +87,7 @@ pub struct SqiIndex {
     pub prefix_bits: u32,
     pub n_capped_kmers: u64,
     pub tx_names: Vec<String>,
+    pub tx_contigs: Vec<String>,
     pub tx_lengths: Vec<u32>,
     pub tx_gc: Vec<f32>,
     pub bucket_offsets: Vec<u32>,
@@ -160,18 +161,21 @@ impl SqiIndex {
             return Err(format!("minimizer window w must be in 1..=31, got {}", cfg.w));
         }
 
-        let records: Vec<FastaRecord> = if let Some(gff) = gff_path {
-            extract_cds_from_assembly_gff(fasta_path.as_ref(), gff, feature_type)?
+        let (records, contigs): (Vec<FastaRecord>, Vec<String>) = if let Some(gff) = gff_path {
+            extract_cds_with_contigs_from_assembly_gff(fasta_path.as_ref(), gff, feature_type)?
+                .into_iter()
+                .unzip()
         } else {
             let mut reader = FastaReader::open(fasta_path.as_ref())?;
             let mut recs = Vec::with_capacity(16384);
             while let Some(rec) = reader.next_record()? {
                 recs.push(rec);
             }
-            recs
+            let empty_contigs = vec![String::new(); recs.len()];
+            (recs, empty_contigs)
         };
 
-        Self::build_from_records(records, cfg)
+        Self::build_from_records_with_contigs(records, contigs, cfg)
     }
 
     /// Builds a `.sqi` index directly from in-memory transcript records.
@@ -179,6 +183,23 @@ impl SqiIndex {
         records: Vec<FastaRecord>,
         cfg: &IndexConfig,
     ) -> Result<(Self, IndexBuildStats), String> {
+        let contigs = vec![String::new(); records.len()];
+        Self::build_from_records_with_contigs(records, contigs, cfg)
+    }
+
+    /// Builds a `.sqi` index directly from in-memory transcript records paired with optional source contigs.
+    pub fn build_from_records_with_contigs(
+        records: Vec<FastaRecord>,
+        tx_contigs: Vec<String>,
+        cfg: &IndexConfig,
+    ) -> Result<(Self, IndexBuildStats), String> {
+        if tx_contigs.len() != records.len() {
+            return Err(format!(
+                "Contig metadata count ({}) does not match transcript count ({})",
+                tx_contigs.len(),
+                records.len()
+            ));
+        }
         if !(21..=31).contains(&cfg.k) {
             return Err(format!("k must be in 21..=31, got {}", cfg.k));
         }
@@ -427,6 +448,7 @@ impl SqiIndex {
             prefix_bits,
             n_capped_kmers,
             tx_names,
+            tx_contigs,
             tx_lengths,
             tx_gc,
             bucket_offsets,
@@ -482,6 +504,13 @@ impl SqiIndex {
                 .map_err(write_err)?;
             w.write_all(bytes).map_err(write_err)?;
         }
+        for i in 0..self.tx_names.len() {
+            let contig = self.tx_contigs.get(i).map(|s| s.as_str()).unwrap_or("");
+            let bytes = contig.as_bytes();
+            w.write_all(&(bytes.len() as u32).to_le_bytes())
+                .map_err(write_err)?;
+            w.write_all(bytes).map_err(write_err)?;
+        }
 
         // Bulk-write flat arrays (little-endian native on x86_64/aarch64; portable fallback otherwise).
         write_u32_slice(&mut w, &self.bucket_offsets).map_err(write_err)?;
@@ -505,7 +534,7 @@ impl SqiIndex {
         }
 
         let version = read_u32(&mut r).map_err(read_err)?;
-        if version != SQI_VERSION {
+        if version != 1 && version != SQI_VERSION {
             return Err(format!("Unsupported .sqi version {version}"));
         }
         let k = read_u32(&mut r).map_err(read_err)? as usize;
@@ -543,6 +572,21 @@ impl SqiIndex {
             tx_names.push(name);
         }
 
+        let tx_contigs = if version >= 2 {
+            let mut contigs = Vec::with_capacity(n_tx);
+            for _ in 0..n_tx {
+                let clen = read_u32(&mut r).map_err(read_err)? as usize;
+                let mut cbuf = vec![0u8; clen];
+                r.read_exact(&mut cbuf).map_err(read_err)?;
+                let contig = String::from_utf8(cbuf)
+                    .map_err(|e| format!("Invalid UTF-8 transcript contig in .sqi: {e}"))?;
+                contigs.push(contig);
+            }
+            contigs
+        } else {
+            vec![String::new(); n_tx]
+        };
+
         let n_buckets = (1usize << prefix_bits) + 1;
         let mut bucket_offsets = vec![0u32; n_buckets];
         read_u32_slice(&mut r, &mut bucket_offsets).map_err(read_err)?;
@@ -566,6 +610,7 @@ impl SqiIndex {
             prefix_bits,
             n_capped_kmers,
             tx_names,
+            tx_contigs,
             tx_lengths,
             tx_gc,
             bucket_offsets,

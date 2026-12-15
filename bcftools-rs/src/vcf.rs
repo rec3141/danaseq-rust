@@ -277,10 +277,38 @@ impl VcfHeader {
     }
 }
 
+fn split_meta_fields(inside: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = inside.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b',' && !in_quotes {
+            parts.push(&inside[start..i]);
+            start = i + 1;
+        }
+    }
+    if start <= inside.len() {
+        parts.push(&inside[start..]);
+    }
+    parts
+}
+
 fn parse_id_and_number(inside: &str) -> Option<(String, FieldNumber)> {
     let mut id = None;
     let mut num = FieldNumber::Other;
-    for part in inside.split(',') {
+    for part in split_meta_fields(inside) {
         if let Some(v) = part.strip_prefix("ID=") {
             id = Some(v.to_string());
         } else if let Some(v) = part.strip_prefix("Number=") {

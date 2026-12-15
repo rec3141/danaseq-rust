@@ -137,19 +137,19 @@ impl FilterStats {
     }
 }
 
-/// Compact per-candidate metadata retained in Pass 1 (24 bytes per passing read; zero sequence data).
+/// Compact per-candidate metadata retained in Pass 1 (32 bytes per passing read; zero sequence data).
 #[derive(Debug, Clone, Copy)]
 struct ReadCandidate {
     read_idx: u64,
     len: u32,
-    mean_acc: f32,
-    window_acc: f32,
+    mean_acc: f64,
+    window_acc: f64,
 }
 
-/// Compact scored selection handle (16 bytes per passing read).
+/// Compact scored selection handle (24 bytes per passing read).
 #[derive(Debug, Clone, Copy)]
 struct ScoredRead {
-    score: f32,
+    score: f64,
     len: u32,
     read_idx: u64,
 }
@@ -526,8 +526,8 @@ fn run_two_pass(
     for c in &candidates {
         let (ls, ms, ws, final_s) = filtlong_composite_score(
             c.len,
-            c.mean_acc as f64,
-            c.window_acc as f64,
+            c.mean_acc,
+            c.window_acc,
             min_acc,
             max_acc,
             cfg.weights,
@@ -539,7 +539,7 @@ fn run_two_pass(
             );
         }
         scored.push(ScoredRead {
-            score: final_s as f32,
+            score: final_s,
             len: c.len,
             read_idx: c.read_idx,
         });
@@ -572,7 +572,7 @@ fn run_two_pass(
         selected.set(s.read_idx as usize);
         kept_bases += s.len as u64;
         kept_reads += 1;
-        last_score = Some(s.score as f64);
+        last_score = Some(s.score);
     }
     drop(scored);
 
@@ -689,8 +689,8 @@ fn pass1_serial(
             candidates.push(ReadCandidate {
                 read_idx: idx,
                 len: eff_len.min(u32::MAX as usize) as u32,
-                mean_acc: m.mean_acc as f32,
-                window_acc: m.min_window_acc as f32,
+                mean_acc: m.mean_acc,
+                window_acc: m.min_window_acc,
             });
         }
     }
@@ -770,8 +770,8 @@ fn pass1_pipelined(
                     out.candidates.push(ReadCandidate {
                         read_idx,
                         len: len.min(u32::MAX as usize) as u32,
-                        mean_acc: m.mean_acc as f32,
-                        window_acc: m.min_window_acc as f32,
+                        mean_acc: m.mean_acc,
+                        window_acc: m.min_window_acc,
                     });
                 }
                 let _ = pool_tx.send(batch);

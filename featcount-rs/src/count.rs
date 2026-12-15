@@ -920,16 +920,48 @@ pub fn write_count_outputs(
         }
         writeln!(w)?;
         for (i, g) in ann.genes.iter().enumerate() {
-            write!(
-                w,
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                g.id,
-                g.contig,
-                g.start,
-                g.end,
-                g.strand.as_char(),
-                g.length
-            )?;
+            if g.segments.len() <= 1 {
+                write!(
+                    w,
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    g.id,
+                    g.contig,
+                    g.start,
+                    g.end,
+                    g.strand.as_char(),
+                    g.length
+                )?;
+            } else {
+                write!(w, "{}\t", g.id)?;
+                for (si, seg) in g.segments.iter().enumerate() {
+                    if si > 0 {
+                        write!(w, ";")?;
+                    }
+                    write!(w, "{}", seg.0)?;
+                }
+                write!(w, "\t")?;
+                for (si, seg) in g.segments.iter().enumerate() {
+                    if si > 0 {
+                        write!(w, ";")?;
+                    }
+                    write!(w, "{}", seg.1)?;
+                }
+                write!(w, "\t")?;
+                for (si, seg) in g.segments.iter().enumerate() {
+                    if si > 0 {
+                        write!(w, ";")?;
+                    }
+                    write!(w, "{}", seg.2)?;
+                }
+                write!(w, "\t")?;
+                for (si, seg) in g.segments.iter().enumerate() {
+                    if si > 0 {
+                        write!(w, ";")?;
+                    }
+                    write!(w, "{}", seg.3.as_char())?;
+                }
+                write!(w, "\t{}", g.length)?;
+            }
             for s in samples {
                 write!(w, "\t")?;
                 write_count_val(&mut w, s.counts[i], fractional)?;

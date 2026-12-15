@@ -1064,3 +1064,170 @@ fn test_consensus_iupac_default_and_1piu_2piu() {
     assert_eq!(run_cons(&["-s", "S1", "-H", "2pIu"]), "GRGCGGGMGT");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_merge_custom_number_a_r_fields_and_input_order() {
+    let dir = temp_dir("merge_custom_ar");
+    let vx = dir.join("X.vcf");
+    let vy = dir.join("Y.vcf");
+    let out_xy = dir.join("xy.vcf");
+    let out_yx = dir.join("yx.vcf");
+    let hdr = "##fileformat=VCFv4.2\n\
+               ##contig=<ID=c,length=20>\n\
+               ##INFO=<ID=Z,Number=A,Type=Integer,Description=\"size\">\n\
+               ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+               ##FORMAT=<ID=QX,Number=R,Type=Integer,Description=\"custom\">\n";
+    write_text(
+        &vx,
+        &format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tX\nc\t1\t.\tA\tC\t.\tPASS\tZ=7\tGT:QX\t0/1:1,7\n"),
+    );
+    write_text(
+        &vy,
+        &format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tY\nc\t1\t.\tA\tG\t.\tPASS\tZ=8\tGT:QX\t0/1:1,8\n"),
+    );
+
+    cmd_merge::run(&svec(&[
+        "-o",
+        out_xy.to_str().unwrap(),
+        vx.to_str().unwrap(),
+        vy.to_str().unwrap(),
+    ]))
+    .unwrap();
+    let body_xy: Vec<String> = fs::read_to_string(&out_xy)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    assert_eq!(body_xy.len(), 1);
+    assert_eq!(body_xy[0], "c\t1\t.\tA\tC,G\t.\tPASS\tZ=7,8\tGT:QX\t0/1:1,7,.\t0/2:1,.,8");
+
+    cmd_merge::run(&svec(&[
+        "-o",
+        out_yx.to_str().unwrap(),
+        vy.to_str().unwrap(),
+        vx.to_str().unwrap(),
+    ]))
+    .unwrap();
+    let body_yx: Vec<String> = fs::read_to_string(&out_yx)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    assert_eq!(body_yx.len(), 1);
+    assert_eq!(body_yx[0], "c\t1\t.\tA\tG,C\t.\tPASS\tZ=8,7\tGT:QX\t0/1:1,8,.\t0/2:1,.,7");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_merge_rejects_contradictory_ref_alleles() {
+    let dir = temp_dir("merge_conflict_ref");
+    let vx = dir.join("X.vcf");
+    let vc = dir.join("conflict.vcf");
+    let vi = dir.join("indel_conflict.vcf");
+    let out = dir.join("out.vcf");
+    let hdr = "##fileformat=VCFv4.2\n\
+               ##contig=<ID=c,length=20>\n\
+               ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
+    write_text(
+        &vx,
+        &format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tX\nc\t1\t.\tAT\tA\t.\tPASS\t.\tGT\t0/1\n"),
+    );
+    write_text(
+        &vc,
+        &format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tY\nc\t1\t.\tT\tG\t.\tPASS\t.\tGT\t0/1\n"),
+    );
+    write_text(
+        &vi,
+        &format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tZ\nc\t1\t.\tAC\tA\t.\tPASS\t.\tGT\t0/1\n"),
+    );
+
+    let err1 = cmd_merge::run(&svec(&[
+        "-o",
+        out.to_str().unwrap(),
+        vx.to_str().unwrap(),
+        vc.to_str().unwrap(),
+    ]))
+    .unwrap_err();
+    assert!(err1.to_string().contains("incompatible REF"), "{err1}");
+
+    let err2 = cmd_merge::run(&svec(&[
+        "-o",
+        out.to_str().unwrap(),
+        vx.to_str().unwrap(),
+        vi.to_str().unwrap(),
+    ]))
+    .unwrap_err();
+    assert!(err2.to_string().contains("incompatible REF"), "{err2}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_filter_site_aggregates_isolated_from_same_sample_scope() {
+    let rec = VcfRecordRef::parse("c\t1\t.\tA\tC\t.\tPASS\t.\tDP\t4\t8").unwrap();
+
+    // SUM(FMT/DP) is 12 site-wide under both `&&` and `&`.
+    assert!(FilterExpr::parse("SUM(FMT/DP)>10 && FMT/DP>0").unwrap().eval(&rec));
+    assert!(FilterExpr::parse("SUM(FMT/DP)>10 & FMT/DP>0").unwrap().eval(&rec));
+    assert!(FilterExpr::parse("AVG(FMT/DP)==6 & FMT/DP==4").unwrap().eval(&rec));
+    assert!(FilterExpr::parse("MAX(FMT/DP)==8 & FMT/DP==4").unwrap().eval(&rec));
+    assert!(FilterExpr::parse("MIN(FMT/DP)==4 & FMT/DP==8").unwrap().eval(&rec));
+    assert!(!FilterExpr::parse("SUM(FMT/DP)>10 & FMT/DP>9").unwrap().eval(&rec));
+    // Explicit sample subscript inside aggregate remains respected.
+    assert!(!FilterExpr::parse("SUM(FMT/DP[0])>10 & FMT/DP>0").unwrap().eval(&rec));
+}
+
+#[test]
+fn test_consensus_multisample_default_iupac_and_haplotype_check() {
+    let dir = temp_dir("cons_multisample");
+    let ref_p = dir.join("ref.fa");
+    let vcf_p = dir.join("xy.vcf");
+    write_text(&ref_p, ">c\nAAACCC\n");
+    write_text(
+        &vcf_p,
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=c,length=6>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tX\tY\n\
+         c\t1\t.\tA\tC\t.\tPASS\t.\tGT\t0/0\t1/1\n\
+         c\t2\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\t1/1\n\
+         c\t3\t.\tA\tT\t.\tPASS\t.\tGT\t0/0\t0/0\n",
+    );
+
+    let run_cons = |tag: &str, extra: &[&str]| -> String {
+        let out = dir.join(format!("c_{tag}.fa"));
+        let mut args: Vec<&str> = vec!["-f", ref_p.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["-o", out.to_str().unwrap(), vcf_p.to_str().unwrap()]);
+        cmd_consensus::run(&svec(&args)).unwrap();
+        fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('>'))
+            .collect()
+    };
+
+    // Default and -I pool alleles across all samples (0/0 + 1/1 -> M).
+    assert_eq!(run_cons("default", &[]), "MGACCC");
+    assert_eq!(run_cons("iupac", &["-I"]), "MGACCC");
+    assert_eq!(run_cons("both", &["-s", "X,Y"]), "MGACCC");
+    assert_eq!(run_cons("x", &["-s", "X"]), "AGACCC");
+    assert_eq!(run_cons("y", &["-s", "Y"]), "CGACCC");
+    assert_eq!(run_cons("nosample", &["-s", "-"]), "CGTCCC");
+
+    // -H requires a single sample when multiple samples are selected.
+    let out_err = dir.join("err.fa");
+    let err = cmd_consensus::run(&svec(&[
+        "-f",
+        ref_p.to_str().unwrap(),
+        "-H",
+        "1",
+        "-o",
+        out_err.to_str().unwrap(),
+        vcf_p.to_str().unwrap(),
+    ]))
+    .unwrap_err();
+    assert!(err.to_string().contains("too many samples"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,37 @@
 
 use crate::io::{fx_hashmap_with_capacity, open_reader, open_writer, trim_line_end, FxHashMap};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Computes a normalized path identity for collision checks before creating output files.
+fn normalized_output_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(fname);
+        }
+    }
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm
+}
 
 /// Configuration for `salmon-rs quant-matrix`.
 #[derive(Clone, Debug)]
@@ -93,6 +123,13 @@ pub fn parse_quant_sf<P: AsRef<Path>>(path: P) -> Result<Vec<(String, f64, f64)>
         let reads: f64 = reads_s
             .parse()
             .map_err(|_| format!("Invalid NumReads value '{reads_s}' in {}", p.display()))?;
+        if !tpm.is_finite() || !reads.is_finite() {
+            return Err(format!(
+                "Non-finite numeric value in {} for '{}'",
+                p.display(),
+                name
+            ));
+        }
         rows.push((name.to_string(), tpm, reads));
     }
     Ok(rows)
@@ -120,6 +157,27 @@ pub fn run_quant_matrix(cfg: &MatrixConfig) -> Result<MatrixSummary, String> {
         ));
     };
 
+    let mut seen_samples: FxHashMap<&str, usize> = fx_hashmap_with_capacity(n_samples);
+    for (i, name) in sample_names.iter().enumerate() {
+        if name.trim().is_empty() {
+            return Err(format!(
+                "Empty sample name resolved for input #{} ({})",
+                i + 1,
+                cfg.inputs[i].display()
+            ));
+        }
+        if let Some(prev) = seen_samples.insert(name.as_str(), i) {
+            return Err(format!(
+                "Duplicate sample column name '{}' for inputs #{} ({}) and #{} ({}); pass unique names via --samples",
+                name,
+                prev + 1,
+                cfg.inputs[prev].display(),
+                i + 1,
+                cfg.inputs[i].display()
+            ));
+        }
+    }
+
     let (counts_path, tpm_path) = match (&cfg.out_dir, &cfg.counts_out, &cfg.tpm_out) {
         (_, Some(c), Some(t)) => (c.clone(), t.clone()),
         (Some(dir), c_opt, t_opt) => (
@@ -141,6 +199,13 @@ pub fn run_quant_matrix(cfg: &MatrixConfig) -> Result<MatrixSummary, String> {
             PathBuf::from("tpm_matrix.tsv"),
         ),
     };
+
+    if normalized_output_path(&counts_path) == normalized_output_path(&tpm_path) {
+        return Err(format!(
+            "Counts output and TPM output resolve to the same destination: {}",
+            counts_path.display()
+        ));
+    }
 
     let mut gene_order: Vec<String> = Vec::new();
     let mut gene_idx: FxHashMap<String, usize> = fx_hashmap_with_capacity(16384);
@@ -222,8 +287,8 @@ pub fn run_quant_matrix(cfg: &MatrixConfig) -> Result<MatrixSummary, String> {
         writeln!(tw).map_err(|e| format!("Write error: {e}"))?;
     }
 
-    cw.flush().map_err(|e| format!("Flush error: {e}"))?;
-    tw.flush().map_err(|e| format!("Flush error: {e}"))?;
+    cw.finish().map_err(|e| format!("Finalize error: {e}"))?;
+    tw.finish().map_err(|e| format!("Finalize error: {e}"))?;
 
     Ok(MatrixSummary {
         n_genes,

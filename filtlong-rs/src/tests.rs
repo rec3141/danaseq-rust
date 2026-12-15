@@ -646,3 +646,57 @@ fn filtlong_defaults_accuracy_scale_and_all_input_normalization() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filtlong_consistent_f64_precision_prevents_high_q_ranking_inversion() {
+    let dir = temp_dir("f64_precision");
+    let inp2 = dir.join("precision2.fq");
+    let inp1 = dir.join("precision1.fq");
+
+    let seq_h = seq_str('N', 2000);
+    let mut q_h = String::with_capacity(2000);
+    q_h.push('H');
+    for _ in 0..1999 {
+        q_h.push('I');
+    }
+    let seq_i3 = seq_str('N', 3000);
+    let q_i3: String = std::iter::repeat('I').take(3000).collect();
+    let seq_i2 = seq_str('N', 2000);
+    let q_i2: String = std::iter::repeat('I').take(2000).collect();
+
+    write_fq(&inp2, &[("H", &seq_h, &q_h), ("I", &seq_i3, &q_i3)], false);
+    write_fq(&inp1, &[("H", &seq_h, &q_h), ("I", &seq_i2, &q_i2)], false);
+
+    // Longer, higher-quality I must beat H under both serial (-j 1) and pipelined (-j 2).
+    for threads in [1usize, 2] {
+        let out = dir.join(format!("out2_j{threads}.fq"));
+        let mut cfg = FilterConfig::default();
+        cfg.inputs = vec![inp2.clone()];
+        cfg.output = Some(out.clone());
+        cfg.target_bases = Some(1500);
+        cfg.threads = threads;
+        let st = run_filter(&cfg).unwrap();
+        assert_eq!(st.kept_reads, 1);
+        assert_eq!(st.kept_bases, 3000);
+        assert!(st.score_threshold.unwrap() > 60.0);
+        let txt = read_all_string(&out);
+        assert!(txt.starts_with("@I\n"), "j={threads}: {txt}");
+    }
+
+    // Equal-length higher-quality I must also beat H without collapsing to a zero-score tie.
+    for threads in [1usize, 2] {
+        let out = dir.join(format!("out1_j{threads}.fq"));
+        let mut cfg = FilterConfig::default();
+        cfg.inputs = vec![inp1.clone()];
+        cfg.output = Some(out.clone());
+        cfg.keep_percent = Some(50.0);
+        cfg.threads = threads;
+        let st = run_filter(&cfg).unwrap();
+        assert_eq!(st.kept_reads, 1);
+        assert!(st.score_threshold.unwrap() > 50.0);
+        let txt = read_all_string(&out);
+        assert!(txt.starts_with("@I\n"), "j={threads}: {txt}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

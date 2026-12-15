@@ -128,6 +128,19 @@ impl GzReader {
         };
         io::Error::other(format!("zlib error ({errnum}): {msg}"))
     }
+
+    /// Finalizes the gzip stream and surfaces any `gzclose` write or flush failure.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            let rc = unsafe { gzclose(h) };
+            if rc != 0 {
+                return Err(io::Error::other(format!("gzclose failed with status {rc}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Read for GzReader {
@@ -204,6 +217,19 @@ impl GzWriter {
         };
         io::Error::other(format!("zlib error ({errnum}): {msg}"))
     }
+
+    /// Finalizes the gzip stream and surfaces any `gzclose` write or flush failure.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            let rc = unsafe { gzclose(h) };
+            if rc != 0 {
+                return Err(io::Error::other(format!("gzclose failed with status {rc}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Write for GzWriter {
@@ -263,8 +289,43 @@ pub fn open_reader<P: AsRef<Path>>(path: P) -> Result<Box<dyn BufRead + Send>, S
     }
 }
 
+/// Buffered output writer supporting explicit gzip finalization.
+pub enum OutputWriter {
+    Plain(BufWriter<File>),
+    Gzip(BufWriter<GzWriter>),
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Gzip(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Gzip(w) => w.flush(),
+        }
+    }
+}
+
+impl OutputWriter {
+    /// Flushes buffered data and finalizes the underlying stream (checking `gzclose` for gzip).
+    pub fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Plain(mut w) => w.flush(),
+            Self::Gzip(w) => {
+                let gz = w.into_inner().map_err(|e| e.into_error())?;
+                gz.finish()
+            }
+        }
+    }
+}
+
 /// Opens a buffered writer, using gzip compression automatically when the path ends with `.gz`.
-pub fn open_writer<P: AsRef<Path>>(path: P) -> Result<Box<dyn Write + Send>, String> {
+pub fn open_writer<P: AsRef<Path>>(path: P) -> Result<OutputWriter, String> {
     let p = path.as_ref();
     if let Some(parent) = p.parent() {
         if !parent.as_os_str().is_empty() {
@@ -280,10 +341,10 @@ pub fn open_writer<P: AsRef<Path>>(path: P) -> Result<Box<dyn Write + Send>, Str
     if is_gz {
         let w =
             GzWriter::create(p).map_err(|e| format!("Cannot create gzip {}: {e}", p.display()))?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, w)))
+        Ok(OutputWriter::Gzip(BufWriter::with_capacity(IO_BUF_SIZE, w)))
     } else {
         let f = File::create(p).map_err(|e| format!("Cannot create {}: {e}", p.display()))?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f)))
+        Ok(OutputWriter::Plain(BufWriter::with_capacity(IO_BUF_SIZE, f)))
     }
 }
 
@@ -577,13 +638,32 @@ pub fn load_contig_to_bin<P: AsRef<Path>>(path: P) -> Result<FxHashMap<String, S
     Ok(map)
 }
 
-/// Loads a `gene_id -> contig` mapping from a GFF3 file (matching `locus_tag`, `ID`, or `gene_id`).
-pub fn load_gff_gene_to_contig<P: AsRef<Path>>(
+/// Result of mapping a GFF3 attribute identifier to its contig.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GffContigLookup {
+    Unique(String),
+    Ambiguous,
+}
+
+/// Loads a checked `gene_id -> contig` mapping from a GFF3 file, marking identifiers
+/// that appear on multiple distinct contigs as [`GffContigLookup::Ambiguous`].
+pub fn load_gff_gene_to_contig_checked<P: AsRef<Path>>(
     path: P,
-) -> Result<FxHashMap<String, String>, String> {
+) -> Result<FxHashMap<String, GffContigLookup>, String> {
     let mut reader = open_reader(path.as_ref())?;
-    let mut map = fx_hashmap_with_capacity(16384);
+    let mut map: FxHashMap<String, GffContigLookup> = fx_hashmap_with_capacity(16384);
     let mut line = String::with_capacity(512);
+    let record_key = |map: &mut FxHashMap<String, GffContigLookup>, key: &str, seqid: &str| {
+        match map.get_mut(key) {
+            None => {
+                map.insert(key.to_string(), GffContigLookup::Unique(seqid.to_string()));
+            }
+            Some(GffContigLookup::Unique(existing)) if existing != seqid => {
+                *map.get_mut(key).unwrap() = GffContigLookup::Ambiguous;
+            }
+            Some(_) => {}
+        }
+    };
     loop {
         line.clear();
         let n = reader
@@ -620,15 +700,27 @@ pub fn load_gff_gene_to_contig<P: AsRef<Path>>(
             None => continue,
         };
         if let Some(lt) = extract_gff_attr(attrs, "locus_tag") {
-            map.insert(lt.to_string(), seqid.to_string());
+            record_key(&mut map, lt, seqid);
         }
         if let Some(id) = extract_gff_attr(attrs, "ID") {
-            map.entry(id.to_string())
-                .or_insert_with(|| seqid.to_string());
+            record_key(&mut map, id, seqid);
         }
         if let Some(gid) = extract_gff_attr(attrs, "gene_id") {
-            map.entry(gid.to_string())
-                .or_insert_with(|| seqid.to_string());
+            record_key(&mut map, gid, seqid);
+        }
+    }
+    Ok(map)
+}
+
+/// Loads a `gene_id -> contig` mapping from a GFF3 file (matching `locus_tag`, `ID`, or `gene_id`).
+pub fn load_gff_gene_to_contig<P: AsRef<Path>>(
+    path: P,
+) -> Result<FxHashMap<String, String>, String> {
+    let checked = load_gff_gene_to_contig_checked(path)?;
+    let mut map = fx_hashmap_with_capacity(checked.len());
+    for (k, v) in checked {
+        if let GffContigLookup::Unique(seqid) = v {
+            map.insert(k, seqid);
         }
     }
     Ok(map)
@@ -649,16 +741,17 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Extracts CDS (or specified feature-type) nucleotide sequences from an assembly FASTA + GFF3.
+/// Extracts CDS (or specified feature-type) nucleotide sequences from an assembly FASTA + GFF3,
+/// returning each emitted record paired with its source contig name.
 ///
 /// Multi-segment features sharing `(contig, name, feature_type, strand)` are spliced in transcript
 /// order; any remaining name collisions (e.g. under `--feature-type '*'`) are disambiguated with a
-/// `#N` suffix so every emitted target has a unique name.
-pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
+/// `#<feature_type>#<N>` suffix so every emitted target has a unique name while retaining its source contig.
+pub fn extract_cds_with_contigs_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
     assembly_path: P,
     gff_path: Q,
     feature_type: &str,
-) -> Result<Vec<FastaRecord>, String> {
+) -> Result<Vec<(FastaRecord, String)>, String> {
     struct FeatureSegment {
         start: usize, // 0-based inclusive
         end: usize,   // 0-based exclusive
@@ -750,7 +843,8 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
         order += 1;
     }
 
-    let mut extracted: Vec<(usize, String, FastaRecord)> = Vec::with_capacity(group_idx_map.len());
+    let mut extracted: Vec<(usize, String, String, FastaRecord)> =
+        Vec::with_capacity(group_idx_map.len());
     let mut fa = FastaReader::open(assembly_path)?;
     while let Some(rec) = fa.next_record()? {
         if let Some(groups) = per_contig.remove(&rec.name) {
@@ -778,6 +872,7 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
                     extracted.push((
                         grp.first_order,
                         grp.ftype,
+                        rec.name.clone(),
                         FastaRecord {
                             name: grp.name,
                             seq,
@@ -787,12 +882,12 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
             }
         }
     }
-    extracted.sort_unstable_by_key(|(ord, _, _)| *ord);
+    extracted.sort_unstable_by_key(|(ord, _, _, _)| *ord);
 
-    // Ensure globally unique names across contigs / feature types.
+    // Ensure globally unique names across contigs / feature types while keeping source contigs.
     let mut name_counts: FxHashMap<String, usize> = fx_hashmap_with_capacity(extracted.len());
     let mut out = Vec::with_capacity(extracted.len());
-    for (_, ftype, mut rec) in extracted {
+    for (_, ftype, contig, mut rec) in extracted {
         let base = rec.name.clone();
         let mut n = {
             let cnt = name_counts.entry(base.clone()).or_insert(0);
@@ -809,7 +904,17 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
             name_counts.insert(candidate.clone(), 1);
             rec.name = candidate;
         }
-        out.push(rec);
+        out.push((rec, contig));
     }
     Ok(out)
+}
+
+/// Extracts CDS (or specified feature-type) nucleotide sequences from an assembly FASTA + GFF3.
+pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
+    assembly_path: P,
+    gff_path: Q,
+    feature_type: &str,
+) -> Result<Vec<FastaRecord>, String> {
+    extract_cds_with_contigs_from_assembly_gff(assembly_path, gff_path, feature_type)
+        .map(|pairs| pairs.into_iter().map(|(rec, _)| rec).collect())
 }

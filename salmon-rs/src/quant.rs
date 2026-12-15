@@ -6,8 +6,8 @@ use crate::em::{
 };
 use crate::index::{unpack_posting, PostingHit, SqiIndex};
 use crate::io::{
-    fx_hashmap_with_capacity, json_escape, load_contig_to_bin, load_gff_gene_to_contig,
-    open_writer, read_paired_batch, FastqReader, FxHashMap,
+    fx_hashmap_with_capacity, json_escape, load_contig_to_bin, load_gff_gene_to_contig_checked,
+    open_writer, read_paired_batch, FastqReader, FxHashMap, GffContigLookup,
 };
 use crate::kmer::{extract_minimizers, Minimizer, MinimizerScratch};
 use std::io::Write;
@@ -807,6 +807,30 @@ pub fn run_quant(cfg: &QuantConfig) -> Result<QuantSummary, String> {
 
 /// Runs quantification against an already-loaded `.sqi` index.
 pub fn run_quant_with_index(index: &SqiIndex, cfg: &QuantConfig) -> Result<QuantSummary, String> {
+    if !cfg.em.fld_mean_prior.is_finite() || cfg.em.fld_mean_prior <= 0.0 {
+        return Err(format!(
+            "Invalid --fldMean value {}: must be a finite positive number",
+            cfg.em.fld_mean_prior
+        ));
+    }
+    if !cfg.em.fld_sd_prior.is_finite() || cfg.em.fld_sd_prior < 0.0 {
+        return Err(format!(
+            "Invalid --fldSD value {}: must be a finite non-negative number",
+            cfg.em.fld_sd_prior
+        ));
+    }
+    if !cfg.em.tol.is_finite() || cfg.em.tol < 0.0 {
+        return Err(format!(
+            "Invalid --em-tol value {}: must be a finite non-negative number",
+            cfg.em.tol
+        ));
+    }
+    if !cfg.em.vb_prior.is_finite() || cfg.em.vb_prior < 0.0 {
+        return Err(format!(
+            "Invalid --vb-prior value {}: must be a finite non-negative number",
+            cfg.em.vb_prior
+        ));
+    }
     let threads = cfg.threads.max(1);
     let max_frag_len = cfg.max_frag_len.clamp(100, MAX_FRAG_LEN);
 
@@ -1129,12 +1153,12 @@ fn write_quant_sf(path: &Path, index: &SqiIndex, em: &EmResult) -> Result<(), St
         )
         .map_err(|e| format!("Failed writing quant.sf row: {e}"))?;
     }
-    w.flush()
-        .map_err(|e| format!("Failed flushing quant.sf: {e}"))?;
+    w.finish()
+        .map_err(|e| format!("Failed finalizing quant.sf: {e}"))?;
     Ok(())
 }
 
-/// Writes per-MAG transcriptional summary (`mag_tpm.tsv`) using contig->bin and GFF3 gene->contig maps.
+/// Writes per-MAG transcriptional summary (`mag_tpm.tsv`) using contig->bin and source contig / GFF3 gene->contig maps.
 fn write_mag_tpm(
     path: &Path,
     index: &SqiIndex,
@@ -1143,7 +1167,7 @@ fn write_mag_tpm(
     gff_path: &Path,
 ) -> Result<usize, String> {
     let contig_to_bin = load_contig_to_bin(bins_path)?;
-    let gene_to_contig = load_gff_gene_to_contig(gff_path)?;
+    let gene_to_contig = load_gff_gene_to_contig_checked(gff_path)?;
 
     struct MagAgg {
         n_genes: usize,
@@ -1156,8 +1180,19 @@ fn write_mag_tpm(
     let mut mags: FxHashMap<String, MagAgg> = fx_hashmap_with_capacity(64);
     for i in 0..index.num_transcripts() {
         let name = &index.tx_names[i];
-        let bin_name = gene_to_contig
-            .get(name)
+        let source_contig: Option<&str> = match index.tx_contigs.get(i).map(|s| s.as_str()) {
+            Some(c) if !c.is_empty() => Some(c),
+            _ => match gene_to_contig.get(name) {
+                Some(GffContigLookup::Unique(c)) => Some(c.as_str()),
+                Some(GffContigLookup::Ambiguous) => {
+                    return Err(format!(
+                        "Ambiguous GFF3 contig association for target '{name}' across multiple contigs; rebuild the index with --gff or assign unique target IDs"
+                    ));
+                }
+                None => None,
+            },
+        };
+        let bin_name = source_contig
             .and_then(|contig| contig_to_bin.get(contig))
             .map(|s| s.as_str())
             .unwrap_or("unbinned");
@@ -1218,8 +1253,8 @@ fn write_mag_tpm(
         )
         .map_err(|e| format!("Failed writing mag_tpm.tsv row: {e}"))?;
     }
-    w.flush()
-        .map_err(|e| format!("Failed flushing mag_tpm.tsv: {e}"))?;
+    w.finish()
+        .map_err(|e| format!("Failed finalizing mag_tpm.tsv: {e}"))?;
     Ok(rows.len())
 }
 
@@ -1235,6 +1270,20 @@ fn write_meta_info_json(
     } else {
         0.0
     };
+    for (label, val) in [
+        ("percent_mapped", pct_mapped),
+        ("frag_len_mean", summary.frag_len_mean),
+        ("frag_len_sd", summary.frag_len_sd),
+        ("em_final_delta", summary.em_final_delta),
+        ("sum_num_reads", summary.sum_num_reads),
+        ("sum_tpm", summary.sum_tpm),
+    ] {
+        if !val.is_finite() {
+            return Err(format!(
+                "Cannot emit valid meta_info.json: non-finite numeric value for '{label}' ({val})"
+            ));
+        }
+    }
     let em_mode = if cfg.em.vbem { "vbem" } else { "em" };
     let json = format!(
         "{{\n  \"salmon_rs_version\": {},\n  \"index_path\": {},\n  \"k\": {},\n  \"w\": {},\n  \"libtype_requested\": {},\n  \"libtype_detected\": {},\n  \"num_targets\": {},\n  \"num_processed\": {},\n  \"num_mapped\": {},\n  \"num_concordant\": {},\n  \"num_orphan_rescued\": {},\n  \"percent_mapped\": {:.4},\n  \"num_eq_classes\": {},\n  \"frag_len_mean\": {:.4},\n  \"frag_len_sd\": {:.4},\n  \"em_mode\": {},\n  \"em_iters\": {},\n  \"em_converged\": {},\n  \"em_final_delta\": {:.9},\n  \"gc_bias_enabled\": {},\n  \"sum_num_reads\": {:.4},\n  \"sum_tpm\": {:.4}\n}}\n",
@@ -1265,7 +1314,7 @@ fn write_meta_info_json(
     let mut w = open_writer(path)?;
     w.write_all(json.as_bytes())
         .map_err(|e| format!("Failed writing meta_info.json: {e}"))?;
-    w.flush()
-        .map_err(|e| format!("Failed flushing meta_info.json: {e}"))?;
+    w.finish()
+        .map_err(|e| format!("Failed finalizing meta_info.json: {e}"))?;
     Ok(())
 }

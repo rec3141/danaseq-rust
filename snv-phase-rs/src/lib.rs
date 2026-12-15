@@ -797,4 +797,55 @@ mod tests {
             assert_eq!(cur.contigs[0].hap_b_fragments, first_hb);
         }
     }
+
+    #[test]
+    fn test_phase_rejects_duplicate_snv_rows_and_accepts_unique_table() {
+        let tmp = TempDir::new("dup_snv_rows");
+        let sam_path = tmp.path.join("ab.sam");
+        fs::write(
+            &sam_path,
+            "@HD\tVN:1.6\tSO:coordinate\n\
+             @SQ\tSN:c1\tLN:12\n\
+             @SQ\tSN:c2\tLN:12\n\
+             r\t16\tc2\t5\t60\t4M\t*\t0\t0\tNNNN\tIIII\n",
+        )
+        .unwrap();
+        let fasta = vec![
+            FastaContig {
+                name: "c1".to_string(),
+                seq: vec![b'N'; 12],
+            },
+            FastaContig {
+                name: "c2".to_string(),
+                seq: vec![b'N'; 12],
+            },
+        ];
+        let bins = HashMap::new();
+        let pcfg = PhaseConfig::default();
+
+        // Five identical rows at c2:5 must be rejected rather than counting as 5 distinct SNVs.
+        let dup_tsv = tmp.path.join("rows.tsv");
+        let mut dup_content =
+            String::from("contig\tpos\tref\tmajor\tminor\tdepth\tminor_count\tvaf\tpi\n");
+        for _ in 0..5 {
+            dup_content.push_str("c2\t5\tA\tA\tC\t4\t1\t0.25\t0.5\n");
+        }
+        fs::write(&dup_tsv, &dup_content).unwrap();
+
+        let err = run_phase(&sam_path, &fasta, &bins, Some(&dup_tsv), &pcfg).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("duplicate SNV position c2:5"), "{err}");
+
+        // Distinct rows below min_snvs (1 position < default 5) succeed with 0 eligible contigs.
+        let unique_tsv = tmp.path.join("unique.tsv");
+        fs::write(
+            &unique_tsv,
+            "contig\tpos\tref\tmajor\tminor\tdepth\tminor_count\tvaf\tpi\n\
+             c2\t5\tA\tA\tC\t4\t1\t0.25\t0.5\n",
+        )
+        .unwrap();
+        let res = run_phase(&sam_path, &fasta, &bins, Some(&unique_tsv), &pcfg).unwrap();
+        assert!(res.contigs.is_empty());
+        assert!(res.phased_snvs.is_empty());
+    }
 }

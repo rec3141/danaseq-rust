@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -81,11 +81,12 @@ pub struct PhaseResult {
     pub phased_snvs: Vec<PhasedSnv>,
 }
 
-/// Loads biallelic SNVs from a previously written `snvs.tsv` file.
+/// Loads biallelic SNVs from a `snvs.tsv` file, rejecting duplicate `(contig, pos)` rows.
 pub fn load_snvs_tsv(path: &Path, header: &AlignHeader) -> io::Result<Vec<SnvRecord>> {
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
     let mut line = String::new();
     let mut snvs = Vec::new();
+    let mut seen_positions: HashSet<(usize, usize)> = HashSet::new();
     let mut first = true;
 
     loop {
@@ -116,6 +117,18 @@ pub fn load_snvs_tsv(path: &Path, header: &AlignHeader) -> io::Result<Vec<SnvRec
             Ok(v) if v > 0 => v,
             _ => continue,
         };
+        let pos_0 = pos_1based - 1;
+        if !seen_positions.insert((ref_id, pos_0)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "duplicate SNV position {}:{} in {}",
+                    contig,
+                    pos_1based,
+                    path.display()
+                ),
+            ));
+        }
         let ref_base = cols[2].as_bytes().first().copied().unwrap_or(b'N');
         let major_base = cols[3].as_bytes().first().copied().unwrap_or(b'N');
         let minor_base = cols[4].as_bytes().first().copied().unwrap_or(b'N');
@@ -123,10 +136,21 @@ pub fn load_snvs_tsv(path: &Path, header: &AlignHeader) -> io::Result<Vec<SnvRec
         let minor_count: u32 = cols[6].parse().unwrap_or(0);
         let vaf: f64 = cols[7].parse().unwrap_or(0.0);
         let pi: f64 = cols[8].parse().unwrap_or(0.0);
+        if !vaf.is_finite() || !pi.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "non-finite numeric field at {}:{} in {}",
+                    contig,
+                    pos_1based,
+                    path.display()
+                ),
+            ));
+        }
         snvs.push(SnvRecord {
             contig,
             ref_id,
-            pos: pos_1based - 1,
+            pos: pos_0,
             ref_base,
             major_base,
             minor_base,
@@ -814,6 +838,12 @@ pub fn run_phase(
     let mut eligible_refs: Vec<usize> = Vec::new();
     for (&rid, list) in &mut snvs_by_ref {
         list.sort_unstable_by_key(|s| s.pos);
+        if let Some(dup) = list.windows(2).find(|w| w[0].pos == w[1].pos) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate SNV position {}:{}", dup[0].contig, dup[0].pos + 1),
+            ));
+        }
         if list.len() >= cfg.min_snvs {
             eligible_refs.push(rid);
         }

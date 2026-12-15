@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::zlib::open_maybe_gz;
 
 /// Feature strand orientation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Strand {
     Plus,
     Minus,
@@ -36,7 +36,7 @@ impl Strand {
 #[derive(Debug, Clone)]
 pub struct Gene {
     pub id: String,
-    /// Semicolon-delimited contig name(s) in first-seen order (single name for standard single-contig genes).
+    /// Semicolon-delimited contig name(s) in canonical order (single name for standard single-contig genes).
     pub contig: String,
     pub contig_id: usize,
     /// 1-based inclusive start on the first contig (minimum across member intervals).
@@ -51,6 +51,8 @@ pub struct Gene {
     pub intervals: Vec<(u32, u32)>,
     /// Per-contig 0-based half-open merged intervals `(contig_id, intervals)` across all contigs.
     pub contig_intervals: Vec<(usize, Vec<(u32, u32)>)>,
+    /// Canonical 1-based inclusive per-segment metadata `(contig_name, start_1, end_1, strand)`.
+    pub segments: Vec<(String, u32, u32, Strand)>,
 }
 
 impl Gene {
@@ -420,10 +422,9 @@ fn merge_intervals(ivs: &mut Vec<(u32, u32)>) -> u32 {
 
 struct PendingGene {
     id: String,
-    strand: Strand,
     feature_type: String,
-    /// Per-contig interval groups in first-seen contig order: `(contig_id, contig_name, intervals)`.
-    by_contig: Vec<(usize, String, Vec<(u32, u32)>)>,
+    /// Per-contig interval groups: `(contig_id, contig_name, intervals_with_strand)`.
+    by_contig: Vec<(usize, String, Vec<(u32, u32, Strand)>)>,
 }
 
 /// Loads a GFF3, GTF, or SAF annotation file (plain or `.gz`) and constructs per-contig interval indices.
@@ -592,32 +593,59 @@ pub fn parse_annotation_reader<R: BufRead>(
     let mut per_contig_ivs: Vec<Vec<IndexedInterval>> = vec![Vec::new(); contig_names.len()];
     let mut genes = Vec::with_capacity(pending_genes.len());
 
-    for (gene_idx, pg) in pending_genes.into_iter().enumerate() {
+    for (gene_idx, mut pg) in pending_genes.into_iter().enumerate() {
+        // Canonicalize contig order within each feature so metadata and indexing are independent of row order.
+        pg.by_contig.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+
         let mut total_length = 0u32;
         let mut contig_label = String::new();
         let mut contig_intervals = Vec::with_capacity(pg.by_contig.len());
+        let mut segments: Vec<(String, u32, u32, Strand)> = Vec::new();
         let first_cid = pg.by_contig[0].0;
 
-        for (ci, (cid, cname, mut ivs)) in pg.by_contig.into_iter().enumerate() {
+        for (ci, (cid, cname, strand_ivs)) in pg.by_contig.into_iter().enumerate() {
             if ci > 0 {
                 contig_label.push(';');
             }
             contig_label.push_str(&cname);
-            total_length = total_length.saturating_add(merge_intervals(&mut ivs));
-            for &(s, e) in &ivs {
-                per_contig_ivs[cid].push(IndexedInterval {
-                    start: s,
-                    end: e,
-                    gene_idx: gene_idx as u32,
-                    strand: pg.strand,
-                });
+
+            let mut all_ivs: Vec<(u32, u32)> = strand_ivs.iter().map(|&(s, e, _)| (s, e)).collect();
+            total_length = total_length.saturating_add(merge_intervals(&mut all_ivs));
+            contig_intervals.push((cid, all_ivs));
+
+            for target_strand in [Strand::Plus, Strand::Minus, Strand::Unknown] {
+                let mut s_ivs: Vec<(u32, u32)> = strand_ivs
+                    .iter()
+                    .filter(|&&(_, _, st)| st == target_strand)
+                    .map(|&(s, e, _)| (s, e))
+                    .collect();
+                if s_ivs.is_empty() {
+                    continue;
+                }
+                merge_intervals(&mut s_ivs);
+                for &(s, e) in &s_ivs {
+                    per_contig_ivs[cid].push(IndexedInterval {
+                        start: s,
+                        end: e,
+                        gene_idx: gene_idx as u32,
+                        strand: target_strand,
+                    });
+                    segments.push((cname.clone(), s + 1, e, target_strand));
+                }
             }
-            contig_intervals.push((cid, ivs));
         }
+
+        segments.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
 
         let primary_ivs = contig_intervals[0].1.clone();
         let start_1 = primary_ivs.first().map(|&(s, _)| s + 1).unwrap_or(1);
         let end_1 = primary_ivs.last().map(|&(_, e)| e).unwrap_or(start_1);
+        let primary_strand = segments.first().map(|s| s.3).unwrap_or(Strand::Unknown);
 
         genes.push(Gene {
             id: pg.id,
@@ -625,11 +653,12 @@ pub fn parse_annotation_reader<R: BufRead>(
             contig_id: first_cid,
             start: start_1,
             end: end_1,
-            strand: pg.strand,
+            strand: primary_strand,
             length: total_length,
             feature_type: pg.feature_type,
             intervals: primary_ivs,
             contig_intervals,
+            segments,
         });
     }
 
@@ -672,19 +701,18 @@ fn add_feature(
     if let Some(&gidx) = gene_id_to_idx.get(&gid) {
         let g = &mut pending_genes[gidx];
         if let Some((_, _, ivs)) = g.by_contig.iter_mut().find(|(cid, _, _)| *cid == contig_id) {
-            ivs.push((start_0, end_0));
+            ivs.push((start_0, end_0, strand));
         } else {
             g.by_contig
-                .push((contig_id, seqid.to_string(), vec![(start_0, end_0)]));
+                .push((contig_id, seqid.to_string(), vec![(start_0, end_0, strand)]));
         }
     } else {
         let gidx = pending_genes.len();
         gene_id_to_idx.insert(gid.clone(), gidx);
         pending_genes.push(PendingGene {
             id: gid,
-            strand,
             feature_type: ftype.to_string(),
-            by_contig: vec![(contig_id, seqid.to_string(), vec![(start_0, end_0)])],
+            by_contig: vec![(contig_id, seqid.to_string(), vec![(start_0, end_0, strand)])],
         });
     }
 }
