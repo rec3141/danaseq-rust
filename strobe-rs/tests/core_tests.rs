@@ -1375,3 +1375,326 @@ fn test_empty_reference_and_u32_max_contig_rejected() {
 
     let _ = fs::remove_file(&empty_fa);
 }
+
+#[test]
+fn test_strobe_path_collision_preserves_inputs() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_strobe-rs");
+    let ref_fa = temp_path("coll_ref.fa");
+    let q1 = temp_path("coll_q1.fq");
+    let q2 = temp_path("coll_q2.fq");
+    let ref_bytes = b">c1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n";
+    let q1_bytes = b"@r1/1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n";
+    let q2_bytes = b"@r1/2\nTGCATGCATGCA\n+\nJJJJJJJJJJJJ\n";
+    fs::write(&ref_fa, ref_bytes).unwrap();
+    fs::write(&q1, q1_bytes).unwrap();
+    fs::write(&q2, q2_bytes).unwrap();
+
+    // Same query path as -o (single-end, paired mate 2, and reference).
+    let cases = vec![
+        vec!["map", ref_fa.to_str().unwrap(), q1.to_str().unwrap(), "-o", q1.to_str().unwrap()],
+        vec![
+            "map",
+            ref_fa.to_str().unwrap(),
+            q1.to_str().unwrap(),
+            q2.to_str().unwrap(),
+            "-o",
+            q2.to_str().unwrap(),
+        ],
+        vec!["map", ref_fa.to_str().unwrap(), q1.to_str().unwrap(), "-o", ref_fa.to_str().unwrap()],
+        vec!["index", ref_fa.to_str().unwrap(), "-o", ref_fa.to_str().unwrap()],
+    ];
+    for args in cases {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert!(!out.status.success(), "collision must fail for {:?}", args);
+        assert_eq!(fs::read(&ref_fa).unwrap(), ref_bytes);
+        assert_eq!(fs::read(&q1).unwrap(), q1_bytes);
+        assert_eq!(fs::read(&q2).unwrap(), q2_bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        let hard = temp_path("coll_hard.fq");
+        let sym = temp_path("coll_sym.fq");
+        let _ = fs::remove_file(&hard);
+        let _ = fs::remove_file(&sym);
+        fs::hard_link(&q1, &hard).unwrap();
+        std::os::unix::fs::symlink(&q2, &sym).unwrap();
+
+        let out_h = Command::new(bin)
+            .args([
+                "map",
+                ref_fa.to_str().unwrap(),
+                q1.to_str().unwrap(),
+                "-o",
+                hard.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_h.status.success(), "hard-link collision must fail");
+        assert_eq!(fs::read(&q1).unwrap(), q1_bytes);
+
+        let out_s = Command::new(bin)
+            .args([
+                "map",
+                ref_fa.to_str().unwrap(),
+                q1.to_str().unwrap(),
+                q2.to_str().unwrap(),
+                "-o",
+                sym.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_s.status.success(), "symlink collision on mate 2 must fail");
+        assert_eq!(fs::read(&q2).unwrap(), q2_bytes);
+
+        let _ = fs::remove_file(&hard);
+        let _ = fs::remove_file(&sym);
+    }
+
+    let _ = fs::remove_file(&ref_fa);
+    let _ = fs::remove_file(&q1);
+    let _ = fs::remove_file(&q2);
+}
+
+#[test]
+fn test_strobe_gzip_output_checked_finish_and_roundtrip() {
+    use std::io::Read;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_strobe-rs");
+    let ref_fa = temp_path("gz_out_ref.fa");
+    let q1 = temp_path("gz_out_q1.fq");
+    let out_gz = temp_path("gz_out_res.sam.gz");
+    fs::write(&ref_fa, ">c1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+    fs::write(&q1, "@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n").unwrap();
+
+    // 1. Successful gzip round-trip.
+    let ok = Command::new(bin)
+        .args([
+            "map",
+            "-t",
+            "1",
+            ref_fa.to_str().unwrap(),
+            q1.to_str().unwrap(),
+            "-o",
+            out_gz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let mut gr = strobe_rs::gz::GzReader::open(&out_gz).unwrap();
+    let mut sam = String::new();
+    gr.read_to_string(&mut sam).unwrap();
+    assert!(sam.contains("@HD\tVN:1.6"), "missing SAM header in gzip output");
+    assert!(sam.contains("\nr1\t"), "missing read record in gzip output");
+
+    // 2. Small buffered gzip write whose finalization fails on /dev/full must exit non-zero.
+    #[cfg(unix)]
+    if std::path::Path::new("/dev/full").exists() {
+        let full_gz = temp_path("gz_out_full.sam.gz");
+        let _ = fs::remove_file(&full_gz);
+        std::os::unix::fs::symlink("/dev/full", &full_gz).unwrap();
+        let bad = Command::new(bin)
+            .args([
+                "map",
+                "-t",
+                "1",
+                ref_fa.to_str().unwrap(),
+                q1.to_str().unwrap(),
+                "-o",
+                full_gz.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success(),
+            "gzip close error to /dev/full must exit non-zero"
+        );
+        let _ = fs::remove_file(&full_gz);
+    }
+
+    let _ = fs::remove_file(&ref_fa);
+    let _ = fs::remove_file(&q1);
+    let _ = fs::remove_file(&out_gz);
+}
+
+#[test]
+fn test_strobe_threaded_sam_write_failure_exits_without_deadlock() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Accepts SAM header bytes then fails with ENOSPC-equivalent error on the first body write.
+    struct FailAfterHeader {
+        writes: usize,
+    }
+    impl Write for FailAfterHeader {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.writes <= 4 {
+                Ok(buf.len())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated ENOSPC on SAM body write",
+                ))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut rng = XorShift64(0x55aa_1234_9988_7766);
+    let ref_seq = rng.random_dna(500);
+    let idx = std::sync::Arc::new(
+        StrobeIndex::build(
+            vec![RefContig {
+                name: "c1".to_string(),
+                seq: ref_seq,
+            }],
+            StrobeParams::default(),
+            1,
+        )
+        .unwrap(),
+    );
+
+    // Generate > queue capacity of chunks (40,000 empty FASTA records: 10 SE chunks, 20 PE chunks).
+    let big_fa = temp_path("deadlock_big.fa");
+    {
+        let mut s = String::with_capacity(40_000 * 10);
+        for i in 0..40_000 {
+            s.push_str(&format!(">r{i}\n\n"));
+        }
+        fs::write(&big_fa, s).unwrap();
+    }
+
+    let cfg = MapConfig {
+        threads: 2,
+        align: AlignConfig::default(),
+        aemb: false,
+        omit_unmapped: false,
+        rg: ReadGroup::default(),
+        cmdline: "strobe-rs map -t 2".to_string(),
+    };
+
+    // Single-end threaded write failure must finish promptly under 5s with I/O error.
+    let (tx_se, rx_se) = mpsc::channel();
+    let idx_se = idx.clone();
+    let cfg_se = cfg.clone();
+    let p_se = big_fa.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        let mut w = FailAfterHeader { writes: 0 };
+        let res = run_mapping(&idx_se, &ReadInput::SingleEnd(p_se), &cfg_se, &mut w);
+        let _ = tx_se.send(res);
+    });
+    let res_se = rx_se
+        .recv_timeout(Duration::from_secs(5))
+        .expect("threaded SE SAM write failure deadlocked");
+    assert!(res_se.is_err(), "expected I/O error in threaded SE mode");
+
+    // Paired-end threaded write failure must finish promptly under 5s with I/O error.
+    let (tx_pe, rx_pe) = mpsc::channel();
+    let idx_pe = idx.clone();
+    let cfg_pe = cfg.clone();
+    let p1 = big_fa.to_string_lossy().into_owned();
+    let p2 = big_fa.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        let mut w = FailAfterHeader { writes: 0 };
+        let res = run_mapping(&idx_pe, &ReadInput::PairedEnd(p1, p2), &cfg_pe, &mut w);
+        let _ = tx_pe.send(res);
+    });
+    let res_pe = rx_pe
+        .recv_timeout(Duration::from_secs(5))
+        .expect("threaded PE SAM write failure deadlocked");
+    assert!(res_pe.is_err(), "expected I/O error in threaded PE mode");
+
+    let _ = fs::remove_file(&big_fa);
+}
+
+#[test]
+fn test_strobe_rejects_conflicting_inputs_and_overflowing_numeric_flags() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_strobe-rs");
+    let ref_fa = temp_path("cli_val_ref.fa");
+    let q1 = temp_path("cli_val_q1.fq");
+    let q2 = temp_path("cli_val_q2.fq");
+    fs::write(&ref_fa, ">c1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+    fs::write(&q1, "@r1/1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n").unwrap();
+    fs::write(&q2, "@r1/2\nTGCATGCATGCA\n+\nJJJJJJJJJJJJ\n").unwrap();
+
+    // 1. Conflicting or extra query input specifications must fail with diagnostic.
+    let bad_input_cases = vec![
+        // Positional query + -2 missing.fq
+        vec!["map", ref_fa.to_str().unwrap(), q1.to_str().unwrap(), "-2", "missing.fq"],
+        // --interleaved with 3 positional query files
+        vec![
+            "map",
+            "--interleaved",
+            ref_fa.to_str().unwrap(),
+            q1.to_str().unwrap(),
+            q2.to_str().unwrap(),
+            "missing.fq",
+        ],
+        // 3 positional query files without --interleaved
+        vec![
+            "map",
+            ref_fa.to_str().unwrap(),
+            q1.to_str().unwrap(),
+            q2.to_str().unwrap(),
+            "missing.fq",
+        ],
+        // --interleaved with both -1 and -2
+        vec![
+            "map",
+            "--interleaved",
+            ref_fa.to_str().unwrap(),
+            "-1",
+            q1.to_str().unwrap(),
+            "-2",
+            q2.to_str().unwrap(),
+        ],
+        // -2 without -1
+        vec!["map", ref_fa.to_str().unwrap(), "-2", q2.to_str().unwrap()],
+    ];
+    for args in bad_input_cases {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "conflicting input flags must fail for {:?}",
+            args
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "expected error diagnostic on stderr for {:?}",
+            args
+        );
+    }
+
+    // 2. Numeric flags exceeding i32::MAX (2^31 and 2^32) must be rejected without wrapping.
+    for flag in ["-A", "-B", "-O", "-E", "-L", "--min-score"] {
+        for bad_val in ["2147483648", "4294967295", "4294967296", "-1"] {
+            let out = Command::new(bin)
+                .args([
+                    "map",
+                    flag,
+                    bad_val,
+                    ref_fa.to_str().unwrap(),
+                    q1.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "{flag} {bad_val} must be rejected instead of wrapping"
+            );
+        }
+    }
+
+    let _ = fs::remove_file(&ref_fa);
+    let _ = fs::remove_file(&q1);
+    let _ = fs::remove_file(&q2);
+}

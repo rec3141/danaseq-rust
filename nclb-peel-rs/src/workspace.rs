@@ -89,6 +89,7 @@ pub struct Workspace {
     pub bin_to_contigs: BTreeMap<String, Vec<u32>>,
     pub contig_to_bin: Vec<Option<String>>,
     pub passthrough: Vec<(String, String)>,
+    pub passthrough_only_bins: HashSet<String>,
 }
 
 /// Computes multi-sample log2-depth profile similarity of a single contig/bin vector `v` against `ref_prof`.
@@ -215,6 +216,12 @@ impl Workspace {
             members.sort_unstable();
             members.dedup();
         }
+        let passthrough_only_bins: HashSet<String> = passthrough
+            .iter()
+            .map(|(_, bid)| bid)
+            .filter(|bid| !bin_sets.contains_key(*bid))
+            .cloned()
+            .collect();
 
         Self {
             names: loaded.names,
@@ -235,6 +242,7 @@ impl Workspace {
             bin_to_contigs: bin_sets,
             contig_to_bin,
             passthrough,
+            passthrough_only_bins,
         }
     }
 
@@ -873,7 +881,9 @@ impl Workspace {
         let mut daughters = Vec::with_capacity(clean_groups.len());
         for (i, (glabel, gvec, _)) in clean_groups.into_iter().enumerate() {
             let mut new_id = format!("{}__s{}", bin_id, i + 1);
-            while self.bin_to_contigs.contains_key(&new_id) {
+            while self.bin_to_contigs.contains_key(&new_id)
+                || self.passthrough_only_bins.contains(&new_id)
+            {
                 new_id.push('x');
             }
             for &c in &gvec {
@@ -988,7 +998,7 @@ impl Workspace {
         eligible.sort_unstable();
         eligible.dedup();
         let mut bid = desired_id.to_owned();
-        while self.bin_to_contigs.contains_key(&bid) {
+        while self.bin_to_contigs.contains_key(&bid) || self.passthrough_only_bins.contains(&bid) {
             bid.push_str("_n");
         }
         let mut bp = 0u64;
@@ -1040,11 +1050,12 @@ impl Workspace {
     }
 
     /// Exports sorted `(contig_name, bin_id)` rows including passthrough contigs
-    /// whose bin ID still exists in the active workspace.
+    /// whose bin ID either still exists in the active workspace or is an untouched
+    /// passthrough-only bin.
     pub fn export_rows(&self) -> Vec<(String, String)> {
         let mut rows: Vec<(String, String)> = Vec::with_capacity(self.n_contigs() + self.passthrough.len());
         for (cid, bid) in &self.passthrough {
-            if self.bin_to_contigs.contains_key(bid) {
+            if self.bin_to_contigs.contains_key(bid) || self.passthrough_only_bins.contains(bid) {
                 rows.push((cid.clone(), bid.clone()));
             }
         }

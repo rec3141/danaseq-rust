@@ -3,9 +3,10 @@
 
 use crate::doctor::discover_binaries;
 use crate::registry::TOOL_REGISTRY;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct InstalledShim {
@@ -179,7 +180,108 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn write_posix_shim(path: &Path, body: &str) -> Result<(), String> {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves `path` by canonicalizing its deepest existing ancestor and appending remaining
+/// lexical components. Follows symlinks along all existing components including the leaf.
+fn resolve_path_follow(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let norm = normalize_lexical(&abs);
+    let mut cur = norm.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    normalize_lexical(&base)
+}
+
+/// Resolves the directory entry location of `path` by canonicalizing its parent directory
+/// without following a symlink at the final component.
+fn canonical_entry_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => resolve_path_follow(parent).join(name),
+        _ => resolve_path_follow(&abs),
+    }
+}
+
+fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn ensure_safe_replace(dest: &Path, target: &Path) -> Result<(), String> {
+    let dest_entry = canonical_entry_path(dest);
+    let target_resolved = resolve_path_follow(target);
+    if dest_entry == target_resolved {
+        return Err(format!(
+            "refusing to overwrite source executable {} at {}",
+            target_resolved.display(),
+            dest.display()
+        ));
+    }
+    if let Ok(lmeta) = fs::symlink_metadata(dest) {
+        if !lmeta.file_type().is_symlink() {
+            if lmeta.is_dir() {
+                return Err(format!(
+                    "refusing to replace directory {} with shim/symlink",
+                    dest.display()
+                ));
+            }
+            if let Some(target_id) = file_dev_ino(&target_resolved) {
+                if (lmeta.dev(), lmeta.ino()) == target_id {
+                    return Err(format!(
+                        "refusing to replace source executable / hard link {} (same file as {})",
+                        dest.display(),
+                        target_resolved.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_posix_shim(path: &Path, target: &Path, body: &str) -> Result<(), String> {
+    ensure_safe_replace(path, target)?;
     if path.exists() || path.symlink_metadata().is_ok() {
         fs::remove_file(path)
             .map_err(|e| format!("failed to replace {}: {}", path.display(), e))?;
@@ -191,6 +293,7 @@ fn write_posix_shim(path: &Path, body: &str) -> Result<(), String> {
 }
 
 fn create_symlink_replace(target: &Path, link_path: &Path) -> Result<(), String> {
+    ensure_safe_replace(link_path, target)?;
     if link_path.exists() || link_path.symlink_metadata().is_ok() {
         fs::remove_file(link_path)
             .map_err(|e| format!("failed to replace {}: {}", link_path.display(), e))?;
@@ -338,15 +441,38 @@ fn render_shim_script(kind: &ShimKind, target: &Path) -> String {
                    continue\n\
                    ;;\n\
                  --kingdom)\n\
-                   if [ \"$i\" -lt \"$argc\" ]; then\n\
-                     kval=\"$1\"\n\
-                     shift\n\
-                     i=$((i + 1))\n\
-                     case \"$kval\" in\n\
-                       bac|arc|all) set -- \"$@\" --kingdom \"$kval\" ;;\n\
-                       *) set -- \"$@\" --kingdom all ;;\n\
-                     esac\n\
+                   if [ \"$i\" -ge \"$argc\" ]; then\n\
+                     printf 'barrnap shim: --kingdom requires a value (bac, bacteria, arc, archaea, or all)\\n' >&2\n\
+                     exit 2\n\
                    fi\n\
+                   kval=\"$1\"\n\
+                   shift\n\
+                   i=$((i + 1))\n\
+                   case \"$kval\" in\n\
+                     [bB][aA][cC]|[bB][aA][cC][tT][eE][rR][iI][aA]|[aA][rR][cC]|[aA][rR][cC][hH][aA][eE][aA]|[aA][lL][lL])\n\
+                       set -- \"$@\" --kingdom \"$kval\"\n\
+                       ;;\n\
+                     *)\n\
+                       printf 'barrnap shim: unsupported --kingdom value \"%s\" (expected bac, bacteria, arc, archaea, or all)\\n' \"$kval\" >&2\n\
+                       exit 2\n\
+                       ;;\n\
+                   esac\n\
+                   ;;\n\
+                 --kingdom=*)\n\
+                   kval=\"${{arg#--kingdom=}}\"\n\
+                   case \"$kval\" in\n\
+                     \"\")\n\
+                       printf 'barrnap shim: --kingdom requires a value (bac, bacteria, arc, archaea, or all)\\n' >&2\n\
+                       exit 2\n\
+                       ;;\n\
+                     [bB][aA][cC]|[bB][aA][cC][tT][eE][rR][iI][aA]|[aA][rR][cC]|[aA][rR][cC][hH][aA][eE][aA]|[aA][lL][lL])\n\
+                       set -- \"$@\" --kingdom \"$kval\"\n\
+                       ;;\n\
+                     *)\n\
+                       printf 'barrnap shim: unsupported --kingdom value \"%s\" (expected bac, bacteria, arc, archaea, or all)\\n' \"$kval\" >&2\n\
+                       exit 2\n\
+                       ;;\n\
+                   esac\n\
                    ;;\n\
                  *)\n\
                    set -- \"$@\" \"$arg\"\n\
@@ -383,17 +509,57 @@ fn resolve_target_path(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
+struct DiscoveredTarget {
+    raw_entry: PathBuf,
+    resolved: PathBuf,
+    dev_ino: Option<(u64, u64)>,
+}
+
+enum PlannedAction {
+    Symlink,
+    PosixShim(String),
+}
+
+struct PlannedInstall {
+    name: String,
+    kind_str: &'static str,
+    target_crate: String,
+    target_bin: PathBuf,
+    action: PlannedAction,
+}
+
 /// Installs drop-in shims and direct `<crate-name>` symlinks into `outdir`.
+/// Validates every planned destination for source-executable, hard-link, symlink-alias,
+/// and duplicate-output collisions before modifying any files.
 pub fn install_shims(root: &Path, outdir: &Path) -> Result<ShimReport, String> {
-    fs::create_dir_all(outdir)
-        .map_err(|e| format!("failed to create {}: {}", outdir.display(), e))?;
+    if let Ok(meta) = fs::metadata(outdir) {
+        if !meta.is_dir() {
+            return Err(format!(
+                "shim output path {} exists and is not a directory",
+                outdir.display()
+            ));
+        }
+    }
 
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let bins: std::collections::BTreeMap<String, PathBuf> = discover_binaries(&canonical_root)
+    let bins: BTreeMap<String, DiscoveredTarget> = discover_binaries(&canonical_root)
         .into_iter()
-        .map(|(k, p)| (k, resolve_target_path(&p)))
+        .map(|(k, raw_path)| {
+            let raw_entry = canonical_entry_path(&raw_path);
+            let resolved = resolve_target_path(&raw_path);
+            let dev_ino = file_dev_ino(&resolved);
+            (
+                k,
+                DiscoveredTarget {
+                    raw_entry,
+                    resolved,
+                    dev_ino,
+                },
+            )
+        })
         .collect();
-    let mut installed = Vec::new();
+
+    let mut planned = Vec::new();
     let mut skipped = Vec::new();
 
     for spec in DROPIN_SHIMS {
@@ -404,40 +570,35 @@ pub fn install_shims(root: &Path, outdir: &Path) -> Result<ShimReport, String> {
             ));
             continue;
         };
-        let shim_path = outdir.join(spec.shim_name);
-        let kind_str = match spec.kind {
-            ShimKind::Symlink => {
-                create_symlink_replace(target, &shim_path)?;
-                "symlink"
-            }
-            _ => {
-                let script = render_shim_script(&spec.kind, target);
-                write_posix_shim(&shim_path, &script)?;
-                "posix-shim"
-            }
+        let (kind_str, action) = match spec.kind {
+            ShimKind::Symlink => ("symlink", PlannedAction::Symlink),
+            _ => (
+                "posix-shim",
+                PlannedAction::PosixShim(render_shim_script(&spec.kind, &target.resolved)),
+            ),
         };
-        installed.push(InstalledShim {
+        planned.push(PlannedInstall {
             name: spec.shim_name.to_string(),
-            kind: kind_str,
+            kind_str,
             target_crate: spec.crate_name.to_string(),
-            target_bin: target.clone(),
+            target_bin: target.resolved.clone(),
+            action,
         });
     }
 
     // Expose every compiled registered crate binary directly by its canonical crate name.
-    let mut linked_crates = std::collections::BTreeSet::new();
+    let mut linked_crates = BTreeSet::new();
     for spec in TOOL_REGISTRY {
         let Some(target) = bins.get(spec.name) else {
             continue;
         };
-        let link_path = outdir.join(spec.name);
-        create_symlink_replace(target, &link_path)?;
         linked_crates.insert(spec.name.to_string());
-        installed.push(InstalledShim {
+        planned.push(PlannedInstall {
             name: spec.name.to_string(),
-            kind: "crate-symlink",
+            kind_str: "crate-symlink",
             target_crate: spec.name.to_string(),
-            target_bin: target.clone(),
+            target_bin: target.resolved.clone(),
+            action: PlannedAction::Symlink,
         });
     }
 
@@ -446,13 +607,84 @@ pub fn install_shims(root: &Path, outdir: &Path) -> Result<ShimReport, String> {
         if linked_crates.contains(crate_name) {
             continue;
         }
-        let link_path = outdir.join(crate_name);
-        create_symlink_replace(target, &link_path)?;
-        installed.push(InstalledShim {
+        planned.push(PlannedInstall {
             name: crate_name.clone(),
-            kind: "crate-symlink",
+            kind_str: "crate-symlink",
             target_crate: crate_name.clone(),
-            target_bin: target.clone(),
+            target_bin: target.resolved.clone(),
+            action: PlannedAction::Symlink,
+        });
+    }
+
+    // Validate all planned destinations before creating, unlinking, or writing anything.
+    let resolved_outdir = resolve_path_follow(outdir);
+    let mut seen_dests: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for item in &planned {
+        let dest_path = outdir.join(&item.name);
+        let dest_entry = resolved_outdir.join(&item.name);
+        if let Some(prev) = seen_dests.insert(dest_entry.clone(), item.name.clone()) {
+            return Err(format!(
+                "duplicate shim output path {} (planned by '{}' and '{}')",
+                dest_path.display(),
+                prev,
+                item.name
+            ));
+        }
+
+        let dest_lmeta = fs::symlink_metadata(&dest_path).ok();
+        if let Some(ref lmeta) = dest_lmeta {
+            if !lmeta.file_type().is_symlink() && lmeta.is_dir() {
+                return Err(format!(
+                    "refusing to replace directory {} with shim '{}'",
+                    dest_path.display(),
+                    item.name
+                ));
+            }
+        }
+
+        for (crate_name, target) in &bins {
+            if dest_entry == target.resolved || dest_entry == target.raw_entry {
+                return Err(format!(
+                    "refusing to overwrite source executable '{}' ({}) when installing '{}' into {}; choose a separate --bin-dir",
+                    crate_name,
+                    target.resolved.display(),
+                    item.name,
+                    outdir.display()
+                ));
+            }
+            if let (Some(ref lmeta), Some(t_id)) = (&dest_lmeta, target.dev_ino) {
+                if !lmeta.file_type().is_symlink() && (lmeta.dev(), lmeta.ino()) == t_id {
+                    return Err(format!(
+                        "refusing to overwrite source executable / hard link '{}' at {} (same inode as {}) when installing '{}'; choose a separate --bin-dir",
+                        crate_name,
+                        dest_path.display(),
+                        target.resolved.display(),
+                        item.name
+                    ));
+                }
+            }
+        }
+    }
+
+    fs::create_dir_all(outdir)
+        .map_err(|e| format!("failed to create {}: {}", outdir.display(), e))?;
+
+    let mut installed = Vec::with_capacity(planned.len());
+    for item in planned {
+        let dest_path = outdir.join(&item.name);
+        match item.action {
+            PlannedAction::Symlink => {
+                create_symlink_replace(&item.target_bin, &dest_path)?;
+            }
+            PlannedAction::PosixShim(script) => {
+                write_posix_shim(&dest_path, &item.target_bin, &script)?;
+            }
+        }
+        installed.push(InstalledShim {
+            name: item.name,
+            kind: item.kind_str,
+            target_crate: item.target_crate,
+            target_bin: item.target_bin,
         });
     }
 

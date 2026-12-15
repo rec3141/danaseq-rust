@@ -5,7 +5,7 @@
 use crate::pool::{SyncMutPtr, WorkerPool};
 use crate::rng::Rng;
 use crate::simd::cosine_dist_batch;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
@@ -659,7 +659,7 @@ pub fn split_clusters_with_markers(
             continue;
         }
 
-        let mut marker_to_contigs: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut marker_to_contigs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for &cid in &cluster {
             if let Some(ms) = markers.get(&contig_names[cid]) {
                 let mut seen: HashSet<&str> = HashSet::new();
@@ -696,15 +696,20 @@ pub fn split_clusters_with_markers(
             continue;
         }
 
-        let mut best_pair = (dup_contigs[0], dup_contigs[1]);
+        let mut best_pair = (usize::MAX, usize::MAX);
         let mut best_dist = -1.0f32;
         for cands in marker_to_contigs.values().filter(|v| v.len() >= 2) {
             for a in 0..cands.len() {
                 for b in (a + 1)..cands.len() {
-                    let d = pair_cos_dist(embeddings, dim, cands[a], cands[b]);
-                    if d > best_dist {
+                    let pair = if cands[a] <= cands[b] {
+                        (cands[a], cands[b])
+                    } else {
+                        (cands[b], cands[a])
+                    };
+                    let d = pair_cos_dist(embeddings, dim, pair.0, pair.1);
+                    if d > best_dist || (d == best_dist && pair < best_pair) {
                         best_dist = d;
-                        best_pair = (cands[a], cands[b]);
+                        best_pair = pair;
                     }
                 }
             }

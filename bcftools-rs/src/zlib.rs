@@ -552,6 +552,9 @@ struct GzipReader<R: Read> {
     in_buf: Vec<u8>,
     in_pos: usize,
     in_len: usize,
+    inner_eof: bool,
+    member_active: bool,
+    seen_member: bool,
     eof: bool,
 }
 
@@ -575,6 +578,9 @@ impl<R: Read> GzipReader<R> {
             in_buf: vec![0u8; IO_BUF_SIZE],
             in_pos: 0,
             in_len: 0,
+            inner_eof: false,
+            member_active: false,
+            seen_member: false,
             eof: false,
         })
     }
@@ -586,25 +592,54 @@ impl<R: Read> Read for GzipReader<R> {
             return Ok(0);
         }
         loop {
-            if self.in_pos >= self.in_len {
-                let n = self.inner.read(&mut self.in_buf)?;
+            if self.in_pos == self.in_len && !self.inner_eof {
+                let n = loop {
+                    match self.inner.read(&mut self.in_buf) {
+                        Ok(n) => break n,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
                 self.in_pos = 0;
                 self.in_len = n;
                 if n == 0 {
-                    self.eof = true;
-                    return Ok(0);
+                    self.inner_eof = true;
                 }
             }
-            self.strm.next_in = unsafe { self.in_buf.as_ptr().add(self.in_pos) };
-            self.strm.avail_in = (self.in_len - self.in_pos) as c_uint;
+
+            let avail_in = (self.in_len - self.in_pos).min(c_uint::MAX as usize) as c_uint;
+            if avail_in == 0 && self.inner_eof && !self.member_active {
+                if !self.seen_member {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream",
+                    ));
+                }
+                self.eof = true;
+                return Ok(0);
+            }
+
+            if avail_in > 0 {
+                self.member_active = true;
+            }
+
+            let avail_out = out.len().min(c_uint::MAX as usize) as c_uint;
+            self.strm.next_in = if avail_in == 0 {
+                std::ptr::null()
+            } else {
+                unsafe { self.in_buf.as_ptr().add(self.in_pos) }
+            };
+            self.strm.avail_in = avail_in;
             self.strm.next_out = out.as_mut_ptr();
-            self.strm.avail_out = out.len() as c_uint;
+            self.strm.avail_out = avail_out;
             let rc = unsafe { inflate(&mut *self.strm, Z_NO_FLUSH) };
-            let consumed = (self.in_len - self.in_pos) - (self.strm.avail_in as usize);
+            let consumed = (avail_in - self.strm.avail_in) as usize;
             self.in_pos += consumed;
-            let produced = out.len() - (self.strm.avail_out as usize);
+            let produced = (avail_out - self.strm.avail_out) as usize;
 
             if rc == Z_STREAM_END {
+                self.member_active = false;
+                self.seen_member = true;
                 let rrc = unsafe { inflateReset(&mut *self.strm) };
                 if rrc != Z_OK {
                     return Err(io::Error::other(format!("zlib inflateReset failed: {rrc}")));
@@ -614,16 +649,33 @@ impl<R: Read> Read for GzipReader<R> {
                 }
                 continue;
             }
-            if rc == Z_OK || rc == Z_BUF_ERROR {
+            if rc == Z_BUF_ERROR {
                 if produced > 0 {
                     return Ok(produced);
                 }
-                continue;
+                if self.in_pos == self.in_len && !self.inner_eof {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip stream",
+                ));
             }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("gzip inflate failed with code {rc}"),
-            ));
+            if rc != Z_OK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("gzip inflate failed with code {rc}"),
+                ));
+            }
+            if produced > 0 {
+                return Ok(produced);
+            }
+            if consumed == 0 && self.inner_eof && self.in_pos == self.in_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip stream",
+                ));
+            }
         }
     }
 }

@@ -94,6 +94,28 @@ fn trim_ascii(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn parse_finite_f32(tok: &str, path: &Path, line_no: usize, col_label: &str) -> Result<f32, String> {
+    let v = tok.parse::<f32>().map_err(|_| {
+        format!(
+            "Invalid float '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        )
+    })?;
+    if !v.is_finite() {
+        return Err(format!(
+            "Non-finite value '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(v)
+}
+
 /// Parses a MetaBAT2 JGI depth table (`jgi_summarize_bam_contig_depths`) or plain contig-depth TSV.
 pub fn read_depths(path: &Path) -> Result<DepthTable, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open depths {}: {}", path.display(), e))?;
@@ -107,66 +129,133 @@ pub fn read_depths(path: &Path) -> Result<DepthTable, String> {
     }
 
     let hcols: Vec<&str> = header.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
-    let is_jgi = hcols.len() >= 4
-        && hcols[0].eq_ignore_ascii_case("contigName")
-        && hcols[1].eq_ignore_ascii_case("contigLen");
+    if hcols.len() < 2 {
+        return Err(format!("Depths file {} has fewer than 2 columns", path.display()));
+    }
 
-    let (start_col, has_var, n_samples, first_line_is_data) = if is_jgi {
-        let rem = hcols.len() - 3;
-        let paired_var = rem >= 2
-            && rem % 2 == 0
-            && hcols[4].ends_with("-var");
-        if paired_var {
-            (3usize, true, rem / 2, false)
+    let is_jgi_prefix = hcols.len() >= 3
+        && hcols[0].eq_ignore_ascii_case("contigName")
+        && hcols[1].eq_ignore_ascii_case("contigLen")
+        && hcols[2].eq_ignore_ascii_case("totalAvgDepth");
+
+    let mut mean_cols: Vec<usize> = Vec::new();
+    let mut var_cols: Vec<usize> = Vec::new();
+    let has_var: bool;
+    let first_line_is_data: bool;
+
+    if is_jgi_prefix {
+        first_line_is_data = false;
+        if hcols.len() == 3 {
+            // 3-column JGI summary: read aggregate totalAvgDepth only; never read contigLen as depth.
+            mean_cols.push(2);
+            has_var = false;
         } else {
-            (3usize, false, rem.max(1), false)
+            let mut idx = 3usize;
+            let mut detected_var = false;
+            while idx < hcols.len() {
+                if idx + 1 < hcols.len()
+                    && (hcols[idx + 1].ends_with("-var") || hcols[idx + 1].ends_with(".var"))
+                {
+                    mean_cols.push(idx);
+                    var_cols.push(idx + 1);
+                    detected_var = true;
+                    idx += 2;
+                } else if hcols[idx].ends_with("-var") || hcols[idx].ends_with(".var") {
+                    return Err(format!(
+                        "Unexpected unpaired variance column '{}' in JGI depth file {}",
+                        hcols[idx],
+                        path.display()
+                    ));
+                } else {
+                    mean_cols.push(idx);
+                    idx += 1;
+                }
+            }
+            has_var = detected_var && var_cols.len() == mean_cols.len();
         }
     } else {
-        // Plain TSV: detect whether line 1 is a header or data by checking if column 1 parses as float.
-        let is_data = hcols.len() >= 2 && hcols[1].parse::<f32>().is_ok();
-        let rem = hcols.len().saturating_sub(1);
-        (1usize, false, rem.max(1), is_data)
-    };
+        // Plain TSV: detect whether line 1 is data or a header row.
+        first_line_is_data = hcols[1].parse::<f32>().is_ok();
+        let start_col = if !first_line_is_data
+            && (hcols[1].eq_ignore_ascii_case("length")
+                || hcols[1].eq_ignore_ascii_case("contigLen"))
+        {
+            if hcols.len() < 3 {
+                return Err(format!(
+                    "Depths file {} has metadata header without any depth columns",
+                    path.display()
+                ));
+            }
+            2usize
+        } else {
+            1usize
+        };
+        for c in start_col..hcols.len() {
+            mean_cols.push(c);
+        }
+        has_var = false;
+    }
+
+    let n_samples = mean_cols.len();
+    if n_samples == 0 {
+        return Err(format!("No sample depth columns found in {}", path.display()));
+    }
+    let max_needed_col = mean_cols
+        .iter()
+        .chain(var_cols.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
 
     let mut map: HashMap<String, (Vec<f32>, Vec<f32>)> = HashMap::new();
-    let mut parse_row = |line: &str| {
+    let mut parse_row = |line: &str, line_no: usize| -> Result<(), String> {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
-            return;
+            return Ok(());
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        let needed = start_col + if has_var { 2 * n_samples } else { n_samples };
-        if cols.len() < needed {
-            return;
+        if cols.len() <= max_needed_col {
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                cols.len(),
+                max_needed_col + 1
+            ));
         }
         let cname = cols[0].split_whitespace().next().unwrap_or("");
         if cname.is_empty() {
-            return;
+            return Ok(());
         }
         let mut means = Vec::with_capacity(n_samples);
         let mut vars = Vec::with_capacity(n_samples);
-        if has_var {
-            for s in 0..n_samples {
-                let m = cols[start_col + 2 * s].parse::<f32>().unwrap_or(0.0).max(0.0);
-                let v = cols[start_col + 2 * s + 1].parse::<f32>().unwrap_or(0.0).max(0.0);
-                means.push(m);
+        for s in 0..n_samples {
+            let mc = mean_cols[s];
+            let mlabel = if first_line_is_data {
+                format!("col_{}", mc + 1)
+            } else {
+                hcols[mc].to_string()
+            };
+            let m = parse_finite_f32(cols[mc], path, line_no, &mlabel)?.max(0.0);
+            means.push(m);
+            if has_var {
+                let vc = var_cols[s];
+                let v = parse_finite_f32(cols[vc], path, line_no, hcols[vc])?.max(0.0);
                 vars.push(v);
-            }
-        } else {
-            for s in 0..n_samples {
-                let m = cols[start_col + s].parse::<f32>().unwrap_or(0.0).max(0.0);
-                means.push(m);
+            } else {
                 vars.push(0.0);
             }
         }
         map.insert(cname.to_string(), (means, vars));
+        Ok(())
     };
 
     if first_line_is_data {
-        parse_row(&header);
+        parse_row(&header, 1)?;
     }
 
     let mut buf = String::new();
+    let mut line_no = 1usize;
     loop {
         buf.clear();
         let r = reader
@@ -175,7 +264,8 @@ pub fn read_depths(path: &Path) -> Result<DepthTable, String> {
         if r == 0 {
             break;
         }
-        parse_row(&buf);
+        line_no += 1;
+        parse_row(&buf, line_no)?;
     }
 
     Ok(DepthTable {
@@ -408,39 +498,64 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedFeatu
     let mut depth_var = Vec::new();
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
         }
         let parts: Vec<&str> = trimmed.split('\t').collect();
         if parts.len() < tnf_start + 136 {
-            continue;
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                tnf_start + 136
+            ));
         }
-        let len: usize = parts[1].parse().unwrap_or(0);
+        let len: usize = parts[1].parse().map_err(|_| {
+            format!(
+                "Invalid contig length '{}' at {}:{}",
+                parts[1],
+                path.display(),
+                line_no
+            )
+        })?;
         if len < min_len {
             continue;
         }
-        names.push(parts[0].to_string());
-        lengths.push(len);
+        let mut row_dm = Vec::with_capacity(n_samples);
+        let mut row_dv = Vec::with_capacity(n_samples);
         if has_var {
             for s in 0..n_samples {
-                depth_mean.push(parts[2 + 2 * s].parse().unwrap_or(0.0));
-                depth_var.push(parts[2 + 2 * s + 1].parse().unwrap_or(0.0));
+                let ci_d = 2 + 2 * s;
+                let ci_v = 2 + 2 * s + 1;
+                row_dm.push(parse_finite_f32(parts[ci_d], path, line_no, cols[ci_d])?.max(0.0));
+                row_dv.push(parse_finite_f32(parts[ci_v], path, line_no, cols[ci_v])?.max(0.0));
             }
         } else {
             for s in 0..n_samples {
-                depth_mean.push(parts[2 + s].parse().unwrap_or(0.0));
-                depth_var.push(0.0);
+                let ci_d = 2 + s;
+                row_dm.push(parse_finite_f32(parts[ci_d], path, line_no, cols[ci_d])?.max(0.0));
+                row_dv.push(0.0);
             }
         }
+        let mut row_tnf = Vec::with_capacity(136);
         for k in 0..136 {
-            tnf.push(parts[tnf_start + k].parse().unwrap_or(0.0));
+            let ci = tnf_start + k;
+            row_tnf.push(parse_finite_f32(parts[ci], path, line_no, cols[ci])?);
         }
+        names.push(parts[0].to_string());
+        lengths.push(len);
+        depth_mean.extend_from_slice(&row_dm);
+        depth_var.extend_from_slice(&row_dv);
+        tnf.extend_from_slice(&row_tnf);
     }
 
     Ok(PrecomputedFeatures {

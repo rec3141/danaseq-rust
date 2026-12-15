@@ -19,7 +19,7 @@ use align::{
 };
 use chain::{chain_anchors, collect_anchors, ChainScratch};
 use cli::MapConfig;
-use gz::open_buf_read;
+use gz::{open_buf_read, validate_no_path_collisions};
 use index::{is_lridx_file, MinimizerIndex};
 use minimizer::extract_minimizers;
 use output::{format_paf_record, format_sam_alignments, format_sam_unmapped, write_sam_header};
@@ -110,6 +110,19 @@ pub fn map_record_with_scratch(
 
 /// Executes index building/loading and multi-threaded streaming mapping.
 pub fn run(cfg: &MapConfig) -> io::Result<RunStats> {
+    let mut input_paths: Vec<&std::path::Path> = vec![cfg.target.as_path()];
+    for q in &cfg.queries {
+        input_paths.push(q.as_path());
+    }
+    let mut output_paths: Vec<&std::path::Path> = Vec::new();
+    if let Some(ref p) = cfg.dump_index {
+        output_paths.push(p.as_path());
+    }
+    if let Some(ref p) = cfg.output {
+        output_paths.push(p.as_path());
+    }
+    validate_no_path_collisions(&input_paths, &output_paths)?;
+
     let mut stats = RunStats::default();
     let t_idx = Instant::now();
 

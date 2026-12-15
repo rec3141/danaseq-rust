@@ -1061,3 +1061,156 @@ fn test_contig_len_over_u32_max_rejected() {
         .expect_err("contig length > u32::MAX must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn test_lr_map_path_collision_preserves_inputs() {
+    use std::fs;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_lr-map-rs");
+    let dir = std::env::temp_dir().join(format!("lrmap_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let ref_fa = dir.join("ref.fa");
+    let q1 = dir.join("q1.fq");
+    let q2 = dir.join("q2.fq");
+    let ref_bytes = b">c1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n";
+    let q1_bytes = b"@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n";
+    let q2_bytes = b"@r2\nTGCATGCATGCA\n+\nJJJJJJJJJJJJ\n";
+    fs::write(&ref_fa, ref_bytes).unwrap();
+    fs::write(&q1, q1_bytes).unwrap();
+    fs::write(&q2, q2_bytes).unwrap();
+
+    // Same query path, later query in multi-file invocation, and reference file.
+    let cases = vec![
+        vec!["-a", ref_fa.to_str().unwrap(), q1.to_str().unwrap(), "-o", q1.to_str().unwrap()],
+        vec![
+            "-a",
+            ref_fa.to_str().unwrap(),
+            q1.to_str().unwrap(),
+            q2.to_str().unwrap(),
+            "-o",
+            q2.to_str().unwrap(),
+        ],
+        vec!["-a", ref_fa.to_str().unwrap(), q1.to_str().unwrap(), "-o", ref_fa.to_str().unwrap()],
+        vec!["-d", ref_fa.to_str().unwrap(), ref_fa.to_str().unwrap()],
+    ];
+    for args in cases {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert!(!out.status.success(), "collision must fail for {:?}", args);
+        assert_eq!(fs::read(&ref_fa).unwrap(), ref_bytes);
+        assert_eq!(fs::read(&q1).unwrap(), q1_bytes);
+        assert_eq!(fs::read(&q2).unwrap(), q2_bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        let hard = dir.join("hard_q1.fq");
+        let sym = dir.join("sym_q2.fq");
+        fs::hard_link(&q1, &hard).unwrap();
+        std::os::unix::fs::symlink(&q2, &sym).unwrap();
+
+        let out_h = Command::new(bin)
+            .args([
+                "-a",
+                ref_fa.to_str().unwrap(),
+                q1.to_str().unwrap(),
+                "-o",
+                hard.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_h.status.success(), "hard-link collision must fail");
+        assert_eq!(fs::read(&q1).unwrap(), q1_bytes);
+
+        let out_s = Command::new(bin)
+            .args([
+                "-a",
+                ref_fa.to_str().unwrap(),
+                q1.to_str().unwrap(),
+                q2.to_str().unwrap(),
+                "-o",
+                sym.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_s.status.success(), "symlink collision on later query must fail");
+        assert_eq!(fs::read(&q2).unwrap(), q2_bytes);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_lr_map_fastq_framing_and_quality_validation() {
+    use lr_map_rs::seq::SeqReader;
+    use std::fs;
+    use std::io::Cursor;
+    use std::process::Command;
+
+    // 1. Exact malformed input where next header '@b' would otherwise pad short quality '!'.
+    let bad_consume = b"@one\nNNN\n+\n!\n@b\nNN\n+\n!!\n";
+    let mut r = SeqReader::new(Cursor::new(&bad_consume[..]));
+    let err = r
+        .next_record()
+        .expect_err("short quality followed by next record must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Short quality at EOF.
+    let short_eof = b"@one\nNNN\n+\n!\n";
+    let mut r = SeqReader::new(Cursor::new(&short_eof[..]));
+    let err = r
+        .next_record()
+        .expect_err("short quality at EOF must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. Overlong quality.
+    let overlong = b"@one\nNNN\n+\n!!!!\n";
+    let mut r = SeqReader::new(Cursor::new(&overlong[..]));
+    let err = r
+        .next_record()
+        .expect_err("overlong quality must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4. Stray non-header line between records must fail rather than being skipped.
+    let stray = b"@one\nNNN\n+\n!!!\njunk_line\n@b\nNN\n+\n!!\n";
+    let mut r = SeqReader::new(Cursor::new(&stray[..]));
+    assert!(r.next_record().unwrap().is_some());
+    let err = r
+        .next_record()
+        .expect_err("stray non-header line must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 5. Valid quality line beginning with '@' must be preserved intact.
+    let at_qual = b"@one\nACG\n+\n@II\n@two\nTT\n+\n@J\n";
+    let mut r = SeqReader::new(Cursor::new(&at_qual[..]));
+    let rec1 = r.next_record().unwrap().expect("rec1");
+    assert_eq!(rec1.name, "one");
+    assert_eq!(rec1.seq, b"ACG");
+    assert_eq!(rec1.qual, b"@II");
+    let rec2 = r.next_record().unwrap().expect("rec2");
+    assert_eq!(rec2.name, "two");
+    assert_eq!(rec2.seq, b"TT");
+    assert_eq!(rec2.qual, b"@J");
+    assert!(r.next_record().unwrap().is_none());
+
+    // 6. CLI exits non-zero on malformed FASTQ input with SAM output.
+    let dir = std::env::temp_dir().join(format!("lrmap_bad_fq_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ref_fa = dir.join("ref.fa");
+    let bad_fq = dir.join("bad.fq");
+    fs::write(&ref_fa, ">c1\nACGTACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+    fs::write(&bad_fq, bad_consume).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lr-map-rs"))
+        .args(["-a", ref_fa.to_str().unwrap(), bad_fq.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "lr-map-rs -a must exit non-zero on malformed FASTQ"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

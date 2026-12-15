@@ -14,7 +14,7 @@ use skani_coverm_rs::cluster::{
 };
 use skani_coverm_rs::coverm::{
     format_coverm_tsv, load_bins_from_dir, load_bins_from_files, load_bins_from_tsv,
-    profile_multi_bam, CovermConfig, CovermMethod, MinIdentityPolicy,
+    profile_multi_bam, validate_unique_bin_names, CovermConfig, CovermMethod, MinIdentityPolicy,
 };
 use skani_coverm_rs::skdb::{load_skdb, save_skdb};
 
@@ -138,6 +138,16 @@ fn parse_ani_threshold(s: &str, name: &str) -> Result<f64, String> {
     }
 }
 
+fn parse_pct_0_100(s: &str, name: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid float for {}: {}", name, s))?;
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!("{} must be a finite value in [0, 100], got {}", name, s));
+    }
+    Ok(v)
+}
+
 fn parse_af_threshold(s: &str, name: &str) -> Result<f64, String> {
     let v: f64 = s
         .parse()
@@ -244,6 +254,8 @@ fn run_ani_dist(args: &[String]) -> Result<(), String> {
     let mut cfg = AniConfig::default();
     let mut ref_files: Vec<String> = Vec::new();
     let mut qry_files: Vec<String> = Vec::new();
+    let mut ref_lists: Vec<String> = Vec::new();
+    let mut qry_lists: Vec<String> = Vec::new();
     let mut pos_files: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
 
@@ -261,12 +273,12 @@ fn run_ani_dist(args: &[String]) -> Result<(), String> {
             "--rl" => {
                 i += 1;
                 let p = args.get(i).ok_or("--rl requires a file")?;
-                ref_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+                ref_lists.push(p.clone());
             }
             "--ql" => {
                 i += 1;
                 let p = args.get(i).ok_or("--ql requires a file")?;
-                qry_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+                qry_lists.push(p.clone());
             }
             "-o" | "--output" => {
                 i += 1;
@@ -298,28 +310,18 @@ fn run_ani_dist(args: &[String]) -> Result<(), String> {
             }
             "-s" | "--screen" => {
                 i += 1;
-                cfg.screen_s = args
-                    .get(i)
-                    .ok_or("-s requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid -s")?;
+                let v = args.get(i).ok_or("-s requires a value")?;
+                cfg.screen_s = parse_pct_0_100(v, "-s")?;
             }
             "--min-af" => {
                 i += 1;
-                cfg.min_af = args
-                    .get(i)
-                    .ok_or("--min-af requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --min-af")?;
+                let v = args.get(i).ok_or("--min-af requires a value")?;
+                cfg.min_af = parse_pct_0_100(v, "--min-af")?;
             }
             "--both-min-af" => {
                 i += 1;
-                cfg.both_min_af = Some(
-                    args.get(i)
-                        .ok_or("--both-min-af requires a value")?
-                        .parse()
-                        .map_err(|_| "invalid --both-min-af")?,
-                );
+                let v = args.get(i).ok_or("--both-min-af requires a value")?;
+                cfg.both_min_af = Some(parse_pct_0_100(v, "--both-min-af")?);
             }
             "--fast" => cfg.c = 200,
             "--medium" => cfg.c = 70,
@@ -336,6 +338,13 @@ fn run_ani_dist(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for ani-dist: {}", other)),
         }
         i += 1;
+    }
+
+    for p in &ref_lists {
+        ref_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+    }
+    for p in &qry_lists {
+        qry_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
     }
 
     if ref_files.is_empty() && qry_files.is_empty() && pos_files.len() >= 2 {
@@ -357,6 +366,8 @@ fn run_ani_dist(args: &[String]) -> Result<(), String> {
 fn run_ani_triangle(args: &[String]) -> Result<(), String> {
     let mut cfg = AniConfig::default();
     let mut inputs: Vec<String> = Vec::new();
+    let mut list_paths: Vec<String> = Vec::new();
+    let mut dir_paths: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
     let mut phylip_path: Option<String> = None;
     let mut phylip_stdout = true;
@@ -375,14 +386,12 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
             "-l" | "--list" => {
                 i += 1;
                 let p = args.get(i).ok_or("-l requires a list file")?;
-                inputs.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+                list_paths.push(p.clone());
             }
             "-d" | "--dir" => {
                 i += 1;
                 let p = args.get(i).ok_or("-d requires a directory")?;
-                inputs.extend(
-                    collect_fastas_in_dir(Path::new(p), None).map_err(|e| e.to_string())?,
-                );
+                dir_paths.push(p.clone());
             }
             "-o" | "--output" => {
                 i += 1;
@@ -425,28 +434,18 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
             }
             "-s" | "--screen" => {
                 i += 1;
-                cfg.screen_s = args
-                    .get(i)
-                    .ok_or("-s requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid -s")?;
+                let v = args.get(i).ok_or("-s requires a value")?;
+                cfg.screen_s = parse_pct_0_100(v, "-s")?;
             }
             "--min-af" => {
                 i += 1;
-                cfg.min_af = args
-                    .get(i)
-                    .ok_or("--min-af requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --min-af")?;
+                let v = args.get(i).ok_or("--min-af requires a value")?;
+                cfg.min_af = parse_pct_0_100(v, "--min-af")?;
             }
             "--both-min-af" => {
                 i += 1;
-                cfg.both_min_af = Some(
-                    args.get(i)
-                        .ok_or("--both-min-af requires a value")?
-                        .parse()
-                        .map_err(|_| "invalid --both-min-af")?,
-                );
+                let v = args.get(i).ok_or("--both-min-af requires a value")?;
+                cfg.both_min_af = Some(parse_pct_0_100(v, "--both-min-af")?);
             }
             "--fast" => cfg.c = 200,
             "--medium" => cfg.c = 70,
@@ -465,6 +464,13 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    for p in &list_paths {
+        inputs.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+    }
+    for p in &dir_paths {
+        inputs.extend(collect_fastas_in_dir(Path::new(p), None).map_err(|e| e.to_string())?);
+    }
+
     if inputs.is_empty() {
         return Err("ani-triangle requires at least one genome FASTA".to_string());
     }
@@ -474,7 +480,7 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
 
     let mut w = open_output(out_path.as_deref()).map_err(|e| e.to_string())?;
     if phylip_stdout && phylip_path.is_none() {
-        format_phylip_triangle(&mut w, &sketches, &results, as_distance)
+        format_phylip_triangle(&mut w, &sketches, &results, as_distance, include_diagonal)
             .map_err(|e| e.to_string())?;
     } else {
         format_skani_tsv(&mut w, &sketches, &sketches, &results).map_err(|e| e.to_string())?;
@@ -483,7 +489,7 @@ fn run_ani_triangle(args: &[String]) -> Result<(), String> {
 
     if let Some(pp) = phylip_path {
         let mut pw = open_output(Some(&pp)).map_err(|e| e.to_string())?;
-        format_phylip_triangle(&mut pw, &sketches, &results, as_distance)
+        format_phylip_triangle(&mut pw, &sketches, &results, as_distance, include_diagonal)
             .map_err(|e| e.to_string())?;
         pw.flush().map_err(|e| e.to_string())?;
     }
@@ -494,6 +500,7 @@ fn run_ani_search(args: &[String]) -> Result<(), String> {
     let mut cfg = AniConfig::default();
     let mut db_path: Option<String> = None;
     let mut qry_files: Vec<String> = Vec::new();
+    let mut qry_lists: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
 
     let mut i = 0;
@@ -513,7 +520,7 @@ fn run_ani_search(args: &[String]) -> Result<(), String> {
             "--ql" => {
                 i += 1;
                 let p = args.get(i).ok_or("--ql requires a file")?;
-                qry_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
+                qry_lists.push(p.clone());
             }
             "-o" | "--output" => {
                 i += 1;
@@ -521,28 +528,18 @@ fn run_ani_search(args: &[String]) -> Result<(), String> {
             }
             "-s" | "--screen" => {
                 i += 1;
-                cfg.screen_s = args
-                    .get(i)
-                    .ok_or("-s requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid -s")?;
+                let v = args.get(i).ok_or("-s requires a value")?;
+                cfg.screen_s = parse_pct_0_100(v, "-s")?;
             }
             "--min-af" => {
                 i += 1;
-                cfg.min_af = args
-                    .get(i)
-                    .ok_or("--min-af requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --min-af")?;
+                let v = args.get(i).ok_or("--min-af requires a value")?;
+                cfg.min_af = parse_pct_0_100(v, "--min-af")?;
             }
             "--both-min-af" => {
                 i += 1;
-                cfg.both_min_af = Some(
-                    args.get(i)
-                        .ok_or("--both-min-af requires a value")?
-                        .parse()
-                        .map_err(|_| "invalid --both-min-af")?,
-                );
+                let v = args.get(i).ok_or("--both-min-af requires a value")?;
+                cfg.both_min_af = Some(parse_pct_0_100(v, "--both-min-af")?);
             }
             "-t" | "--threads" => {
                 i += 1;
@@ -556,6 +553,10 @@ fn run_ani_search(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for ani-search: {}", other)),
         }
         i += 1;
+    }
+
+    for p in &qry_lists {
+        qry_files.extend(read_list_file(Path::new(p)).map_err(|e| e.to_string())?);
     }
 
     let db = db_path.ok_or("ani-search requires -d <db.skdb>")?;
@@ -829,19 +830,13 @@ fn run_coverm(args: &[String], is_genome_mode: bool) -> Result<(), String> {
             }
             "--trim-min" => {
                 i += 1;
-                cfg.trim_min = args
-                    .get(i)
-                    .ok_or("--trim-min requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --trim-min")?;
+                let v = args.get(i).ok_or("--trim-min requires a value")?;
+                cfg.trim_min = parse_pct_0_100(v, "--trim-min")?;
             }
             "--trim-max" => {
                 i += 1;
-                cfg.trim_max = args
-                    .get(i)
-                    .ok_or("--trim-max requires a value")?
-                    .parse()
-                    .map_err(|_| "invalid --trim-max")?;
+                let v = args.get(i).ok_or("--trim-max requires a value")?;
+                cfg.trim_max = parse_pct_0_100(v, "--trim-max")?;
             }
             "--contig-end-exclusion" => {
                 i += 1;
@@ -905,6 +900,7 @@ fn run_coverm(args: &[String], is_genome_mode: bool) -> Result<(), String> {
         if loaded.is_empty() {
             return Err("coverm-genome requires bins via -d, -f, or --bins".to_string());
         }
+        validate_unique_bin_names(&loaded).map_err(|e| e.to_string())?;
         Some(loaded)
     } else {
         None

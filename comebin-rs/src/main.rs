@@ -91,12 +91,20 @@ fn print_usage() {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = CliArgs::default();
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.is_empty() {
         print_usage();
         process::exit(1);
     }
+    if argv.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        process::exit(0);
+    }
+    parse_args_from(&argv)
+}
+
+fn parse_args_from(argv: &[String]) -> Result<CliArgs, String> {
+    let mut args = CliArgs::default();
 
     let mut i = 0usize;
     while i < argv.len() {
@@ -180,8 +188,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 args.temperature = v
                     .parse::<f32>()
                     .map_err(|_| format!("Invalid float for {}: {}", flag, v))?;
-                if args.temperature <= 0.0 {
-                    return Err("--temperature must be > 0".into());
+                if !args.temperature.is_finite() || args.temperature <= 0.0 {
+                    return Err(format!(
+                        "--temperature must be a finite number > 0, got '{}'",
+                        v
+                    ));
                 }
             }
             "--resolutions" => {
@@ -193,9 +204,13 @@ fn parse_args() -> Result<CliArgs, String> {
                         let g: f64 = pt
                             .parse()
                             .map_err(|_| format!("Invalid resolution value: {}", pt))?;
-                        if g > 0.0 {
-                            res.push(g);
+                        if !g.is_finite() || g <= 0.0 {
+                            return Err(format!(
+                                "--resolutions values must be finite and > 0, got '{}'",
+                                pt
+                            ));
                         }
+                        res.push(g);
                     }
                 }
                 if res.is_empty() {
@@ -291,7 +306,19 @@ fn run(args: CliArgs) -> Result<(), String> {
         threads: args.threads,
     };
     let (encoder, final_loss) = train_contrastive_encoder(&ds, &marker_idx, &train_cfg);
+    if !final_loss.is_finite() {
+        return Err(format!(
+            "Contrastive encoder training produced non-finite loss ({}); refusing to write outputs",
+            final_loss
+        ));
+    }
     let embeddings = encoder.encode_all(&ds, args.threads);
+    if embeddings.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "Contrastive encoder produced non-finite embeddings; refusing to write outputs"
+                .to_string(),
+        );
+    }
     let s2_sec = t2.elapsed().as_secs_f64();
     eprintln!(
         "[comebin-rs] Stage 2 InfoNCE MLP ({}->{}, {} epochs, tau={:.2}): final_loss={:.4} ({:.2}s)",
@@ -774,6 +801,87 @@ mod tests {
         std::fs::write(&json_path, r#"{"NODE_1": ["PF00181", "PF00181", "PF00203"]}"#).unwrap();
         let mj = read_markers(&json_path, &known).unwrap();
         assert_eq!(mj.get("NODE_1").unwrap(), &vec!["PF00181", "PF00203"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_nonfinite_cli_and_nonfinite_training_loss() {
+        for bad_temp in ["NaN", "inf", "-inf", "0", "-0.1"] {
+            let argv = vec![
+                "--features".to_string(),
+                "dummy.tsv".to_string(),
+                "-o".to_string(),
+                "out.tsv".to_string(),
+                "--temperature".to_string(),
+                bad_temp.to_string(),
+            ];
+            let err = parse_args_from(&argv).err().expect("bad temperature must fail");
+            assert!(err.contains("--temperature"), "unexpected error: {}", err);
+        }
+
+        for bad_res in ["NaN", "1.0,inf", "1.0,-2.0"] {
+            let argv = vec![
+                "--features".to_string(),
+                "dummy.tsv".to_string(),
+                "-o".to_string(),
+                "out.tsv".to_string(),
+                "--resolutions".to_string(),
+                bad_res.to_string(),
+            ];
+            let err = parse_args_from(&argv).err().expect("bad resolution must fail");
+            assert!(err.contains("--resolutions"), "unexpected error: {}", err);
+        }
+
+        // Direct run() with non-finite temperature must fail before replacing sentinel output.
+        let dir = env::temp_dir().join(format!("comebin_nonfinite_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let feat_path = dir.join("feat.tsv");
+        let mut feat_txt = String::from("contig\tlength\td_0");
+        for k in 0..136 {
+            feat_txt.push_str(&format!("\ttnf_{}", k));
+        }
+        feat_txt.push('\n');
+        for i in 0..8 {
+            feat_txt.push_str(&format!("r{}\t2300\t{}", i, i + 1));
+            for k in 0..136 {
+                let v = match (i + k) % 3 {
+                    0 => -1.0,
+                    1 => 0.0,
+                    _ => 1.0,
+                };
+                feat_txt.push_str(&format!("\t{}", v));
+            }
+            feat_txt.push('\n');
+        }
+        std::fs::write(&feat_path, &feat_txt).unwrap();
+
+        let out_path = dir.join("sentinel.tsv");
+        std::fs::write(&out_path, "SENTINEL\tKEEP\n").unwrap();
+
+        let mut bad_args = CliArgs::default();
+        bad_args.features = Some(feat_path.clone());
+        bad_args.out = Some(out_path.clone());
+        bad_args.min_len = 1;
+        bad_args.min_bin_bp = 1;
+        bad_args.epochs = Some(1);
+        bad_args.threads = 1;
+        bad_args.temperature = f32::NAN;
+        let err = run(bad_args).expect_err("NaN loss must fail");
+        assert!(err.contains("non-finite"), "unexpected error: {}", err);
+        assert_eq!(
+            std::fs::read_to_string(&out_path).unwrap(),
+            "SENTINEL\tKEEP\n",
+            "existing output must not be replaced on non-finite loss"
+        );
+
+        // Non-finite feature cell must also be rejected explicitly.
+        let bad_feat_path = dir.join("bad_feat.tsv");
+        std::fs::write(&bad_feat_path, feat_txt.replacen("\t1\t", "\tNaN\t", 1)).unwrap();
+        let err = read_features_tsv(&bad_feat_path, 1)
+            .err()
+            .expect("NaN feature cell must fail");
+        assert!(err.contains("non-finite"), "unexpected error: {}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

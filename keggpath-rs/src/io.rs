@@ -136,6 +136,21 @@ impl Read for GzReader {
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, max_len) };
         if n < 0 {
             Err(self.last_gz_error())
+        } else if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
+            Ok(0)
         } else {
             Ok(n as usize)
         }

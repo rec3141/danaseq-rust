@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 
 use crate::fastx::{infer_format_from_name, FastxReader, FastxRecord, QualityOffset};
-use crate::gzip::{open_auto_reader, AutoWriter};
+use crate::gzip::{open_auto_reader, validate_output_paths, AutoWriter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsFormat {
@@ -288,6 +288,9 @@ pub fn run_stats(cfg: &StatsConfig) -> io::Result<Vec<AssemblyStats>> {
             "stats requires at least one input FASTA/FASTQ file",
         ));
     }
+    let out_spec = cfg.out.as_deref().unwrap_or("stdout");
+    let input_refs: Vec<&str> = cfg.inputs.iter().map(String::as_str).collect();
+    validate_output_paths(&input_refs, &[out_spec], cfg.overwrite)?;
 
     let threads = cfg.threads.max(1).min(cfg.inputs.len());
     let mut results: Vec<Option<io::Result<AssemblyStats>>> = (0..cfg.inputs.len()).map(|_| None).collect();

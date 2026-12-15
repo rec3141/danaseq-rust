@@ -1,7 +1,7 @@
 //! Native zlib bindings for gzip streaming and ZIP archive reading.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -27,8 +27,10 @@ struct ZStream {
 #[link(name = "z")]
 extern "C" {
     fn gzopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
+    fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
     fn inflateInit2_(
         strm: *mut ZStream,
         window_bits: c_int,
@@ -61,7 +63,23 @@ impl GzFileReader {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        unsafe {
+            gzbuffer(handle, 256 * 1024);
+        }
         Ok(Self { handle })
+    }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::new(io::ErrorKind::Other, format!("zlib error ({errnum}): {msg}"))
     }
 }
 
@@ -73,7 +91,22 @@ impl Read for GzFileReader {
         let len = buf.len().min(c_int::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, len) };
         if n < 0 {
-            Err(io::Error::new(io::ErrorKind::Other, "zlib gzread failed"))
+            Err(self.last_gz_error())
+        } else if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
+            Ok(0)
         } else {
             Ok(n as usize)
         }
@@ -354,4 +387,125 @@ fn u64_le(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gzip_reader_valid_truncated_missing_footer_and_bad_trailer() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "checkm2_rs_gz_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut payload = String::new();
+        for i in 0..20_000u32 {
+            payload.push_str(&format!("line_{:05}_ACGTACGT\n", i));
+        }
+        let payload_bytes = payload.as_bytes();
+
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(payload_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let gz_bytes = output.stdout;
+        assert!(gz_bytes.len() > 64);
+
+        // 1. Intact control succeeds with full uncompressed payload.
+        let valid_path = dir.join("valid.txt.gz");
+        std::fs::write(&valid_path, &gz_bytes).unwrap();
+        let mut out = Vec::new();
+        open_maybe_gz(&valid_path).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload_bytes);
+
+        // 2. Truncated payload returns an error.
+        let half_path = dir.join("half.txt.gz");
+        std::fs::write(&half_path, &gz_bytes[..gz_bytes.len() / 2]).unwrap();
+        let mut buf = Vec::new();
+        assert!(
+            open_maybe_gz(&half_path).unwrap().read_to_end(&mut buf).is_err(),
+            "truncated gzip payload must return error"
+        );
+
+        // 3. Missing 8-byte footer returns an error.
+        let no_footer_path = dir.join("no_footer.txt.gz");
+        std::fs::write(&no_footer_path, &gz_bytes[..gz_bytes.len() - 8]).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&no_footer_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream missing footer must return error"
+        );
+
+        // 4. Corrupted trailer CRC byte returns an error.
+        let mut bad_crc = gz_bytes.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        let bad_crc_path = dir.join("bad_crc.txt.gz");
+        std::fs::write(&bad_crc_path, &bad_crc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&bad_crc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream with corrupted trailer must return error"
+        );
+
+        // 5. Concatenated multi-member gzip succeeds and truncated second member fails.
+        let mut pair = gz_bytes.clone();
+        pair.extend_from_slice(&gz_bytes);
+        let pair_path = dir.join("pair.txt.gz");
+        std::fs::write(&pair_path, &pair).unwrap();
+        buf.clear();
+        open_maybe_gz(&pair_path).unwrap().read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), payload_bytes.len() * 2);
+
+        let mut pair_trunc = gz_bytes.clone();
+        pair_trunc.extend_from_slice(&gz_bytes[..gz_bytes.len() / 2]);
+        let pair_trunc_path = dir.join("pair_trunc.txt.gz");
+        std::fs::write(&pair_trunc_path, &pair_trunc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&pair_trunc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "multi-member gzip with truncated second member must return error"
+        );
+
+        // 6. Incompressible 64 KiB payload missing its 8-byte footer must also return an error.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rand_payload = vec![0u8; 65536];
+        for b in &mut rand_payload {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let mut child2 = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child2.stdin.as_mut().unwrap().write_all(&rand_payload).unwrap();
+        let output2 = child2.wait_with_output().unwrap();
+        assert!(output2.status.success());
+        let gz_rand = output2.stdout;
+        let rand_no_footer = dir.join("rand64k_no_footer.bin.gz");
+        std::fs::write(&rand_no_footer, &gz_rand[..gz_rand.len() - 8]).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&rand_no_footer).unwrap().read_to_end(&mut buf).is_err(),
+            "64 KiB incompressible gzip stream missing footer must return error"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

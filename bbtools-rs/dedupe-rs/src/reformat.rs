@@ -8,7 +8,7 @@ use crate::fastx::{
     infer_format_from_name, pair_names_match, write_fasta, write_fastq, FastxReader, FastxRecord,
     QualityOffset, SeqFormat,
 };
-use crate::gzip::{open_auto_reader, AutoWriter};
+use crate::gzip::{open_auto_reader, validate_output_paths, AutoWriter};
 
 #[derive(Debug, Clone)]
 pub struct ReformatConfig {
@@ -124,6 +124,16 @@ pub fn run_reformat(cfg: &ReformatConfig) -> io::Result<ReformatSummary> {
     let is_paired = paired_input || is_interleaved_in;
 
     let out1_spec = cfg.out1.as_deref().unwrap_or("null");
+    let mut input_paths: Vec<&str> = vec![in1_spec];
+    if let Some(ref in2_spec) = cfg.in2 {
+        input_paths.push(in2_spec.as_str());
+    }
+    let mut output_paths: Vec<&str> = vec![out1_spec];
+    if let Some(ref s2) = cfg.out2 {
+        output_paths.push(s2.as_str());
+    }
+    validate_output_paths(&input_paths, &output_paths, cfg.overwrite)?;
+
     let mut writer1 = AutoWriter::create(out1_spec, cfg.overwrite, cfg.ziplevel)?;
     let mut writer2 = if let Some(ref s2) = cfg.out2 {
         Some(AutoWriter::create(s2, cfg.overwrite, cfg.ziplevel)?)

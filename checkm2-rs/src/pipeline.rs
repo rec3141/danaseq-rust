@@ -3,11 +3,11 @@
 //! pure-Rust feature extraction, LightGBM + Keras CNN inference, and eukaryote guard.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::features::{
@@ -24,6 +24,91 @@ const DIAMOND_SUBJECT_COVER: &str = "80";
 const DIAMOND_PERCENT_ID: &str = "30";
 const DIAMOND_EVALUE: &str = "1e-05";
 const DIAMOND_CHUNK_SIZE: usize = 250;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_tag() -> String {
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    format!("p{}_n{}", std::process::id(), seq)
+}
+
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn untrack(&mut self, path: &Path) {
+        self.paths.retain(|p| p != path);
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Tracks directories and files newly created by the current invocation so intermediate
+/// cleanup removes only artifacts owned by this run and never deletes user-supplied or
+/// pre-existing paths.
+#[derive(Default)]
+struct OwnedArtifacts {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl OwnedArtifacts {
+    fn ensure_dir(&mut self, dir: &Path, allow_ownership: bool) -> Result<(), String> {
+        match fs::create_dir(dir) {
+            Ok(()) => {
+                if allow_ownership {
+                    self.dirs.push(dir.to_path_buf());
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if dir.is_dir() {
+                    Ok(())
+                } else {
+                    Err(format!("'{}' exists and is not a directory", dir.display()))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)
+                    .map_err(|err| format!("Failed to create '{}': {}", dir.display(), err))?;
+                if allow_ownership {
+                    self.dirs.push(dir.to_path_buf());
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("Failed to create '{}': {}", dir.display(), e)),
+        }
+    }
+
+    fn track_file(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    fn cleanup(&self) {
+        for path in &self.files {
+            let _ = fs::remove_file(path);
+        }
+        // Remove owned directories only when empty to avoid deleting unrelated files.
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelMode {
@@ -309,8 +394,51 @@ pub fn discover_bins(inputs: &[PathBuf], extension: &str) -> Result<Vec<BinInput
         ));
     }
 
-    bins.sort_by(|a, b| a.name.cmp(&b.name));
+    bins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    for pair in bins.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(format!(
+                "Duplicate input bin ID '{}': '{}' collides with '{}'",
+                pair[0].name,
+                pair[0].path.display(),
+                pair[1].path.display()
+            ));
+        }
+    }
     Ok(bins)
+}
+
+/// Collects protein files from `protein_dir` for `--resume`, rejecting duplicate bin IDs.
+fn collect_resume_protein_files(protein_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries = fs::read_dir(protein_dir)
+        .map_err(|e| format!("Failed to read '{}': {}", protein_dir.display(), e))?;
+    let mut faa_entries = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read entry in '{}': {}", protein_dir.display(), e))?;
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                let name = strip_bin_name(fname);
+                faa_entries.push((name, p));
+            }
+        }
+    }
+    faa_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in faa_entries.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(format!(
+                "Duplicate protein file ID '{}' in '{}': '{}' collides with '{}'",
+                pair[0].0,
+                protein_dir.display(),
+                pair[0].1.display(),
+                pair[1].1.display()
+            ));
+        }
+    }
+    if faa_entries.is_empty() {
+        return Err(format!("No protein files found in '{}'", protein_dir.display()));
+    }
+    Ok(faa_entries)
 }
 
 /// Strips `.gz` and the FASTA/FAA extension to recover CheckM2's bin basename.
@@ -409,8 +537,9 @@ fn run_single_bin_gene_call(
         None => vec![11, 4],
     };
 
-    // Prodigal cannot read .gz directly, so decompress into a temporary FASTA when needed.
-    let mut temp_decompressed: Option<PathBuf> = None;
+    let mut temp_guard = TempFileGuard::new();
+
+    // Prodigal cannot read .gz directly, so decompress into a fresh temporary FASTA when needed.
     let input_for_caller = if caller == GeneCaller::Prodigal
         && bin
             .path
@@ -419,29 +548,40 @@ fn run_single_bin_gene_call(
             .map(|e| e.eq_ignore_ascii_case("gz"))
             .unwrap_or(false)
     {
-        let tmp_fa = protein_dir.join(format!(".tmp_{}.fna", bin.name));
+        let tmp_fa = protein_dir.join(format!(".tmp_{}.{}.fna", bin.name, next_temp_tag()));
+        temp_guard.track(tmp_fa.clone());
         let mut reader = open_maybe_gz(&bin.path)
             .map_err(|e| format!("Failed to decompress '{}': {}", bin.path.display(), e))?;
         let mut out = BufWriter::new(
-            File::create(&tmp_fa)
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_fa)
                 .map_err(|e| format!("Failed to create '{}': {}", tmp_fa.display(), e))?,
         );
         std::io::copy(&mut reader, &mut out)
             .map_err(|e| format!("Failed copying decompressed FASTA: {}", e))?;
         out.flush().map_err(|e| e.to_string())?;
-        temp_decompressed = Some(tmp_fa.clone());
         tmp_fa
     } else {
         bin.path.clone()
     };
 
-    let mut cd_by_table: HashMap<u8, f64> = HashMap::new();
+    let mut winner_by_table: HashMap<u8, (PathBuf, f64)> = HashMap::new();
     for &tt in &tables {
-        let faa_t = protein_dir.join(format!("{}.faa.{}", bin.name, tt));
-        let gff_t = protein_dir.join(format!("{}.gff.{}", bin.name, tt));
+        let make_attempt_paths = |label: &str| -> (PathBuf, PathBuf) {
+            let tag = next_temp_tag();
+            (
+                protein_dir.join(format!(".{}.tt{}.{}.{}.faa.tmp", bin.name, tt, label, tag)),
+                protein_dir.join(format!(".{}.tt{}.{}.{}.gff.tmp", bin.name, tt, label, tag)),
+            )
+        };
 
-        match caller {
+        let (winner_faa_t, winner_gff_t) = match caller {
             GeneCaller::OrfcallRs => {
+                let (faa_t, gff_t) = make_attempt_paths("orfcall");
+                temp_guard.track(faa_t.clone());
+                temp_guard.track(gff_t.clone());
                 let status = Command::new(caller_bin)
                     .arg("-i")
                     .arg(&input_for_caller)
@@ -464,6 +604,15 @@ fn run_single_bin_gene_call(
                         bin.name, tt, status
                     ));
                 }
+                if !faa_t.is_file() {
+                    return Err(format!(
+                        "orfcall-rs exited successfully on '{}' (table {}) without creating '{}'",
+                        bin.name,
+                        tt,
+                        faa_t.display()
+                    ));
+                }
+                (faa_t, gff_t)
             }
             GeneCaller::Prodigal | GeneCaller::Auto => {
                 let proc_mode = if genome_stats.genome_size < 100_000 {
@@ -471,9 +620,12 @@ fn run_single_bin_gene_call(
                 } else {
                     "single"
                 };
-                let run_prod = |mode: &str| -> Result<(), String> {
-                    let gff_file = File::create(&gff_t)
-                        .map_err(|e| format!("Failed to create '{}': {}", gff_t.display(), e))?;
+                let run_prod = |mode: &str, faa_path: &Path, gff_path: &Path| -> Result<(), String> {
+                    let gff_file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(gff_path)
+                        .map_err(|e| format!("Failed to create '{}': {}", gff_path.display(), e))?;
                     let status = Command::new(caller_bin)
                         .arg("-p")
                         .arg(mode)
@@ -484,7 +636,7 @@ fn run_single_bin_gene_call(
                         .arg("-g")
                         .arg(tt.to_string())
                         .arg("-a")
-                        .arg(&faa_t)
+                        .arg(faa_path)
                         .arg("-i")
                         .arg(&input_for_caller)
                         .stdout(Stdio::from(gff_file))
@@ -492,36 +644,69 @@ fn run_single_bin_gene_call(
                         .status()
                         .map_err(|e| format!("Failed to launch prodigal: {}", e))?;
                     if !status.success() {
-                        return Err(format!("prodigal exited with {}", status));
+                        return Err(format!(
+                            "prodigal (-p {}) failed on '{}' (table {}) with status {}",
+                            mode, bin.name, tt, status
+                        ));
+                    }
+                    if !faa_path.is_file() {
+                        return Err(format!(
+                            "prodigal (-p {}) exited successfully on '{}' (table {}) without creating '{}'",
+                            mode,
+                            bin.name,
+                            tt,
+                            faa_path.display()
+                        ));
                     }
                     Ok(())
                 };
-                let _ = run_prod(proc_mode);
-                let has_orfs = fs::metadata(&faa_t).map(|m| m.len() > 0).unwrap_or(false);
-                if !has_orfs && proc_mode == "single" {
-                    run_prod("meta")?;
+
+                if proc_mode == "meta" {
+                    let (faa_m, gff_m) = make_attempt_paths("meta");
+                    temp_guard.track(faa_m.clone());
+                    temp_guard.track(gff_m.clone());
+                    run_prod("meta", &faa_m, &gff_m)?;
+                    (faa_m, gff_m)
+                } else {
+                    let (faa_s, gff_s) = make_attempt_paths("single");
+                    temp_guard.track(faa_s.clone());
+                    temp_guard.track(gff_s.clone());
+                    let single_res = run_prod("single", &faa_s, &gff_s);
+                    let single_has_orfs = single_res.is_ok()
+                        && fs::metadata(&faa_s).map(|m| m.len() > 0).unwrap_or(false);
+                    if single_has_orfs {
+                        (faa_s, gff_s)
+                    } else {
+                        let _ = fs::remove_file(&faa_s);
+                        let _ = fs::remove_file(&gff_s);
+                        temp_guard.untrack(&faa_s);
+                        temp_guard.untrack(&gff_s);
+                        let (faa_m, gff_m) = make_attempt_paths("meta");
+                        temp_guard.track(faa_m.clone());
+                        temp_guard.track(gff_m.clone());
+                        run_prod("meta", &faa_m, &gff_m)?;
+                        (faa_m, gff_m)
+                    }
                 }
             }
-        }
+        };
 
-        let cd = if gff_t.is_file() {
-            compute_coding_density_from_gff(&gff_t, genome_stats.genome_size)?
+        let cd = if winner_gff_t.is_file() {
+            compute_coding_density_from_gff(&winner_gff_t, genome_stats.genome_size)?
         } else {
             0.0
         };
-        cd_by_table.insert(tt, cd);
-    }
-
-    if let Some(tmp_fa) = temp_decompressed {
-        let _ = fs::remove_file(tmp_fa);
+        let _ = fs::remove_file(&winner_gff_t);
+        temp_guard.untrack(&winner_gff_t);
+        winner_by_table.insert(tt, (winner_faa_t, cd));
     }
 
     // Exact CheckM2 translation-table selection rule (`prodigal.py:143-148`).
     let best_tt = if let Some(t) = forced_ttable {
         t
     } else {
-        let cd11 = cd_by_table.get(&11).copied().unwrap_or(0.0);
-        let cd4 = cd_by_table.get(&4).copied().unwrap_or(0.0);
+        let cd11 = winner_by_table.get(&11).map(|(_, cd)| *cd).unwrap_or(0.0);
+        let cd4 = winner_by_table.get(&4).map(|(_, cd)| *cd).unwrap_or(0.0);
         if (cd4 - cd11 > 0.05) && cd4 > 0.7 {
             4
         } else {
@@ -529,8 +714,13 @@ fn run_single_bin_gene_call(
         }
     };
 
+    let (winner_faa, coding_density) = winner_by_table.remove(&best_tt).ok_or_else(|| {
+        format!(
+            "No successful gene-calling output produced for '{}' (table {})",
+            bin.name, best_tt
+        )
+    })?;
     let final_faa = protein_dir.join(format!("{}.faa", bin.name));
-    let winner_faa = protein_dir.join(format!("{}.faa.{}", bin.name, best_tt));
     fs::rename(&winner_faa, &final_faa).map_err(|e| {
         format!(
             "Failed to finalize '{}' -> '{}': {}",
@@ -539,14 +729,10 @@ fn run_single_bin_gene_call(
             e
         )
     })?;
-
-    for &tt in &tables {
-        let _ = fs::remove_file(protein_dir.join(format!("{}.faa.{}", bin.name, tt)));
-        let _ = fs::remove_file(protein_dir.join(format!("{}.gff.{}", bin.name, tt)));
-    }
+    temp_guard.untrack(&winner_faa);
+    drop(temp_guard);
 
     let protein_meta = compute_protein_metadata(&final_faa)?;
-    let coding_density = cd_by_table.get(&best_tt).copied().unwrap_or(0.0);
 
     Ok(BinCallResult {
         name: bin.name.clone(),
@@ -582,9 +768,9 @@ fn run_diamond_alignment(
     threads: usize,
     lowmem: bool,
     quiet: bool,
+    owned: &mut OwnedArtifacts,
 ) -> Result<Vec<PathBuf>, String> {
-    fs::create_dir_all(diamond_dir)
-        .map_err(|e| format!("Failed to create '{}': {}", diamond_dir.display(), e))?;
+    owned.ensure_dir(diamond_dir, true)?;
 
     let pdbidx_msg = pdbidx_notice(db_path);
     let is_pdbidx = pdbidx_msg.is_some();
@@ -611,7 +797,13 @@ fn run_diamond_alignment(
         } else {
             diamond_dir.join(format!("DIAMOND_RESULTS_{}.tsv", ci))
         };
-        let query_faa = diamond_dir.join(format!(".query_chunk_{}.faa", ci));
+        let tag = next_temp_tag();
+        let tmp_tsv = diamond_dir.join(format!(".DIAMOND_RESULTS_{}.{}.tsv.tmp", ci, tag));
+        let query_faa = diamond_dir.join(format!(".query_chunk_{}.{}.faa", ci, tag));
+        let mut temp_guard = TempFileGuard::new();
+        temp_guard.track(tmp_tsv.clone());
+        temp_guard.track(query_faa.clone());
+
         write_concatenated_faa(chunk, &query_faa)?;
 
         let status = if is_pdbidx {
@@ -622,7 +814,7 @@ fn run_diamond_alignment(
                 .arg("--query")
                 .arg(&query_faa)
                 .arg("-o")
-                .arg(&out_tsv)
+                .arg(&tmp_tsv)
                 .arg("-k")
                 .arg("1")
                 .arg("--query-cover")
@@ -641,8 +833,8 @@ fn run_diamond_alignment(
                 .map_err(|e| format!("Failed to run protalign-rs: {}", e))?
         } else {
             let block_size = if lowmem { "0.5" } else { "2.0" };
-            let tmp_dir = diamond_dir.join(".tmp_diamond");
-            fs::create_dir_all(&tmp_dir)
+            let tmp_dir = diamond_dir.join(format!(".tmp_diamond_{}", tag));
+            fs::create_dir(&tmp_dir)
                 .map_err(|e| format!("Failed to create '{}': {}", tmp_dir.display(), e))?;
             let st = Command::new(&aligner_bin)
                 .arg("blastp")
@@ -653,7 +845,7 @@ fn run_diamond_alignment(
                 .arg("--query")
                 .arg(&query_faa)
                 .arg("-o")
-                .arg(&out_tsv)
+                .arg(&tmp_tsv)
                 .arg("--threads")
                 .arg(threads.max(1).to_string())
                 .arg("--db")
@@ -679,11 +871,19 @@ fn run_diamond_alignment(
             st
         };
 
-        let _ = fs::remove_file(&query_faa);
-
         if !status.success() {
             return Err(format!("Protein aligner failed with status {}", status));
         }
+        fs::rename(&tmp_tsv, &out_tsv).map_err(|e| {
+            format!(
+                "Failed to finalize '{}' -> '{}': {}",
+                tmp_tsv.display(),
+                out_tsv.display(),
+                e
+            )
+        })?;
+        temp_guard.untrack(&tmp_tsv);
+        owned.track_file(out_tsv.clone());
         out_files.push(out_tsv);
     }
 
@@ -860,11 +1060,13 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
         ));
     }
 
+    let user_supplied_protein_dir = cfg.protein_dir.is_some();
     let protein_dir = cfg
         .protein_dir
         .clone()
         .unwrap_or_else(|| cfg.output_dir.join("protein_files"));
     let diamond_dir = cfg.output_dir.join("diamond_output");
+    let mut owned_artifacts = OwnedArtifacts::default();
 
     // 1. Load KEGG feature schema and LightGBM models.
     let schema = KeggSchema::load(&assets.data_dir)?;
@@ -899,31 +1101,13 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
     let mut has_genome_cols = false;
 
     if cfg.resume {
-        let entries = fs::read_dir(&protein_dir)
-            .map_err(|e| format!("Failed to read '{}': {}", protein_dir.display(), e))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    let name = strip_bin_name(fname);
-                    faa_entries.push((name, p));
-                }
-            }
-        }
-        faa_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        if faa_entries.is_empty() {
-            return Err(format!("No protein files found in '{}'", protein_dir.display()));
-        }
+        faa_entries = collect_resume_protein_files(&protein_dir)?;
         for (name, p) in &faa_entries {
             meta_by_bin.insert(name.clone(), compute_protein_metadata(p)?);
             bin_names.push(name.clone());
         }
     } else if cfg.genes_supplied {
         let bins = discover_bins(&cfg.inputs, &cfg.extension)?;
-        if cfg.diamond_results.is_none() {
-            fs::create_dir_all(&protein_dir)
-                .map_err(|e| format!("Failed to create '{}': {}", protein_dir.display(), e))?;
-        }
         for b in &bins {
             faa_entries.push((b.name.clone(), b.path.clone()));
             meta_by_bin.insert(b.name.clone(), compute_protein_metadata(&b.path)?);
@@ -967,8 +1151,7 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
     } else {
         // Full nucleotide bin workflow: call genes in parallel across `threads`.
         let bins = discover_bins(&cfg.inputs, &cfg.extension)?;
-        fs::create_dir_all(&protein_dir)
-            .map_err(|e| format!("Failed to create '{}': {}", protein_dir.display(), e))?;
+        owned_artifacts.ensure_dir(&protein_dir, !user_supplied_protein_dir)?;
         let (caller, caller_bin) = resolve_gene_caller(cfg.gene_caller)?;
         if !cfg.quiet {
             eprintln!(
@@ -1013,6 +1196,9 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
         }
         called.sort_by(|a, b| a.name.cmp(&b.name));
         for c in called {
+            if !user_supplied_protein_dir {
+                owned_artifacts.track_file(c.faa_path.clone());
+            }
             bin_names.push(c.name.clone());
             faa_entries.push((c.name.clone(), c.faa_path.clone()));
             meta_by_bin.insert(c.name.clone(), c.protein_meta.clone());
@@ -1053,7 +1239,15 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
         found
     } else {
         let db_path = resolve_database_path(cfg.database_path.as_deref(), &assets.models_dir)?;
-        run_diamond_alignment(&faa_entries, &diamond_dir, &db_path, threads, cfg.lowmem, cfg.quiet)?
+        run_diamond_alignment(
+            &faa_entries,
+            &diamond_dir,
+            &db_path,
+            threads,
+            cfg.lowmem,
+            cfg.quiet,
+            &mut owned_artifacts,
+        )?
     };
 
     let diamond_refs: Vec<&Path> = diamond_files.iter().map(|p| p.as_path()).collect();
@@ -1218,12 +1412,7 @@ pub fn run_predict(cfg: &PredictConfig) -> Result<Vec<PredictionRow>, String> {
     }
 
     if cfg.remove_intermediates {
-        if protein_dir.starts_with(&cfg.output_dir) {
-            let _ = fs::remove_dir_all(&protein_dir);
-        }
-        if diamond_dir.starts_with(&cfg.output_dir) {
-            let _ = fs::remove_dir_all(&diamond_dir);
-        }
+        owned_artifacts.cleanup();
     }
 
     Ok(rows)
@@ -1332,4 +1521,398 @@ pub fn format_quality_report(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_executable_script(path: &Path, body: &str) {
+        {
+            let mut f = File::create(path).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn setup_minimal_general_assets(root: &Path) -> (PathBuf, PathBuf) {
+        let models_dir = root.join("models");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiny_lgbm = "\
+tree
+version=v3
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=22
+objective=regression
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+threshold=0.5
+decision_type=2
+left_child=-1
+right_child=-2
+leaf_value=80.0 95.0
+shrinkage=1
+
+end of trees
+";
+        fs::write(models_dir.join("general_model_COMP.gbm"), tiny_lgbm).unwrap();
+        fs::write(models_dir.join("model_CONT.gbm"), tiny_lgbm).unwrap();
+
+        let fo = r#"{"Metadata":["A","C","D","E","F","G","H","I","K","L","M","N","P","Q","R","S","T","V","W","Y","AALength","CDS"],"KO_Genes":["K00001"],"KO_Pathways":[],"KO_Modules":[],"KO_Categories":[]}"#;
+        let pcm = r#"{"Kegg_ID":{},"KO_Pathways":{},"KO_Categories":{}}"#;
+        let md = r#"{}"#;
+        fs::write(data_dir.join("feature_ordering.json"), fo).unwrap();
+        fs::write(data_dir.join("kegg_path_category_mapping.json"), pcm).unwrap();
+        fs::write(data_dir.join("module_definitions.json"), md).unwrap();
+
+        (models_dir, data_dir)
+    }
+
+    #[test]
+    fn test_cleanup_preserves_precomputed_protein_dir_for_nested_equal_and_parent_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "checkm2_rs_cleanup_protect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let (models_dir, data_dir) = setup_minimal_general_assets(&root);
+        let bins_dir = root.join("bins");
+        fs::create_dir_all(&bins_dir).unwrap();
+        fs::write(bins_dir.join("mag1.fna"), ">c1\nATGCATGCGCGC\n").unwrap();
+
+        let diamond_tsv = root.join("DIAMOND_RESULTS.tsv");
+        fs::write(
+            &diamond_tsv,
+            "mag1Ωc1_1\tUniRef100_A~K00001\t80.0\t100\t10\t0\t1\t100\t1\t100\t1e-50\t200\n",
+        )
+        .unwrap();
+
+        // Test all three path geometries: nested inside out, equal to out, and parent-component escaping out.
+        let cases: [(&str, Box<dyn Fn(&Path) -> (PathBuf, PathBuf)>); 3] = [
+            (
+                "nested",
+                Box::new(|case_root: &Path| {
+                    let out = case_root.join("out");
+                    let pdir = out.join("precomp_proteins");
+                    (out, pdir)
+                }),
+            ),
+            (
+                "equal",
+                Box::new(|case_root: &Path| {
+                    let out = case_root.join("out");
+                    (out.clone(), out)
+                }),
+            ),
+            (
+                "parent_component",
+                Box::new(|case_root: &Path| {
+                    let out = case_root.join("out");
+                    let pdir = out.join("..").join("precomp_proteins");
+                    (out, pdir)
+                }),
+            ),
+        ];
+
+        for (label, make_paths) in cases {
+            let case_root = root.join(label);
+            let (out_dir, protein_dir) = make_paths(&case_root);
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::create_dir_all(&protein_dir).unwrap();
+
+            let precomp_faa = protein_dir.join("mag1.faa");
+            let sentinel = protein_dir.join("unrelated_sentinel.txt");
+            fs::write(&precomp_faa, ">c1_1\nMAAAA*\n").unwrap();
+            fs::write(&sentinel, "do not delete").unwrap();
+
+            let cfg = PredictConfig {
+                inputs: vec![bins_dir.clone()],
+                output_dir: out_dir.clone(),
+                extension: ".fna".to_string(),
+                genes_supplied: false,
+                diamond_results: Some(diamond_tsv.clone()),
+                protein_dir: Some(protein_dir.clone()),
+                models_dir: Some(models_dir.clone()),
+                data_dir: Some(data_dir.clone()),
+                database_path: None,
+                threads: 1,
+                mode: ModelMode::General,
+                gene_caller: GeneCaller::Auto,
+                ttable: Some(11),
+                lowmem: false,
+                force: true,
+                resume: false,
+                stdout: false,
+                remove_intermediates: true,
+                dbg_cos: false,
+                euk_guard: false,
+                quiet: true,
+            };
+
+            let rows = run_predict(&cfg).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_eq!(rows.len(), 1, "{label}: expected 1 predicted bin");
+            assert!(
+                precomp_faa.is_file(),
+                "{label}: precomputed protein input must survive --remove_intermediates"
+            );
+            assert_eq!(
+                fs::read_to_string(&sentinel).unwrap(),
+                "do not delete",
+                "{label}: unrelated sentinel must survive --remove_intermediates"
+            );
+            let report = out_dir.join("quality_report.tsv");
+            assert!(
+                report.is_file(),
+                "{label}: final quality_report.tsv must survive --remove_intermediates"
+            );
+            assert!(
+                fs::read_to_string(&report).unwrap().contains("mag1"),
+                "{label}: quality_report.tsv must contain bin row"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_owned_artifacts_cleans_only_newly_created_items() {
+        let root = std::env::temp_dir().join(format!(
+            "checkm2_rs_owned_artifacts_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Fresh owned directory + tracked file are both removed on cleanup.
+        let fresh_dir = root.join("protein_files");
+        let mut owned = OwnedArtifacts::default();
+        owned.ensure_dir(&fresh_dir, true).unwrap();
+        let created_file = fresh_dir.join("bin1.faa");
+        fs::write(&created_file, ">p1\nMAAA\n").unwrap();
+        owned.track_file(created_file.clone());
+        owned.cleanup();
+        assert!(!created_file.exists());
+        assert!(!fresh_dir.exists());
+
+        // 2. Pre-existing directory with a sentinel file keeps the directory and sentinel.
+        let existing_dir = root.join("existing_protein_files");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let sentinel = existing_dir.join("sentinel.txt");
+        fs::write(&sentinel, "keep").unwrap();
+        let mut owned2 = OwnedArtifacts::default();
+        owned2.ensure_dir(&existing_dir, true).unwrap();
+        let new_file = existing_dir.join("bin2.faa");
+        fs::write(&new_file, ">p2\nMAAA\n").unwrap();
+        owned2.track_file(new_file.clone());
+        owned2.cleanup();
+        assert!(!new_file.exists());
+        assert!(existing_dir.is_dir());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
+
+        // 3. User-supplied directory (allow_ownership=false) is never removed even when newly created.
+        let user_dir = root.join("user_dir");
+        let mut owned3 = OwnedArtifacts::default();
+        owned3.ensure_dir(&user_dir, false).unwrap();
+        owned3.cleanup();
+        assert!(user_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_failing_gene_caller_rejects_stale_and_partial_outputs() {
+        let root = std::env::temp_dir().join(format!(
+            "checkm2_rs_failing_caller_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let small_fna = root.join("stub.fna");
+        fs::write(&small_fna, ">c1\nATGCATGCATGCATGC\n").unwrap();
+
+        // 1. Nonzero exit with preexisting stale stub.faa.11 must return Err and publish no stub.faa.
+        let pdir_stale = root.join("pdir_stale");
+        fs::create_dir_all(&pdir_stale).unwrap();
+        let stale_file = pdir_stale.join("stub.faa.11");
+        fs::write(&stale_file, ">stale\nMLLLL*\n").unwrap();
+
+        let fail_script = root.join("fail_only.sh");
+        write_executable_script(&fail_script, "#!/bin/sh\nexit 1\n");
+
+        let bin_small = BinInput {
+            name: "stub".to_string(),
+            path: small_fna.clone(),
+        };
+        let err_stale = run_single_bin_gene_call(
+            &bin_small,
+            &pdir_stale,
+            GeneCaller::Prodigal,
+            &fail_script,
+            Some(11),
+        )
+        .unwrap_err();
+        assert!(err_stale.contains("prodigal"), "unexpected error: {err_stale}");
+        assert!(
+            !pdir_stale.join("stub.faa").exists(),
+            "failing child must not publish stub.faa from stale output"
+        );
+        assert_eq!(
+            fs::read_to_string(&stale_file).unwrap(),
+            ">stale\nMLLLL*\n",
+            "preexisting file should not be renamed or promoted"
+        );
+
+        // 2. Nonzero exit after writing partial output (meta mode) must return Err and leave no output/temps.
+        let partial_fail_script = root.join("partial_fail.sh");
+        write_executable_script(
+            &partial_fail_script,
+            "#!/bin/sh\nfaa=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-a\" ]; then\n    faa=\"$2\"\n    shift 2\n  else\n    shift 1\n  fi\ndone\nprintf '>partial\\nMAAA*\\n' > \"$faa\"\nprintf 'c1\\tprod\\tCDS\\t1\\t12\\t.\\t+\\t0\\tID=1\\n'\nexit 1\n",
+        );
+
+        let pdir_partial = root.join("pdir_partial");
+        fs::create_dir_all(&pdir_partial).unwrap();
+        assert!(run_single_bin_gene_call(
+            &bin_small,
+            &pdir_partial,
+            GeneCaller::Prodigal,
+            &partial_fail_script,
+            Some(11),
+        )
+        .is_err());
+        assert!(!pdir_partial.join("stub.faa").exists());
+        assert_eq!(
+            fs::read_dir(&pdir_partial).unwrap().count(),
+            0,
+            "failed partial attempt must not leave temporary files behind"
+        );
+
+        // 3. Large input (>=100kb) where both single and meta fail after partial writes must return Err.
+        let large_fna = root.join("large.fna");
+        let mut seq = String::from(">c1\n");
+        seq.push_str(&"ATGC".repeat(26_000));
+        seq.push('\n');
+        fs::write(&large_fna, &seq).unwrap();
+        let bin_large = BinInput {
+            name: "large".to_string(),
+            path: large_fna.clone(),
+        };
+
+        let pdir_large_fail = root.join("pdir_large_fail");
+        fs::create_dir_all(&pdir_large_fail).unwrap();
+        assert!(run_single_bin_gene_call(
+            &bin_large,
+            &pdir_large_fail,
+            GeneCaller::Prodigal,
+            &partial_fail_script,
+            Some(11),
+        )
+        .is_err());
+        assert!(!pdir_large_fail.join("large.faa").exists());
+        assert_eq!(fs::read_dir(&pdir_large_fail).unwrap().count(), 0);
+
+        // 4. Large input where single fails after partial write and meta succeeds publishes only meta output.
+        let fallback_ok_script = root.join("fallback_ok.sh");
+        write_executable_script(
+            &fallback_ok_script,
+            "#!/bin/sh\nmode=\"\"\nfaa=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then\n    mode=\"$2\"\n    shift 2\n  elif [ \"$1\" = \"-a\" ]; then\n    faa=\"$2\"\n    shift 2\n  else\n    shift 1\n  fi\ndone\nif [ \"$mode\" = \"single\" ]; then\n  printf '>bad_single\\nMMMM*\\n' > \"$faa\"\n  exit 1\nfi\nprintf '>good_meta\\nMAAAA*\\n' > \"$faa\"\nprintf 'c1\\tprod\\tCDS\\t1\\t18\\t.\\t+\\t0\\tID=1\\n'\nexit 0\n",
+        );
+
+        let pdir_fallback = root.join("pdir_fallback");
+        fs::create_dir_all(&pdir_fallback).unwrap();
+        let res = run_single_bin_gene_call(
+            &bin_large,
+            &pdir_fallback,
+            GeneCaller::Prodigal,
+            &fallback_ok_script,
+            Some(11),
+        )
+        .unwrap();
+        assert_eq!(res.faa_path, pdir_fallback.join("large.faa"));
+        let published = fs::read_to_string(&res.faa_path).unwrap();
+        assert!(published.contains(">good_meta"));
+        assert!(!published.contains(">bad_single"));
+
+        // 5. orfcall-rs nonzero exit after partial write returns Err and publishes no output.
+        let pdir_orf = root.join("pdir_orf");
+        fs::create_dir_all(&pdir_orf).unwrap();
+        assert!(run_single_bin_gene_call(
+            &bin_small,
+            &pdir_orf,
+            GeneCaller::OrfcallRs,
+            &partial_fail_script,
+            Some(11),
+        )
+        .is_err());
+        assert!(!pdir_orf.join("stub.faa").exists());
+        assert_eq!(fs::read_dir(&pdir_orf).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_discover_bins_and_resume_reject_duplicate_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "checkm2_rs_dup_ids_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // 1. Paired compressed and plain inputs in one directory.
+        let paired_dir = root.join("paired");
+        fs::create_dir_all(&paired_dir).unwrap();
+        let plain = paired_dir.join("sample.fna");
+        let gz = paired_dir.join("sample.fna.gz");
+        fs::write(&plain, ">c1\nACGT\n").unwrap();
+        fs::write(&gz, b"dummy").unwrap();
+
+        let err_dir = discover_bins(&[paired_dir.clone()], ".fna").unwrap_err();
+        assert!(err_dir.contains("sample"));
+        assert!(err_dir.contains(&plain.display().to_string()));
+        assert!(err_dir.contains(&gz.display().to_string()));
+
+        // 2. Explicit file list with matching basenames across directories.
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let fa = dir_a.join("binX.fna");
+        let fb = dir_b.join("binX.fna");
+        fs::write(&fa, ">c1\nACGT\n").unwrap();
+        fs::write(&fb, ">c2\nTGCA\n").unwrap();
+
+        let err_list = discover_bins(&[fa.clone(), fb.clone()], ".fna").unwrap_err();
+        assert!(err_list.contains("binX"));
+        assert!(err_list.contains(&fa.display().to_string()));
+        assert!(err_list.contains(&fb.display().to_string()));
+
+        // 3. Duplicate auxiliary protein stems in --resume protein_files directory.
+        let pdir = root.join("resume_proteins");
+        fs::create_dir_all(&pdir).unwrap();
+        let paa = pdir.join("binR.faa");
+        let paa_gz = pdir.join("binR.faa.gz");
+        fs::write(&paa, ">p1\nMAAA\n").unwrap();
+        fs::write(&paa_gz, b"dummy").unwrap();
+
+        let err_res = collect_resume_protein_files(&pdir).unwrap_err();
+        assert!(err_res.contains("binR"));
+        assert!(err_res.contains(&paa.display().to_string()));
+        assert!(err_res.contains(&paa_gz.display().to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

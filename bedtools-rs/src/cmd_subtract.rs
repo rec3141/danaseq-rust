@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use crate::io_util::open_output;
 use crate::record::{
-    fraction_passes, intervals_overlap, load_feature_table, strand_matches, stream_feature_events,
-    write_with_coords, ChromTable, IntervalIndex, StreamEvent,
+    intervals_overlap, load_feature_table, overlap_fraction_passes, strand_matches,
+    stream_feature_events, write_with_coords, ChromTable, IntervalIndex, StreamEvent,
 };
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -124,13 +124,21 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 if !strand_matches(a_strand, b_ent.strand, same_strand, opp_strand) {
                     return;
                 }
-                let (ov, ov_len) = intervals_overlap(a_s, a_e, b_ent.start, b_ent.end);
+                let (ov, _ov_len) = intervals_overlap(a_s, a_e, b_ent.start, b_ent.end);
                 if !ov {
                     return;
                 }
-                let b_len = b_ent.end.saturating_sub(b_ent.start);
                 if !remove_entire_sum
-                    && !fraction_passes(a_len, b_len, ov_len, min_f_a, min_f_b, reciprocal, either)
+                    && !overlap_fraction_passes(
+                        a_s,
+                        a_e,
+                        b_ent.start,
+                        b_ent.end,
+                        min_f_a,
+                        min_f_b,
+                        reciprocal,
+                        either,
+                    )
                 {
                     return;
                 }

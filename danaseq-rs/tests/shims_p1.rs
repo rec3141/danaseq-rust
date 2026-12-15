@@ -2,7 +2,7 @@
 //! canonicalized target paths in `danaseq-rs install-shims` (#12).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,6 +236,247 @@ fn install_shims_with_relative_root_canonicalizes_symlinks_and_wrappers() {
         String::from_utf8_lossy(&run_dot_prod.stdout).trim(),
         "orfcall-rs:-i x.fa"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn install_shims_rejects_flat_alias_and_hardlink_collisions_preserving_executables() {
+    let base = unique_dir("flat_collision");
+    let flat_root = base.join("flat");
+    let flat_bin = flat_root.join("bin");
+    fs::create_dir_all(&flat_bin).unwrap();
+
+    let orig_bytes = b"#!/bin/sh\necho \"orig-orfcall:$*\"\n";
+    let orf_exe = flat_bin.join("orfcall-rs");
+    fs::write(&orf_exe, orig_bytes).unwrap();
+    fs::set_permissions(&orf_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let assert_preserved = || {
+        let lmeta = fs::symlink_metadata(&orf_exe).expect("orfcall-rs must still exist");
+        assert!(
+            !lmeta.file_type().is_symlink() && lmeta.is_file(),
+            "orfcall-rs must remain a regular file, not a symlink"
+        );
+        assert_eq!(lmeta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&orf_exe).unwrap(), orig_bytes);
+        let run = Command::new(&orf_exe).arg("probe").output().unwrap();
+        assert!(run.status.success(), "original executable must stay runnable");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "orig-orfcall:probe");
+        assert!(
+            !flat_bin.join("prodigal").exists(),
+            "colliding install must not partially write prodigal before rejecting"
+        );
+    };
+
+    // 1) Installing directly into flat/bin must fail before mutating any file.
+    let direct = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .args([
+            "install-shims",
+            "--root",
+            flat_root.to_str().unwrap(),
+            "--bin-dir",
+            flat_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !direct.status.success(),
+        "expected flat/bin collision to be rejected"
+    );
+    let direct_err = String::from_utf8_lossy(&direct.stderr);
+    assert!(
+        direct_err.contains("refusing to overwrite source executable"),
+        "unexpected stderr: {direct_err}"
+    );
+    assert_preserved();
+
+    // 2) Installing via a directory symlink alias pointing to flat/bin must also be rejected.
+    let alias_bin = base.join("alias_bin");
+    symlink(&flat_bin, &alias_bin).unwrap();
+    let alias_res = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .args([
+            "install-shims",
+            "--root",
+            flat_root.to_str().unwrap(),
+            "--bin-dir",
+            alias_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !alias_res.status.success(),
+        "expected directory alias collision to be rejected"
+    );
+    assert_preserved();
+
+    // 3) Installing into a directory containing a hard link to the source executable must fail.
+    let hl_bin = base.join("hl_bin");
+    fs::create_dir_all(&hl_bin).unwrap();
+    let hl_path = hl_bin.join("orfcall-rs");
+    fs::hard_link(&orf_exe, &hl_path).unwrap();
+    let hl_res = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .args([
+            "install-shims",
+            "--root",
+            flat_root.to_str().unwrap(),
+            "--bin-dir",
+            hl_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !hl_res.status.success(),
+        "expected hard-link collision to be rejected"
+    );
+    assert_eq!(fs::read(&hl_path).unwrap(), orig_bytes);
+    assert!(
+        !hl_bin.join("prodigal").exists(),
+        "hard-link collision must abort before writing wrappers"
+    );
+    assert_preserved();
+
+    // 4) Installing repeatedly into a separate bin directory succeeds and leaves working wrappers.
+    let sep_bin = base.join("separate_bin");
+    for _ in 0..2 {
+        let ok = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .args([
+                "install-shims",
+                "--root",
+                flat_root.to_str().unwrap(),
+                "--bin-dir",
+                sep_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "separate bin-dir install failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+    let run_wrap = Command::new(sep_bin.join("prodigal"))
+        .args(["-p", "meta", "-i", "in.fa"])
+        .output()
+        .unwrap();
+    assert!(run_wrap.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_wrap.stdout).trim(),
+        "orig-orfcall:-i in.fa"
+    );
+    assert_preserved();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn barrnap_shim_preserves_valid_kingdoms_and_rejects_invalid_or_missing_values() {
+    let base = unique_dir("barrnap_kingdom");
+    // Place target under a path containing spaces and an apostrophe.
+    let root = base.join("o'brien tools");
+    let target = root
+        .join("rrna-sort-rs")
+        .join("target/release")
+        .join("rrna-sort-rs");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(
+        &target,
+        "#!/bin/sh\nfor a in \"$@\"; do printf '<%s>\\n' \"$a\"; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin_dir = base.join("shims");
+    let install = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .args([
+            "install-shims",
+            "--root",
+            root.to_str().unwrap(),
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "install-shims failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let barrnap = bin_dir.join("barrnap");
+
+    // Valid mixed-case, aliases, and '=' form must be preserved without widening to 'all'.
+    let valid_cases: &[(&[&str], &[&str])] = &[
+        (
+            &["--kingdom", "BAC", "my file & contigs.fa"],
+            &["<scan>", "<--kingdom>", "<BAC>", "<my file & contigs.fa>"],
+        ),
+        (
+            &["--kingdom", "Bacteria", "-q", "in.fa"],
+            &["<scan>", "<--kingdom>", "<Bacteria>", "<in.fa>"],
+        ),
+        (
+            &["--kingdom", "archaea", "in.fa"],
+            &["<scan>", "<--kingdom>", "<archaea>", "<in.fa>"],
+        ),
+        (
+            &["--kingdom=Arc", "--incseq", "in.fa"],
+            &["<scan>", "<--kingdom>", "<Arc>", "<in.fa>"],
+        ),
+        (
+            &["--kingdom", "ALL", "in.fa"],
+            &["<scan>", "<--kingdom>", "<ALL>", "<in.fa>"],
+        ),
+    ];
+
+    for (args, expected) in valid_cases {
+        let out = Command::new(&barrnap).args(*args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "expected {:?} to succeed, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, *expected, "unexpected forwarded argv for {:?}", args);
+    }
+
+    // Invalid and missing operands must exit 2 with a clear diagnostic and never invoke target.
+    let bad_cases: &[&[&str]] = &[
+        &["--kingdom", "euk", "in.fa"],
+        &["--kingdom", "mito", "in.fa"],
+        &["--kingdom", "bogus", "in.fa"],
+        &["--kingdom=euk", "in.fa"],
+        &["--kingdom"],
+        &["in.fa", "--kingdom"],
+        &["--kingdom=", "in.fa"],
+    ];
+
+    for args in bad_cases {
+        let out = Command::new(&barrnap).args(*args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {:?}, got {:?}, stdout={}, stderr={}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("barrnap shim:"),
+            "expected clear barrnap shim diagnostic for {:?}, got: {stderr}",
+            args
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "target must not run for invalid {:?}, got stdout: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

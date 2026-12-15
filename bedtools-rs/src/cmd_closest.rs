@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use crate::io_util::open_output;
 use crate::record::{
-    effective_span, intervals_overlap, load_feature_table, stream_feature_events,
-    write_null_record, ChromTable, FeatureTable, IndexedInterval, StreamEvent,
+    effective_span, load_feature_table, stream_feature_events, write_null_record, ChromTable,
+    FeatureTable, IndexedInterval, StreamEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,18 +55,17 @@ impl StrandBucket {
         self.by_start.is_empty()
     }
 
-    fn collect_overlaps(&self, a_s: u64, a_e: u64, out: &mut Vec<IndexedInterval>) {
+    fn collect_overlaps(&self, ea_s: u64, ea_e: u64, out: &mut Vec<IndexedInterval>) {
         if self.by_start.is_empty() {
             return;
         }
-        let (ea_s, ea_e) = effective_span(a_s, a_e);
-        let hi = self.by_start.partition_point(|e| e.start <= ea_e);
+        let hi = self.by_start.partition_point(|e| e.start < ea_e);
         if hi == 0 {
             return;
         }
-        let lo = self.prefix_max_end[..hi].partition_point(|&m| m < ea_s);
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= ea_s);
         for &e in &self.by_start[lo..hi] {
-            if intervals_overlap(a_s, a_e, e.start, e.end).0 {
+            if e.end > ea_s {
                 out.push(e);
             }
         }
@@ -136,9 +135,10 @@ impl ChromClosestIndex {
         };
 
         for (idx, r) in table.records.iter().enumerate() {
+            let (es, ee) = effective_span(r.start, r.end);
             let ent = IndexedInterval {
-                start: r.start,
-                end: r.end,
+                start: es,
+                end: ee,
                 strand: r.strand,
                 rec_idx: idx as u32,
             };
@@ -335,13 +335,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
             } => (fmt, line, chrom, start, end, strand),
         };
         winners.clear();
+        let (ea_s, ea_e) = effective_span(a_s, a_e);
 
         if let Some(cid) = chroms.get_id(chrom) {
             if let Some(bucket) = index[cid as usize].bucket(a_strand, same_strand, opp_strand) {
                 if !bucket.is_empty() {
                     if !ignore_overlaps {
                         ov_hits.clear();
-                        bucket.collect_overlaps(a_s, a_e, &mut ov_hits);
+                        bucket.collect_overlaps(ea_s, ea_e, &mut ov_hits);
                         for &h in &ov_hits {
                             winners.push((h, 0));
                         }
@@ -385,7 +386,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                                 }
                                 if side_allowed(true, bs) {
                                     tmp_hits.clear();
-                                    if let Some(dl) = sb.closest_left(a_s, &mut tmp_hits) {
+                                    if let Some(dl) = sb.closest_left(ea_s, &mut tmp_hits) {
                                         match best_l {
                                             None => {
                                                 best_l = Some(dl);
@@ -405,7 +406,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                                 }
                                 if side_allowed(false, bs) {
                                     tmp_hits.clear();
-                                    if let Some(dr) = sb.closest_right(a_e, &mut tmp_hits) {
+                                    if let Some(dr) = sb.closest_right(ea_e, &mut tmp_hits) {
                                         match best_r {
                                             None => {
                                                 best_r = Some(dr);
@@ -429,12 +430,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
                             let check_left = side_allowed(true, b'+');
                             let check_right = side_allowed(false, b'+');
                             let dl = if check_left {
-                                bucket.closest_left(a_s, &mut left_hits)
+                                bucket.closest_left(ea_s, &mut left_hits)
                             } else {
                                 None
                             };
                             let dr = if check_right {
-                                bucket.closest_right(a_e, &mut right_hits)
+                                bucket.closest_right(ea_e, &mut right_hits)
                             } else {
                                 None
                             };
@@ -488,7 +489,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
             return Ok(());
         }
 
-        winners.sort_by_key(|(h, _)| (h.start, h.end, h.rec_idx));
+        winners.sort_by_key(|(h, _)| {
+            let rec = &b_table.records[h.rec_idx as usize];
+            (rec.start, rec.end, h.rec_idx)
+        });
         let slice: &[(IndexedInterval, i64)] = match tie_mode {
             TieMode::All => &winners,
             TieMode::First => &winners[..1],

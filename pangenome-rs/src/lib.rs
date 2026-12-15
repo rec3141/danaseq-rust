@@ -287,7 +287,6 @@ mod tests {
     use super::*;
     use crate::align::{align_family_star, banded_gotoh_global, verify_pair};
     use crate::zlib::gzip_compress;
-    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -3,7 +3,7 @@
 use std::io;
 
 use crate::fastx::{write_record, FastxReader, Record};
-use crate::io_util::{AutoReader, AutoWriter};
+use crate::io_util::{validate_no_path_collisions, AutoReader, AutoWriter};
 use crate::seq_ops::Rng;
 
 #[derive(Clone, Debug)]
@@ -106,6 +106,7 @@ pub fn run_sample(args: &SampleArgs) -> io::Result<()> {
 }
 
 fn run_sample_single(input: &str, args: &SampleArgs) -> io::Result<()> {
+    validate_no_path_collisions(&[input], &[&args.out_file])?;
     let mut rng = Rng::from_seed(args.seed);
     let mut out = AutoWriter::create(&args.out_file)?;
     let mut rec = Record::default();
@@ -180,6 +181,7 @@ fn run_sample_paired(
     o2_path: &str,
     args: &SampleArgs,
 ) -> io::Result<()> {
+    validate_no_path_collisions(&[r1_path, r2_path], &[o1_path, o2_path])?;
     let mut rng = Rng::from_seed(args.seed);
     let mut w1 = AutoWriter::create(o1_path)?;
     let mut w2 = AutoWriter::create(o2_path)?;

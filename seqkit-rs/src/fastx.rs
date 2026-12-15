@@ -352,6 +352,16 @@ impl<R: Read> FastxReader<R> {
             }
             rec.qual.extend_from_slice(&line);
         }
+        if rec.qual.len() != rec.seq.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "FASTQ quality length ({}) does not match sequence length ({})",
+                    rec.qual.len(),
+                    rec.seq.len()
+                ),
+            ));
+        }
         Ok(true)
     }
 }

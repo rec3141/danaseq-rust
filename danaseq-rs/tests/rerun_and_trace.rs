@@ -2,7 +2,7 @@
 //! downstream flags, and failure trace persistence in `danaseq-rs mag-run`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,7 @@ fn rerun_cleans_stage_dirs_and_gates_optional_flags_on_current_run() {
     fs::write(outdir.join("03_hmmscan/markers.tbl"), "stale tblout\n").unwrap();
     fs::create_dir_all(outdir.join("04_binners")).unwrap();
     fs::write(outdir.join("04_binners/semibin_rs.tsv"), "contig_1\tstale_bin\n").unwrap();
+    fs::write(outdir.join("04_binners/maxbin_rs.tsv"), "contig_1\tstale_maxbin\n").unwrap();
     fs::create_dir_all(outdir.join("07_qc/checkm_rs")).unwrap();
     fs::write(
         outdir.join("07_qc/checkm_rs/quality_report.tsv"),
@@ -74,8 +75,24 @@ fn rerun_cleans_stage_dirs_and_gates_optional_flags_on_current_run() {
            shift\n\
          done\n",
     );
-    write_fake_tool(&root, "semibin-rs", "#!/bin/sh\nexit 0\n");
-    write_fake_tool(&root, "comebin-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "semibin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--out\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        &root,
+        "comebin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
     write_fake_tool(
         &root,
         "nclb-peel-rs",
@@ -159,10 +176,14 @@ fn rerun_cleans_stage_dirs_and_gates_optional_flags_on_current_run() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "pipeline failed: {stderr}");
 
-    // Stale files must have been removed before their stages ran.
+    // Stale files must have been removed/replaced before their stages ran.
     assert!(!outdir.join("01_eukscreen/split/prok.fa").exists());
     assert!(!outdir.join("03_hmmscan/markers.tbl").exists());
-    assert!(!outdir.join("04_binners/semibin_rs.tsv").exists());
+    assert!(!outdir.join("04_binners/maxbin_rs.tsv").exists());
+    assert_eq!(
+        fs::read_to_string(outdir.join("04_binners/semibin_rs.tsv")).unwrap(),
+        ""
+    );
     assert!(!outdir.join("07_qc/checkm_rs/quality_report.tsv").exists());
 
     // orfcall-rs must receive input.fa (not stale prok.fa).
@@ -302,7 +323,15 @@ fn post_peel_empty_binner_is_omitted_from_trace_binners_used() {
            shift\n\
          done\n",
     );
-    write_fake_tool(&root, "comebin-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "comebin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
     // nclb-peel-rs keeps metabat_rs contigs, but peels semibin_rs down to 0 contigs.
     write_fake_tool(
         &root,
@@ -452,7 +481,15 @@ fn bin_specs_use_repeated_flags_support_equals_and_validate_commas_and_bams() {
            shift\n\
          done\n",
     );
-    write_fake_tool(&root, "comebin-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        &root,
+        "comebin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
     write_fake_tool(
         &root,
         "nclb-peel-rs",
@@ -575,6 +612,516 @@ fn bin_specs_use_repeated_flags_support_equals_and_validate_commas_and_bams() {
     assert!(
         stderr_comma.contains("','"),
         "expected clear comma validation error, got: {stderr_comma}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn install_standard_stubs(root: &Path, include_hmmscan: bool) {
+    write_fake_tool(root, "eukscreen-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(
+        root,
+        "orfcall-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -a) shift; printf '>c1_1\\nM*\\n' > \"$1\" ;;\n\
+             -o) shift; printf '##gff-version 3\\n' > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    if include_hmmscan {
+        write_fake_tool(root, "hmmscan-rs", "#!/bin/sh\nexit 0\n");
+    }
+    write_fake_tool(
+        root,
+        "metabat-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; printf 'c1\\tbin1\\n' > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        root,
+        "semibin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--out\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        root,
+        "comebin-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then shift; : > \"$1\"; fi\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        root,
+        "nclb-peel-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; printf 'c1\\tbin1\\n' > \"$1\" ;;\n\
+             --report) shift; printf '{}' > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        root,
+        "binette-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --out) shift; printf 'c1\\tbin1\\n' > \"$1\" ;;\n\
+             --summary-tsv) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(
+        root,
+        "magscot-rs",
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -o) shift; printf 'c1\\tbin1\\n' > \"$1\" ;;\n\
+             --summary) shift; : > \"$1\" ;;\n\
+           esac\n\
+           shift\n\
+         done\n",
+    );
+    write_fake_tool(root, "checkm-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(root, "rrna-sort-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(root, "mge-scan-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(root, "bgc-defense-rs", "#!/bin/sh\nexit 0\n");
+    write_fake_tool(root, "vizprep-rs", "#!/bin/sh\nexit 0\n");
+}
+
+#[test]
+fn cleanup_preserves_nested_inputs_sentinels_custom_markers_and_rejects_overlaps() {
+    let root = unique_dir("input_protection");
+    install_standard_stubs(&root, true);
+
+    let outdir = root.join("sample");
+    let nested_fasta = outdir.join("02_orfcall/input.dat");
+    let s2_sentinel = outdir.join("02_orfcall/sentinel.txt");
+    let s1_sentinel = outdir.join("01_eukscreen/split/sentinel.txt");
+    let s3_explicit = outdir.join("03_hmmscan/explicit.json");
+    let s3_sentinel = outdir.join("03_hmmscan/keep_me.txt");
+    let s6_sentinel = outdir.join("06_consensus/binette_rs_bins/keep_me.txt");
+
+    fs::create_dir_all(nested_fasta.parent().unwrap()).unwrap();
+    fs::create_dir_all(s1_sentinel.parent().unwrap()).unwrap();
+    fs::create_dir_all(s3_explicit.parent().unwrap()).unwrap();
+    fs::create_dir_all(s6_sentinel.parent().unwrap()).unwrap();
+
+    let fasta_bytes = ">c1\nACGTACGTACGT\n";
+    let explicit_bytes = "{\"c1\": [\"PF00181\"]}\n";
+    fs::write(&nested_fasta, fasta_bytes).unwrap();
+    fs::write(&s2_sentinel, "s2-sentinel\n").unwrap();
+    fs::write(&s1_sentinel, "s1-sentinel\n").unwrap();
+    fs::write(&s3_explicit, explicit_bytes).unwrap();
+    fs::write(&s3_sentinel, "s3-sentinel\n").unwrap();
+    fs::write(&s6_sentinel, "s6-sentinel\n").unwrap();
+    fs::write(
+        root.join("depths.tsv"),
+        "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+    )
+    .unwrap();
+
+    // Symlink alias to the nested non-owned input inside 02_orfcall.
+    let fasta_alias = root.join("fasta_alias.fa");
+    symlink(&nested_fasta, &fasta_alias).unwrap();
+
+    // Run TWICE with identical arguments: nested input, symlink alias, custom-named markers,
+    // and all sibling sentinels must survive both runs intact.
+    for run_idx in 0..2 {
+        let fasta_arg = if run_idx == 0 {
+            "sample/02_orfcall/input.dat"
+        } else {
+            "fasta_alias.fa"
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run",
+                "--root",
+                ".",
+                "--fasta",
+                fasta_arg,
+                "--depths",
+                "depths.tsv",
+                "--markers",
+                "sample/03_hmmscan/explicit.json",
+                "--outdir",
+                "sample",
+                "--min-len",
+                "1",
+                "--threads",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "run {run_idx} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&nested_fasta).unwrap(), fasta_bytes);
+        assert_eq!(fs::read_to_string(&s2_sentinel).unwrap(), "s2-sentinel\n");
+        assert_eq!(fs::read_to_string(&s1_sentinel).unwrap(), "s1-sentinel\n");
+        assert_eq!(fs::read_to_string(&s3_explicit).unwrap(), explicit_bytes);
+        assert_eq!(fs::read_to_string(&s3_sentinel).unwrap(), "s3-sentinel\n");
+        assert_eq!(fs::read_to_string(&s6_sentinel).unwrap(), "s6-sentinel\n");
+    }
+
+    // Passing --markers directly at 03_hmmscan/markers.json must preserve it in place on rerun.
+    let in_place_markers = outdir.join("03_hmmscan/markers.json");
+    let rerun_in_place = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "sample/02_orfcall/input.dat",
+            "--depths",
+            "depths.tsv",
+            "--markers",
+            "sample/03_hmmscan/markers.json",
+            "--outdir",
+            "sample",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rerun_in_place.status.success(),
+        "in-place markers rerun failed: {}",
+        String::from_utf8_lossy(&rerun_in_place.stderr)
+    );
+    assert_eq!(fs::read_to_string(&in_place_markers).unwrap(), explicit_bytes);
+
+    // Symlink alias pointing to an owned output path (02_orfcall/contigs_1kb.fa) must be rejected
+    // BEFORE deleting or modifying that file or any sentinel.
+    let owned_target = outdir.join("02_orfcall/contigs_1kb.fa");
+    let original_owned = ">owned_input\nGGGGCCCCAAAA\n";
+    fs::write(&owned_target, original_owned).unwrap();
+    let colliding_alias = root.join("colliding_alias.fa");
+    symlink(&owned_target, &colliding_alias).unwrap();
+
+    let overlap = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "colliding_alias.fa",
+            "--depths",
+            "depths.tsv",
+            "--markers",
+            "sample/03_hmmscan/explicit.json",
+            "--outdir",
+            "sample",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!overlap.status.success(), "expected overlap collision to fail");
+    let overlap_err = String::from_utf8_lossy(&overlap.stderr);
+    assert!(
+        overlap_err.contains("overlaps pipeline output path"),
+        "expected overlap diagnostic, got: {overlap_err}"
+    );
+    assert_eq!(fs::read_to_string(&owned_target).unwrap(), original_owned);
+    assert_eq!(fs::read_to_string(&s2_sentinel).unwrap(), "s2-sentinel\n");
+    assert_eq!(fs::read_to_string(&s3_explicit).unwrap(), explicit_bytes);
+
+    // Mid-pipeline failure must also leave nested inputs, sentinels, and failed trace intact.
+    write_fake_tool(&root, "orfcall-rs", "#!/bin/sh\nexit 19\n");
+    let fail_run = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run",
+            "--root",
+            ".",
+            "--fasta",
+            "sample/02_orfcall/input.dat",
+            "--depths",
+            "depths.tsv",
+            "--markers",
+            "sample/03_hmmscan/explicit.json",
+            "--outdir",
+            "sample",
+            "--min-len",
+            "1",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_run.status.success());
+    assert_eq!(fs::read_to_string(&nested_fasta).unwrap(), fasta_bytes);
+    assert_eq!(fs::read_to_string(&s2_sentinel).unwrap(), "s2-sentinel\n");
+    assert_eq!(fs::read_to_string(&s1_sentinel).unwrap(), "s1-sentinel\n");
+    assert_eq!(fs::read_to_string(&s3_explicit).unwrap(), explicit_bytes);
+    assert_eq!(fs::read_to_string(&s3_sentinel).unwrap(), "s3-sentinel\n");
+    assert_eq!(fs::read_to_string(&s6_sentinel).unwrap(), "s6-sentinel\n");
+    let fail_trace = fs::read_to_string(outdir.join("pipeline_trace.json")).unwrap();
+    assert!(fail_trace.contains("  \"status\": \"failed\","), "{fail_trace}");
+    assert!(
+        fail_trace.contains("  \"failed_stage\": \"02_orfcall\","),
+        "{fail_trace}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn invalid_utf8_and_absent_binner_outputs_fail_while_valid_empty_keeps_fallback_policy() {
+    // 1) Valid empty peeled TSV -> preserves documented fallback to unpeeled binner outputs.
+    {
+        let root = unique_dir("valid_empty_peel");
+        install_standard_stubs(&root, true);
+        write_fake_tool(
+            &root,
+            "nclb-peel-rs",
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o) shift; : > \"$1\" ;;\n\
+                 --report) shift; printf '{}' > \"$1\" ;;\n\
+               esac\n\
+               shift\n\
+             done\n",
+        );
+        fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+        fs::write(
+            root.join("depths.tsv"),
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+        )
+        .unwrap();
+        fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+                "--markers", "pre_markers.json", "--outdir", "out", "--min-len", "1", "--threads", "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "valid empty peel TSV should fall back and succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let trace = fs::read_to_string(root.join("out/pipeline_trace.json")).unwrap();
+        assert!(trace.contains("\"status\": \"ok\""), "{trace}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2) Invalid UTF-8 byte (0xff) written by nclb-peel-rs -> must fail, mark stage failed, no fallback.
+    {
+        let root = unique_dir("invalid_utf8_peel");
+        install_standard_stubs(&root, true);
+        write_fake_tool(
+            &root,
+            "nclb-peel-rs",
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o) shift; printf '\\377\\n' > \"$1\" ;;\n\
+                 --report) shift; printf '{}' > \"$1\" ;;\n\
+               esac\n\
+               shift\n\
+             done\n",
+        );
+        fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+        fs::write(
+            root.join("depths.tsv"),
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+        )
+        .unwrap();
+        fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+                "--markers", "pre_markers.json", "--outdir", "out", "--min-len", "1", "--threads", "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "invalid UTF-8 TSV must fail pipeline");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("05_peel_metabat_rs"), "{stderr}");
+        assert!(stderr.contains("metabat_rs_peeled.tsv"), "{stderr}");
+        let trace = fs::read_to_string(root.join("out/pipeline_trace.json")).unwrap();
+        assert!(trace.contains("  \"status\": \"failed\","), "{trace}");
+        assert!(
+            trace.contains("  \"failed_stage\": \"05_peel_metabat_rs\","),
+            "{trace}"
+        );
+        let peel_pos = trace.find("\"name\": \"05_peel_metabat_rs\"").unwrap();
+        assert!(
+            trace[peel_pos..].contains("\"status\": \"failed\""),
+            "producer stage must be marked failed:\n{trace}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 3) Absent output TSV (binner exits 0 without creating requested TSV) -> must fail with stage & path.
+    {
+        let root = unique_dir("absent_binner_tsv");
+        install_standard_stubs(&root, true);
+        write_fake_tool(&root, "semibin-rs", "#!/bin/sh\nexit 0\n");
+        fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+        fs::write(
+            root.join("depths.tsv"),
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+        )
+        .unwrap();
+        fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+                "--markers", "pre_markers.json", "--outdir", "out", "--min-len", "1", "--threads", "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "absent binner TSV must fail pipeline");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("04b_semibin_rs"), "{stderr}");
+        assert!(stderr.contains("semibin_rs.tsv"), "{stderr}");
+        let trace = fs::read_to_string(root.join("out/pipeline_trace.json")).unwrap();
+        assert!(trace.contains("  \"status\": \"failed\","), "{trace}");
+        assert!(
+            trace.contains("  \"failed_stage\": \"04b_semibin_rs\","),
+            "{trace}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn log_setup_failure_and_stage_open_failure_write_failed_traces() {
+    // 1) Blocking logs directory with a regular file replaces a stale ok trace with failed setup trace.
+    {
+        let root = unique_dir("log_setup_fail");
+        install_standard_stubs(&root, true);
+        let outdir = root.join("out1");
+        fs::create_dir_all(&outdir).unwrap();
+        let trace_path = outdir.join("pipeline_trace.json");
+        fs::write(
+            &trace_path,
+            "{\n  \"pipeline\": \"danaseq-rs mag-run\",\n  \"status\": \"ok\",\n  \"stale\": true\n}\n",
+        )
+        .unwrap();
+        fs::write(outdir.join("logs"), "not a directory\n").unwrap();
+        fs::write(root.join("input.fa"), ">c1\nACGT\n").unwrap();
+        fs::write(root.join("depths.tsv"), "").unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+                "--outdir", "out1", "--min-len", "1", "--threads", "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let trace = fs::read_to_string(&trace_path).expect("failed setup trace must be written");
+        assert!(!trace.contains("\"stale\": true"), "stale ok trace survived: {trace}");
+        assert!(trace.contains("  \"status\": \"failed\","), "{trace}");
+        assert!(trace.contains("  \"failed_stage\": \"setup\","), "{trace}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2) Stage-local open failure (no nonzero subprocess exit) retains its stage name in trace.
+    {
+        let root = unique_dir("stage_open_fail");
+        install_standard_stubs(&root, true);
+        fs::write(root.join("depths.tsv"), "").unwrap();
+        fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+            .current_dir(&root)
+            .args([
+                "mag-run", "--root", ".", "--fasta", "does_not_exist.fa", "--depths", "depths.tsv",
+                "--markers", "pre_markers.json", "--outdir", "out2", "--min-len", "1", "--threads", "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let trace = fs::read_to_string(root.join("out2/pipeline_trace.json")).unwrap();
+        assert!(trace.contains("  \"status\": \"failed\","), "{trace}");
+        assert!(
+            trace.contains("  \"failed_stage\": \"02a_filter_1kb\","),
+            "expected stage-local open failure to retain stage name:\n{trace}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn preflight_skips_hmmscan_when_markers_provided_and_requires_it_otherwise() {
+    let root = unique_dir("skip_hmmscan");
+    // Omit ONLY hmmscan-rs.
+    install_standard_stubs(&root, false);
+    fs::write(root.join("input.fa"), ">c1\nACGTACGTACGT\n").unwrap();
+    fs::write(
+        root.join("depths.tsv"),
+        "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\nc1\t12\t10.0\t10.0\t0.0\n",
+    )
+    .unwrap();
+    fs::write(root.join("pre_markers.json"), "{}\n").unwrap();
+
+    // With --markers present: must succeed without hmmscan-rs.
+    let with_markers = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+            "--markers", "pre_markers.json", "--outdir", "out_with", "--min-len", "1", "--threads", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        with_markers.status.success(),
+        "expected pipeline with --markers to succeed without hmmscan-rs: {}",
+        String::from_utf8_lossy(&with_markers.stderr)
+    );
+
+    // Without --markers: must fail requiring hmmscan-rs.
+    let without_markers = Command::new(env!("CARGO_BIN_EXE_danaseq-rs"))
+        .current_dir(&root)
+        .args([
+            "mag-run", "--root", ".", "--fasta", "input.fa", "--depths", "depths.tsv",
+            "--outdir", "out_without", "--min-len", "1", "--threads", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!without_markers.status.success());
+    let stderr = String::from_utf8_lossy(&without_markers.stderr);
+    assert!(
+        stderr.contains("hmmscan-rs"),
+        "expected missing hmmscan-rs diagnostic, got: {stderr}"
     );
 
     let _ = fs::remove_dir_all(&root);

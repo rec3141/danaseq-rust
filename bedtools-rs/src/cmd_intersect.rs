@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use crate::io_util::open_output;
 use crate::record::{
-    effective_span, fraction_passes, intervals_overlap, load_feature_table, strand_matches,
+    effective_span, intervals_overlap, load_feature_table, overlap_fraction_passes, strand_matches,
     stream_feature_events, write_null_record, write_with_coords, ChromTable, IndexedInterval,
     IntervalIndex, StreamEvent,
 };
@@ -130,7 +130,6 @@ pub fn run(args: &[String]) -> io::Result<()> {
             } => (fmt, line, chrom, start, end, strand),
         };
         hits.clear();
-        let a_len = a_e.saturating_sub(a_s);
 
         if let Some(cid) = chroms.get_id(chrom) {
             b_index.query(cid, a_s, a_e, |b_ent| {
@@ -142,8 +141,16 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 if !ov {
                     return;
                 }
-                let b_len = b_rec.end.saturating_sub(b_rec.start);
-                if !fraction_passes(a_len, b_len, ov_len, min_f_a, min_f_b, reciprocal, either) {
+                if !overlap_fraction_passes(
+                    a_s,
+                    a_e,
+                    b_rec.start,
+                    b_rec.end,
+                    min_f_a,
+                    min_f_b,
+                    reciprocal,
+                    either,
+                ) {
                     return;
                 }
                 hits.push((b_ent, ov_len));

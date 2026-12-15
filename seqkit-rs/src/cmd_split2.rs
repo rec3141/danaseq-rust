@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fastx::{write_record, FastxReader, Format, Record};
-use crate::io_util::{AutoReader, AutoWriter};
+use crate::io_util::{validate_no_path_collisions, AutoReader, AutoWriter};
 
 #[derive(Clone, Debug)]
 pub struct Split2Args {
@@ -146,6 +146,15 @@ pub fn run_split2(args: &Split2Args) -> io::Result<()> {
             "split2 requires exactly one of -p/--by-part, -s/--by-size, or -l/--by-length",
         ));
     }
+    if args.by_part == Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "-p must be >= 1"));
+    }
+    if args.by_size == Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "-s must be >= 1"));
+    }
+    if args.by_length == Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "-l must be >= 1"));
+    }
 
     let is_paired = args.read1.is_some() || args.read2.is_some();
     if is_paired {
@@ -206,6 +215,7 @@ fn run_split2_single(input: &str, out_dir: &Path, args: &Split2Args) -> io::Resu
             let slot = idx % n_parts;
             if writers[slot].is_none() {
                 let p = format_part_path(out_dir, stem, &ext, extra_ext, slot + 1, pad);
+                validate_no_path_collisions(&[input], &[&p])?;
                 writers[slot] = Some(AutoWriter::create(p)?);
             }
             write_record(writers[slot].as_mut().unwrap(), &rec, args.line_width)?;
@@ -226,18 +236,18 @@ fn run_split2_single(input: &str, out_dir: &Path, args: &Split2Args) -> io::Resu
         let pad = 3usize;
         let mut part = 1usize;
         let mut in_part = 0usize;
-        let mut writer = AutoWriter::create(format_part_path(
-            out_dir, stem, &ext, extra_ext, part, pad,
-        ))?;
+        let p = format_part_path(out_dir, stem, &ext, extra_ext, part, pad);
+        validate_no_path_collisions(&[input], &[&p])?;
+        let mut writer = AutoWriter::create(p)?;
 
         while first_record {
             if in_part >= chunk_size {
                 writer.finish()?;
                 part += 1;
                 in_part = 0;
-                writer = AutoWriter::create(format_part_path(
-                    out_dir, stem, &ext, extra_ext, part, pad,
-                ))?;
+                let p = format_part_path(out_dir, stem, &ext, extra_ext, part, pad);
+                validate_no_path_collisions(&[input], &[&p])?;
+                writer = AutoWriter::create(p)?;
             }
             write_record(&mut writer, &rec, args.line_width)?;
             in_part += 1;
@@ -251,18 +261,18 @@ fn run_split2_single(input: &str, out_dir: &Path, args: &Split2Args) -> io::Resu
         let pad = 3usize;
         let mut part = 1usize;
         let mut bases_in_part: u64 = 0;
-        let mut writer = AutoWriter::create(format_part_path(
-            out_dir, stem, &ext, extra_ext, part, pad,
-        ))?;
+        let p = format_part_path(out_dir, stem, &ext, extra_ext, part, pad);
+        validate_no_path_collisions(&[input], &[&p])?;
+        let mut writer = AutoWriter::create(p)?;
 
         while first_record {
             if bases_in_part >= chunk_bases {
                 writer.finish()?;
                 part += 1;
                 bases_in_part = 0;
-                writer = AutoWriter::create(format_part_path(
-                    out_dir, stem, &ext, extra_ext, part, pad,
-                ))?;
+                let p = format_part_path(out_dir, stem, &ext, extra_ext, part, pad);
+                validate_no_path_collisions(&[input], &[&p])?;
+                writer = AutoWriter::create(p)?;
             }
             write_record(&mut writer, &rec, args.line_width)?;
             bases_in_part += rec.seq.len() as u64;
@@ -302,9 +312,19 @@ fn run_split2_paired(
     } else {
         ".fasta"
     };
-    let (stem1, ext1) = split_stem_ext(r1_path, def_ext);
-    let (stem2, ext2) = split_stem_ext(r2_path, def_ext);
+    let (mut stem1, ext1) = split_stem_ext(r1_path, def_ext);
+    let (mut stem2, ext2) = split_stem_ext(r2_path, def_ext);
     let extra_ext = args.extension.as_deref();
+    if let Some(ref prefix) = args.prefix {
+        stem1 = format!("{prefix}_1");
+        stem2 = format!("{prefix}_2");
+    } else if format_part_path(out_dir, &stem1, &ext1, extra_ext, 1, 3)
+        == format_part_path(out_dir, &stem2, &ext2, extra_ext, 1, 3)
+    {
+        // Disambiguate colliding mate output names after applying the final extension.
+        stem1.push_str("_1");
+        stem2.push_str("_2");
+    }
 
     if let Some(n_parts) = args.by_part {
         if n_parts == 0 {
@@ -318,22 +338,11 @@ fn run_split2_paired(
         while has1 {
             let slot = idx % n_parts;
             if w1s[slot].is_none() {
-                w1s[slot] = Some(AutoWriter::create(format_part_path(
-                    out_dir,
-                    &stem1,
-                    &ext1,
-                    extra_ext,
-                    slot + 1,
-                    pad,
-                ))?);
-                w2s[slot] = Some(AutoWriter::create(format_part_path(
-                    out_dir,
-                    &stem2,
-                    &ext2,
-                    extra_ext,
-                    slot + 1,
-                    pad,
-                ))?);
+                let p1 = format_part_path(out_dir, &stem1, &ext1, extra_ext, slot + 1, pad);
+                let p2 = format_part_path(out_dir, &stem2, &ext2, extra_ext, slot + 1, pad);
+                validate_no_path_collisions(&[r1_path, r2_path], &[&p1, &p2])?;
+                w1s[slot] = Some(AutoWriter::create(p1)?);
+                w2s[slot] = Some(AutoWriter::create(p2)?);
             }
             write_record(w1s[slot].as_mut().unwrap(), &rec1, args.line_width)?;
             write_record(w2s[slot].as_mut().unwrap(), &rec2, args.line_width)?;
@@ -361,12 +370,11 @@ fn run_split2_paired(
     let mut part = 1usize;
     let mut in_part_recs = 0usize;
     let mut in_part_bases = 0u64;
-    let mut w1 = AutoWriter::create(format_part_path(
-        out_dir, &stem1, &ext1, extra_ext, part, pad,
-    ))?;
-    let mut w2 = AutoWriter::create(format_part_path(
-        out_dir, &stem2, &ext2, extra_ext, part, pad,
-    ))?;
+    let p1 = format_part_path(out_dir, &stem1, &ext1, extra_ext, part, pad);
+    let p2 = format_part_path(out_dir, &stem2, &ext2, extra_ext, part, pad);
+    validate_no_path_collisions(&[r1_path, r2_path], &[&p1, &p2])?;
+    let mut w1 = AutoWriter::create(p1)?;
+    let mut w2 = AutoWriter::create(p2)?;
 
     while has1 {
         let roll = match (args.by_size, args.by_length) {
@@ -380,12 +388,11 @@ fn run_split2_paired(
             part += 1;
             in_part_recs = 0;
             in_part_bases = 0;
-            w1 = AutoWriter::create(format_part_path(
-                out_dir, &stem1, &ext1, extra_ext, part, pad,
-            ))?;
-            w2 = AutoWriter::create(format_part_path(
-                out_dir, &stem2, &ext2, extra_ext, part, pad,
-            ))?;
+            let p1 = format_part_path(out_dir, &stem1, &ext1, extra_ext, part, pad);
+            let p2 = format_part_path(out_dir, &stem2, &ext2, extra_ext, part, pad);
+            validate_no_path_collisions(&[r1_path, r2_path], &[&p1, &p2])?;
+            w1 = AutoWriter::create(p1)?;
+            w2 = AutoWriter::create(p2)?;
         }
         write_record(&mut w1, &rec1, args.line_width)?;
         write_record(&mut w2, &rec2, args.line_width)?;

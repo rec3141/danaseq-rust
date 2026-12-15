@@ -141,14 +141,22 @@ impl ProteinDb {
                         });
                     }
                 }
-                let hdr = std::str::from_utf8(&trimmed[1..]).unwrap_or("").trim();
-                let (id, desc) = split_header(hdr);
+                let raw_hdr = trim_ascii_start(&trimmed[1..]);
+                let (raw_id, raw_desc) = split_header_bytes(raw_hdr);
+                if raw_id.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FASTA record has empty sequence identifier",
+                    ));
+                }
+                let id = String::from_utf8_lossy(raw_id);
+                let desc = String::from_utf8_lossy(raw_desc);
                 cur_id_off = text_arena.len() as u32;
                 cur_id_len = id.len() as u32;
-                text_arena.push_str(id);
+                text_arena.push_str(&id);
                 cur_desc_off = text_arena.len() as u32;
                 cur_desc_len = desc.len() as u32;
-                text_arena.push_str(desc);
+                text_arena.push_str(&desc);
                 cur_seq_off = seq_data.len();
                 has_rec = true;
             } else if has_rec {
@@ -200,9 +208,21 @@ fn trim_ascii_end(mut s: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn split_header(hdr: &str) -> (&str, &str) {
-    match hdr.find(|c: char| c.is_ascii_whitespace()) {
-        Some(pos) => (&hdr[..pos], hdr[pos..].trim()),
-        None => (hdr, ""),
+fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
+fn split_header_bytes(hdr: &[u8]) -> (&[u8], &[u8]) {
+    match hdr.iter().position(|b| b.is_ascii_whitespace()) {
+        Some(pos) => (&hdr[..pos], trim_ascii_start(&hdr[pos..])),
+        None => (hdr, b""),
     }
 }

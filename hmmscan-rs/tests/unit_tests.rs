@@ -1028,5 +1028,247 @@ fn cli_rejects_conflicting_cutoff_flags_and_missing_model_cutoffs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn make_stored_gzip_member(data: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let crc = !crc;
+    let mut out = Vec::with_capacity(18 + data.len() + 16);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn gzip_reader_rejects_partial_and_trailerless_members() {
+    use hmmscan_rs::zlib::open_maybe_gzip;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("hmmscan_gz_strict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let payload: Vec<u8> = b"row1\n".repeat(100);
+    let gz_500 = make_stored_gzip_member(&payload);
+    let gz_3 = make_stored_gzip_member(b"abc");
+
+    // 1. Valid single member (500 bytes).
+    let p_ok = dir.join("ok.gz");
+    std::fs::write(&p_ok, &gz_500).unwrap();
+    let mut out = Vec::new();
+    open_maybe_gzip(&p_ok).unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(out, payload);
+
+    // 2. First 18 compressed bytes (half/partial) must error.
+    let p_18 = dir.join("p18.gz");
+    std::fs::write(&p_18, &gz_500[..18]).unwrap();
+    let mut out2 = Vec::new();
+    assert!(open_maybe_gzip(&p_18).unwrap().read_to_end(&mut out2).is_err());
+
+    // 3. Missing 8-byte trailer must error.
+    let p_notrail = dir.join("notrail.gz");
+    std::fs::write(&p_notrail, &gz_500[..gz_500.len() - 8]).unwrap();
+    let mut out3 = Vec::new();
+    assert!(open_maybe_gzip(&p_notrail).unwrap().read_to_end(&mut out3).is_err());
+
+    // 4. Complete 3-byte member followed by trailerless 500-byte member must error.
+    let mut bad_concat = gz_3.clone();
+    bad_concat.extend_from_slice(&gz_500[..gz_500.len() - 8]);
+    let p_bad_concat = dir.join("bad_concat.gz");
+    std::fs::write(&p_bad_concat, &bad_concat).unwrap();
+    let mut out4 = Vec::new();
+    assert!(open_maybe_gzip(&p_bad_concat).unwrap().read_to_end(&mut out4).is_err());
+
+    // 5. Complete concatenated members (3 + 500 = 503 bytes) succeed.
+    let mut good_concat = gz_3;
+    good_concat.extend_from_slice(&gz_500);
+    let p_good_concat = dir.join("good_concat.gz");
+    std::fs::write(&p_good_concat, &good_concat).unwrap();
+    let mut out5 = Vec::new();
+    open_maybe_gzip(&p_good_concat).unwrap().read_to_end(&mut out5).unwrap();
+    assert_eq!(out5.len(), 503);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hmm_parser_rejects_missing_terminator_and_junk_files() {
+    let m1 = synthetic_hmm_text("M1", "PF00001.1", 20.0, 25.0, 15.0);
+    let m2 = synthetic_hmm_text("M2", "PF00002.1", 20.0, 25.0, 15.0);
+
+    // Control: two properly terminated models parse as 2 models.
+    let valid_two = format!("{}{}", m1, m2);
+    let parsed = parse_hmm_reader(Cursor::new(valid_two.as_bytes())).unwrap();
+    assert_eq!(parsed.len(), 2);
+
+    // Removing the first `//` terminator must fail instead of swallowing M2.
+    let m1_no_term = m1.trim_end().strip_suffix("//").unwrap().to_string() + "\n";
+    let missing_first_term = format!("{}{}", m1_no_term, m2);
+    assert!(
+        parse_hmm_reader(Cursor::new(missing_first_term.as_bytes())).is_err(),
+        "missing separator between two HMM records must error"
+    );
+
+    // Single record without final `//` must fail.
+    assert!(
+        parse_hmm_reader(Cursor::new(m1_no_term.as_bytes())).is_err(),
+        "single HMM record missing final '//' must error"
+    );
+
+    // Nonempty file containing only unrelated text must fail.
+    assert!(
+        parse_hmm_reader(Cursor::new(b"junk\n".as_slice())).is_err(),
+        "junk-only HMM input must error"
+    );
+
+    // Empty file must fail.
+    assert!(
+        parse_hmm_reader(Cursor::new(b"".as_slice())).is_err(),
+        "empty HMM input must error"
+    );
+}
+
+#[test]
+fn cli_rejects_nonfinite_cutoffs_and_emits_valid_json_for_control_char_paths() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("hmmscan_json_nan_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let hmm_ok = synthetic_hmm_text("ModelOk", "PF00001.1", 20.0, 25.0, 15.0);
+    let hmm_nan_ga = hmm_ok.replace("GA    20.00 20.00", "GA    NaN NaN;");
+    assert_ne!(hmm_nan_ga, hmm_ok);
+    let hmm_ok_path = dir.join("ok.hmm");
+    let hmm_nan_path = dir.join("nan.hmm");
+    let faa_path = dir.join("empty.faa");
+    std::fs::write(&hmm_ok_path, &hmm_ok).unwrap();
+    std::fs::write(&hmm_nan_path, &hmm_nan_ga).unwrap();
+    std::fs::write(&faa_path, "").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_hmmscan-rs");
+
+    // Nonfinite CLI cutoffs must fail before producing JSON.
+    for bad_flags in [
+        &["--F3", "NaN"][..],
+        &["--F2", "inf"][..],
+        &["--F1", "1.5"][..],
+        &["-E", "NaN"][..],
+        &["-E", "-1"][..],
+        &["-T", "NaN"][..],
+        &["--domT", "inf"][..],
+    ] {
+        let json_out = dir.join("bad.json");
+        let _ = std::fs::remove_file(&json_out);
+        let out = Command::new(bin)
+            .arg("search")
+            .args(bad_flags)
+            .arg("--json")
+            .arg(&json_out)
+            .arg(&hmm_ok_path)
+            .arg(&faa_path)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "nonfinite/invalid flags {:?} must fail",
+            bad_flags
+        );
+        assert!(!json_out.exists());
+    }
+
+    // Model with `GA NaN NaN;` must fail parsing / --cut_ga.
+    let out_nan_ga = Command::new(bin)
+        .args(["search", "--cut_ga"])
+        .arg(&hmm_nan_path)
+        .arg(&faa_path)
+        .output()
+        .unwrap();
+    assert!(!out_nan_ga.status.success(), "GA NaN NaN must be rejected");
+
+    // Legal filename containing U+001F must be escaped as `\u001f` (RFC 8259), not `\u{1f}`.
+    let ctrl_hmm = dir.join("m\x1fctrl.hmm");
+    let json_path = dir.join("stats.json");
+    std::fs::write(&ctrl_hmm, &hmm_ok).unwrap();
+    let out_ctrl = Command::new(bin)
+        .args(["search", "--json"])
+        .arg(&json_path)
+        .arg(&ctrl_hmm)
+        .arg(&faa_path)
+        .output()
+        .unwrap();
+    assert!(
+        out_ctrl.status.success(),
+        "valid control-char filename search failed: {}",
+        String::from_utf8_lossy(&out_ctrl.stderr)
+    );
+    let json_text = std::fs::read_to_string(&json_path).unwrap();
+    assert!(
+        json_text.contains("\\u001f"),
+        "expected RFC 8259 \\u001f escape in JSON:\n{}",
+        json_text
+    );
+    assert!(
+        !json_text.contains("\\u{1f}"),
+        "must not emit Rust debug escape \\u{{1f}} in JSON:\n{}",
+        json_text
+    );
+    // Validate via python3 json.loads if available.
+    if let Ok(py) = Command::new("python3")
+        .args(["-c", "import json, sys; d=json.load(open(sys.argv[1])); assert '\\x1f' in d['query_file']"])
+        .arg(&json_path)
+        .output()
+    {
+        assert!(
+            py.status.success(),
+            "python3 strict JSON parser rejected output:\n{}\nstderr: {}",
+            json_text,
+            String::from_utf8_lossy(&py.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fasta_preserves_valid_ascii_id_when_description_has_invalid_utf8() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b">zz desc ");
+    raw.push(0xff);
+    raw.extend_from_slice(b"\nACDEFGHIK\n>yy other ");
+    raw.push(0xfe);
+    raw.extend_from_slice(b"\nLMNPQRSTV\n");
+
+    let db = ProteinDb::from_reader(Cursor::new(raw)).unwrap();
+    assert_eq!(db.len(), 2);
+    assert_eq!(db.id(0), "zz");
+    assert_eq!(db.id(1), "yy");
+    assert_ne!(db.id(0), db.id(1));
+    assert!(!db.id(0).is_empty());
+}
+
 
 

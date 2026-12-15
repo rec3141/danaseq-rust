@@ -2,10 +2,14 @@
 //! Supports multi-member gzip streams and detects truncated streams, CRC errors,
 //! and trailing non-gzip garbage without background threads.
 
+use std::collections::HashMap;
+use std::env;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 const Z_NO_FLUSH: c_int = 0;
 const Z_FINISH: c_int = 4;
@@ -529,14 +533,22 @@ impl AutoWriter {
             Box::new(io::stdout())
         } else {
             let p = Path::new(spec);
-            if !overwrite && p.exists() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("output file '{}' already exists (use ow=t to overwrite)", spec),
-                ));
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            if overwrite {
+                opts.create(true).truncate(true);
+            } else {
+                opts.create_new(true);
             }
-            Box::new(File::create(p).map_err(|e| {
-                io::Error::new(e.kind(), format!("failed to create '{}': {}", spec, e))
+            Box::new(opts.open(p).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("output file '{}' already exists (use ow=t to overwrite)", spec),
+                    )
+                } else {
+                    io::Error::new(e.kind(), format!("failed to create '{}': {}", spec, e))
+                }
             })?)
         };
         let buffered = BufWriter::with_capacity(256 * 1024, sink);
@@ -572,4 +584,140 @@ impl Write for AutoWriter {
             Self::Gzip(gz) => gz.flush(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Canonical(PathBuf),
+}
+
+fn is_non_file_spec(spec: &str) -> bool {
+    is_null_output(spec)
+        || spec == "-"
+        || spec.eq_ignore_ascii_case("stdin")
+        || spec.to_ascii_lowercase().starts_with("stdin.")
+        || spec.eq_ignore_ascii_case("stdout")
+        || spec.to_ascii_lowercase().starts_with("stdout.")
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_path_allowing_missing(path: &Path) -> io::Result<PathBuf> {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    for _ in 0..32 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(target)
+                };
+            }
+            _ => break,
+        }
+    }
+    let normalized = normalize_lexical(&current);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = normalized.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return Ok(full);
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => return Ok(normalized),
+                }
+            }
+            None => return Ok(normalized),
+        }
+    }
+}
+
+fn path_identity(path: &Path) -> io::Result<PathIdentity> {
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(path) {
+        return Ok(PathIdentity::Inode(meta.dev(), meta.ino()));
+    }
+    Ok(PathIdentity::Canonical(canonicalize_path_allowing_missing(
+        path,
+    )?))
+}
+
+/// Preflights all output paths against inputs, one another, and `overwrite=false`
+/// before opening or truncating any destination file.
+pub fn validate_output_paths(
+    inputs: &[&str],
+    outputs: &[&str],
+    overwrite: bool,
+) -> io::Result<()> {
+    let mut input_ids: HashMap<PathIdentity, &str> = HashMap::new();
+    for &inp in inputs {
+        if is_non_file_spec(inp) {
+            continue;
+        }
+        let id = path_identity(Path::new(inp))?;
+        input_ids.entry(id).or_insert(inp);
+    }
+
+    let mut seen_outputs: HashMap<PathIdentity, &str> = HashMap::new();
+    for &out in outputs {
+        if is_non_file_spec(out) {
+            continue;
+        }
+        let p = Path::new(out);
+        let id = path_identity(p)?;
+        if let Some(&inp) = input_ids.get(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("output path '{}' collides with input path '{}'", out, inp),
+            ));
+        }
+        if let Some(prev) = seen_outputs.insert(id, out) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate output destination '{}' collides with '{}'",
+                    out, prev
+                ),
+            ));
+        }
+        if !overwrite && (p.exists() || fs::symlink_metadata(p).is_ok()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("output file '{}' already exists (use ow=t to overwrite)", out),
+            ));
+        }
+    }
+    Ok(())
 }

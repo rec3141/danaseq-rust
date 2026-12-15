@@ -2,14 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::time::Instant;
 
 use crate::cli::{
     is_stdin_spec, is_stdout_spec, wants_fasta_output, wants_gzip_output, IoConfig, ParsedArgs,
 };
 use crate::io::{
-    header_first_token_colons, parse_illumina_coord, PairReader, PairWriter, ReadUnit,
+    create_output_file, header_first_token_colons, parse_illumina_coord, validate_output_paths,
+    PairReader, PairWriter, ReadUnit,
 };
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,17 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
     let t0 = Instant::now();
     let cfg = FilterByTileConfig::from_args(args)?;
 
+    let input_paths: Vec<&str> = [cfg.io.in1.as_deref(), cfg.io.in2.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let output_paths: Vec<&str> = [cfg.io.out1.as_deref(), cfg.io.out2.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    validate_output_paths(&input_paths, &output_paths, cfg.io.overwrite)
+        .map_err(|e| e.to_string())?;
+
     let mut reader = PairReader::open(&cfg.io, false).map_err(|e| e.to_string())?;
     let first_header = reader.peek_first_header().map_err(|e| e.to_string())?;
     let native_headers = first_header
@@ -89,8 +101,9 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
             let out_p = cfg.io.out1.as_deref().unwrap();
             drop(reader);
             let mut src = File::open(in_p).map_err(|e| e.to_string())?;
-            let mut dst = File::create(out_p).map_err(|e| e.to_string())?;
+            let mut dst = create_output_file(out_p, cfg.io.overwrite).map_err(|e| e.to_string())?;
             let bytes = io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+            dst.flush().map_err(|e| e.to_string())?;
             eprintln!(
                 "Passthrough:            \t{bytes} bytes copied in {:.3} seconds.",
                 t0.elapsed().as_secs_f64()
@@ -103,6 +116,7 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
             cfg.io.out1.as_deref(),
             cfg.io.out2.as_deref(),
             cfg.io.zip_level,
+            cfg.io.overwrite,
         )
         .map_err(|e| e.to_string())?;
         let mut total_reads = 0u64;
@@ -112,7 +126,7 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
                 .write_unit(&u.r1, u.r2.as_ref())
                 .map_err(|e| e.to_string())?;
         }
-        writer.flush().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
         eprintln!("Input:                  \t{total_reads} reads");
         eprintln!("Result:                 \t{total_reads} reads (100.00%)");
         eprintln!(
@@ -164,6 +178,7 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
         cfg.io.out1.as_deref(),
         cfg.io.out2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
     let mut out_reads = 0u64;
@@ -190,7 +205,7 @@ pub fn run_filterbytile(args: &ParsedArgs) -> Result<(), String> {
         }
     }
 
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
     let pct = if in_reads == 0 {
         0.0
     } else {

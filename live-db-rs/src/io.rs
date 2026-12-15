@@ -14,8 +14,10 @@ struct GzFileRaw {
 #[link(name = "z")]
 extern "C" {
     fn gzopen(path: *const c_char, mode: *const c_char) -> *mut GzFileRaw;
+    fn gzbuffer(file: *mut GzFileRaw, size: c_uint) -> c_int;
     fn gzread(file: *mut GzFileRaw, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut GzFileRaw) -> c_int;
+    fn gzerror(file: *mut GzFileRaw, errnum: *mut c_int) -> *const c_char;
 }
 
 pub struct GzReader {
@@ -34,6 +36,9 @@ impl GzReader {
                 format!("gzopen failed: {:?}", path.as_ref()),
             ));
         }
+        unsafe {
+            gzbuffer(raw, 256 * 1024);
+        }
         Ok(Self { raw })
     }
 }
@@ -43,9 +48,33 @@ impl Read for GzReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = unsafe { gzread(self.raw, buf.as_mut_ptr() as *mut c_void, buf.len() as c_uint) };
+        let max_len = buf.len().min(i32::MAX as usize) as c_uint;
+        let n = unsafe { gzread(self.raw, buf.as_mut_ptr() as *mut c_void, max_len) };
         if n < 0 {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "gzread failed"))
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.raw, &mut errnum) };
+            let msg = if ptr.is_null() {
+                "gzread failed".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+        } else if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.raw, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    format!("truncated or corrupt gzip stream (zlib err {errnum})")
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+            }
+            Ok(0)
         } else {
             Ok(n as usize)
         }

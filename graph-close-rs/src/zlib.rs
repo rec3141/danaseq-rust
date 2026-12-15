@@ -85,6 +85,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Reusable raw-DEFLATE inflater backed by system libz (`windowBits = -15`).
@@ -278,11 +279,34 @@ impl Read for GzFileReader {
             gzread(
                 self.handle,
                 buf.as_mut_ptr() as *mut c_void,
-                buf.len().min(c_uint::MAX as usize) as c_uint,
+                buf.len().min(i32::MAX as usize) as c_uint,
             )
         };
         if n < 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, "gzread error"));
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            let msg = if ptr.is_null() {
+                "gzread error".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(io::Error::new(io::ErrorKind::Other, msg));
+        }
+        if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    format!("truncated or corrupt gzip stream (zlib err {errnum})")
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+            }
         }
         Ok(n as usize)
     }

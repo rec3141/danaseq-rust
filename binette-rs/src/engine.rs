@@ -665,6 +665,25 @@ impl<'a> CandidatePool<'a> {
 
 const MAX_CLEAN_CONTAM: f64 = 25.0;
 
+#[inline]
+fn candidate_meets_thresholds(kind: CandidateKind, score: &CheckmScore, cfg: &BinetteConfig) -> bool {
+    if kind == CandidateKind::Input {
+        score.q5 >= cfg.min_q5
+    } else {
+        let synth_min_q5 = cfg.min_q5.max(cfg.synth_min_q5);
+        score.q5 >= synth_min_q5 && score.contamination <= cfg.synth_max_contam
+    }
+}
+
+#[inline]
+fn candidate_min_required_comp(kind: CandidateKind, cfg: &BinetteConfig) -> f64 {
+    if kind == CandidateKind::Input {
+        cfg.min_q5
+    } else {
+        cfg.min_q5.max(cfg.synth_min_q5)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_group(
     group_ids: &[u32],
@@ -1262,7 +1281,7 @@ pub fn run_binette(
                 s.spawn(move || {
                     let mut local_scratch = AgreementScratch::new(n_bins, n_binners);
                     for cand in chunk.iter_mut() {
-                        if cand.score.q5 >= cfg.min_q5 {
+                        if candidate_meets_thresholds(cand.kind, &cand.score, cfg) {
                             let (maj_bps, agree_bps) = local_scratch.compute(
                                 &cand.contigs,
                                 cand.total_bp,
@@ -1282,7 +1301,7 @@ pub fn run_binette(
         });
     } else {
         for cand in candidates.iter_mut() {
-            if cand.score.q5 >= cfg.min_q5 {
+            if candidate_meets_thresholds(cand.kind, &cand.score, cfg) {
                 let (maj_bps, agree_bps) = agree_scratch.compute(
                     &cand.contigs,
                     cand.total_bp,
@@ -1306,7 +1325,7 @@ pub fn run_binette(
         for &c in &cand.contigs {
             contig_to_cands[c as usize].push(id_u32);
         }
-        if cand.score.q5 >= cfg.min_q5 {
+        if candidate_meets_thresholds(cand.kind, &cand.score, cfg) {
             heap.push(HeapEntry::new(id_u32, cand, cfg.prefer_smaller_on_q5_tie));
         }
     }
@@ -1325,7 +1344,9 @@ pub fn run_binette(
         if !candidates[id].alive || candidates[id].version != top.version {
             continue;
         }
-        if candidates[id].score.q5 < cfg.min_q5 || candidates[id].total_bp < cfg.min_bp {
+        if !candidate_meets_thresholds(candidates[id].kind, &candidates[id].score, cfg)
+            || candidates[id].total_bp < cfg.min_bp
+        {
             continue;
         }
 
@@ -1385,7 +1406,9 @@ pub fn run_binette(
                 if has_markers {
                     cand.dirty_markers = true;
                 }
-                if (has_markers || cand.score.q5 >= cfg.min_q5) && affected_stamp[a] != cur_stamp {
+                if (has_markers || candidate_meets_thresholds(cand.kind, &cand.score, cfg))
+                    && affected_stamp[a] != cur_stamp
+                {
                     affected_stamp[a] = cur_stamp;
                     affected_ids.push(aid);
                 }
@@ -1422,7 +1445,7 @@ pub fn run_binette(
                     &mut counts_scratch,
                     &mut touched_markers,
                 );
-                if new_score.max_domain_completeness < cfg.min_q5 {
+                if new_score.max_domain_completeness < candidate_min_required_comp(cand.kind, cfg) {
                     cand.alive = false;
                     cand.contigs.clear();
                     cand.marked_contigs.clear();
@@ -1431,7 +1454,7 @@ pub fn run_binette(
                 cand.score = new_score;
                 cand.dirty_markers = false;
             }
-            if cand.score.q5 >= cfg.min_q5 {
+            if candidate_meets_thresholds(cand.kind, &cand.score, cfg) {
                 cand.contigs.retain(|&c| !removed_contig[c as usize]);
                 cand.n50 = compute_n50(&cand.contigs, &contigs.lengths, &mut n50_scratch);
                 let (maj_bps, agree_bps) = agree_scratch.compute(
@@ -2154,5 +2177,173 @@ mod tests {
         assert_eq!(sel_relaxed_x.len(), 1);
         assert_eq!(sel_relaxed_x[0].origin_kind, CandidateKind::Intersect);
         assert!((sel_relaxed_x[0].contamination - 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_synth_thresholds_enforced_after_subtraction() {
+        // Part 1: Synthetic candidate starts at Q5=60 (>= synth_min_q5=50), then loses
+        // two markers to a higher-Q5 bin and drops to Q5=40 (< 50, >= min_q5=20).
+        let model = make_test_model(10);
+        let contigs = make_contigs(22, 30_000);
+        let mut pc: Vec<Vec<u16>> = vec![vec![]; 22];
+        // Shared core contigs 0..10: contigs 0..6 carry M0..M5 (Q5=60), contigs 6..10 unmarked.
+        for i in 0..6 {
+            pc[i] = vec![model.marker_to_id[&format!("M{}", i)]];
+        }
+        // Contigs 10,11 (Bin 0 extras) and 12,13 (Bin 1 extras) add duplicate markers on
+        // contigs NOT claimed by Bin 2 (M2..M5) so both input bins stay X=20% (Q5=-40 / -60)
+        // before and after subtraction, while their intersection 0..10 has C=60%, X=0%, Q5=60.
+        pc[10] = vec![model.marker_to_id["M2"]];
+        pc[11] = vec![model.marker_to_id["M3"]];
+        pc[12] = vec![model.marker_to_id["M4"]];
+        pc[13] = vec![model.marker_to_id["M5"]];
+        // Contigs 14..22 + shared 0,1 form Bin 2 with all 10 markers (C=100%, X=0%, Q5=100).
+        for i in 0..8 {
+            pc[14 + i] = vec![model.marker_to_id[&format!("M{}", i + 2)]];
+        }
+        let cm = ContigMarkers::from_per_contig(22, pc);
+
+        let bin0 = InputBin {
+            binner_idx: 0,
+            total_bp: 12 * 30_000,
+            contigs: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        };
+        let bin1 = InputBin {
+            binner_idx: 1,
+            total_bp: 12 * 30_000,
+            contigs: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13],
+        };
+        let bin2 = InputBin {
+            binner_idx: 2,
+            total_bp: 10 * 30_000,
+            contigs: vec![0, 1, 14, 15, 16, 17, 18, 19, 20, 21],
+        };
+
+        let cfg = BinetteConfig::default(); // min_q5=20, synth_min_q5=50, synth_max_contam=15
+        let (sel, _) = run_binette(
+            &contigs,
+            &model,
+            &cm,
+            &[bin0.clone(), bin1.clone(), bin2.clone()],
+            3,
+            &cfg,
+        );
+        for b in &sel {
+            if b.origin_kind != CandidateKind::Input {
+                assert!(
+                    b.q5 >= cfg.min_q5.max(cfg.synth_min_q5),
+                    "subtracted synthetic bin violated synth_min_q5: {:?}",
+                    b
+                );
+                assert!(
+                    b.contamination <= cfg.synth_max_contam,
+                    "subtracted synthetic bin violated synth_max_contam: {:?}",
+                    b
+                );
+            }
+        }
+        assert_eq!(sel.len(), 1, "Q5=40 subtracted synthetic remnant must be rejected");
+
+        // Lowering synth_min_q5 to 35 admits the Q5=40 subtracted synthetic remnant.
+        let mut cfg_low = cfg.clone();
+        cfg_low.synth_min_q5 = 35.0;
+        let (sel_low, _) = run_binette(&contigs, &model, &cm, &[bin0, bin1, bin2], 3, &cfg_low);
+        assert_eq!(sel_low.len(), 2);
+        let sub_synth = sel_low
+            .iter()
+            .find(|b| b.origin_kind != CandidateKind::Input)
+            .expect("expected subtracted synthetic bin under lowered synth_min_q5");
+        assert!(sub_synth.was_subtracted);
+        assert!((sub_synth.q5 - 40.0).abs() < 1e-6);
+
+        // Part 2: Contamination guard after subtraction via domain switch.
+        // Domain 0 ("D0") has 10 markers; Domain 1 ("D1") has 25 markers.
+        let mut domains: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+        domains.insert(
+            "D0".to_string(),
+            (0..10).map(|i| vec![format!("A{}", i)]).collect(),
+        );
+        domains.insert(
+            "D1".to_string(),
+            (0..25).map(|i| vec![format!("B{}", i)]).collect(),
+        );
+        let model2 = MarkerModel::from_marker_sets(&domains);
+        // Contigs 0..9: carry A0..A8 (so shared core 0..38 has D0 C=90%, X=0%, Q5=90).
+        // Contigs 9..38: carry B0..B24 plus 4 duplicates B0..B3 (D1 C=100%, X=16%, Q5=20).
+        // Contigs 38..42: extra A/B dups for Bin A (38,39) and Bin B (40,41) so both input bins
+        //   fail Q5 (D0 X=20% Q5=-10, D1 X=24% Q5=-20), while intersection 0..38 has D0 Q5=90, X=0%.
+        // Bin C has 0..9 + 42 (carrying A9) + 43 -> D0 C=100%, X=0%, Q5=100, selected first!
+        // After Bin C claims 0..9, intersection 0..38 drops to 9..38 (29/38 > 50% bp, 580kb >= 200kb)
+        // and switches to D1 (C=100%, X=16%, Q5=20 >= synth_min_q5=15, X=16% > synth_max_contam=15).
+        let contigs2 = make_contigs(44, 20_000);
+        let mut pc2: Vec<Vec<u16>> = vec![vec![]; 44];
+        for i in 0..9 {
+            pc2[i] = vec![model2.marker_to_id[&format!("A{}", i)]];
+        }
+        for i in 0..25 {
+            pc2[9 + i] = vec![model2.marker_to_id[&format!("B{}", i)]];
+        }
+        for i in 0..4 {
+            pc2[34 + i] = vec![model2.marker_to_id[&format!("B{}", i)]];
+        }
+        pc2[38] = vec![model2.marker_to_id["A0"], model2.marker_to_id["B4"]];
+        pc2[39] = vec![model2.marker_to_id["A1"], model2.marker_to_id["B5"]];
+        pc2[40] = vec![model2.marker_to_id["A2"], model2.marker_to_id["B6"]];
+        pc2[41] = vec![model2.marker_to_id["A3"], model2.marker_to_id["B7"]];
+        pc2[42] = vec![model2.marker_to_id["A9"]];
+        let cm2 = ContigMarkers::from_per_contig(44, pc2);
+
+        let mut ca: Vec<u32> = (0..38).collect();
+        ca.extend([38, 39]);
+        let mut cb: Vec<u32> = (0..38).collect();
+        cb.extend([40, 41]);
+        let mut cc: Vec<u32> = (0..9).collect();
+        cc.extend([42, 43]);
+
+        let ba = InputBin {
+            binner_idx: 0,
+            total_bp: (ca.len() as u64) * 20_000,
+            contigs: ca,
+        };
+        let bb = InputBin {
+            binner_idx: 1,
+            total_bp: (cb.len() as u64) * 20_000,
+            contigs: cb,
+        };
+        let bc = InputBin {
+            binner_idx: 2,
+            total_bp: (cc.len() as u64) * 20_000,
+            contigs: cc,
+        };
+
+        let mut cfg_x = BinetteConfig::default();
+        cfg_x.min_q5 = 15.0;
+        cfg_x.synth_min_q5 = 15.0;
+        cfg_x.synth_max_contam = 15.0;
+        let (sel_x, _) = run_binette(
+            &contigs2,
+            &model2,
+            &cm2,
+            &[ba.clone(), bb.clone(), bc.clone()],
+            3,
+            &cfg_x,
+        );
+        assert_eq!(
+            sel_x.len(),
+            1,
+            "subtracted synthetic bin with X=16% > synth_max_contam=15% must be rejected: {:?}",
+            sel_x
+        );
+
+        let mut cfg_x_ok = cfg_x;
+        cfg_x_ok.synth_max_contam = 20.0;
+        let (sel_x_ok, _) = run_binette(&contigs2, &model2, &cm2, &[ba, bb, bc], 3, &cfg_x_ok);
+        assert_eq!(sel_x_ok.len(), 2);
+        let sub_d1 = sel_x_ok
+            .iter()
+            .find(|b| b.origin_kind != CandidateKind::Input)
+            .expect("expected subtracted synthetic bin when synth_max_contam=20");
+        assert!(sub_d1.was_subtracted);
+        assert!((sub_d1.contamination - 16.0).abs() < 1e-6);
     }
 }

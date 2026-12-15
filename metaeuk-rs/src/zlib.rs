@@ -54,6 +54,9 @@ pub struct GzReader<R: Read> {
     in_buf: Vec<u8>,
     in_pos: usize,
     in_len: usize,
+    inner_eof: bool,
+    member_active: bool,
+    seen_member: bool,
     eof: bool,
 }
 
@@ -80,17 +83,11 @@ impl<R: Read> GzReader<R> {
             in_buf: vec![0u8; IO_BUF_SIZE],
             in_pos: 0,
             in_len: 0,
+            inner_eof: false,
+            member_active: false,
+            seen_member: false,
             eof: false,
         })
-    }
-
-    fn refill(&mut self) -> io::Result<bool> {
-        if self.in_pos < self.in_len {
-            return Ok(true);
-        }
-        self.in_pos = 0;
-        self.in_len = self.inner.read(&mut self.in_buf)?;
-        Ok(self.in_len > 0)
     }
 }
 
@@ -108,13 +105,43 @@ impl<R: Read> Read for GzReader<R> {
             return Ok(0);
         }
         loop {
-            if !self.refill()? {
+            if self.in_pos == self.in_len && !self.inner_eof {
+                let n = loop {
+                    match self.inner.read(&mut self.in_buf) {
+                        Ok(n) => break n,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.in_pos = 0;
+                self.in_len = n;
+                if n == 0 {
+                    self.inner_eof = true;
+                }
+            }
+
+            let avail_in = (self.in_len - self.in_pos).min(c_uint::MAX as usize) as c_uint;
+            if avail_in == 0 && self.inner_eof && !self.member_active {
+                if !self.seen_member {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream",
+                    ));
+                }
                 self.eof = true;
                 return Ok(0);
             }
-            let avail_in = (self.in_len - self.in_pos) as c_uint;
+
+            if avail_in > 0 {
+                self.member_active = true;
+            }
+
             let avail_out = out.len().min(c_uint::MAX as usize) as c_uint;
-            self.strm.next_in = unsafe { self.in_buf.as_ptr().add(self.in_pos) };
+            self.strm.next_in = if avail_in == 0 {
+                std::ptr::null()
+            } else {
+                unsafe { self.in_buf.as_ptr().add(self.in_pos) }
+            };
             self.strm.avail_in = avail_in;
             self.strm.next_out = out.as_mut_ptr();
             self.strm.avail_out = avail_out;
@@ -125,12 +152,9 @@ impl<R: Read> Read for GzReader<R> {
             self.in_pos += consumed;
 
             match ret {
-                Z_OK => {
-                    if produced > 0 {
-                        return Ok(produced);
-                    }
-                }
                 Z_STREAM_END => {
+                    self.member_active = false;
+                    self.seen_member = true;
                     let reset_ret = unsafe { inflateReset(&mut *self.strm) };
                     if reset_ret != Z_OK {
                         return Err(io::Error::new(
@@ -146,10 +170,22 @@ impl<R: Read> Read for GzReader<R> {
                     if produced > 0 {
                         return Ok(produced);
                     }
-                    if consumed == 0 && self.in_pos < self.in_len {
+                    if self.in_pos == self.in_len && !self.inner_eof {
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream",
+                    ));
+                }
+                Z_OK => {
+                    if produced > 0 {
+                        return Ok(produced);
+                    }
+                    if consumed == 0 && self.inner_eof && self.in_pos == self.in_len {
                         return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "zlib inflate stalled with Z_BUF_ERROR",
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated gzip stream",
                         ));
                     }
                 }

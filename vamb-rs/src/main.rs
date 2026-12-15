@@ -94,6 +94,10 @@ fn parse_args() -> Result<CliConfig, String> {
         print_usage();
         process::exit(0);
     }
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<CliConfig, String> {
 
     let mut cfg = CliConfig {
         fasta: None,
@@ -194,26 +198,44 @@ fn parse_args() -> Result<CliConfig, String> {
                     .map_err(|_| format!("Invalid integer for {}", flag))?;
             }
             "--lr" => {
-                cfg.lr = next_val(&mut i, flag)?
+                let raw = next_val(&mut i, flag)?;
+                cfg.lr = raw
                     .parse()
-                    .map_err(|_| format!("Invalid float for {}", flag))?;
+                    .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw))?;
+                if !cfg.lr.is_finite() || cfg.lr <= 0.0 {
+                    return Err(format!("{} must be a finite number > 0, got '{}'", flag, raw));
+                }
             }
             "--alpha" => {
-                cfg.alpha = Some(
-                    next_val(&mut i, flag)?
-                        .parse()
-                        .map_err(|_| format!("Invalid float for {}", flag))?,
-                );
+                let raw = next_val(&mut i, flag)?;
+                let a: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw))?;
+                if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                    return Err(format!(
+                        "{} must be a finite number in [0.0, 1.0], got '{}'",
+                        flag, raw
+                    ));
+                }
+                cfg.alpha = Some(a);
             }
             "--medoid-radius" => {
-                cfg.medoid_radius = next_val(&mut i, flag)?
+                let raw = next_val(&mut i, flag)?;
+                cfg.medoid_radius = raw
                     .parse()
-                    .map_err(|_| format!("Invalid float for {}", flag))?;
+                    .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw))?;
+                if !cfg.medoid_radius.is_finite() || cfg.medoid_radius <= 0.0 {
+                    return Err(format!("{} must be a finite number > 0, got '{}'", flag, raw));
+                }
             }
             "--max-radius" => {
-                cfg.max_radius = next_val(&mut i, flag)?
+                let raw = next_val(&mut i, flag)?;
+                cfg.max_radius = raw
                     .parse()
-                    .map_err(|_| format!("Invalid float for {}", flag))?;
+                    .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw))?;
+                if !cfg.max_radius.is_finite() || cfg.max_radius <= 0.0 {
+                    return Err(format!("{} must be a finite number > 0, got '{}'", flag, raw));
+                }
             }
             other => return Err(format!("Unknown argument: {}", other)),
         }
@@ -229,10 +251,24 @@ fn parse_args() -> Result<CliConfig, String> {
     if cfg.fasta.is_some() && cfg.depths.is_none() && cfg.abundance.is_none() && cfg.features.is_none() {
         return Err("When using --fasta, provide --depths or --abundance".to_string());
     }
+    if cfg.bins_dir.is_some() && cfg.fasta.is_none() {
+        return Err("--bins-dir requires --fasta so bin sequences can be written".to_string());
+    }
     Ok(cfg)
 }
 
 fn run(cfg: CliConfig) -> Result<(), String> {
+    if cfg.bins_dir.is_some() && cfg.fasta.is_none() {
+        return Err("--bins-dir requires --fasta so bin sequences can be written".to_string());
+    }
+    if !cfg.lr.is_finite() || cfg.lr <= 0.0 {
+        return Err(format!("--lr must be a finite number > 0, got {}", cfg.lr));
+    }
+    if let Some(a) = cfg.alpha {
+        if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+            return Err(format!("--alpha must be a finite number in [0.0, 1.0], got {}", a));
+        }
+    }
     let t_total = Instant::now();
 
     // Stage 1: Load inputs & build 103-dim canonical-TNF + normalized abundance features.
@@ -284,6 +320,18 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         }
     };
     let s2_sec = t2.elapsed().as_secs_f64();
+    if !enc.final_loss.is_finite() {
+        return Err(format!(
+            "Encoder ({:?}) produced non-finite loss ({}); refusing to emit assignments",
+            cfg.encoder, enc.final_loss
+        ));
+    }
+    if enc.embeddings.iter().any(|v| !v.is_finite()) {
+        return Err(format!(
+            "Encoder ({:?}) produced non-finite embeddings; refusing to emit assignments",
+            cfg.encoder
+        ));
+    }
     eprintln!(
         "[vamb-rs] Stage 2 encoder ({:?}): latent_dim={}, final_loss={:.4} ({:.2}s)",
         cfg.encoder, enc.latent_dim, enc.final_loss, s2_sec
@@ -352,8 +400,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         }
     }
 
-    write_contig2bin(&cfg.out, &assignments)?;
-
+    // Stage 4: Validate and stage bin FASTAs before publishing TSV so failures preserve existing outputs.
     if let Some(ref bdir) = cfg.bins_dir {
         let fasta_path = cfg.fasta.as_ref().ok_or_else(|| {
             "--bins-dir requires --fasta so bin sequences can be written".to_string()
@@ -365,6 +412,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             bdir.display()
         );
     }
+
+    write_contig2bin(&cfg.out, &assignments)?;
 
     eprintln!(
         "[vamb-rs] Done: {} bins (>={} bp), {} contigs binned ({:.2} Mb), total {:.2}s",
@@ -398,7 +447,12 @@ mod tests {
         revcomp_kmer, N_CANON_4MERS, N_TNF_KERNEL,
     };
     use super::vae::{encode_linear_whitened, l2_normalize_rows, train_and_encode_vae, VaeConfig};
+    use super::io::read_depths_jgi;
+    use super::{parse_args_from, run};
     use std::collections::{HashMap, HashSet};
+    use std::env;
+    use std::path::PathBuf;
+    use std::process;
 
     #[test]
     fn test_canonical_4mer_lut_and_revcomp() {
@@ -1338,6 +1392,262 @@ mod tests {
                 0.01 * grad_orig[i]
             };
             assert!((grad[i] - exp).abs() < 1e-7);
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "vamb_rs_test_{}_{}_{}",
+            tag,
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_feat1(path: &std::path::Path) {
+        let mut s = String::from("contig\tlength\td_0\tv_0");
+        for k in 0..136 {
+            s.push_str(&format!("\ttnf_{}", k));
+        }
+        s.push('\n');
+        for i in 0..8 {
+            s.push_str(&format!("r{}\t2300\t{}\t3", i, i + 1));
+            for k in 0..136 {
+                s.push_str(if k == i { "\t1" } else { "\t0" });
+            }
+            s.push('\n');
+        }
+        std::fs::write(path, s).unwrap();
+    }
+
+    #[test]
+    fn test_depth_header_schema_three_field_plain_and_paired() {
+        let dir = tmp_dir("depth_schema");
+
+        // 3-field JGI summary: read totalAvgDepth only, never contigLen.
+        let jgi3 = dir.join("jgi3.tsv");
+        std::fs::write(&jgi3, "contigName\tcontigLen\ttotalAvgDepth\nr0\t3\t0\n").unwrap();
+        let dt3 = read_depths_jgi(&jgi3).unwrap();
+        assert_eq!(dt3.n_samples, 1);
+        assert_eq!(dt3.depths["r0"], vec![0.0]);
+
+        // Plain TSV starting with contigName: preserve all 3 columns A, B, C.
+        let plain = dir.join("plain.tsv");
+        std::fs::write(&plain, "contigName\tA\tB\tC\nr0\t5\t0\t0\n").unwrap();
+        let dtp = read_depths_jgi(&plain).unwrap();
+        assert_eq!(dtp.n_samples, 3);
+        assert_eq!(dtp.depths["r0"], vec![5.0, 0.0, 0.0]);
+
+        // Standard paired JGI table with -var columns.
+        let paired = dir.join("paired.tsv");
+        std::fs::write(
+            &paired,
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\ts2.bam\ts2.bam-var\n\
+             r0\t2300\t15.0\t10.0\t2.5\t20.0\t4.0\n",
+        )
+        .unwrap();
+        let dtv = read_depths_jgi(&paired).unwrap();
+        assert_eq!(dtv.n_samples, 2);
+        assert_eq!(dtv.depths["r0"], vec![10.0, 20.0]);
+
+        // Non-finite depth cell must fail explicitly.
+        let bad = dir.join("bad.tsv");
+        std::fs::write(&bad, "contigName\tA\nr0\tinf\n").unwrap();
+        assert!(read_depths_jgi(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_nonfinite_cli_and_missing_fasta_for_bins_dir_preserve_sentinel() {
+        let dir = tmp_dir("cli_and_sentinel");
+        let feat = dir.join("feat1.tsv");
+        write_feat1(&feat);
+        let out_tsv = dir.join("sentinel.tsv");
+        std::fs::write(&out_tsv, "SENTINEL\tKEEP\n").unwrap();
+
+        // --alpha NaN / inf / out-of-range and --lr NaN / inf / <=0 must fail at CLI validation.
+        for (flag, val) in [
+            ("--alpha", "NaN"),
+            ("--alpha", "inf"),
+            ("--alpha", "1.5"),
+            ("--alpha", "-0.1"),
+            ("--lr", "NaN"),
+            ("--lr", "inf"),
+            ("--lr", "0"),
+            ("--medoid-radius", "NaN"),
+            ("--max-radius", "inf"),
+        ] {
+            let argv = vec![
+                "--features".to_string(),
+                feat.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                out_tsv.to_string_lossy().into_owned(),
+                flag.to_string(),
+                val.to_string(),
+            ];
+            let err = parse_args_from(&argv)
+                .err()
+                .expect(&format!("{} {} must fail", flag, val));
+            assert!(err.contains(flag), "unexpected error: {}", err);
+        }
+
+        // --out-bins-dir without --fasta must fail before touching sentinel output.
+        let bins_dir = dir.join("bins");
+        let argv = vec![
+            "--features".to_string(),
+            feat.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            out_tsv.to_string_lossy().into_owned(),
+            "--out-bins-dir".to_string(),
+            bins_dir.to_string_lossy().into_owned(),
+            "--min-bin-bp".to_string(),
+            "1".to_string(),
+            "--encoder".to_string(),
+            "linear".to_string(),
+        ];
+        assert!(parse_args_from(&argv).is_err());
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+        assert!(!bins_dir.exists());
+
+        // Non-finite cell in features TSV must fail without replacing sentinel output.
+        let bad_feat = dir.join("bad_feat.tsv");
+        let txt = std::fs::read_to_string(&feat).unwrap();
+        std::fs::write(&bad_feat, txt.replacen("r0\t2300\t1\t", "r0\t2300\tNaN\t", 1)).unwrap();
+        let cfg = parse_args_from(&[
+            "--features".to_string(),
+            bad_feat.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            out_tsv.to_string_lossy().into_owned(),
+            "--min-bin-bp".to_string(),
+            "1".to_string(),
+            "--encoder".to_string(),
+            "linear".to_string(),
+        ])
+        .unwrap();
+        assert!(run(cfg).is_err());
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_companion_fasta_export_validation_and_sentinel_preservation() {
+        let dir = tmp_dir("fasta_join");
+        let feat = dir.join("feat1.tsv");
+        write_feat1(&feat);
+        let out_tsv = dir.join("out.tsv");
+        let bins_dir = dir.join("bins");
+
+        let run_case = |fa_body: &str| -> Result<(), String> {
+            let fa = dir.join("asm.fa");
+            std::fs::write(&fa, fa_body).unwrap();
+            std::fs::write(&out_tsv, "SENTINEL\tKEEP\n").unwrap();
+            let _ = std::fs::remove_dir_all(&bins_dir);
+            let args = vec![
+                "--features".to_string(),
+                feat.to_string_lossy().into_owned(),
+                "--fasta".to_string(),
+                fa.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                out_tsv.to_string_lossy().into_owned(),
+                "--out-bins-dir".to_string(),
+                bins_dir.to_string_lossy().into_owned(),
+                "--min-bin-bp".to_string(),
+                "1".to_string(),
+                "--encoder".to_string(),
+                "linear".to_string(),
+                "-t".to_string(),
+                "1".to_string(),
+            ];
+            let cfg = parse_args_from(&args)?;
+            run(cfg)
+        };
+
+        // 1. No overlap: fails before touching sentinel TSV or creating bins_dir.
+        let err = run_case(">unrelated\nACGT\n").expect_err("no-overlap FASTA must fail");
+        assert!(err.contains("missing"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+        assert!(!bins_dir.exists());
+
+        // 2. One missing ID: fails before touching sentinel TSV.
+        let mut one_missing = String::new();
+        for i in 0..7 {
+            one_missing.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        let err = run_case(&one_missing).expect_err("one-missing FASTA must fail");
+        assert!(err.contains("missing"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        // 3. Duplicate ID: fails before touching sentinel TSV.
+        let mut dup = String::from(">r0\nACGTACGT\n");
+        for i in 0..8 {
+            dup.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        let err = run_case(&dup).expect_err("duplicate-ID FASTA must fail");
+        assert!(err.contains("Duplicate"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        // 4. Matching control: succeeds and writes exact FASTA files for every bin.
+        let mut matching = String::new();
+        for i in 0..8 {
+            matching.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        run_case(&matching).expect("matching FASTA control must succeed");
+        let tsv_lines = std::fs::read_to_string(&out_tsv).unwrap();
+        assert_eq!(tsv_lines.lines().count(), 8);
+        let mut total_fa_records = 0usize;
+        for entry in std::fs::read_dir(&bins_dir).unwrap() {
+            let txt = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!txt.is_empty());
+            total_fa_records += txt.lines().filter(|l| l.starts_with('>')).count();
+        }
+        assert_eq!(total_fa_records, 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_split_clusters_with_markers_deterministic_on_tied_distances() {
+        // Four 2D unit vectors (+x, -x, +y, -y), equal lengths, 5 markers shared by (0, 1)
+        // and 5 disjoint markers shared by (2, 3). Both pairs have tied cosine distance 1.0.
+        let embeddings: Vec<f32> = vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0];
+        let names: Vec<String> = (0..4).map(|i| format!("c{}", i)).collect();
+        let lengths: Vec<usize> = vec![50_000; 4];
+
+        let mut markers: HashMap<String, Vec<String>> = HashMap::new();
+        let m01: Vec<String> = (0..5).map(|k| format!("A{}", k)).collect();
+        let m23: Vec<String> = (0..5).map(|k| format!("B{}", k)).collect();
+        markers.insert("c0".to_string(), m01.clone());
+        markers.insert("c1".to_string(), m01);
+        markers.insert("c2".to_string(), m23.clone());
+        markers.insert("c3".to_string(), m23);
+
+        let expected: Vec<Vec<usize>> = vec![vec![0, 2, 3], vec![1]];
+        for _ in 0..100 {
+            let (mut parts, n_splits) = split_clusters_with_markers(
+                vec![vec![0, 1, 2, 3]],
+                &embeddings,
+                2,
+                &names,
+                &lengths,
+                &markers,
+                1,
+            );
+            assert_eq!(n_splits, 1);
+            for p in &mut parts {
+                p.sort_unstable();
+            }
+            parts.sort();
+            assert_eq!(
+                parts, expected,
+                "tied-distance marker split must be deterministic across repeated calls"
+            );
         }
     }
 }

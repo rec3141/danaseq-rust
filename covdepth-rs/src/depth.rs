@@ -394,44 +394,45 @@ fn align_sample_contigs(
     let mut canon_map: HashMap<&str, usize> = HashMap::new();
 
     if let Some(ref_si) = first_complete_idx {
-        for c in &samples[ref_si].contigs {
+        let ref_contigs = &samples[ref_si].contigs;
+        let ref_map = &per_sample_maps[ref_si];
+        for c in ref_contigs {
             canon_map.insert(c.name.as_str(), canonical.len());
             canonical.push(c.clone());
         }
-    }
 
-    for (si, s) in samples.iter().enumerate() {
-        for c in &s.contigs {
-            if let Some(&canon_idx) = canon_map.get(c.name.as_str()) {
-                if canonical[canon_idx].len != c.len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "contig '{}' length mismatch: {} vs {} in '{}'",
-                            c.name, canonical[canon_idx].len, c.len, s.label
-                        ),
-                    ));
-                }
-            } else if s.has_complete_header {
-                let ref_label = &samples[first_complete_idx.unwrap()].label;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "contig '{}' present in '{}' but missing from '{}'",
-                        c.name, s.label, ref_label
-                    ),
-                ));
-            } else {
-                canon_map.insert(c.name.as_str(), canonical.len());
-                canonical.push(c.clone());
+        // Validate every complete dictionary against the immutable first complete dictionary
+        // before unioning any headerless samples.
+        for (si, s) in samples.iter().enumerate() {
+            if !s.has_complete_header || si == ref_si {
+                continue;
             }
-        }
-
-        if s.has_complete_header {
-            let ref_si = first_complete_idx.unwrap();
-            if si != ref_si && s.contigs.len() != samples[ref_si].contigs.len() {
-                let missing = samples[ref_si]
-                    .contigs
+            for c in &s.contigs {
+                match ref_map.get(c.name.as_str()) {
+                    Some(&ref_idx) => {
+                        if ref_contigs[ref_idx].len != c.len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "contig '{}' length mismatch: {} vs {} in '{}'",
+                                    c.name, ref_contigs[ref_idx].len, c.len, s.label
+                                ),
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "contig '{}' present in '{}' but missing from '{}'",
+                                c.name, s.label, samples[ref_si].label
+                            ),
+                        ));
+                    }
+                }
+            }
+            if s.contigs.len() != ref_contigs.len() {
+                let missing = ref_contigs
                     .iter()
                     .find(|c| !per_sample_maps[si].contains_key(c.name.as_str()))
                     .map(|c| c.name.as_str())
@@ -443,6 +444,25 @@ fn align_sample_contigs(
                         missing, samples[ref_si].label, s.label
                     ),
                 ));
+            }
+        }
+    }
+
+    for s in samples.iter().filter(|s| !s.has_complete_header) {
+        for c in &s.contigs {
+            if let Some(&canon_idx) = canon_map.get(c.name.as_str()) {
+                if canonical[canon_idx].len != c.len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "contig '{}' length mismatch: {} vs {} in '{}'",
+                            c.name, canonical[canon_idx].len, c.len, s.label
+                        ),
+                    ));
+                }
+            } else {
+                canon_map.insert(c.name.as_str(), canonical.len());
+                canonical.push(c.clone());
             }
         }
     }
@@ -740,6 +760,103 @@ mod tests {
         assert!(write_breadth_tsv(&[b1.clone(), b2_bad_len], 0, &breadth_path).is_err());
         assert!(write_jgi_depths(&[b1.clone(), b2_bad_name.clone()], 0, Some(&depth_path)).is_err());
         assert!(write_breadth_tsv(&[b1, b2_bad_name], 0, &breadth_path).is_err());
+        let _ = std::fs::remove_file(&depth_path);
+        let _ = std::fs::remove_file(&breadth_path);
+    }
+
+    #[test]
+    fn complete_dictionary_mismatch_is_rejected_regardless_of_paf_argument_order() {
+        let sam_a = SampleDepthResult {
+            label: "a.sam".into(),
+            contigs: vec![ContigMeta { name: "a".into(), len: 10 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let sam_b = SampleDepthResult {
+            label: "b.sam".into(),
+            contigs: vec![ContigMeta { name: "b".into(), len: 10 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let paf_b = SampleDepthResult {
+            label: "b.paf".into(),
+            contigs: vec![ContigMeta { name: "b".into(), len: 10 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: false,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let depth_path = std::env::temp_dir().join(format!("covdepth_order_d_{}.tsv", ts));
+        let breadth_path = std::env::temp_dir().join(format!("covdepth_order_b_{}.tsv", ts));
+
+        let perms = [
+            vec![sam_a.clone(), paf_b.clone(), sam_b.clone()],
+            vec![sam_a.clone(), sam_b.clone(), paf_b.clone()],
+            vec![paf_b.clone(), sam_a.clone(), sam_b.clone()],
+            vec![paf_b.clone(), sam_b.clone(), sam_a.clone()],
+            vec![sam_b.clone(), paf_b.clone(), sam_a.clone()],
+            vec![sam_b.clone(), sam_a.clone(), paf_b.clone()],
+        ];
+        for perm in &perms {
+            assert!(
+                write_jgi_depths(perm, 0, Some(&depth_path)).is_err(),
+                "depth writer must reject mismatched complete dictionaries across all permutations"
+            );
+            assert!(
+                write_breadth_tsv(perm, 0, &breadth_path).is_err(),
+                "breadth writer must reject mismatched complete dictionaries across all permutations"
+            );
+        }
+
+        // Valid reordered complete headers with an intervening headerless PAF still succeed.
+        let sam_ab = SampleDepthResult {
+            label: "ab.sam".into(),
+            contigs: vec![
+                ContigMeta { name: "a".into(), len: 10 },
+                ContigMeta { name: "b".into(), len: 20 },
+            ],
+            stats: vec![ContigStats::default(); 2],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let sam_ba = SampleDepthResult {
+            label: "ba.sam".into(),
+            contigs: vec![
+                ContigMeta { name: "b".into(), len: 20 },
+                ContigMeta { name: "a".into(), len: 10 },
+            ],
+            stats: vec![ContigStats::default(); 2],
+            has_complete_header: true,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        let paf_c = SampleDepthResult {
+            label: "c.paf".into(),
+            contigs: vec![ContigMeta { name: "c".into(), len: 30 }],
+            stats: vec![ContigStats::default()],
+            has_complete_header: false,
+            chosen_min_id: 0.97,
+            reads_total: 0,
+            reads_passed: 0,
+        };
+        write_jgi_depths(&[sam_ab.clone(), paf_c.clone(), sam_ba.clone()], 0, Some(&depth_path))
+            .unwrap();
+        write_breadth_tsv(&[sam_ab, paf_c, sam_ba], 0, &breadth_path).unwrap();
         let _ = std::fs::remove_file(&depth_path);
         let _ = std::fs::remove_file(&breadth_path);
     }

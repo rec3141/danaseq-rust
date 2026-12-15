@@ -56,6 +56,7 @@ pub struct GzReader<R: Read> {
     in_buf: Vec<u8>,
     in_pos: usize,
     in_len: usize,
+    in_member: bool,
     eof: bool,
 }
 
@@ -82,6 +83,7 @@ impl<R: Read> GzReader<R> {
             in_buf: vec![0u8; IO_BUF_SIZE],
             in_pos: 0,
             in_len: 0,
+            in_member: true,
             eof: false,
         })
     }
@@ -111,6 +113,12 @@ impl<R: Read> Read for GzReader<R> {
         }
         loop {
             if !self.refill()? {
+                if self.in_member {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream (EOF before end of gzip member)",
+                    ));
+                }
                 self.eof = true;
                 return Ok(0);
             }
@@ -142,7 +150,9 @@ impl<R: Read> Read for GzReader<R> {
                                 format!("zlib inflateReset failed with code {}", r),
                             ));
                         }
+                        self.in_member = true;
                     } else {
+                        self.in_member = false;
                         self.eof = true;
                     }
                     if produced > 0 {

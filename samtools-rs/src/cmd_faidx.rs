@@ -106,6 +106,7 @@ pub fn build_fai(fasta_path: &Path, fai_path: &Path) -> io::Result<Vec<FaiEntry>
     let mut cur_linebases = 0u64;
     let mut cur_linewidth = 0u64;
     let mut prev_short = false;
+    let mut saw_blank_after_seq = false;
 
     let mut file_pos = 0u64;
     let mut line = Vec::with_capacity(256);
@@ -141,6 +142,7 @@ pub fn build_fai(fasta_path: &Path, fai_path: &Path) -> io::Result<Vec<FaiEntry>
             cur_linebases = 0;
             cur_linewidth = 0;
             prev_short = false;
+            saw_blank_after_seq = false;
             continue;
         }
 
@@ -153,7 +155,20 @@ pub fn build_fai(fasta_path: &Path, fai_path: &Path) -> io::Result<Vec<FaiEntry>
             base_len -= 1;
         }
         if base_len == 0 {
+            if cur_length > 0 {
+                saw_blank_after_seq = true;
+            }
             continue;
+        }
+
+        if saw_blank_after_seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "internal blank line in FASTA sequence '{}' cannot be indexed",
+                    cur_name.as_deref().unwrap_or("")
+                ),
+            ));
         }
 
         let blen = base_len as u64;
@@ -257,6 +272,15 @@ pub fn fetch_fasta_slice(
     if beg >= end || beg >= entry.length || entry.linebases == 0 {
         return Ok(Vec::new());
     }
+    if entry.linewidth < entry.linebases {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid .fai entry for '{}': linewidth ({}) < linebases ({})",
+                entry.name, entry.linewidth, entry.linebases
+            ),
+        ));
+    }
     let end = end.min(entry.length);
     let want = (end - beg) as usize;
     let start_line = beg / entry.linebases;
@@ -279,7 +303,17 @@ pub fn fetch_fasta_slice(
             seq.push(b);
         }
     }
-    seq.truncate(want);
+    if seq.len() != want {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "FASTA fetch length mismatch for '{}': expected {} bases, got {}",
+                entry.name,
+                want,
+                seq.len()
+            ),
+        ));
+    }
     Ok(seq)
 }
 

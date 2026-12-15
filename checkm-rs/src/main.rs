@@ -377,13 +377,26 @@ pub fn assign_mimag_tier(
 
 fn build_bin_inputs(cfg: &CliConfig) -> Result<Vec<BinInput>, String> {
     let mut out = Vec::new();
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut register_id = |name: &str, source: String| -> Result<(), String> {
+        if let Some(prev) = seen.insert(name.to_owned(), source.clone()) {
+            return Err(format!(
+                "duplicate bin ID '{}': '{}' collides with '{}'",
+                name, prev, source
+            ));
+        }
+        Ok(())
+    };
+
     if let Some(dir) = &cfg.bins_dir {
         for (name, path) in collect_bin_fastas(dir)? {
+            register_id(&name, path.display().to_string())?;
             out.push(BinInput::FastaFile { name, path });
         }
     }
     for path in &cfg.bin_files {
         let name = bin_name_from_path(path);
+        register_id(&name, path.display().to_string())?;
         out.push(BinInput::FastaFile {
             name,
             path: path.clone(),
@@ -414,6 +427,7 @@ fn build_bin_inputs(cfg: &CliConfig) -> Result<Vec<BinInput>, String> {
                     }
                 }
                 if !contigs.is_empty() {
+                    register_id(&bin_id, format!("{} (bin '{}')", tsv_path.display(), bin_id))?;
                     out.push(BinInput::InMemorySeqs {
                         name: bin_id,
                         contigs,
@@ -427,6 +441,7 @@ fn build_bin_inputs(cfg: &CliConfig) -> Result<Vec<BinInput>, String> {
                 for cid in &cids {
                     lengths.push(meta.get(cid).copied().unwrap_or(0));
                 }
+                register_id(&bin_id, format!("{} (bin '{}')", tsv_path.display(), bin_id))?;
                 out.push(BinInput::MetaOnly {
                     name: bin_id,
                     contig_ids: cids,
@@ -810,5 +825,67 @@ mod tests {
             assign_mimag_tier(&DomainCall::LikelyEukarya, 96.0, 2.0, true, true, true, true, 20),
             "Eukarya"
         );
+    }
+
+    #[test]
+    fn test_build_bin_inputs_rejects_same_basename_file_list_and_dir_collisions() {
+        let root = std::env::temp_dir().join(format!(
+            "checkm_rs_bin_collisions_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let file_a = dir_a.join("sample.fna");
+        let file_b = dir_b.join("sample.fna");
+        fs::write(&file_a, ">c1\nACGT\n").unwrap();
+        fs::write(&file_b, ">c2\nTGCA\n").unwrap();
+
+        let base_cfg = || CliConfig {
+            bins_dir: None,
+            bin_files: Vec::new(),
+            assembly: None,
+            contigs_meta: None,
+            bins_tsv: None,
+            markers_json: None,
+            hmm_tblout: None,
+            diamond_tsv: None,
+            marker_sets: None,
+            out_dir: root.join("out"),
+            rna_gff: None,
+            mimag: false,
+            threads: 1,
+            max_evalue: 1e-5,
+            min_score: 30.0,
+            use_model_cutoffs: true,
+        };
+
+        // Explicit file list with matching basenames across directories must fail.
+        let mut cfg_list = base_cfg();
+        cfg_list.bin_files = vec![file_a.clone(), file_b.clone()];
+        let err_list = match build_bin_inputs(&cfg_list) {
+            Ok(_) => panic!("expected duplicate bin ID error for same-basename file list"),
+            Err(e) => e,
+        };
+        assert!(err_list.contains("sample"));
+        assert!(err_list.contains(&file_a.display().to_string()));
+        assert!(err_list.contains(&file_b.display().to_string()));
+
+        // Collision between --bins-dir and --bins must also fail identifying both paths.
+        let mut cfg_mixed = base_cfg();
+        cfg_mixed.bins_dir = Some(dir_a.clone());
+        cfg_mixed.bin_files = vec![file_b.clone()];
+        let err_mixed = match build_bin_inputs(&cfg_mixed) {
+            Ok(_) => panic!("expected duplicate bin ID error across --bins-dir and --bins"),
+            Err(e) => e,
+        };
+        assert!(err_mixed.contains("sample"));
+        assert!(err_mixed.contains(&file_a.display().to_string()));
+        assert!(err_mixed.contains(&file_b.display().to_string()));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

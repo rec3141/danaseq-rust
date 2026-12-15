@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -83,6 +83,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Reusable raw-DEFLATE inflater backed by system libz (`windowBits = -15`).
@@ -110,16 +111,14 @@ impl RawInflater {
         Ok(Self { strm })
     }
 
-    /// Inflates a raw DEFLATE slice into `dst`, appending `expected_len` bytes when non-zero.
+    /// Inflates a raw DEFLATE slice into `dst`, verifying both `expected_len` and `expected_crc`.
     pub fn inflate_raw(
         &mut self,
         src: &[u8],
         expected_len: usize,
+        expected_crc: u32,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::new(
@@ -160,12 +159,28 @@ impl RawInflater {
         }
 
         dst.truncate(start_len + written);
-        if expected_len != 0 && written != expected_len {
+        if written != expected_len {
+            dst.truncate(start_len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "BGZF inflated size mismatch: expected {}, got {}",
                     expected_len, written
+                ),
+            ));
+        }
+        let actual_crc = if written == 0 {
+            0u32
+        } else {
+            unsafe { crc32(0, dst[start_len..].as_ptr(), written as c_uint) as u32 }
+        };
+        if actual_crc != expected_crc {
+            dst.truncate(start_len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected {:#010x}, got {:#010x}",
+                    expected_crc, actual_crc
                 ),
             ));
         }
@@ -252,9 +267,10 @@ fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// Compressed BGZF block payload paired with its expected inflated byte count.
+/// Compressed BGZF block payload paired with its expected CRC32 and inflated byte count.
 struct RawBgzfBlock {
     cdata: Vec<u8>,
+    crc32_val: u32,
     isize_val: usize,
 }
 
@@ -357,6 +373,12 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         ));
     }
 
+    let crc32_val = u32::from_le_bytes([
+        body[payload_end],
+        body[payload_end + 1],
+        body[payload_end + 2],
+        body[payload_end + 3],
+    ]);
     let isize_val = u32::from_le_bytes([
         body[payload_end + 4],
         body[payload_end + 5],
@@ -371,7 +393,11 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         body[payload_start..payload_end].to_vec()
     };
 
-    Ok(Some(RawBgzfBlock { cdata, isize_val }))
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        crc32_val,
+        isize_val,
+    }))
 }
 
 /// Checks whether a file starts with a BGZF header (`\x1f\x8b\x08` + `FEXTRA` + `BC` subfield).
@@ -451,13 +477,37 @@ impl Read for GzReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let max_len = buf.len().min(c_uint::MAX as usize) as c_uint;
+        let max_len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, max_len) };
         if n < 0 {
+            let mut errnum: c_int = 0;
+            let msg = unsafe {
+                let ptr = gzerror(self.handle, &mut errnum);
+                if ptr.is_null() {
+                    "zlib gzread failed".to_string()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "zlib gzread failed",
+                format!("zlib error ({errnum}): {msg}"),
             ));
+        }
+        if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
         }
         Ok(n as usize)
     }
@@ -516,8 +566,12 @@ impl<R: Read> BgzfSeqReader<R> {
                     return Ok(false);
                 }
                 Some(block) => {
-                    self.inflater
-                        .inflate_raw(&block.cdata, block.isize_val, &mut self.buf)?;
+                    self.inflater.inflate_raw(
+                        &block.cdata,
+                        block.isize_val,
+                        block.crc32_val,
+                        &mut self.buf,
+                    )?;
                     if !self.buf.is_empty() {
                         return Ok(true);
                     }
@@ -584,7 +638,9 @@ impl BgzfParallelReader {
                     let mut out = Vec::with_capacity(total_out);
                     let mut err = None;
                     for b in &blocks {
-                        if let Err(e) = inflater.inflate_raw(&b.cdata, b.isize_val, &mut out) {
+                        if let Err(e) =
+                            inflater.inflate_raw(&b.cdata, b.isize_val, b.crc32_val, &mut out)
+                        {
                             err = Some(e);
                             break;
                         }

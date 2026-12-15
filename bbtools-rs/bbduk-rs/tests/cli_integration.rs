@@ -1158,3 +1158,291 @@ fn test_bbduk_qin_auto_phred64_qtrim_and_n_base_q0_cli() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_bbduk_qin_auto_split_matches_interleaved_and_explicit_33() {
+    let dir = temp_dir("qin_auto_split_vs_inter");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let inter = dir.join("inter.fq");
+    fs::write(&r1, "@p1/1\nAC\n+\nKK\n").unwrap();
+    fs::write(&r2, "@p1/2\nGT\n+\n!!\n").unwrap();
+    fs::write(&inter, "@p1/1\nAC\n+\nKK\n@p1/2\nGT\n+\n!!\n").unwrap();
+
+    // Split with qin=auto, omitted qin, and explicit qin=33 must all emit KK and !!.
+    for (label, extra) in [
+        ("split_auto", Some("qin=auto")),
+        ("split_omitted", None),
+        ("split_explicit33", Some("qin=33")),
+    ] {
+        let o1 = dir.join(format!("{label}_1.fq"));
+        let o2 = dir.join(format!("{label}_2.fq"));
+        let mut args = vec![
+            format!("in={}", r1.display()),
+            format!("in2={}", r2.display()),
+            format!("out={}", o1.display()),
+            format!("out2={}", o2.display()),
+            "minlen=1".to_string(),
+            "t=1".to_string(),
+        ];
+        if let Some(f) = extra {
+            args.push(f.to_string());
+        }
+        let run = Command::new(bin_path()).args(&args).output().unwrap();
+        assert!(run.status.success(), "{label}: {}", String::from_utf8_lossy(&run.stderr));
+        let recs1 = read_fastq_records(&o1);
+        let recs2 = read_fastq_records(&o2);
+        assert_eq!(recs1[0].2, "KK", "{label} corrupted R1 quality");
+        assert_eq!(recs2[0].2, "!!", "{label} corrupted R2 quality");
+    }
+
+    // Reversed split (low byte in R1, high byte in R2) produces the same +33 decision.
+    let rev_o1 = dir.join("rev_1.fq");
+    let rev_o2 = dir.join("rev_2.fq");
+    let run_rev = Command::new(bin_path())
+        .args([
+            &format!("in={}", r2.display()),
+            &format!("in2={}", r1.display()),
+            &format!("out={}", rev_o1.display()),
+            &format!("out2={}", rev_o2.display()),
+            "qin=auto",
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_rev.status.success(), "{}", String::from_utf8_lossy(&run_rev.stderr));
+    assert_eq!(read_fastq_records(&rev_o1)[0].2, "!!");
+    assert_eq!(read_fastq_records(&rev_o2)[0].2, "KK");
+
+    // Interleaved matches split.
+    let inter_out = dir.join("inter_out.fq");
+    let run_inter = Command::new(bin_path())
+        .args([
+            &format!("in={}", inter.display()),
+            &format!("out={}", inter_out.display()),
+            "qin=auto",
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_inter.status.success(), "{}", String::from_utf8_lossy(&run_inter.stderr));
+    let inter_recs = read_fastq_records(&inter_out);
+    assert_eq!(inter_recs.len(), 2);
+    assert_eq!(inter_recs[0].2, "KK");
+    assert_eq!(inter_recs[1].2, "!!");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_bbduk_gzip_finish_failure_exits_nonzero() {
+    let dir = temp_dir("gz_finish_fail");
+    let in_fq = dir.join("in.fq");
+    fs::write(&in_fq, "@r1\nACGT\n+\nIIII\n").unwrap();
+
+    if std::path::Path::new("/dev/full").exists() {
+        let full_gz = dir.join("full.fq.gz");
+        std::os::unix::fs::symlink("/dev/full", &full_gz).unwrap();
+        let run = Command::new(bin_path())
+            .args([
+                &format!("in={}", in_fq.display()),
+                &format!("out={}", full_gz.display()),
+                "minlen=1",
+                "t=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !run.status.success(),
+            "bbduk must exit non-zero when gzip finalization fails on /dev/full"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_overwrite_false_preserves_existing_outputs() {
+    let dir = temp_dir("ow_false");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    fs::write(&r1, "@r1/1\nACGT\n+\nIIII\n").unwrap();
+    fs::write(&r2, "@r1/2\nTGCA\n+\nIIII\n").unwrap();
+
+    // Single-file protection with both ow=f and overwrite=f.
+    for flag in ["ow=f", "overwrite=f"] {
+        let existing = dir.join(format!("existing_{}.fq", flag.replace('=', "_")));
+        fs::write(&existing, "KEEP").unwrap();
+        let run = Command::new(bin_path())
+            .args([
+                &format!("in={}", r1.display()),
+                &format!("out={}", existing.display()),
+                flag,
+                "minlen=1",
+                "t=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!run.status.success(), "{flag} must reject existing output");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "KEEP");
+    }
+
+    // Paired output where out1 is fresh and out2 already exists: must fail without creating out1.
+    let fresh_out1 = dir.join("fresh_out1.fq");
+    let existing_out2 = dir.join("existing_out2.fq");
+    fs::write(&existing_out2, "KEEP_MATE2").unwrap();
+    let run_pair = Command::new(bin_path())
+        .args([
+            &format!("in={}", r1.display()),
+            &format!("in2={}", r2.display()),
+            &format!("out={}", fresh_out1.display()),
+            &format!("out2={}", existing_out2.display()),
+            "ow=f",
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run_pair.status.success(), "ow=f must reject existing out2");
+    assert_eq!(fs::read_to_string(&existing_out2).unwrap(), "KEEP_MATE2");
+    assert!(!fresh_out1.exists(), "out1 must not be created when out2 exists");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_null_out1_writes_out2_and_outm2() {
+    let dir = temp_dir("null_out1_out2");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let ref_fa = dir.join("ref.fa");
+    // Pair 1 matches ref; Pair 2 passes.
+    fs::write(
+        &r1,
+        "@hit/1\nACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIII\n@pass/1\nTTTTTTTTTTTTTTTTTTTT\n+\nIIIIIIIIIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    fs::write(
+        &r2,
+        "@hit/2\nCCCCCCCCCCCCCCCCCCCC\n+\nJJJJJJJJJJJJJJJJJJJJ\n@pass/2\nGGGGGGGGGGGGGGGGGGGG\n+\nKKKKKKKKKKKKKKKKKKKK\n",
+    )
+    .unwrap();
+    fs::write(&ref_fa, ">target\nACGTACGTACGTACGTACGT\n").unwrap();
+
+    // out=null out2=pass2.fq and outm=null outm2=match2.fq.
+    let pass2 = dir.join("pass2.fq");
+    let match2 = dir.join("match2.fq");
+    let run = Command::new(bin_path())
+        .args([
+            &format!("in={}", r1.display()),
+            &format!("in2={}", r2.display()),
+            &format!("ref={}", ref_fa.display()),
+            "k=15",
+            "out=null",
+            &format!("out2={}", pass2.display()),
+            "outm=null",
+            &format!("outm2={}", match2.display()),
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let p2 = read_fastq_records(&pass2);
+    let m2 = read_fastq_records(&match2);
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0].0, "@pass/2");
+    assert_eq!(p2[0].1, "GGGGGGGGGGGGGGGGGGGG");
+    assert_eq!(m2.len(), 1);
+    assert_eq!(m2[0].0, "@hit/2");
+    assert_eq!(m2[0].1, "CCCCCCCCCCCCCCCCCCCC");
+
+    // Also verify out1=pass1.fq out2=null and outm1=match1.fq outm2=null.
+    let pass1 = dir.join("pass1.fq");
+    let match1 = dir.join("match1.fq");
+    let run2 = Command::new(bin_path())
+        .args([
+            &format!("in={}", r1.display()),
+            &format!("in2={}", r2.display()),
+            &format!("ref={}", ref_fa.display()),
+            "k=15",
+            &format!("out={}", pass1.display()),
+            "out2=null",
+            &format!("outm={}", match1.display()),
+            "outm2=null",
+            "minlen=1",
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(run2.status.success(), "{}", String::from_utf8_lossy(&run2.stderr));
+    // With out2=null, out= receives interleaved pairs (R1 + R2).
+    assert_eq!(read_fastq_records(&pass1).len(), 2);
+    assert_eq!(read_fastq_records(&match1).len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbduk_path_collision_preserves_inputs() {
+    let dir = temp_dir("bbduk_collision");
+    let r1 = dir.join("r1.fq");
+    let r2 = dir.join("r2.fq");
+    let r1_bytes = b"@r1/1\nACGT\n+\nIIII\n";
+    let r2_bytes = b"@r1/2\nTGCA\n+\nJJJJ\n";
+    fs::write(&r1, r1_bytes).unwrap();
+    fs::write(&r2, r2_bytes).unwrap();
+
+    // Same-path, crossed-mate, and duplicate-output collisions.
+    let cases = vec![
+        vec![format!("in={}", r1.display()), format!("out={}", r1.display()), "minlen=1".into(), "t=1".into()],
+        vec![
+            format!("in={}", r1.display()),
+            format!("in2={}", r2.display()),
+            format!("out={}", r2.display()),
+            format!("out2={}", r1.display()),
+            "minlen=1".into(),
+            "t=1".into(),
+        ],
+        vec![
+            format!("in={}", r1.display()),
+            format!("in2={}", r2.display()),
+            format!("out={}", dir.join("dup.fq").display()),
+            format!("out2={}", dir.join("dup.fq").display()),
+            "minlen=1".into(),
+            "t=1".into(),
+        ],
+    ];
+    for args in cases {
+        let run = Command::new(bin_path()).args(&args).output().unwrap();
+        assert!(!run.status.success(), "collision must fail for {:?}", args);
+        assert_eq!(fs::read(&r1).unwrap(), r1_bytes);
+        assert_eq!(fs::read(&r2).unwrap(), r2_bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        let hard = dir.join("hard.fq");
+        let sym = dir.join("sym.fq");
+        fs::hard_link(&r1, &hard).unwrap();
+        std::os::unix::fs::symlink(&r1, &sym).unwrap();
+        for alias in [&hard, &sym] {
+            let run = Command::new(bin_path())
+                .args([
+                    &format!("in={}", r1.display()),
+                    &format!("out={}", alias.display()),
+                    "minlen=1",
+                    "t=1",
+                ])
+                .output()
+                .unwrap();
+            assert!(!run.status.success(), "alias collision must fail for {}", alias.display());
+            assert_eq!(fs::read(&r1).unwrap(), r1_bytes);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

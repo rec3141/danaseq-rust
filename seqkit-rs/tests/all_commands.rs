@@ -1061,3 +1061,209 @@ fn test_gzip_auto_detect_on_stdin() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_split2_paired_matching_basenames_distinct_outputs() {
+    let dir = make_tmp_dir("split2_matching_basenames");
+    let left_dir = dir.join("left");
+    let right_dir = dir.join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+
+    // Unequal-length mates with identical basenames: plain, gzip, and mixed + -e .gz.
+    let left_plain = left_dir.join("reads.fq");
+    let right_plain = right_dir.join("reads.fq");
+    fs::write(&left_plain, "@r1/1\nACG\n+\n!!!\n").unwrap();
+    fs::write(&right_plain, "@r1/2\nT\n+\nI\n").unwrap();
+
+    let left_gz = left_dir.join("reads.fq.gz");
+    let right_gz = right_dir.join("reads.fq.gz");
+    {
+        let mut w = GzWriter::create(&left_gz, 4).unwrap();
+        w.write_all(b"@r1/1\nACG\n+\n!!!\n").unwrap();
+        w.finish().unwrap();
+    }
+    {
+        let mut w = GzWriter::create(&right_gz, 4).unwrap();
+        w.write_all(b"@r1/2\nT\n+\nI\n").unwrap();
+        w.finish().unwrap();
+    }
+
+    let cases: Vec<(&str, &std::path::Path, &std::path::Path, Option<&str>, &str, &str)> = vec![
+        (
+            "plain",
+            &left_plain,
+            &right_plain,
+            None,
+            "reads_1.part_001.fq",
+            "reads_2.part_001.fq",
+        ),
+        (
+            "gz",
+            &left_gz,
+            &right_gz,
+            None,
+            "reads_1.part_001.fq.gz",
+            "reads_2.part_001.fq.gz",
+        ),
+        (
+            "mixed_ext_gz",
+            &left_plain,
+            &right_gz,
+            Some(".gz"),
+            "reads_1.part_001.fq.gz",
+            "reads_2.part_001.fq.gz",
+        ),
+    ];
+
+    let modes: [(&str, Option<usize>, Option<usize>, Option<u64>); 3] = [
+        ("s", None, Some(1), None),
+        ("p", Some(1), None, None),
+        ("l", None, None, Some(1)),
+    ];
+
+    for (label, r1, r2, ext, exp1, exp2) in cases {
+        for (m_label, by_part, by_size, by_length) in modes {
+            let out_dir = dir.join(format!("out_{label}_{m_label}"));
+            run_split2(&Split2Args {
+                read1: Some(r1.to_string_lossy().into()),
+                read2: Some(r2.to_string_lossy().into()),
+                out_dir: Some(out_dir.to_string_lossy().into()),
+                by_part,
+                by_size,
+                by_length,
+                extension: ext.map(str::to_string),
+                ..Split2Args::default()
+            })
+            .unwrap_or_else(|e| panic!("split2 failed for {label}/{m_label}: {e}"));
+
+            let p1 = out_dir.join(exp1);
+            let p2 = out_dir.join(exp2);
+            assert!(p1.exists(), "missing mate 1 output {}", p1.display());
+            assert!(p2.exists(), "missing mate 2 output {}", p2.display());
+
+            let recs1 = read_all_records(&p1);
+            let recs2 = read_all_records(&p2);
+            assert_eq!(recs1.len(), 1);
+            assert_eq!(recs2.len(), 1);
+            assert_eq!(recs1[0].header, b"r1/1");
+            assert_eq!(recs1[0].seq, b"ACG");
+            assert_eq!(recs1[0].qual, b"!!!");
+            assert_eq!(recs2[0].header, b"r1/2");
+            assert_eq!(recs2[0].seq, b"T");
+            assert_eq!(recs2[0].qual, b"I");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fastq_excess_and_wrapped_qualities() {
+    // Excess quality on a single line (1 bp seq, 2 qual bytes).
+    let single_over = b"@r1\nA\n+\nII\n";
+    let mut fx = FastxReader::new(&single_over[..]);
+    let mut rec = Record::default();
+    let err = fx
+        .next_record(&mut rec)
+        .expect_err("oversized single-line FASTQ quality must fail");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("length"),
+        "expected length diagnostic, got: {err}"
+    );
+
+    // Excess quality across wrapped lines (2 bp seq, quality lines of lengths 1 and 2).
+    let wrapped_over = b"@r2\nAC\n+\nI\nII\n";
+    let mut fx = FastxReader::new(&wrapped_over[..]);
+    let err = fx
+        .next_record(&mut rec)
+        .expect_err("oversized wrapped FASTQ quality must fail");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("length"),
+        "expected length diagnostic, got: {err}"
+    );
+
+    // Positive test: wrapped quality lines whose combined length matches sequence length.
+    let wrapped_ok = b"@r3\nAC\nGT\n+\nI\nJKL\n";
+    let mut fx = FastxReader::new(&wrapped_ok[..]);
+    assert!(fx.next_record(&mut rec).unwrap());
+    assert_eq!(rec.header, b"r3");
+    assert_eq!(rec.seq, b"ACGT");
+    assert_eq!(rec.qual, b"IJKL");
+    assert!(!fx.next_record(&mut rec).unwrap());
+
+    // CLI exits non-zero on excess quality.
+    let dir = make_tmp_dir("fq_excess_cli");
+    let bad_fq = dir.join("bad.fq");
+    fs::write(&bad_fq, single_over).unwrap();
+    let bin = env!("CARGO_BIN_EXE_seqkit-rs");
+    let out = Command::new(bin)
+        .args(["seq", bad_fq.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "seqkit-rs seq must fail on excess FASTQ quality");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_seqkit_path_collision_preserves_inputs() {
+    let dir = make_tmp_dir("seqkit_collision");
+    let orig = b"@r1\nACGT\n+\nIIII\n";
+    let in1 = dir.join("r1.fq");
+    let in2 = dir.join("r2.fq");
+    fs::write(&in1, orig).unwrap();
+    fs::write(&in2, b"@r2\nTGCA\n+\nJJJJ\n").unwrap();
+
+    // Same-path collision in seq.
+    let err = run_seq(&SeqArgs {
+        files: vec![in1.to_string_lossy().into()],
+        out_file: in1.to_string_lossy().into(),
+        ..SeqArgs::default()
+    })
+    .expect_err("same-path input/output must fail");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&in1).unwrap(), orig);
+
+    // Crossed-pair and duplicate-output collisions in paired sample.
+    let err = run_sample(&SampleArgs {
+        read1: Some(in1.to_string_lossy().into()),
+        read2: Some(in2.to_string_lossy().into()),
+        out1: Some(in2.to_string_lossy().into()),
+        out2: Some(dir.join("o2.fq").to_string_lossy().into()),
+        proportion: Some(1.0),
+        ..SampleArgs::default()
+    })
+    .expect_err("crossed-mate collision must fail");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&in1).unwrap(), orig);
+    assert_eq!(fs::read(&in2).unwrap(), b"@r2\nTGCA\n+\nJJJJ\n");
+
+    #[cfg(unix)]
+    {
+        let hard = dir.join("hard.fq");
+        fs::hard_link(&in1, &hard).unwrap();
+        let err = run_seq(&SeqArgs {
+            files: vec![in1.to_string_lossy().into()],
+            out_file: hard.to_string_lossy().into(),
+            ..SeqArgs::default()
+        })
+        .expect_err("hard-link collision must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&in1).unwrap(), orig);
+
+        let sym = dir.join("sym.fq");
+        std::os::unix::fs::symlink(&in1, &sym).unwrap();
+        let err = run_seq(&SeqArgs {
+            files: vec![in1.to_string_lossy().into()],
+            out_file: sym.to_string_lossy().into(),
+            ..SeqArgs::default()
+        })
+        .expect_err("symlink collision must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&in1).unwrap(), orig);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

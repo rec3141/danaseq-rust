@@ -10,7 +10,7 @@
 //!    diagonal chaining plus exact, ungapped, and anchor-guided banded edit-distance verification.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -19,7 +19,7 @@ use crate::fastx::{
     infer_format_from_name, revcomp_upper_into, write_fasta, write_fastq, FastxReader, FastxRecord,
     QualityOffset, SeqFormat, BASE_2BIT, UPPER_COMPLEMENT_TABLE,
 };
-use crate::gzip::{open_auto_reader, AutoWriter};
+use crate::gzip::{open_auto_reader, validate_output_paths, AutoWriter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -158,6 +158,16 @@ pub fn run_dedupe(cfg: &DedupeConfig) -> io::Result<DedupeSummary> {
             "dedupe requires at least one input file (in=<file>)",
         ));
     }
+
+    let input_refs: Vec<&str> = cfg.inputs.iter().map(String::as_str).collect();
+    let mut output_refs: Vec<&str> = vec![cfg.out.as_str()];
+    if let Some(ref p) = cfg.out_dupes {
+        output_refs.push(p.as_str());
+    }
+    if let Some(ref p) = cfg.clusters_tsv {
+        output_refs.push(p.as_str());
+    }
+    validate_output_paths(&input_refs, &output_refs, cfg.overwrite)?;
 
     let mut arena = load_contigs(&cfg.inputs, cfg.min_length)?;
     let n = arena.metas.len();
@@ -502,13 +512,24 @@ fn write_clusters_tsv(
     overwrite: bool,
 ) -> io::Result<()> {
     let p = std::path::Path::new(path);
-    if !overwrite && p.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("cluster TSV '{}' already exists (use ow=t to overwrite)", path),
-        ));
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
     }
-    let mut w = BufWriter::new(File::create(p)?);
+    let file = opts.open(p).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("cluster TSV '{}' already exists (use ow=t to overwrite)", path),
+            )
+        } else {
+            e
+        }
+    })?;
+    let mut w = BufWriter::new(file);
     writeln!(
         w,
         "contig\trepresentative\tstatus\tidentity\tstrand\tquery_len\trep_len\tstart\tend"

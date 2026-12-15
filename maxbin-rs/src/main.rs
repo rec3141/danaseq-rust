@@ -87,6 +87,18 @@ fn parse_args() -> Result<Config, String> {
         print_usage();
         process::exit(1);
     }
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        process::exit(0);
+    }
+    if args.iter().skip(1).any(|a| a == "-v" || a == "--version" || a == "-version") {
+        println!("maxbin-rs 0.1.0");
+        process::exit(0);
+    }
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Config, String> {
 
     let mut cfg = Config {
         fasta: None,
@@ -184,11 +196,15 @@ fn parse_args() -> Result<Config, String> {
                     .max(1);
             }
             "-prob_threshold" | "--prob_threshold" | "--prob-threshold" => {
-                cfg.prob_threshold = next_val(&mut i)?
+                let raw = next_val(&mut i)?;
+                cfg.prob_threshold = raw
                     .parse::<f64>()
-                    .map_err(|_| "Invalid float for -prob_threshold".to_string())?;
-                if !(0.0..=1.0).contains(&cfg.prob_threshold) {
-                    return Err("-prob_threshold must be in [0.0, 1.0]".to_string());
+                    .map_err(|_| format!("Invalid float for -prob_threshold: '{}'", raw))?;
+                if !cfg.prob_threshold.is_finite() || !(0.0..=1.0).contains(&cfg.prob_threshold) {
+                    return Err(format!(
+                        "-prob_threshold must be a finite number in [0.0, 1.0], got '{}'",
+                        raw
+                    ));
                 }
             }
             "-thread" | "--thread" | "--threads" | "-t" => {
@@ -374,21 +390,8 @@ fn run(cfg: Config) -> Result<(), String> {
         t_em.elapsed().as_secs_f64()
     );
 
-    // Stage 4: Write .tsv, .summary, and optional per-bin FASTAs.
-    let comp_vec = marker_index
-        .as_ref()
-        .map(|mk| mk.completeness_per_bin(&res.assignments, res.n_bins));
-    let summaries = write_tsv_and_summary(
-        &dataset,
-        &res.assignments,
-        res.n_bins,
-        &out_tsv,
-        &summary_path,
-        &cfg.bin_prefix,
-        &fasta_stem,
-        comp_vec.as_deref(),
-    )?;
-
+    // Stage 4: Validate/stage per-bin FASTAs before publishing .tsv and .summary so failures
+    // preserve existing outputs.
     if cfg.write_fasta {
         let fasta_path = cfg.fasta.as_ref().unwrap();
         let fasta_prefix_str = fasta_prefix.to_string_lossy();
@@ -405,6 +408,20 @@ fn run(cfg: Config) -> Result<(), String> {
             .collect();
         write_bin_fastas(fasta_path, &dataset, &res.assignments, res.n_bins, &out_paths)?;
     }
+
+    let comp_vec = marker_index
+        .as_ref()
+        .map(|mk| mk.completeness_per_bin(&res.assignments, res.n_bins));
+    let summaries = write_tsv_and_summary(
+        &dataset,
+        &res.assignments,
+        res.n_bins,
+        &out_tsv,
+        &summary_path,
+        &cfg.bin_prefix,
+        &fasta_stem,
+        comp_vec.as_deref(),
+    )?;
 
     let binned_ctgs: usize = summaries.iter().map(|s| s.n_contigs).sum();
     let binned_bp: usize = summaries.iter().map(|s| s.genome_size).sum();
@@ -1051,5 +1068,161 @@ mod tests {
         let (uniq_d, dup_d) = idx_dup.bin_marker_stats(&all_ctgs);
         assert_eq!(uniq_d, 20);
         assert_eq!(dup_d, 1);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "maxbin_rs_test_{}_{}_{}",
+            tag,
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_feat1(path: &Path) {
+        let mut s = String::from("contig\tlength\td_0\tv_0");
+        for k in 0..136 {
+            s.push_str(&format!("\ttnf_{}", k));
+        }
+        s.push('\n');
+        for i in 0..8 {
+            s.push_str(&format!("r{}\t2300\t{}\t3", i, i + 1));
+            for k in 0..136 {
+                s.push_str(if k == i { "\t1" } else { "\t0" });
+            }
+            s.push('\n');
+        }
+        std::fs::write(path, s).unwrap();
+    }
+
+    #[test]
+    fn test_depth_header_schema_and_nonfinite_rejection() {
+        let dir = tmp_dir("depth_schema");
+
+        // 3-column JGI summary: read totalAvgDepth only, never contigLen.
+        let jgi3 = dir.join("jgi3.tsv");
+        std::fs::write(&jgi3, "contigName\tcontigLen\ttotalAvgDepth\nr0\t3\t0\n").unwrap();
+        let dt3 = io::read_single_depth_file(&jgi3).unwrap();
+        assert_eq!(dt3.n_samples, 1);
+        assert_eq!(dt3.rows["r0"], vec![0.0]);
+
+        // Plain TSV starting with contigName: preserve all 3 columns A, B, C.
+        let plain = dir.join("plain.tsv");
+        std::fs::write(&plain, "contigName\tA\tB\tC\nr0\t5\t0\t0\n").unwrap();
+        let dtp = io::read_single_depth_file(&plain).unwrap();
+        assert_eq!(dtp.n_samples, 3);
+        assert_eq!(dtp.rows["r0"], vec![5.0, 0.0, 0.0]);
+
+        // Standard paired JGI table with -var columns.
+        let paired = dir.join("paired.tsv");
+        std::fs::write(
+            &paired,
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\ts2.bam\ts2.bam-var\n\
+             r0\t2300\t15.0\t10.0\t2.5\t20.0\t4.0\n",
+        )
+        .unwrap();
+        let dtv = io::read_single_depth_file(&paired).unwrap();
+        assert_eq!(dtv.n_samples, 2);
+        assert_eq!(dtv.rows["r0"], vec![10.0, 20.0]);
+
+        // Non-finite depth cell and CLI prob_threshold must fail explicitly.
+        let bad = dir.join("bad.tsv");
+        std::fs::write(&bad, "contigName\tA\nr0\tNaN\n").unwrap();
+        assert!(io::read_single_depth_file(&bad).is_err());
+
+        let args = vec![
+            "maxbin-rs".to_string(),
+            "--features".to_string(),
+            "f.tsv".to_string(),
+            "-out".to_string(),
+            dir.join("o.tsv").to_string_lossy().into_owned(),
+            "-prob_threshold".to_string(),
+            "NaN".to_string(),
+        ];
+        assert!(parse_args_from(&args).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_companion_fasta_export_validation_and_sentinel_preservation() {
+        let dir = tmp_dir("fasta_join");
+        let feat = dir.join("feat1.tsv");
+        write_feat1(&feat);
+        let out_tsv = dir.join("out.tsv");
+        let bins_dir = dir.join("bins");
+
+        let run_case = |fa_body: &str| -> Result<(), String> {
+            let fa = dir.join("asm.fa");
+            std::fs::write(&fa, fa_body).unwrap();
+            std::fs::write(&out_tsv, "SENTINEL\tKEEP\n").unwrap();
+            let _ = std::fs::remove_dir_all(&bins_dir);
+            let args = vec![
+                "maxbin-rs".to_string(),
+                "--features".to_string(),
+                feat.to_string_lossy().into_owned(),
+                "-contig".to_string(),
+                fa.to_string_lossy().into_owned(),
+                "-out".to_string(),
+                out_tsv.to_string_lossy().into_owned(),
+                "--out-bins-dir".to_string(),
+                bins_dir.to_string_lossy().into_owned(),
+                "--min-bin-bp".to_string(),
+                "1".to_string(),
+                "-prob_threshold".to_string(),
+                "0".to_string(),
+                "-thread".to_string(),
+                "1".to_string(),
+            ];
+            let cfg = parse_args_from(&args)?;
+            run(cfg)
+        };
+
+        // 1. No overlap: must fail, preserve sentinel TSV, create zero bin files.
+        let err = run_case(">unrelated\nACGT\n").expect_err("no-overlap FASTA must fail");
+        assert!(err.contains("missing"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+        assert!(!bins_dir.exists());
+
+        // 2. One missing ID (r0..r6): must fail, preserve sentinel TSV.
+        let mut one_missing = String::new();
+        for i in 0..7 {
+            one_missing.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        let err = run_case(&one_missing).expect_err("one-missing FASTA must fail");
+        assert!(err.contains("missing"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        // 3. Duplicate ID: must fail, preserve sentinel TSV.
+        let mut dup = String::from(">r0\nACGTACGT\n");
+        for i in 0..8 {
+            dup.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        let err = run_case(&dup).expect_err("duplicate-ID FASTA must fail");
+        assert!(err.contains("Duplicate"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        // 4. Matching control: succeeds with non-empty bin FASTAs covering all 8 records.
+        let mut matching = String::new();
+        for i in 0..8 {
+            matching.push_str(&format!(">r{}\nACGTACGT\n", i));
+        }
+        run_case(&matching).expect("matching FASTA control must succeed");
+        let tsv_content = std::fs::read_to_string(&out_tsv).unwrap();
+        assert_eq!(tsv_content.lines().count(), 8);
+        let mut total_fa_records = 0usize;
+        for entry in std::fs::read_dir(&bins_dir).unwrap() {
+            let txt = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!txt.is_empty(), "bin FASTA must not be zero bytes");
+            total_fa_records += txt.lines().filter(|l| l.starts_with('>')).count();
+        }
+        assert_eq!(total_fa_records, 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

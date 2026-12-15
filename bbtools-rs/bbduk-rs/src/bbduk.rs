@@ -1,14 +1,15 @@
 //! Multi-threaded ordered `bbduk` trimming, masking, and filtering engine.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use crate::cli::{wants_fasta_output, IoConfig, ParsedArgs};
-use crate::io::{FastqRecord, PairReader, PairWriter, ReadUnit};
+use crate::io::{
+    create_output_file, validate_output_paths, FastqRecord, PairReader, PairWriter, ReadUnit,
+};
 use crate::kmer::{KmerIndex, KtrimMode};
 use crate::qc::{
     count_ns, find_readthrough_overlap, ftm_new_len, revcomp_into, EntropyConfig, EntropyScratch,
@@ -187,7 +188,9 @@ struct SharedCtx {
     split_pass: bool,
     split_match: bool,
     write_pass: bool,
+    write_pass1: bool,
     write_match: bool,
+    write_match1: bool,
     pass_fasta1: bool,
     pass_fasta2: bool,
     match_fasta1: bool,
@@ -201,6 +204,37 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let cfg = BbdukConfig::from_args(args)?;
+
+    let mut input_paths: Vec<&str> = Vec::new();
+    if let Some(ref p) = cfg.io.in1 {
+        input_paths.push(p.as_str());
+    }
+    if let Some(ref p) = cfg.io.in2 {
+        input_paths.push(p.as_str());
+    }
+    if let Some(ref spec) = cfg.ref_spec {
+        for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = tok.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "adapters" | "phix" | "artifacts") {
+                input_paths.push(tok);
+            }
+        }
+    }
+    let mut output_paths: Vec<&str> = Vec::new();
+    for opt in [
+        cfg.io.out1.as_deref(),
+        cfg.io.out2.as_deref(),
+        cfg.io.outm1.as_deref(),
+        cfg.io.outm2.as_deref(),
+        cfg.stats_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        output_paths.push(opt);
+    }
+    validate_output_paths(&input_paths, &output_paths, cfg.io.overwrite)
+        .map_err(|e| e.to_string())?;
 
     // Load references and build k-mer index when `ref=` or `literal=` is specified.
     let index = if cfg.ref_spec.is_some() || cfg.literal_spec.is_some() {
@@ -229,12 +263,14 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
         cfg.io.out1.as_deref(),
         cfg.io.out2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
     let mut match_writer = PairWriter::open(
         cfg.io.outm1.as_deref(),
         cfg.io.outm2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
 
@@ -245,7 +281,9 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
         split_pass: cfg.io.out2.is_some(),
         split_match: cfg.io.outm2.is_some(),
         write_pass: pass_writer.is_active(),
+        write_pass1: cfg.io.out1.is_some(),
         write_match: match_writer.is_active(),
+        write_match1: cfg.io.outm1.is_some(),
         pass_fasta1: cfg.io.out1.as_deref().map_or(false, wants_fasta_output),
         pass_fasta2: cfg.io.out2.as_deref().map_or(false, wants_fasta_output),
         match_fasta1: cfg.io.outm1.as_deref().map_or(false, wants_fasta_output),
@@ -372,8 +410,8 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
         }
     }
 
-    pass_writer.flush().map_err(|e| e.to_string())?;
-    match_writer.flush().map_err(|e| e.to_string())?;
+    pass_writer.finish().map_err(|e| e.to_string())?;
+    match_writer.finish().map_err(|e| e.to_string())?;
     drop(pass_writer);
     drop(match_writer);
 
@@ -383,6 +421,7 @@ pub fn run_bbduk(args: &ParsedArgs) -> Result<(), String> {
             ctx.cfg.io.in1.as_deref().unwrap_or("stdin"),
             &total_stats,
             ctx.index.as_ref().map(|ix| ix.ref_names.as_slice()).unwrap_or(&[]),
+            ctx.cfg.io.overwrite,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -401,7 +440,7 @@ fn process_chunk(
     let num_refs = ctx.index.as_ref().map_or(0, |ix| ix.ref_names.len());
     let mut stats = BbdukStats::new(num_refs);
     let est = chunk.len() * 350;
-    let mut pass_buf1 = if ctx.write_pass {
+    let mut pass_buf1 = if ctx.write_pass1 {
         Vec::with_capacity(est)
     } else {
         Vec::new()
@@ -411,7 +450,7 @@ fn process_chunk(
     } else {
         Vec::new()
     };
-    let mut match_buf1 = if ctx.write_match {
+    let mut match_buf1 = if ctx.write_match1 {
         Vec::with_capacity(est / 4)
     } else {
         Vec::new()
@@ -561,6 +600,7 @@ fn process_chunk(
                 append_unit(
                     &unit.r1,
                     unit.r2.as_ref(),
+                    ctx.write_match1,
                     ctx.split_match,
                     ctx.match_fasta1,
                     ctx.match_fasta2,
@@ -634,6 +674,7 @@ fn process_chunk(
             append_unit(
                 &unit.r1,
                 unit.r2.as_ref(),
+                ctx.write_pass1,
                 ctx.split_pass,
                 ctx.pass_fasta1,
                 ctx.pass_fasta2,
@@ -717,17 +758,20 @@ fn apply_qtrim(
 fn append_unit(
     r1: &FastqRecord,
     r2: Option<&FastqRecord>,
+    write1: bool,
     split: bool,
     fasta1: bool,
     fasta2: bool,
     buf1: &mut Vec<u8>,
     buf2: &mut Vec<u8>,
 ) {
-    r1.append_formatted(buf1, fasta1);
+    if write1 {
+        r1.append_formatted(buf1, fasta1);
+    }
     if let Some(rec2) = r2 {
         if split {
             rec2.append_formatted(buf2, fasta2);
-        } else {
+        } else if write1 {
             rec2.append_formatted(buf1, fasta1);
         }
     }
@@ -738,8 +782,9 @@ fn write_stats_tsv(
     in_name: &str,
     stats: &BbdukStats,
     ref_names: &[String],
+    overwrite: bool,
 ) -> io::Result<()> {
-    let f = File::create(path)?;
+    let f = create_output_file(path, overwrite)?;
     let mut w = BufWriter::new(f);
     let total = stats.in_reads.max(1) as f64;
     let total_matched: u64 = stats.ref_hits.iter().sum();

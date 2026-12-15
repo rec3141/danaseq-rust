@@ -29,7 +29,7 @@ use builtins::{BUILTIN_ADAPTER_SEQS, BUILTIN_ARTIFACT_SEQS, BUILTIN_PHIX_SEQS};
 use dedupe::Deduplicator;
 use entropy::EntropyFilter;
 use fastq::{pairs_match, FastqReader, ReadPair};
-use gzip::{read_fasta_sequences, AutoWriter};
+use gzip::{read_fasta_sequences, validate_no_path_collisions, AutoWriter};
 use kmer::{AdapterIndex, FilterIndex};
 use merge::{detect_tbo_insert_size, merge_pair, MergeConfig};
 use qc::{QcStats, ReadMetrics};
@@ -860,8 +860,36 @@ fn spawn_pair_reader(
     }
 }
 
+fn validate_pipeline_paths(cfg: &Config) -> io::Result<()> {
+    let mut inputs: Vec<&PathBuf> = Vec::new();
+    for opt in [&cfg.in1, &cfg.in2, &cfg.interleaved] {
+        if let Some(ref p) = opt {
+            inputs.push(p);
+        }
+    }
+    for rs in [&cfg.adapters, &cfg.phix, &cfg.artifacts] {
+        if let RefSource::File(ref p) = rs {
+            inputs.push(p);
+        }
+    }
+    let mut outputs: Vec<&PathBuf> = Vec::new();
+    for opt in [
+        &cfg.out_interleaved,
+        &cfg.out1,
+        &cfg.out2,
+        &cfg.out_merged,
+        &cfg.qc_json,
+    ] {
+        if let Some(ref p) = opt {
+            outputs.push(p);
+        }
+    }
+    validate_no_path_collisions(&inputs, &outputs)
+}
+
 fn run_pipeline(cfg: &Config) -> io::Result<QcStats> {
     let t_start = Instant::now();
+    validate_pipeline_paths(cfg)?;
     let engine = Arc::new(build_engine(cfg)?);
 
     // Spawn dedicated output writer threads so gzip compression runs concurrently.
@@ -1570,5 +1598,105 @@ mod tests {
         assert!(help.contains(&format!("[default: {}]", cfg.optical_dist)));
         assert!(help.contains("[default: rl]"));
         assert!(help.contains("pre-merge"));
+    }
+
+    #[test]
+    fn test_path_collision_rejection_preserves_inputs_and_side_outputs() {
+        let dir = env::temp_dir().join(format!("fastprep_collision_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("f1.fq");
+        let f2 = dir.join("f2.fq");
+        let f1_bytes = b"@r1/1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n";
+        let f2_bytes = b"@r1/2\nTGCATGCATGCA\n+\nJJJJJJJJJJJJ\n";
+        fs::write(&f1, f1_bytes).unwrap();
+        fs::write(&f2, f2_bytes).unwrap();
+
+        let base_cfg = || {
+            let mut cfg = Config::default();
+            cfg.in1 = Some(f1.clone());
+            cfg.in2 = Some(f2.clone());
+            cfg.threads = 1;
+            cfg.dedupe = false;
+            cfg.minlen = 1;
+            cfg
+        };
+
+        // 1. Same-path collision (--out1 f1 --out2 f2).
+        let mut c_same = base_cfg();
+        c_same.out1 = Some(f1.clone());
+        c_same.out2 = Some(f2.clone());
+        let err = run_pipeline(&c_same).expect_err("same-path collision must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&f1).unwrap(), f1_bytes);
+        assert_eq!(fs::read(&f2).unwrap(), f2_bytes);
+
+        // 2. Crossed-mate collision (--out1 f2 --out2 f1).
+        let mut c_cross = base_cfg();
+        c_cross.out1 = Some(f2.clone());
+        c_cross.out2 = Some(f1.clone());
+        let err = run_pipeline(&c_cross).expect_err("crossed-mate collision must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&f1).unwrap(), f1_bytes);
+        assert_eq!(fs::read(&f2).unwrap(), f2_bytes);
+
+        // 3. Duplicate output paths (--out1 dup --out2 dup).
+        let dup = dir.join("dup.fq");
+        let mut c_dup = base_cfg();
+        c_dup.out1 = Some(dup.clone());
+        c_dup.out2 = Some(dup.clone());
+        let err = run_pipeline(&c_dup).expect_err("duplicate output paths must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dup.exists(), "duplicate output file must not be created");
+
+        // 4. Side output QC JSON colliding with an input or another output.
+        let fresh_o1 = dir.join("fresh_o1.fq");
+        let fresh_o2 = dir.join("fresh_o2.fq");
+        let mut c_qc_in = base_cfg();
+        c_qc_in.out1 = Some(fresh_o1.clone());
+        c_qc_in.out2 = Some(fresh_o2.clone());
+        c_qc_in.qc_json = Some(f1.clone());
+        let err = run_pipeline(&c_qc_in).expect_err("qc-json colliding with input must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&f1).unwrap(), f1_bytes);
+        assert!(!fresh_o1.exists(), "out1 must not be created on qc-json collision");
+        assert!(!fresh_o2.exists(), "out2 must not be created on qc-json collision");
+
+        let mut c_qc_out = base_cfg();
+        c_qc_out.out1 = Some(fresh_o1.clone());
+        c_qc_out.out2 = Some(fresh_o2.clone());
+        c_qc_out.qc_json = Some(fresh_o1.clone());
+        let err = run_pipeline(&c_qc_out).expect_err("qc-json colliding with out1 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!fresh_o1.exists());
+        assert!(!fresh_o2.exists());
+
+        #[cfg(unix)]
+        {
+            // 5. Hard-link and symlink aliases to input files.
+            let hard = dir.join("hard_f1.fq");
+            let sym = dir.join("sym_f2.fq");
+            fs::hard_link(&f1, &hard).unwrap();
+            std::os::unix::fs::symlink(&f2, &sym).unwrap();
+
+            let mut c_hard = base_cfg();
+            c_hard.out1 = Some(hard);
+            c_hard.out2 = Some(fresh_o2.clone());
+            let err = run_pipeline(&c_hard).expect_err("hard-link collision must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&f1).unwrap(), f1_bytes);
+            assert!(!fresh_o2.exists());
+
+            let mut c_sym = base_cfg();
+            c_sym.out1 = Some(fresh_o1.clone());
+            c_sym.out2 = Some(sym);
+            let err = run_pipeline(&c_sym).expect_err("symlink collision must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&f2).unwrap(), f2_bytes);
+            assert!(!fresh_o1.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

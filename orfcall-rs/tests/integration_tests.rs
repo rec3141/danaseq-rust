@@ -961,3 +961,350 @@ fn test_help_documents_caller_backends() {
     assert!(text.contains("custom DP/EM caller"), "{text}");
     assert!(text.contains("15/25/111"), "{text}");
 }
+
+fn make_stored_gzip_member(data: &[u8]) -> Vec<u8> {
+    // IEEE CRC32 for RFC 1952 trailer.
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let crc = !crc;
+
+    let mut out = Vec::with_capacity(18 + data.len() + 16);
+    // Standard 10-byte RFC 1952 gzip header.
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    // Stored DEFLATE blocks (<= 65535 bytes each).
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn test_truncated_gzip_rejected_without_opening_outputs() {
+    use orfcall_rs::zlib::open_maybe_gz;
+    use std::io::Read;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("orfcall_gz_trunc_{}_{}", std::process::id(), ts));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let m1 = make_stored_gzip_member(b">c1\nACGT\n");
+    let m2 = make_stored_gzip_member(b">c2\nTGCA\n");
+
+    let mut pair = Vec::new();
+    pair.extend_from_slice(&m1);
+    pair.extend_from_slice(&m2);
+
+    // Valid concatenated 2-member stream succeeds.
+    let p_pair = dir.join("pair.fa.gz");
+    std::fs::write(&p_pair, &pair).unwrap();
+    let mut buf = Vec::new();
+    open_maybe_gz(p_pair.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut buf)
+        .unwrap();
+    assert_eq!(buf, b">c1\nACGT\n>c2\nTGCA\n");
+
+    // 1. Missing 8-byte trailer of single member.
+    let p_notrail = dir.join("notrail.fa.gz");
+    std::fs::write(&p_notrail, &m1[..m1.len() - 8]).unwrap();
+
+    // 2. Half of single member.
+    let p_half = dir.join("half.fa.gz");
+    std::fs::write(&p_half, &m1[..m1.len() / 2]).unwrap();
+
+    // 3. Complete first member + first 10 bytes of second member.
+    let mut pair_10 = m1.clone();
+    pair_10.extend_from_slice(&m2[..10]);
+    let p_pair10 = dir.join("pair10.fa.gz");
+    std::fs::write(&p_pair10, &pair_10).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_orfcall-rs");
+    for (idx, bad) in [&p_notrail, &p_half, &p_pair10].iter().enumerate() {
+        let mut r = open_maybe_gz(bad.to_str().unwrap()).unwrap();
+        let mut tmp = Vec::new();
+        let err = r
+            .read_to_end(&mut tmp)
+            .expect_err("truncated gzip must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let out_faa = dir.join(format!("out_{idx}.faa"));
+        let out_gff = dir.join(format!("out_{idx}.gff"));
+        let res = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(bad)
+            .arg("-a")
+            .arg(&out_faa)
+            .arg("-o")
+            .arg(&out_gff)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "CLI must reject truncated gzip {:?}",
+            bad
+        );
+        assert!(
+            !out_faa.exists() && !out_gff.exists(),
+            "failed read must never open/create output files"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_output_path_collisions_rejected_preserving_originals() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("orfcall_alias_{}_{}", std::process::id(), ts));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let sentinel = b">c1\nACGT\n";
+    let orig = sub.join("in.fa");
+    std::fs::write(&orig, sentinel).unwrap();
+
+    let hard = dir.join("hard.fa");
+    std::fs::hard_link(&orig, &hard).unwrap();
+
+    let sym = dir.join("sym.fa");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&orig, &sym).unwrap();
+
+    let rel = sub.join("..").join("sub").join("in.fa");
+    let bin = env!("CARGO_BIN_EXE_orfcall-rs");
+
+    // Input/output collisions via direct, relative, hard-link, and symlink aliases.
+    for out_alias in [&orig, &rel, &hard, &sym] {
+        let res = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&orig)
+            .arg("-a")
+            .arg(out_alias)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "alias {:?} must fail before truncating input",
+            out_alias
+        );
+        assert_eq!(
+            std::fs::read(&orig).unwrap(),
+            sentinel,
+            "original input bytes must remain intact after rejected alias {:?}",
+            out_alias
+        );
+    }
+
+    // Output/output collision (direct and relative) must also fail before opening any output.
+    let out1 = dir.join("shared.out");
+    let out1_rel = sub.join("..").join("shared.out");
+    let res_oo = std::process::Command::new(bin)
+        .args(["-q", "-i"])
+        .arg(&orig)
+        .arg("-a")
+        .arg(&out1)
+        .arg("-d")
+        .arg(&out1_rel)
+        .output()
+        .unwrap();
+    assert!(!res_oo.status.success());
+    assert!(!out1.exists(), "colliding output must not be created");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_min_gene_and_edge_length_options_honored_across_all_routes() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("orfcall_len_{}_{}", std::process::id(), ts));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Reuse the golden 456 bp complete E. coli thrA gene fragment (164..=619).
+    let thr_a = concat!(
+        "TTAGCGAGGAGGTATA",
+        "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCG",
+        "GGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTT",
+        "TCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTG",
+        "GCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGG",
+        "CAGGTGGCCACCGTCCTCTCTGCCCCCGCCAAAATCACCAACCACCTGGTGGCGATGATT",
+        "GAAAAAACCATTAGCGGCCAGGATGCTTTACCCAATATCAGCGATGCCGAACGTATTTTT",
+        "GCCGAACTTTTGACGGGACTCGCCGCCGCCCAGCCGGGGTTCCCGCTGGCGCAATTGAAA",
+        "ACTTTCGTCGATCAGGAATTTGCCCAAATAAAACATGTCCTGCATGGCATTAGTTTGTTG",
+        "GGGCAGTGCCCGGATAGCATCAACGCTGCGCTGATTTGCCGTGGCGAGAAAATGTCGATC",
+        "GCCATTATGGCCGGCGTATTAGAAGCGCGCGGTCACAACGTTACTGTTATCGATCCGGTC",
+        "TAA",
+        "ACACACACACAC"
+    );
+    let fa_path = dir.join("thrA.fa");
+    std::fs::write(&fa_path, format!(">c1\n{}\n", thr_a)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_orfcall-rs");
+
+    // Across default (-g 11), -g 4, --auto-code, and --fast:
+    // default lengths call the gene (456 bp in code 11, 603 bp in code 4);
+    // --min-gene-bp 620 --min-edge-bp 620 must filter it out on every route.
+    for extra in [
+        vec!["-g", "11"],
+        vec!["-g", "4"],
+        vec!["--auto-code"],
+        vec!["--fast", "-g", "11"],
+    ] {
+        let out_def = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&fa_path)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(out_def.status.success());
+        let gff_def = String::from_utf8(out_def.stdout).unwrap();
+        let n_def = gff_def.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
+        assert!(n_def >= 1, "expected >=1 gene at default min lengths for {:?}", extra);
+
+        let out_hi = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&fa_path)
+            .args(&extra)
+            .args(["--min-gene-bp", "620", "--min-edge-bp", "620"])
+            .output()
+            .unwrap();
+        assert!(out_hi.status.success());
+        let gff_hi = String::from_utf8(out_hi.stdout).unwrap();
+        let n_hi = gff_hi.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
+        assert_eq!(
+            n_hi, 0,
+            "expected 0 genes with --min-gene-bp 620 --min-edge-bp 620 for {:?}, got:\n{}",
+            extra, gff_hi
+        );
+    }
+
+    // Also verify --min-edge-bp independently on a truncated edge-only ORF (no in-frame start).
+    let edge_frag = &thr_a[176..500]; // 324 bp interior coding fragment without start/stop
+    let edge_fa = dir.join("edge.fa");
+    std::fs::write(&edge_fa, format!(">edge1\n{}\n", edge_frag)).unwrap();
+    for extra in [vec!["-g", "11"], vec!["-g", "4"], vec!["--fast", "-g", "11"]] {
+        let out_edge_ok = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&edge_fa)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(out_edge_ok.status.success());
+        let gff_ok = String::from_utf8(out_edge_ok.stdout).unwrap();
+        let partial_ok = gff_ok
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty() && !l.contains("partial=00"))
+            .count();
+        assert!(
+            partial_ok >= 1,
+            "expected partial edge gene at default --min-edge-bp for {:?}, got:\n{}",
+            extra,
+            gff_ok
+        );
+
+        let out_edge_hi = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&edge_fa)
+            .args(&extra)
+            .args(["--min-edge-bp", "400"])
+            .output()
+            .unwrap();
+        assert!(out_edge_hi.status.success());
+        let gff_hi = String::from_utf8(out_edge_hi.stdout).unwrap();
+        let partial_hi = gff_hi
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty() && !l.contains("partial=00"))
+            .count();
+        assert_eq!(
+            partial_hi, 0,
+            "expected 0 partial edge genes with --min-edge-bp 400 for {:?}, got:\n{}",
+            extra, gff_hi
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_validates_procedure_and_format_flags() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("orfcall_pf_{}_{}", std::process::id(), ts));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fa_path = dir.join("in.fa");
+    std::fs::write(&fa_path, ">c1\nACGTACGT\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_orfcall-rs");
+
+    for bad in [
+        vec!["-p", "single"],
+        vec!["-f", "gbk"],
+        vec!["-p", "single", "-f", "gbk"],
+    ] {
+        let out_gff = dir.join("should_not_exist.gff");
+        let res = std::process::Command::new(bin)
+            .args(["-q", "-i"])
+            .arg(&fa_path)
+            .args(&bad)
+            .arg("-o")
+            .arg(&out_gff)
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "expected failure for {:?}", bad);
+        assert!(
+            !out_gff.exists(),
+            "rejected CLI flags {:?} must not create output file",
+            bad
+        );
+    }
+
+    // Supported values succeed.
+    let ok_gff = dir.join("ok.gff");
+    let res_ok = std::process::Command::new(bin)
+        .args(["-q", "-i"])
+        .arg(&fa_path)
+        .args(["-p", "meta", "-f", "gff", "-o"])
+        .arg(&ok_gff)
+        .output()
+        .unwrap();
+    assert!(
+        res_ok.status.success(),
+        "supported -p meta -f gff failed: {}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    assert!(ok_gff.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

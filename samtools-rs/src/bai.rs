@@ -8,12 +8,17 @@ use crate::bgzf::BgzfReader;
 
 pub const BAI_MAGIC: &[u8; 4] = b"BAI\x01";
 pub const BAI_PSEUDO_BIN: u32 = 37450;
+/// Maximum 0-based exclusive reference coordinate representable in BAI v1 (`2^29`).
+pub const BAI_MAX_COORD: i32 = 1 << 29;
 
 /// Returns all BAI bins overlapping the 0-based half-open interval `[beg, end)`.
-/// Matches `reg2bins` from SAMv1 Section 5.3.
+/// Matches `reg2bins` from SAMv1 Section 5.3, clamped to the BAI v1 coordinate limit.
 pub fn reg2bins(beg: i32, end: i32) -> Vec<u32> {
+    if beg >= BAI_MAX_COORD || end <= 0 || end <= beg {
+        return Vec::new();
+    }
     let beg = beg.max(0);
-    let end = (end - 1).max(beg);
+    let end = (end.min(BAI_MAX_COORD) - 1).max(beg);
     let mut list = Vec::with_capacity(64);
     list.push(0);
     for k in (1 + (beg >> 26))..=(1 + (end >> 26)) {
@@ -203,8 +208,34 @@ fn write_empty_refs<W: Write>(w: &mut W, count: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Builds a BAI v1 index from a coordinate-sorted BGZF BAM file, streaming per-contig directly to `bai_path`.
+fn temp_bai_path(bai_path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut os = bai_path.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    std::path::PathBuf::from(os)
+}
+
+/// Builds a BAI v1 index from a coordinate-sorted BGZF BAM file, publishing atomically to `bai_path`.
 pub fn build_bai(bam_path: &Path, bai_path: &Path, threads: usize) -> io::Result<()> {
+    let tmp_path = temp_bai_path(bai_path);
+    match build_bai_to_file(bam_path, &tmp_path, threads) {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp_path, bai_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+fn build_bai_to_file(bam_path: &Path, bai_path: &Path, threads: usize) -> io::Result<()> {
     let bam_file = File::open(bam_path)?;
     let mut bgzf = BgzfReader::new(bam_file, threads)?;
     let n_ref = BamHeader::skip_bgzf_header_and_count_targets(&mut bgzf)?;
@@ -290,6 +321,15 @@ pub fn build_bai(bam_path: &Path, bai_path: &Path, threads: usize) -> io::Result
 
         let is_unmapped = (rec.flag() & BAM_FUNMAP) != 0;
         let end = rec.end_pos();
+        if pos >= BAI_MAX_COORD || end > BAI_MAX_COORD || (pos >= 0 && end <= pos) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "alignment interval [{}, {}) on refID {} exceeds BAI v1 coordinate limit {}",
+                    pos, end, tid_u, BAI_MAX_COORD
+                ),
+            ));
+        }
         cur_state.push_record(start_voff, end_voff, pos, end, is_unmapped);
     }
 

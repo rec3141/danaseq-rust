@@ -1,6 +1,6 @@
 //! Buffered file I/O and system `libz` FFI for gzip and BGZF streams.
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ptr;
@@ -61,6 +61,7 @@ extern "C" {
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzwrite(file: *mut c_void, buf: *const c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Computes IEEE CRC32 via system libz.
@@ -115,13 +116,17 @@ impl RawInflater {
         Ok(Self { strm })
     }
 
-    /// Inflates a raw DEFLATE payload into `dst` with exact expected output length `isize`.
-    pub fn inflate_block(&mut self, src: &[u8], dst: &mut Vec<u8>, expected_len: usize) -> io::Result<()> {
+    /// Inflates a raw DEFLATE payload into `dst`, verifying both `expected_len` and `expected_crc`.
+    pub fn inflate_block(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        expected_len: usize,
+        expected_crc: u32,
+    ) -> io::Result<()> {
         dst.clear();
-        if expected_len == 0 {
-            return Ok(());
-        }
-        dst.resize(expected_len, 0);
+        let cap = expected_len.max(1);
+        dst.resize(cap, 0);
         unsafe {
             let ret = inflateReset(&mut *self.strm);
             if ret != Z_OK {
@@ -133,16 +138,35 @@ impl RawInflater {
             self.strm.next_in = src.as_ptr();
             self.strm.avail_in = src.len() as c_uint;
             self.strm.next_out = dst.as_mut_ptr();
-            self.strm.avail_out = expected_len as c_uint;
+            self.strm.avail_out = cap as c_uint;
             let ret = inflate(&mut *self.strm, Z_FINISH);
             if ret != Z_STREAM_END {
+                dst.clear();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("BGZF raw inflate failed with code {ret}"),
                 ));
             }
-            let produced = expected_len - self.strm.avail_out as usize;
+            let produced = cap - self.strm.avail_out as usize;
             dst.truncate(produced);
+        }
+        if dst.len() != expected_len {
+            let got = dst.len();
+            dst.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("BGZF inflated size mismatch: expected {expected_len}, got {got}"),
+            ));
+        }
+        let actual_crc = zlib_crc32(dst);
+        if actual_crc != expected_crc {
+            dst.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+                ),
+            ));
         }
         Ok(())
     }
@@ -237,10 +261,37 @@ impl Read for GzFileReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let to_read = buf.len().min(c_uint::MAX as usize) as c_uint;
+        let to_read = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, to_read) };
         if n < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "gzread failed"));
+            let mut errnum: c_int = 0;
+            let msg = unsafe {
+                let ptr = gzerror(self.handle, &mut errnum);
+                if ptr.is_null() {
+                    "gzread failed".to_string()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("zlib error ({errnum}): {msg}"),
+            ));
+        }
+        if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
         }
         Ok(n as usize)
     }
@@ -385,6 +436,12 @@ pub fn is_bam_path(path: &str) -> bool {
     let mut full = Vec::with_capacity(bsize);
     full.extend_from_slice(&hdr);
     full.extend_from_slice(&rest);
+    let crc32_val = u32::from_le_bytes([
+        full[bsize - 8],
+        full[bsize - 7],
+        full[bsize - 6],
+        full[bsize - 5],
+    ]);
     let isize_val = u32::from_le_bytes([
         full[bsize - 4],
         full[bsize - 3],
@@ -399,7 +456,7 @@ pub fn is_bam_path(path: &str) -> bool {
         return false;
     };
     let mut out = Vec::new();
-    if inf.inflate_block(cdata, &mut out, isize_val).is_err() {
+    if inf.inflate_block(cdata, &mut out, isize_val, crc32_val).is_err() {
         return false;
     }
     out.starts_with(b"BAM\x01")

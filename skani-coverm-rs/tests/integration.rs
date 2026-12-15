@@ -865,7 +865,7 @@ fn phylip_lower_triangle_distance_matrix() {
     ];
     let pairs = compute_triangle_parallel(&sks, &cfg, false);
     let mut buf = Vec::new();
-    format_phylip_triangle(&mut buf, &sks, &pairs, true).unwrap();
+    format_phylip_triangle(&mut buf, &sks, &pairs, true, false).unwrap();
     let s = String::from_utf8(buf).unwrap();
     let lines: Vec<&str> = s.lines().collect();
     assert_eq!(lines.len(), 3);
@@ -1820,6 +1820,337 @@ fn coverm_exact_one_flag_value_means_one_percent_not_hundred_percent() {
     let cols_100: Vec<&str> = stdout_100.lines().nth(1).unwrap().split('\t').collect();
     let mean_100: f64 = cols_100[1].parse().unwrap();
     assert_eq!(mean_100, 0.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_rejects_duplicate_bin_display_names_across_directories() {
+    let dir = unique_tmp_dir("dup_bin_names");
+    let da = dir.join("a");
+    let db = dir.join("b");
+    fs::create_dir_all(&da).unwrap();
+    fs::create_dir_all(&db).unwrap();
+
+    let fa_a = da.join("x.fa");
+    let fa_b = db.join("x.fa");
+    let fa_y = db.join("y.fa");
+    fs::write(&fa_a, ">c1\nACGT\n").unwrap();
+    fs::write(&fa_b, ">c2\nTGCA\n").unwrap();
+    fs::write(&fa_y, ">c2\nTGCA\n").unwrap();
+
+    let sam1 = dir.join("s1.sam");
+    let sam2 = dir.join("s2.sam");
+    let sam_txt = "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:4\n@SQ\tSN:c2\tLN:4\nr1\t0\tc1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n";
+    fs::write(&sam1, sam_txt).unwrap();
+    fs::write(&sam2, sam_txt).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+
+    // Duplicate display name `x` across a/x.fa and b/x.fa must fail for 1 sample and 2 samples.
+    for bams in [&[&sam1][..], &[&sam1, &sam2][..]] {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(["coverm-genome", "-f"])
+            .arg(&fa_a)
+            .arg(&fa_b)
+            .arg("-b");
+        for b in bams {
+            cmd.arg(b);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "duplicate bin display names must be rejected (samples={})",
+            bams.len()
+        );
+    }
+
+    // Distinct names x.fa and y.fa retain both rows with x at 100%.
+    let out_ok = std::process::Command::new(bin)
+        .args(["coverm-genome", "-f"])
+        .arg(&fa_a)
+        .arg(&fa_y)
+        .args(["-m", "relative_abundance", "count", "-b"])
+        .arg(&sam1)
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "distinct bin names failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout = String::from_utf8(out_ok.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "header + unmapped + x + y:\n{stdout}");
+    assert!(lines[2].starts_with("x\t100.000000\t1"));
+    assert!(lines[3].starts_with("y\t0.000000\t0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_zero_interior_mean_preserves_100_percent_total_relative_abundance() {
+    let dir = unique_tmp_dir("zero_denom_rel");
+    let seq30 = "A".repeat(30);
+    let qual30 = "I".repeat(30);
+
+    // Case 1: len 200, default end exclusion 75, one primary 30M read at pos 1 (all in excluded end).
+    let sam_one = dir.join("one.sam");
+    fs::write(
+        &sam_one,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:200\n\
+             r1\t0\tc1\t1\t60\t30M\t*\t0\t0\t{seq30}\t{qual30}\n"
+        ),
+    )
+    .unwrap();
+
+    // Case 2: same plus one unmapped primary read -> 50% bin + 50% unmapped = 100%.
+    let sam_two = dir.join("two.sam");
+    fs::write(
+        &sam_two,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:200\n\
+             r1\t0\tc1\t1\t60\t30M\t*\t0\t0\t{seq30}\t{qual30}\n\
+             r2\t4\t*\t0\t0\t*\t*\t0\t0\t{seq30}\t{qual30}\n"
+        ),
+    )
+    .unwrap();
+
+    let bins = vec![GenomeBin {
+        name: "g1".to_string(),
+        contigs: vec![("c1".to_string(), 200)],
+    }];
+    let cfg = CovermConfig::default(); // contig_end_exclusion = 75, min_covered_fraction = 0.10
+
+    let (_, profs1) = profile_multi_bam(&[sam_one], Some(&bins), &cfg).unwrap();
+    let p1 = &profs1[0];
+    assert_eq!(p1.entities[0].count, 1);
+    assert!((p1.entities[0].covered_fraction - 0.15).abs() < 1e-9);
+    assert_eq!(p1.entities[0].mean, 0.0);
+    assert!((p1.entities[0].relative_abundance - 100.0).abs() < 1e-9);
+    assert!((p1.unmapped_pct - 0.0).abs() < 1e-9);
+    assert!((p1.entities[0].relative_abundance + p1.unmapped_pct - 100.0).abs() < 1e-9);
+
+    let (_, profs2) = profile_multi_bam(&[sam_two], Some(&bins), &cfg).unwrap();
+    let p2 = &profs2[0];
+    assert!((p2.entities[0].relative_abundance - 50.0).abs() < 1e-9);
+    assert!((p2.unmapped_pct - 50.0).abs() < 1e-9);
+    assert!((p2.entities[0].relative_abundance + p2.unmapped_pct - 100.0).abs() < 1e-9);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverm_proper_pairs_only_excludes_unpaired_and_improper_in_bam_and_sam() {
+    let dir = unique_tmp_dir("proper_pairs");
+    let seq50 = "A".repeat(50);
+    let qual50 = "I".repeat(50);
+
+    // 3 reads: unpaired (flag 0), improper pair (flag 1), proper pair (flag 3).
+    let sam_path = dir.join("mix.sam");
+    fs::write(
+        &sam_path,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:c1\tLN:200\n\
+             r_unpaired\t0\tc1\t1\t60\t50M\t*\t0\t0\t{seq50}\t{qual50}\n\
+             r_improper\t1\tc1\t51\t60\t50M\t*\t0\t0\t{seq50}\t{qual50}\n\
+             r_proper\t3\tc1\t101\t60\t50M\t*\t0\t0\t{seq50}\t{qual50}\n"
+        ),
+    )
+    .unwrap();
+
+    let records = vec![
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            qname: "r_unpaired",
+            cigar_ops: vec![(0, 50)],
+            seq_len: 50,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 50,
+            mapq: 60,
+            flag: 1,
+            qname: "r_improper",
+            cigar_ops: vec![(0, 50)],
+            seq_len: 50,
+            nm: Some(0),
+        },
+        SyntheticBamRecord {
+            ref_id: 0,
+            pos: 100,
+            mapq: 60,
+            flag: 3,
+            qname: "r_proper",
+            cigar_ops: vec![(0, 50)],
+            seq_len: 50,
+            nm: Some(0),
+        },
+    ];
+    let bam_path = dir.join("mix.bam");
+    fs::write(&bam_path, build_synthetic_bam(&[("c1", 200)], &records, true)).unwrap();
+
+    let cfg = CovermConfig {
+        methods: vec![CovermMethod::Count],
+        min_covered_fraction: 0.0,
+        contig_end_exclusion: 0,
+        proper_pairs_only: true,
+        ..Default::default()
+    };
+    for p in [&sam_path, &bam_path] {
+        let (_, profs) = profile_multi_bam(&[p.clone()], None, &cfg).unwrap();
+        assert_eq!(
+            profs[0].entities[0].count, 1,
+            "proper_pairs_only must count only flag 0x3 record for {:?}",
+            p
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ani_triangle_diagonal_and_float_arg_validation() {
+    let dir = unique_tmp_dir("tri_diag_args");
+    let g1 = dir.join("g1.fa");
+    let g2 = dir.join("g2.fa");
+    fs::write(&g1, ">c1\nACGTACGTACGTACGT\n").unwrap();
+    fs::write(&g2, ">c2\nTGCATGCATGCATGCA\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_skani-coverm-rs");
+
+    // Default without --diagonal: row 1 has 0 values, row 2 has 1 value.
+    let out_def = std::process::Command::new(bin)
+        .args(["ani-triangle"])
+        .arg(&g1)
+        .arg(&g2)
+        .output()
+        .unwrap();
+    assert!(out_def.status.success());
+    let s_def = String::from_utf8(out_def.stdout).unwrap();
+    let lines_def: Vec<&str> = s_def.lines().collect();
+    assert_eq!(lines_def[1].split('\t').count(), 1);
+    assert_eq!(lines_def[2].split('\t').count(), 2);
+
+    // With --diagonal (similarity): row 1 ends with 100.00, row 2 has 2 values ending with 100.00.
+    let out_sim = std::process::Command::new(bin)
+        .args(["ani-triangle", "--diagonal"])
+        .arg(&g1)
+        .arg(&g2)
+        .output()
+        .unwrap();
+    assert!(out_sim.status.success());
+    let s_sim = String::from_utf8(out_sim.stdout).unwrap();
+    let lines_sim: Vec<&str> = s_sim.lines().collect();
+    assert_eq!(lines_sim[1].split('\t').collect::<Vec<_>>().last(), Some(&"100.00"));
+    let r2_sim: Vec<&str> = lines_sim[2].split('\t').collect();
+    assert_eq!(r2_sim.len(), 3);
+    assert_eq!(r2_sim[2], "100.00");
+
+    // With --diagonal --distance: diagonal values are 0.00.
+    let out_dist = std::process::Command::new(bin)
+        .args(["ani-triangle", "--diagonal", "--distance"])
+        .arg(&g1)
+        .arg(&g2)
+        .output()
+        .unwrap();
+    assert!(out_dist.status.success());
+    let s_dist = String::from_utf8(out_dist.stdout).unwrap();
+    let lines_dist: Vec<&str> = s_dist.lines().collect();
+    assert_eq!(lines_dist[1].split('\t').collect::<Vec<_>>().last(), Some(&"0.00"));
+    let r2_dist: Vec<&str> = lines_dist[2].split('\t').collect();
+    assert_eq!(r2_dist.len(), 3);
+    assert_eq!(r2_dist[2], "0.00");
+
+    // Reject nonfinite and out-of-range floats before reading files across dist, triangle, and search.
+    let missing = dir.join("does_not_exist.fa");
+    for (sub, bad_args) in [
+        ("ani-dist", vec!["-r", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "-s", "NaN"]),
+        ("ani-dist", vec!["-r", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "-s", "101"]),
+        ("ani-dist", vec!["-r", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "--min-af", "NaN"]),
+        ("ani-dist", vec!["-r", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "--both-min-af", "-1"]),
+        ("ani-triangle", vec!["-s", "NaN", missing.to_str().unwrap()]),
+        ("ani-triangle", vec!["-s", "101", missing.to_str().unwrap()]),
+        ("ani-triangle", vec!["--min-af", "NaN", missing.to_str().unwrap()]),
+        ("ani-triangle", vec!["--both-min-af", "inf", missing.to_str().unwrap()]),
+        ("ani-search", vec!["-d", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "-s", "NaN"]),
+        ("ani-search", vec!["-d", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "--min-af", "101"]),
+        ("ani-search", vec!["-d", missing.to_str().unwrap(), "-q", missing.to_str().unwrap(), "--both-min-af", "NaN"]),
+    ] {
+        let out = std::process::Command::new(bin)
+            .arg(sub)
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{sub} {:?} must fail with invalid float error",
+            bad_args
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("finite") || stderr.contains("invalid"),
+            "expected argument error before file I/O for {sub} {:?}, got: {stderr}",
+            bad_args
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zlib_gzip_reader_rejects_truncation_and_accepts_multi_member() {
+    use skani_coverm_rs::zlib::{compress_bgzf, open_maybe_gz};
+    use std::io::Read;
+
+    let dir = unique_tmp_dir("gz_strict");
+    let mut payload = Vec::with_capacity(65536);
+    for i in 0..65536usize {
+        payload.push(b'A' + (i % 4) as u8);
+    }
+    let full = compress_bgzf(&payload).unwrap();
+    let single = &full[..full.len() - 28];
+
+    // Valid single member.
+    let p_ok = dir.join("ok.gz");
+    fs::write(&p_ok, single).unwrap();
+    let mut out = Vec::new();
+    open_maybe_gz(&p_ok).unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(out, payload);
+
+    // Missing 8-byte trailer must error.
+    let p_notrail = dir.join("notrail.gz");
+    fs::write(&p_notrail, &single[..single.len() - 8]).unwrap();
+    let mut out2 = Vec::new();
+    assert!(open_maybe_gz(&p_notrail).unwrap().read_to_end(&mut out2).is_err());
+
+    // Half stream must error.
+    let p_half = dir.join("half.gz");
+    fs::write(&p_half, &single[..single.len() / 2]).unwrap();
+    let mut out3 = Vec::new();
+    assert!(open_maybe_gz(&p_half).unwrap().read_to_end(&mut out3).is_err());
+
+    // Valid 2-member concatenation.
+    let mut pair = single.to_vec();
+    pair.extend_from_slice(single);
+    let p_pair = dir.join("pair.gz");
+    fs::write(&p_pair, &pair).unwrap();
+    let mut out4 = Vec::new();
+    open_maybe_gz(&p_pair).unwrap().read_to_end(&mut out4).unwrap();
+    assert_eq!(out4.len(), payload.len() * 2);
+
+    // Truncated second member must error.
+    let mut pair_trunc = single.to_vec();
+    pair_trunc.extend_from_slice(&single[..single.len() / 2]);
+    let p_pair_trunc = dir.join("pair_trunc.gz");
+    fs::write(&p_pair_trunc, &pair_trunc).unwrap();
+    let mut out5 = Vec::new();
+    assert!(open_maybe_gz(&p_pair_trunc).unwrap().read_to_end(&mut out5).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

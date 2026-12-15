@@ -2,7 +2,7 @@
 //! (`markers.json`, HMMER3 `--tblout`/`--domtblout`, and DIAMOND BLASTP TSV).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Streaming gzip reader backed by system `libz`.
@@ -40,6 +41,19 @@ impl GzReader {
         }
         Ok(Self { handle })
     }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::new(io::ErrorKind::Other, format!("zlib error ({errnum}): {msg}"))
+    }
 }
 
 impl Read for GzReader {
@@ -50,7 +64,22 @@ impl Read for GzReader {
         let len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, len) };
         if n < 0 {
-            Err(io::Error::new(io::ErrorKind::Other, "gzread error"))
+            Err(self.last_gz_error())
+        } else if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
+            Ok(0)
         } else {
             Ok(n as usize)
         }
@@ -243,7 +272,7 @@ pub fn load_bins_tsv(path: &Path) -> Result<BTreeMap<String, Vec<String>>, Strin
     Ok(bins)
 }
 
-/// Collects sorted FASTA bin paths from a directory.
+/// Collects sorted FASTA bin paths from a directory, rejecting duplicate bin IDs.
 pub fn collect_bin_fastas(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to list bins directory {}: {}", dir.display(), e))?;
@@ -259,8 +288,29 @@ pub fn collect_bin_fastas(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
             out.push((name, path));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in out.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(format!(
+                "duplicate bin ID '{}' in {}: '{}' collides with '{}'",
+                pair[0].0,
+                dir.display(),
+                pair[0].1.display(),
+                pair[1].1.display()
+            ));
+        }
+    }
     Ok(out)
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len() {
+        let split = s.len() - suffix.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..split]);
+        }
+    }
+    None
 }
 
 pub fn is_fasta_path(path: &Path) -> bool {
@@ -278,12 +328,9 @@ pub fn bin_name_from_path(path: &Path) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("bin");
-    let no_gz = name
-        .strip_suffix(".gz")
-        .or_else(|| name.strip_suffix(".GZ"))
-        .unwrap_or(name);
-    for ext in [".fasta", ".FASTA", ".fna", ".FNA", ".fa", ".FA"] {
-        if let Some(stem) = no_gz.strip_suffix(ext) {
+    let no_gz = strip_suffix_ci(name, ".gz").unwrap_or(name);
+    for ext in [".fasta", ".fna", ".fa"] {
+        if let Some(stem) = strip_suffix_ci(no_gz, ext) {
             return stem.to_owned();
         }
     }
@@ -398,6 +445,7 @@ pub fn protein_id_to_contig(prot_id: &str) -> &str {
 struct HmmerProtHit {
     marker_id: u16,
     bitscore: f32,
+    dom_score: f32,
     evalue: f64,
     /// Alignment coordinates `(ali_from, ali_to)` on the protein when parsed from `--domtblout`.
     ali_range: Option<(usize, usize)>,
@@ -413,17 +461,14 @@ fn regions_overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool
     }
 }
 
-/// Resolves Pfam clan overlaps per protein, keeping the highest-bitscore hit for each
-/// overlapping region within a Pfam clan (CheckM1 `pfam.filterHitsFromSameClan`).
+/// Resolves Pfam clan overlaps per protein across all vetted alignment intervals, keeping
+/// the highest-bitscore hit for each overlapping region within a Pfam clan (CheckM1
+/// `pfam.filterHitsFromSameClan`), then collapsing retained intervals to one hit per
+/// `(protein, marker)`.
 fn filter_pfam_clans_per_protein(
-    best_per_prot: HashMap<(String, u16), HmmerProtHit>,
+    by_prot: HashMap<String, Vec<HmmerProtHit>>,
     model: &MarkerModel,
 ) -> Vec<(String, u16, f32)> {
-    let mut by_prot: HashMap<String, Vec<HmmerProtHit>> = HashMap::new();
-    for ((prot_id, _), hit) in best_per_prot {
-        by_prot.entry(prot_id).or_default().push(hit);
-    }
-
     let mut kept_all = Vec::new();
     for (prot_id, mut hits) in by_prot {
         if hits.len() == 1 {
@@ -431,12 +476,14 @@ fn filter_pfam_clans_per_protein(
             kept_all.push((prot_id, h.marker_id, h.bitscore));
             continue;
         }
-        // Highest bitscore wins; break ties by lower E-value, then marker_id.
+        // Highest full-sequence bitscore wins; break ties deterministically across all fields.
         hits.sort_by(|a, b| {
             b.bitscore
                 .total_cmp(&a.bitscore)
                 .then_with(|| a.evalue.total_cmp(&b.evalue))
+                .then_with(|| b.dom_score.total_cmp(&a.dom_score))
                 .then_with(|| a.marker_id.cmp(&b.marker_id))
+                .then_with(|| a.ali_range.cmp(&b.ali_range))
         });
 
         let mut kept: Vec<(Option<&'static str>, HmmerProtHit)> = Vec::with_capacity(hits.len());
@@ -444,7 +491,9 @@ fn filter_pfam_clans_per_protein(
             let clan = model.pfam_clan(hit.marker_id);
             let shadowed = if let Some(cl) = clan {
                 kept.iter().any(|&(k_clan, k_hit)| {
-                    k_clan == Some(cl) && regions_overlap(hit.ali_range, k_hit.ali_range)
+                    k_clan == Some(cl)
+                        && k_hit.marker_id != hit.marker_id
+                        && regions_overlap(hit.ali_range, k_hit.ali_range)
                 })
             } else {
                 false
@@ -454,8 +503,20 @@ fn filter_pfam_clans_per_protein(
             }
         }
 
+        // Collapse multiple retained intervals of the same marker on one protein to its top score.
+        let mut best_by_marker: HashMap<u16, f32> = HashMap::new();
         for (_, h) in kept {
-            kept_all.push((prot_id.clone(), h.marker_id, h.bitscore));
+            best_by_marker
+                .entry(h.marker_id)
+                .and_modify(|sc| {
+                    if h.bitscore > *sc {
+                        *sc = h.bitscore;
+                    }
+                })
+                .or_insert(h.bitscore);
+        }
+        for (mid, sc) in best_by_marker {
+            kept_all.push((prot_id.clone(), mid, sc));
         }
     }
     kept_all
@@ -540,7 +601,7 @@ pub fn load_hmmer_tblout(
     use_model_cutoffs: bool,
 ) -> Result<HashMap<String, Vec<MarkerHit>>, String> {
     let mut reader = open_maybe_gz(path)?;
-    let mut best_per_prot: HashMap<(String, u16), HmmerProtHit> = HashMap::new();
+    let mut hits_by_prot: HashMap<String, Vec<HmmerProtHit>> = HashMap::new();
     let mut line = String::new();
 
     loop {
@@ -628,24 +689,20 @@ pub fn load_hmmer_tblout(
             continue;
         }
 
-        let key = (target_prot.to_owned(), mid);
         let cand = HmmerProtHit {
             marker_id: mid,
             bitscore: full_score as f32,
+            dom_score: dom_score as f32,
             evalue,
             ali_range,
         };
-        best_per_prot
-            .entry(key)
-            .and_modify(|v| {
-                if cand.bitscore > v.bitscore {
-                    *v = cand;
-                }
-            })
-            .or_insert(cand);
+        hits_by_prot
+            .entry(target_prot.to_owned())
+            .or_default()
+            .push(cand);
     }
 
-    let clan_filtered = filter_pfam_clans_per_protein(best_per_prot, model);
+    let clan_filtered = filter_pfam_clans_per_protein(hits_by_prot, model);
     Ok(merge_adjacent_orf_hits(
         clan_filtered
             .into_iter()
@@ -955,5 +1012,173 @@ contigY_1\tUniRef100_D~PF00181\t50.0\t40\t20\t0\t1\t40\t1\t40\t1.0e-06\t25.0
         assert!(pf181_hits.iter().any(|h| (h.bitscore - 110.0).abs() < 0.01));
         assert_eq!(tigr_hits.len(), 1);
         assert!(!hits.contains_key("contigY"), "below min_score DIAMOND hit must be filtered");
+    }
+
+    #[test]
+    fn test_gzip_reader_valid_truncated_missing_footer_and_bad_trailer() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "checkm_rs_gz_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut payload = String::new();
+        for i in 0..20_000u32 {
+            payload.push_str(&format!("line_{:05}_ACGTACGT\n", i));
+        }
+        let payload_bytes = payload.as_bytes();
+
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(payload_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let gz_bytes = output.stdout;
+        assert!(gz_bytes.len() > 64);
+
+        // 1. Intact single-member gzip succeeds with full payload.
+        let valid_path = dir.join("valid.txt.gz");
+        fs::write(&valid_path, &gz_bytes).unwrap();
+        let mut out = Vec::new();
+        open_maybe_gz(&valid_path).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload_bytes);
+
+        // 2. Truncated payload returns an error.
+        let half_path = dir.join("half.txt.gz");
+        fs::write(&half_path, &gz_bytes[..gz_bytes.len() / 2]).unwrap();
+        let mut buf = Vec::new();
+        assert!(
+            open_maybe_gz(&half_path).unwrap().read_to_end(&mut buf).is_err(),
+            "truncated gzip payload must return error"
+        );
+
+        // 3. Missing 8-byte gzip footer returns an error.
+        let no_footer_path = dir.join("no_footer.txt.gz");
+        fs::write(&no_footer_path, &gz_bytes[..gz_bytes.len() - 8]).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&no_footer_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream missing footer must return error"
+        );
+
+        // 4. Corrupted trailer CRC byte returns an error.
+        let mut bad_crc = gz_bytes.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        let bad_crc_path = dir.join("bad_crc.txt.gz");
+        fs::write(&bad_crc_path, &bad_crc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&bad_crc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream with corrupted trailer must return error"
+        );
+
+        // 5. Concatenated multi-member gzip succeeds and truncated second member fails.
+        let mut pair = gz_bytes.clone();
+        pair.extend_from_slice(&gz_bytes);
+        let pair_path = dir.join("pair.txt.gz");
+        fs::write(&pair_path, &pair).unwrap();
+        buf.clear();
+        open_maybe_gz(&pair_path).unwrap().read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), payload_bytes.len() * 2);
+
+        let mut pair_trunc = gz_bytes.clone();
+        pair_trunc.extend_from_slice(&gz_bytes[..gz_bytes.len() / 2]);
+        let pair_trunc_path = dir.join("pair_trunc.txt.gz");
+        fs::write(&pair_trunc_path, &pair_trunc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&pair_trunc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "multi-member gzip with truncated second member must return error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_collect_bin_fastas_rejects_duplicate_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "checkm_rs_dup_dir_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let plain = dir.join("sample.fna");
+        let gz = dir.join("sample.fna.gz");
+        fs::write(&plain, ">c1\nACGT\n").unwrap();
+        fs::write(&gz, b"dummy").unwrap();
+
+        let err = collect_bin_fastas(&dir).unwrap_err();
+        assert!(err.contains("sample"), "error should mention colliding ID: {err}");
+        assert!(
+            err.contains(&plain.display().to_string()),
+            "error should identify first path: {err}"
+        );
+        assert!(
+            err.contains(&gz.display().to_string()),
+            "error should identify second path: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pfam_clan_domtblout_order_independent_multi_interval() {
+        let model = MarkerModel::embedded_checkm1();
+        let pf164 = model.lookup_marker("PF00164").unwrap();
+        let pf181 = model.lookup_marker("PF00181").unwrap();
+
+        let row_first = "ctgM_1  -  400  Ribosom_S12_S23  PF00164.20  122  1.0e-40  140.0  0.1  1  2  1.0e-40  1.0e-40  139.0  0.1  1  120  10  130  10  130  0.98  dom1\n";
+        let row_second = "ctgM_1  -  400  Ribosom_S12_S23  PF00164.20  122  1.0e-40  140.0  0.1  2  2  1.0e-40  1.0e-40  139.0  0.1  1  120  220 340  218 342  0.98  dom2\n";
+        let row_conflict = "ctgM_1  -  400  Ribosomal_L2     PF00181.18   77  1.0e-18   72.0  0.1  1  1  1.0e-18  1.0e-18   71.0  0.1  1   75  220 295  218 298  0.97  conflict\n";
+        let row_ctrl_a = "ctgC_1  -  400  Ribosom_S12_S23  PF00164.20  122  1.0e-40  140.0  0.1  1  1  1.0e-40  1.0e-40  139.0  0.1  1  120  10  130  10  130  0.98  ctrl1\n";
+        let row_ctrl_b = "ctgC_1  -  400  Ribosomal_L2     PF00181.18   77  1.0e-18   72.0  0.1  1  1  1.0e-18  1.0e-18   71.0  0.1  1   75  220 295  218 298  0.97  ctrl2\n";
+
+        let tmp1 = std::env::temp_dir().join(format!(
+            "checkm_rs_clan_perm1_{}.domtblout",
+            std::process::id()
+        ));
+        let tmp2 = std::env::temp_dir().join(format!(
+            "checkm_rs_clan_perm2_{}.domtblout",
+            std::process::id()
+        ));
+
+        let perm1 = format!("{row_first}{row_second}{row_conflict}{row_ctrl_a}{row_ctrl_b}");
+        let perm2 = format!("{row_second}{row_first}{row_conflict}{row_ctrl_a}{row_ctrl_b}");
+        fs::write(&tmp1, perm1).unwrap();
+        fs::write(&tmp2, perm2).unwrap();
+
+        let hits1 = load_hmmer_tblout(&tmp1, &model, 1e-5, 30.0, true).unwrap();
+        let hits2 = load_hmmer_tblout(&tmp2, &model, 1e-5, 30.0, true).unwrap();
+        let _ = fs::remove_file(&tmp1);
+        let _ = fs::remove_file(&tmp2);
+
+        for (label, hits) in [("order 1", &hits1), ("order 2", &hits2)] {
+            let cm = hits.get("ctgM").expect("ctgM hits");
+            assert_eq!(
+                cm.len(),
+                1,
+                "{label}: weaker overlapping CL0021 hit must be filtered regardless of equal-score row order"
+            );
+            assert_eq!(cm[0].marker_id, pf164);
+
+            let cc = hits.get("ctgC").expect("ctgC non-overlapping control hits");
+            assert_eq!(
+                cc.len(),
+                2,
+                "{label}: non-overlapping CL0021 control must retain both markers"
+            );
+            assert!(cc.iter().any(|h| h.marker_id == pf164));
+            assert!(cc.iter().any(|h| h.marker_id == pf181));
+        }
     }
 }

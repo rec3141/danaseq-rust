@@ -1,10 +1,14 @@
 //! Native zlib FFI reader/writer with transparent plain-text and gzip auto-detection.
 
+use std::collections::HashMap;
+use std::env;
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 #[link(name = "z")]
 extern "C" {
@@ -268,6 +272,137 @@ impl AutoWriter {
             AutoWriter::Gzip(w) => w.finish(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Canonical(PathBuf),
+}
+
+fn is_special_stream(path: &Path) -> bool {
+    path == Path::new("-") || path == Path::new("/dev/null")
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_path_allowing_missing(path: &Path) -> io::Result<PathBuf> {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    for _ in 0..32 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(target)
+                };
+            }
+            _ => break,
+        }
+    }
+    let normalized = normalize_lexical(&current);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = normalized.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return Ok(full);
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => return Ok(normalized),
+                }
+            }
+            None => return Ok(normalized),
+        }
+    }
+}
+
+fn path_identity(path: &Path) -> io::Result<PathIdentity> {
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(path) {
+        return Ok(PathIdentity::Inode(meta.dev(), meta.ino()));
+    }
+    Ok(PathIdentity::Canonical(canonicalize_path_allowing_missing(
+        path,
+    )?))
+}
+
+/// Rejects output paths that alias any input path or duplicate another output path
+/// across symlinks, hard links, and relative path spellings.
+pub fn validate_no_path_collisions<I, O>(inputs: &[I], outputs: &[O]) -> io::Result<()>
+where
+    I: AsRef<Path>,
+    O: AsRef<Path>,
+{
+    let mut input_ids: HashMap<PathIdentity, PathBuf> = HashMap::new();
+    for inp in inputs {
+        let p = inp.as_ref();
+        if is_special_stream(p) {
+            continue;
+        }
+        let id = path_identity(p)?;
+        input_ids.entry(id).or_insert_with(|| p.to_path_buf());
+    }
+
+    let mut seen_outputs: HashMap<PathIdentity, PathBuf> = HashMap::new();
+    for out in outputs {
+        let p = out.as_ref();
+        if is_special_stream(p) {
+            continue;
+        }
+        let id = path_identity(p)?;
+        if let Some(inp) = input_ids.get(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "output path '{}' collides with input path '{}'",
+                    p.display(),
+                    inp.display()
+                ),
+            ));
+        }
+        if let Some(prev) = seen_outputs.insert(id, p.to_path_buf()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate output destination '{}' collides with '{}'",
+                    p.display(),
+                    prev.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Read all sequences from a FASTA file (plain or gzipped), uppercasing ACGTN characters.

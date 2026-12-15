@@ -809,3 +809,334 @@ fn test_genomecov_g_formatting_and_coverage_hist_precision() {
 
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn test_bgzf_corrupt_crc_and_partial_header_rejection() {
+    use bedtools_rs::bam::{encode_bgzf, BamReader};
+    use bedtools_rs::io_util::zlib_crc32;
+
+    fn stored_bgzf_block(payload: &[u8]) -> (Vec<u8>, usize) {
+        let len = payload.len() as u16;
+        let nlen = !len;
+        let mut cdata = Vec::with_capacity(5 + payload.len());
+        cdata.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        cdata.extend_from_slice(&len.to_le_bytes());
+        cdata.extend_from_slice(&nlen.to_le_bytes());
+        cdata.extend_from_slice(payload);
+        let crc = zlib_crc32(payload);
+        let bsize = (18 + cdata.len() + 8 - 1) as u16;
+        let mut blk = Vec::new();
+        blk.extend_from_slice(&[
+            31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, b'B', b'C', 2, 0,
+        ]);
+        blk.extend_from_slice(&bsize.to_le_bytes());
+        let payload_off = blk.len() + 5;
+        blk.extend_from_slice(&cdata);
+        blk.extend_from_slice(&crc.to_le_bytes());
+        blk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        (blk, payload_off)
+    }
+
+    let d = temp_dir("bgzf_crc_partial");
+
+    // Build BAM header payload + single mapped record payload.
+    let mut hdr_raw = Vec::new();
+    hdr_raw.extend_from_slice(b"BAM\x01");
+    hdr_raw.extend_from_slice(&0u32.to_le_bytes());
+    hdr_raw.extend_from_slice(&1u32.to_le_bytes());
+    hdr_raw.extend_from_slice(&2u32.to_le_bytes());
+    hdr_raw.extend_from_slice(b"a\0");
+    hdr_raw.extend_from_slice(&100u32.to_le_bytes());
+
+    let mut rec_raw = Vec::new();
+    let qname = b"r1\0";
+    let block_size = (32 + qname.len() + 4) as u32;
+    rec_raw.extend_from_slice(&block_size.to_le_bytes());
+    rec_raw.extend_from_slice(&0i32.to_le_bytes()); // refID
+    rec_raw.extend_from_slice(&0i32.to_le_bytes()); // pos
+    rec_raw.push(qname.len() as u8);
+    rec_raw.push(60);
+    rec_raw.extend_from_slice(&4680u16.to_le_bytes());
+    rec_raw.extend_from_slice(&1u16.to_le_bytes()); // n_cigar_op
+    rec_raw.extend_from_slice(&0u16.to_le_bytes()); // flag = 0 (offset 18 in rec_raw)
+    rec_raw.extend_from_slice(&0i32.to_le_bytes());
+    rec_raw.extend_from_slice(&(-1i32).to_le_bytes());
+    rec_raw.extend_from_slice(&(-1i32).to_le_bytes());
+    rec_raw.extend_from_slice(&0i32.to_le_bytes());
+    rec_raw.extend_from_slice(qname);
+    rec_raw.extend_from_slice(&((10u32 << 4) | 0u32).to_le_bytes()); // 10M
+
+    let (hdr_blk, _) = stored_bgzf_block(&hdr_raw);
+    let (rec_blk, rec_pay_off) = stored_bgzf_block(&rec_raw);
+    let eof_blk = encode_bgzf(&[]).unwrap();
+
+    // 1. Single record block (sequential) and 5 repeated record blocks (parallel worker path).
+    for (label, reps, threads) in [("seq", 1usize, 1usize), ("par", 5usize, 4usize)] {
+        let mut ok_bytes = hdr_blk.clone();
+        for _ in 0..reps {
+            ok_bytes.extend_from_slice(&rec_blk);
+        }
+        ok_bytes.extend_from_slice(&eof_blk);
+
+        let mut bad_bytes = ok_bytes.clone();
+        // Flip BAM_FUNMAP bit (0x04) in the first record block without updating CRC32.
+        let flag_offset = hdr_blk.len() + rec_pay_off + 4 + 14;
+        bad_bytes[flag_offset] ^= 0x04;
+
+        let ok_path = d.join(format!("ok_{label}.bam"));
+        let bad_path = d.join(format!("bad_{label}.bam"));
+        fs::write(&ok_path, &ok_bytes).unwrap();
+        fs::write(&bad_path, &bad_bytes).unwrap();
+
+        let mut r_ok = BamReader::open(ok_path.to_str().unwrap(), threads).unwrap();
+        let mut blks = Vec::new();
+        let mut cnt = 0usize;
+        while r_ok.next_alignment(false, false, &mut blks).unwrap().is_some() {
+            cnt += 1;
+        }
+        assert_eq!(cnt, reps);
+
+        let mut r_bad_res = BamReader::open(bad_path.to_str().unwrap(), threads);
+        let mut got_err = r_bad_res.is_err();
+        if let Ok(ref mut r_bad) = r_bad_res {
+            loop {
+                match r_bad.next_alignment(false, false, &mut blks) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        got_err = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            got_err,
+            "corrupt BGZF CRC must fail in {label} path (threads={threads})"
+        );
+    }
+
+    // 2. Partial BGZF header (1..=11 trailing bytes after a complete header block) must error.
+    for cut in 1..=11usize {
+        let mut short_bytes = hdr_blk.clone();
+        short_bytes.extend_from_slice(&rec_blk[..cut]);
+        let short_path = d.join(format!("short_{cut}.bam"));
+        fs::write(&short_path, &short_bytes).unwrap();
+
+        let res = BamReader::open(short_path.to_str().unwrap(), 1).and_then(|mut r| {
+            let mut blks = Vec::new();
+            while r.next_alignment(false, false, &mut blks)?.is_some() {}
+            Ok(())
+        });
+        assert!(
+            res.is_err(),
+            "partial {cut}-byte next BGZF header must fail instead of returning clean EOF"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_long_cigar_cg_tag_split_mode_in_coverage_and_genomecov() {
+    use bedtools_rs::bam::encode_bgzf;
+
+    fn build_long_cigar_bam(n_ops: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"BAM\x01");
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(b"a\0");
+        raw.extend_from_slice(&((n_ops as u32) + 100).to_le_bytes());
+
+        // Alternating 1= (op 7) and 1X (op 8) operations consuming n_ops ref and n_ops query bases.
+        let mut real_cigar = Vec::with_capacity(n_ops);
+        for i in 0..n_ops {
+            let op = if i % 2 == 0 { 7u32 } else { 8u32 };
+            real_cigar.push((1u32 << 4) | op);
+        }
+
+        let qname = b"r0\0";
+        let l_seq = n_ops;
+        let seq_bytes_len = (l_seq + 1) / 2;
+        let use_cg = n_ops > 65535;
+        let core_cigar: Vec<u32> = if use_cg {
+            vec![((l_seq as u32) << 4) | 4u32, ((n_ops as u32) << 4) | 3u32]
+        } else {
+            real_cigar.clone()
+        };
+        let mut aux = Vec::new();
+        if use_cg {
+            aux.extend_from_slice(b"CGBI");
+            aux.extend_from_slice(&(real_cigar.len() as u32).to_le_bytes());
+            for w in &real_cigar {
+                aux.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let block_size = (32 + qname.len() + core_cigar.len() * 4 + seq_bytes_len + l_seq + aux.len()) as u32;
+        raw.extend_from_slice(&block_size.to_le_bytes());
+        raw.extend_from_slice(&0i32.to_le_bytes()); // refID
+        raw.extend_from_slice(&0i32.to_le_bytes()); // pos
+        raw.push(qname.len() as u8);
+        raw.push(60);
+        raw.extend_from_slice(&4680u16.to_le_bytes());
+        raw.extend_from_slice(&(core_cigar.len() as u16).to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes()); // flag
+        raw.extend_from_slice(&(l_seq as i32).to_le_bytes());
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(&0i32.to_le_bytes());
+        raw.extend_from_slice(qname);
+        for w in &core_cigar {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        raw.resize(raw.len() + seq_bytes_len, 0x11);
+        raw.resize(raw.len() + l_seq, 30);
+        raw.extend_from_slice(&aux);
+        encode_bgzf(&raw).unwrap()
+    }
+
+    let d = temp_dir("long_cigar_split");
+    let a_bed = write_text(&d, "a.bed", "a\t0\t10\n");
+
+    for n_ops in [65534usize, 65536usize] {
+        let bam_path = d.join(format!("cigar_{n_ops}.bam"));
+        fs::write(&bam_path, build_long_cigar_bam(n_ops)).unwrap();
+
+        let cov = run_cli(&[
+            "coverage",
+            "-a",
+            &a_bed,
+            "-b",
+            bam_path.to_str().unwrap(),
+            "-split",
+        ]);
+        assert_eq!(
+            cov.trim(),
+            "a\t0\t10\t1\t10\t10\t1.0000000",
+            "coverage -split failed for {n_ops} CIGAR ops"
+        );
+
+        let gcov = run_cli(&[
+            "genomecov",
+            "-ibam",
+            bam_path.to_str().unwrap(),
+            "-split",
+            "-bga",
+        ]);
+        let first_line = gcov.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line,
+            format!("a\t0\t{n_ops}\t1"),
+            "genomecov -split -bga failed for {n_ops} CIGAR ops"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_zero_length_consistency_across_closest_intersect_and_coverage() {
+    let d = temp_dir("zero_len_consistency");
+    let a = write_text(&d, "a.bed", "chr1\t4\t5\n");
+    let b_both = write_text(&d, "b_both.bed", "chr1\t0\t1\nchr1\t5\t5\n");
+    let b_pt = write_text(&d, "b_pt.bed", "chr1\t5\t5\n");
+
+    // closest -d reports point [5,5) as overlapping at distance 0.
+    let cl_d = run_cli(&["closest", "-a", &a, "-b", &b_both, "-d"]);
+    assert_eq!(cl_d.trim(), "chr1\t4\t5\tchr1\t5\t5\t0");
+
+    // closest -d -io must exclude the distance-0 point [5,5) and pick [0,1) instead.
+    let cl_io = run_cli(&["closest", "-a", &a, "-b", &b_both, "-d", "-io"]);
+    assert_eq!(cl_io.trim(), "chr1\t4\t5\tchr1\t0\t1\t4");
+
+    // Fraction filter consistency between intersect -c and coverage -counts.
+    let inter_f05 = run_cli(&["intersect", "-a", &a, "-b", &b_pt, "-f", "0.5", "-c"]);
+    let cov_f05 = run_cli(&["coverage", "-a", &a, "-b", &b_pt, "-f", "0.5", "-counts"]);
+    assert_eq!(inter_f05.trim(), "chr1\t4\t5\t1");
+    assert_eq!(cov_f05.trim(), "chr1\t4\t5\t1");
+
+    // Printed overlap length for -wo remains 0 for zero-length features even when -f 0.5 passes.
+    let inter_wo = run_cli(&["intersect", "-a", &a, "-b", &b_pt, "-f", "0.5", "-wo"]);
+    assert_eq!(inter_wo.trim(), "chr1\t4\t5\tchr1\t5\t5\t0");
+
+    // Reversed A=[5,5), B=[4,5) with -f 1: effective A is [4,6) (len 2), overlap is 1 (0.5 < 1.0).
+    let inter_rev = run_cli(&["intersect", "-a", &b_pt, "-b", &a, "-f", "1", "-c"]);
+    let cov_rev = run_cli(&["coverage", "-a", &b_pt, "-b", &a, "-f", "1", "-counts"]);
+    assert_eq!(inter_rev.trim(), "chr1\t5\t5\t0");
+    assert_eq!(cov_rev.trim(), "chr1\t5\t5\t0");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_gzip_reader_rejects_truncation_and_accepts_concatenated_members() {
+    use bedtools_rs::bam::encode_bgzf;
+    use bedtools_rs::io_util::open_input;
+    use std::io::Read;
+
+    let d = temp_dir("gzip_strict");
+    let mut payload = Vec::with_capacity(65536);
+    for i in 0..65536usize {
+        payload.push(b'A' + (i % 4) as u8);
+    }
+    // encode_bgzf produces valid RFC 1952 gzip members.
+    let gz_one = encode_bgzf(&payload).unwrap();
+    // Strip the 28-byte empty EOF block so gz_single is a single non-empty gzip member.
+    let gz_single = &gz_one[..gz_one.len() - 28];
+
+    // 1. Valid single member.
+    let p_valid = d.join("valid.gz");
+    fs::write(&p_valid, gz_single).unwrap();
+    let mut out = Vec::new();
+    open_input(p_valid.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, payload);
+
+    // 2. Missing 8-byte trailer must error.
+    let p_notrailer = d.join("no_trailer.gz");
+    fs::write(&p_notrailer, &gz_single[..gz_single.len() - 8]).unwrap();
+    let mut out2 = Vec::new();
+    assert!(open_input(p_notrailer.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut out2)
+        .is_err());
+
+    // 3. Half stream must error.
+    let p_half = d.join("half.gz");
+    fs::write(&p_half, &gz_single[..gz_single.len() / 2]).unwrap();
+    let mut out3 = Vec::new();
+    assert!(open_input(p_half.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut out3)
+        .is_err());
+
+    // 4. Valid concatenated 2-member stream.
+    let mut pair = Vec::with_capacity(gz_single.len() * 2);
+    pair.extend_from_slice(gz_single);
+    pair.extend_from_slice(gz_single);
+    let p_pair = d.join("pair.gz");
+    fs::write(&p_pair, &pair).unwrap();
+    let mut out4 = Vec::new();
+    open_input(p_pair.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut out4)
+        .unwrap();
+    assert_eq!(out4.len(), payload.len() * 2);
+
+    // 5. Truncated second member must error.
+    let mut pair_trunc = gz_single.to_vec();
+    pair_trunc.extend_from_slice(&gz_single[..gz_single.len() / 2]);
+    let p_pair_trunc = d.join("pair_trunc.gz");
+    fs::write(&p_pair_trunc, &pair_trunc).unwrap();
+    let mut out5 = Vec::new();
+    assert!(open_input(p_pair_trunc.to_str().unwrap())
+        .unwrap()
+        .read_to_end(&mut out5)
+        .is_err());
+
+    let _ = fs::remove_dir_all(&d);
+}

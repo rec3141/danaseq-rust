@@ -505,7 +505,7 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
     let mut line = String::with_capacity(512);
 
     loop {
-        // Advance to next HMMER3 record header.
+        // Advance to next HMMER3 record header, rejecting unexpected non-blank text.
         let mut found_header = false;
         loop {
             line.clear();
@@ -514,10 +514,17 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
                 break;
             }
             let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
             if t.starts_with("HMMER3/") {
                 found_header = true;
                 break;
             }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected text before HMMER3 header: '{}'", t),
+            ));
         }
         if !found_header {
             break;
@@ -566,23 +573,39 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
                 })?;
             } else if let Some(rest) = trimmed.strip_prefix("ALPH") {
                 alph = rest.trim().to_ascii_lowercase();
-            } else if let Some(rest) = trimmed.strip_prefix("GA") {
-                ga = parse_cutoff_pair(rest);
-            } else if let Some(rest) = trimmed.strip_prefix("TC") {
-                tc = parse_cutoff_pair(rest);
-            } else if let Some(rest) = trimmed.strip_prefix("NC") {
-                nc = parse_cutoff_pair(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("GA").filter(|r| r.starts_with(char::is_whitespace)) {
+                ga = Some(parse_cutoff_pair("GA", rest)?);
+            } else if let Some(rest) = trimmed.strip_prefix("TC").filter(|r| r.starts_with(char::is_whitespace)) {
+                tc = Some(parse_cutoff_pair("TC", rest)?);
+            } else if let Some(rest) = trimmed.strip_prefix("NC").filter(|r| r.starts_with(char::is_whitespace)) {
+                nc = Some(parse_cutoff_pair("NC", rest)?);
             } else if let Some(rest) = trimmed.strip_prefix("STATS LOCAL") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 if parts.len() >= 3 {
-                    if let (Ok(p1), Ok(lam)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
-                        let evd = EvdStats { param1: p1, lambda: lam };
-                        match parts[0] {
-                            "MSV" => stats_msv = evd,
-                            "VITERBI" => stats_vit = evd,
-                            "FORWARD" => stats_fwd = evd,
-                            _ => {}
-                        }
+                    let p1 = parts[1].parse::<f64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid STATS LOCAL param1 '{}'", parts[1]),
+                        )
+                    })?;
+                    let lam = parts[2].parse::<f64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid STATS LOCAL lambda '{}'", parts[2]),
+                        )
+                    })?;
+                    if !p1.is_finite() || !lam.is_finite() || lam <= 0.0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("non-finite or non-positive STATS LOCAL ({}, {})", p1, lam),
+                        ));
+                    }
+                    let evd = EvdStats { param1: p1, lambda: lam };
+                    match parts[0] {
+                        "MSV" => stats_msv = evd,
+                        "VITERBI" => stats_vit = evd,
+                        "FORWARD" => stats_fwd = evd,
+                        _ => {}
                     }
                 }
             }
@@ -656,13 +679,32 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
             trans[k] = parse_7_probs(line.trim())?;
         }
 
-        // Consume trailing record terminator `//`.
+        // Require trailing record terminator `//` before any next header or EOF.
+        let mut found_term = false;
         loop {
             line.clear();
             let n = br.read_line(&mut line)?;
-            if n == 0 || line.trim() == "//" {
+            if n == 0 {
                 break;
             }
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t == "//" {
+                found_term = true;
+                break;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected '//' terminator after HMM '{}', got '{}'", name, t),
+            ));
+        }
+        if !found_term {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("missing '//' terminator at end of HMM '{}'", name),
+            ));
         }
 
         if !has_compo {
@@ -696,16 +738,51 @@ pub fn parse_hmm_reader<R: Read>(reader: R) -> io::Result<Vec<HmmModel>> {
         });
     }
 
+    if models.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no HMMER3 models found in input",
+        ));
+    }
+
     Ok(models)
 }
 
 #[inline]
-fn parse_cutoff_pair(s: &str) -> Option<CutoffPair> {
+fn parse_cutoff_pair(label: &str, s: &str) -> io::Result<CutoffPair> {
     let clean = s.trim().trim_end_matches(';');
     let mut it = clean.split_whitespace();
-    let seq = it.next()?.parse::<f64>().ok()?;
-    let dom = it.next()?.parse::<f64>().ok()?;
-    Some(CutoffPair { seq, dom })
+    let seq_tok = it.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing sequence cutoff in {} line", label),
+        )
+    })?;
+    let dom_tok = it.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing domain cutoff in {} line", label),
+        )
+    })?;
+    let seq = seq_tok.parse::<f64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {} sequence cutoff '{}'", label, seq_tok),
+        )
+    })?;
+    let dom = dom_tok.parse::<f64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {} domain cutoff '{}'", label, dom_tok),
+        )
+    })?;
+    if !seq.is_finite() || !dom.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-finite {} cutoff ({}, {})", label, seq_tok, dom_tok),
+        ));
+    }
+    Ok(CutoffPair { seq, dom })
 }
 
 #[inline]
@@ -719,6 +796,12 @@ fn parse_neg_ln_prob(tok: &str) -> io::Result<f64> {
             format!("invalid HMM probability '{}': {}", tok, e),
         )
     })?;
+    if !val.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-finite HMM probability '{}'", tok),
+        ));
+    }
     Ok((-val).exp())
 }
 

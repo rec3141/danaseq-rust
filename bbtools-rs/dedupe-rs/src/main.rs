@@ -1121,4 +1121,100 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_reformat_path_collision_preserves_inputs() {
+        let dir = temp_dir("reformat_collision");
+        let d1 = dir.join("d1.fq");
+        let d2 = dir.join("d2.fq");
+        let d1_bytes = b"@r1/1\nACGTACGT\n+\nIIIIIIII\n";
+        let d2_bytes = b"@r1/2\nTGCATGCA\n+\nJJJJJJJJ\n";
+        fs::write(&d1, d1_bytes).unwrap();
+        fs::write(&d2, d2_bytes).unwrap();
+
+        // 1. Single-file same-path collision.
+        let err = run_reformat(&ReformatConfig {
+            in1: Some(d1.to_string_lossy().into_owned()),
+            out1: Some(d1.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("single-file same-path collision must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&d1).unwrap(), d1_bytes);
+
+        // 2. Paired same-path collision (in1=d1 in2=d2 out1=d1 out2=d2).
+        let err = run_reformat(&ReformatConfig {
+            in1: Some(d1.to_string_lossy().into_owned()),
+            in2: Some(d2.to_string_lossy().into_owned()),
+            out1: Some(d1.to_string_lossy().into_owned()),
+            out2: Some(d2.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("paired same-path collision must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&d1).unwrap(), d1_bytes);
+        assert_eq!(fs::read(&d2).unwrap(), d2_bytes);
+
+        // 3. Crossed-mate collision (in1=d1 in2=d2 out1=d2 out2=d1).
+        let err = run_reformat(&ReformatConfig {
+            in1: Some(d1.to_string_lossy().into_owned()),
+            in2: Some(d2.to_string_lossy().into_owned()),
+            out1: Some(d2.to_string_lossy().into_owned()),
+            out2: Some(d1.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("crossed-mate collision must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&d1).unwrap(), d1_bytes);
+        assert_eq!(fs::read(&d2).unwrap(), d2_bytes);
+
+        // 4. Duplicate output destination (out1=dup out2=dup).
+        let dup = dir.join("dup.fq");
+        let err = run_reformat(&ReformatConfig {
+            in1: Some(d1.to_string_lossy().into_owned()),
+            in2: Some(d2.to_string_lossy().into_owned()),
+            out1: Some(dup.to_string_lossy().into_owned()),
+            out2: Some(dup.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect_err("duplicate output collision must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dup.exists(), "duplicate output file must not be created");
+
+        #[cfg(unix)]
+        {
+            // 5. Hard-link and symlink aliases to inputs.
+            let hard = dir.join("hard_d1.fq");
+            let sym = dir.join("sym_d2.fq");
+            let fresh = dir.join("fresh.fq");
+            fs::hard_link(&d1, &hard).unwrap();
+            std::os::unix::fs::symlink(&d2, &sym).unwrap();
+
+            let err = run_reformat(&ReformatConfig {
+                in1: Some(d1.to_string_lossy().into_owned()),
+                in2: Some(d2.to_string_lossy().into_owned()),
+                out1: Some(fresh.to_string_lossy().into_owned()),
+                out2: Some(hard.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect_err("hard-link collision must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&d1).unwrap(), d1_bytes);
+            assert!(!fresh.exists(), "out1 must not be created when out2 collides");
+
+            let err = run_reformat(&ReformatConfig {
+                in1: Some(d1.to_string_lossy().into_owned()),
+                in2: Some(d2.to_string_lossy().into_owned()),
+                out1: Some(sym.to_string_lossy().into_owned()),
+                out2: Some(fresh.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect_err("symlink collision must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&d2).unwrap(), d2_bytes);
+            assert!(!fresh.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -253,6 +253,8 @@ fn compute_n50(lengths: &mut [u64], total_bp: u64) -> u64 {
 }
 
 /// Discovers `.fa`, `.fna`, and `.fasta` files across one or more bin directories.
+/// Rejects duplicate genome basenames across inputs so file-to-quality pairing is unambiguous
+/// and independent of input directory order.
 pub fn discover_bin_fastas(dirs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, String> {
     let mut seen: HashMap<String, PathBuf> = HashMap::new();
     let mut order: Vec<(String, PathBuf)> = Vec::new();
@@ -284,13 +286,13 @@ pub fn discover_bin_fastas(dirs: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, S
             if stem.is_empty() {
                 continue;
             }
-            if seen.contains_key(&stem) {
-                eprintln!(
-                    "[magscot-rs derep] warning: duplicate genome '{}' in {}; keeping first",
+            if let Some(prev) = seen.get(&stem) {
+                return Err(format!(
+                    "Duplicate genome identifier '{}' found in both '{}' and '{}'; genome basenames must be unique across --bins-dir inputs",
                     stem,
-                    dir.display()
-                );
-                continue;
+                    prev.display(),
+                    p.display()
+                ));
             }
             seen.insert(stem.clone(), p.clone());
             order.push((stem, p));
@@ -311,9 +313,9 @@ fn strip_fasta_ext(fname: &str) -> String {
 }
 
 /// Parses one or more CheckM2 / marker QC TSV files into a `genome_name -> QualityRecord` map.
+/// Rejects non-finite quality values and conflicting duplicate genome rows across or within tables.
 pub fn load_quality_tsvs(paths: &[PathBuf]) -> Result<HashMap<String, QualityRecord>, String> {
-    let mut map: HashMap<String, QualityRecord> = HashMap::new();
-    let mut max_comp_seen = 0.0f64;
+    let mut map: HashMap<String, (QualityRecord, PathBuf, usize)> = HashMap::new();
 
     for path in paths {
         let file = File::open(path)
@@ -324,8 +326,12 @@ pub fn load_quality_tsvs(paths: &[PathBuf]) -> Result<HashMap<String, QualityRec
         let mut comp_col: usize = 1;
         let mut cont_col: usize = 2;
         let mut header_checked = false;
+        let mut file_rows: Vec<(String, QualityRecord, usize)> = Vec::new();
+        let mut max_comp_seen = 0.0f64;
+        let mut max_cont_seen = 0.0f64;
 
-        for line_res in reader.lines() {
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line_no = line_idx + 1;
             let line =
                 line_res.map_err(|e| format!("Read error in {}: {}", path.display(), e))?;
             let s = line.trim();
@@ -358,36 +364,97 @@ pub fn load_quality_tsvs(paths: &[PathBuf]) -> Result<HashMap<String, QualityRec
             let Some(&raw_name) = cols.get(name_col) else {
                 continue;
             };
-            let Some(comp) = cols.get(comp_col).and_then(|v| v.trim().parse::<f64>().ok()) else {
-                continue;
-            };
-            let Some(cont) = cols.get(cont_col).and_then(|v| v.trim().parse::<f64>().ok()) else {
-                continue;
-            };
-
             let clean_name = strip_fasta_ext(raw_name.trim());
+            let Some(&raw_comp) = cols.get(comp_col) else {
+                continue;
+            };
+            let Some(&raw_cont) = cols.get(cont_col) else {
+                continue;
+            };
+            let comp = raw_comp.trim().parse::<f64>().map_err(|_| {
+                format!(
+                    "Invalid completeness '{}' for genome '{}' at {}:{}",
+                    raw_comp.trim(),
+                    clean_name,
+                    path.display(),
+                    line_no
+                )
+            })?;
+            if !comp.is_finite() {
+                return Err(format!(
+                    "Non-finite completeness '{}' for genome '{}' at {}:{}",
+                    raw_comp.trim(),
+                    clean_name,
+                    path.display(),
+                    line_no
+                ));
+            }
+            let cont = raw_cont.trim().parse::<f64>().map_err(|_| {
+                format!(
+                    "Invalid contamination '{}' for genome '{}' at {}:{}",
+                    raw_cont.trim(),
+                    clean_name,
+                    path.display(),
+                    line_no
+                )
+            })?;
+            if !cont.is_finite() {
+                return Err(format!(
+                    "Non-finite contamination '{}' for genome '{}' at {}:{}",
+                    raw_cont.trim(),
+                    clean_name,
+                    path.display(),
+                    line_no
+                ));
+            }
+
             if comp > max_comp_seen {
                 max_comp_seen = comp;
             }
-            map.insert(
+            if cont > max_cont_seen {
+                max_cont_seen = cont;
+            }
+            file_rows.push((
                 clean_name,
                 QualityRecord {
                     completeness: comp,
                     contamination: cont,
                 },
-            );
+                line_no,
+            ));
+        }
+
+        // Normalize fraction-scale [0, 1] tables to percentage [0, 100] per file.
+        let is_fraction_scale = !file_rows.is_empty() && max_comp_seen <= 1.0 && max_cont_seen <= 1.0;
+        for (clean_name, mut rec, line_no) in file_rows {
+            if is_fraction_scale {
+                rec.completeness *= 100.0;
+                rec.contamination *= 100.0;
+            }
+            if let Some((prev, prev_path, prev_line)) = map.get(&clean_name) {
+                if (prev.completeness - rec.completeness).abs() > 1e-9
+                    || (prev.contamination - rec.contamination).abs() > 1e-9
+                {
+                    return Err(format!(
+                        "Conflicting duplicate quality record for genome '{}': {}:{} has (C={:.4}, X={:.4}) while {}:{} has (C={:.4}, X={:.4})",
+                        clean_name,
+                        prev_path.display(),
+                        prev_line,
+                        prev.completeness,
+                        prev.contamination,
+                        path.display(),
+                        line_no,
+                        rec.completeness,
+                        rec.contamination
+                    ));
+                }
+            } else {
+                map.insert(clean_name, (rec, path.clone(), line_no));
+            }
         }
     }
 
-    // Normalize fraction-scale [0, 1] quality tables to percentage [0, 100].
-    if !map.is_empty() && max_comp_seen <= 1.0 {
-        for rec in map.values_mut() {
-            rec.completeness *= 100.0;
-            rec.contamination *= 100.0;
-        }
-    }
-
-    Ok(map)
+    Ok(map.into_iter().map(|(k, (v, _, _))| (k, v)).collect())
 }
 
 /// Computes Parks2020_reduced quality rank: `C - 5*X - 0.5*log10(n_contigs)`.
@@ -625,7 +692,11 @@ pub fn dereplicate_genomes(
             continue;
         }
 
-        if q.completeness < cfg.min_completeness || q.contamination > cfg.max_contamination {
+        if !q.completeness.is_finite()
+            || !q.contamination.is_finite()
+            || q.completeness < cfg.min_completeness
+            || q.contamination > cfg.max_contamination
+        {
             stats.failed_quality += 1;
             filtered_rows.push(ClusterRow {
                 genome: sk.name,
@@ -853,12 +924,61 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+/// Returns true when both paths exist and refer to the same underlying file or directory
+/// (including across symlink aliases and hard links).
+pub fn paths_refer_to_same_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
+/// Validates that no output path (`out_tsv` or `<reps_dir>/<genome>.fa`) aliases any input
+/// representative file before opening or creating any output file.
+pub fn validate_derep_output_paths(
+    out_tsv: &Path,
+    reps_dir: Option<&Path>,
+    output: &DerepOutput,
+) -> Result<(), String> {
+    for row in &output.rows {
+        if let Some(src) = &row.rep_source_path {
+            if paths_refer_to_same_entry(src, out_tsv) {
+                return Err(format!(
+                    "Output TSV '{}' collides with input representative '{}'; refusing to overwrite input",
+                    out_tsv.display(),
+                    src.display()
+                ));
+            }
+            if let Some(rdir) = reps_dir {
+                let dst = rdir.join(format!("{}.fa", row.genome));
+                if paths_refer_to_same_entry(src, &dst) {
+                    return Err(format!(
+                        "Representative destination '{}' refers to the same file as input '{}' (same path, symlink alias, or hard link); refusing to overwrite input",
+                        dst.display(),
+                        src.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes `derep_clusters.tsv` in `danaSeq` 8-column schema and optionally copies representative FASTAs.
 pub fn write_derep_outputs(
     out_tsv: &Path,
     reps_dir: Option<&Path>,
     output: &DerepOutput,
 ) -> Result<(), String> {
+    validate_derep_output_paths(out_tsv, reps_dir, output)?;
+
     if let Some(parent) = out_tsv.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -1178,5 +1298,169 @@ mod tests {
             af_g,
             af_r
         );
+    }
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "magscot_derep_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_derep_rejects_path_collisions_preserving_inputs_and_sentinel() {
+        let root = unique_tmp_dir("collision");
+        let dir_a = root.join("a");
+        let dir_hard = root.join("hard");
+        let dir_sym = root.join("sym_a");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_hard).unwrap();
+
+        let src = dir_a.join("x.fa");
+        let orig_bytes = b">c1\nACGTACGT\n";
+        fs::write(&src, orig_bytes).unwrap();
+        fs::hard_link(&src, dir_hard.join("x.fa")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir_a, &dir_sym).unwrap();
+
+        let out_tsv = root.join("clusters.tsv");
+        fs::write(&out_tsv, "SENTINEL\n").unwrap();
+
+        let sk = sketch_fasta_reader(
+            "x".to_string(),
+            src.clone(),
+            Cursor::new(orig_bytes.to_vec()),
+            31,
+            1000,
+        )
+        .unwrap();
+        let mut qmap = HashMap::new();
+        qmap.insert(
+            "x".to_string(),
+            QualityRecord {
+                completeness: 95.0,
+                contamination: 1.0,
+            },
+        );
+        let cfg = DerepConfig {
+            ani_threshold: 95.0,
+            min_af_pct: 15.0,
+            min_completeness: 50.0,
+            max_contamination: 10.0,
+            min_size_bp: 1,
+            kmer_size: 31,
+            mode: ClusterMode::Greedy,
+        };
+        let derep_out = dereplicate_genomes(vec![sk], &qmap, &cfg);
+
+        // 1. Same directory collision.
+        let err = write_derep_outputs(&out_tsv, Some(&dir_a), &derep_out)
+            .expect_err("same-dir collision must fail");
+        assert!(err.contains("same file"), "unexpected error: {}", err);
+        assert_eq!(fs::read(&src).unwrap(), orig_bytes);
+        assert_eq!(fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\n");
+
+        // 2. Symlinked directory alias collision.
+        #[cfg(unix)]
+        {
+            let err = write_derep_outputs(&out_tsv, Some(&dir_sym), &derep_out)
+                .expect_err("symlinked dir alias must fail");
+            assert!(err.contains("same file"), "unexpected error: {}", err);
+            assert_eq!(fs::read(&src).unwrap(), orig_bytes);
+            assert_eq!(fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\n");
+        }
+
+        // 3. Hard-link collision in a distinct directory.
+        let err = write_derep_outputs(&out_tsv, Some(&dir_hard), &derep_out)
+            .expect_err("hard-link collision must fail");
+        assert!(err.contains("same file"), "unexpected error: {}", err);
+        assert_eq!(fs::read(&src).unwrap(), orig_bytes);
+        assert_eq!(fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derep_duplicate_stems_conflicting_quality_and_order_invariance() {
+        let root = unique_tmp_dir("order");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        // Duplicate basenames across dirs must fail in both orders.
+        fs::write(dir_a.join("x.fa"), b">c1\nACGTACGT\n").unwrap();
+        fs::write(dir_b.join("x.fa"), b">c2\nTGCATGCA\n").unwrap();
+        assert!(discover_bin_fastas(&[dir_a.clone(), dir_b.clone()]).is_err());
+        assert!(discover_bin_fastas(&[dir_b.clone(), dir_a.clone()]).is_err());
+
+        // Conflicting quality tables for the same genome must fail in both orders.
+        let q1 = root.join("q1.tsv");
+        let q2 = root.join("q2.tsv");
+        fs::write(&q1, "Name\tCompleteness\tContamination\nx\t1\t8\n").unwrap();
+        fs::write(&q2, "Name\tCompleteness\tContamination\nx\t99\t0\n").unwrap();
+        assert!(load_quality_tsvs(&[q1.clone(), q2.clone()]).is_err());
+        assert!(load_quality_tsvs(&[q2.clone(), q1.clone()]).is_err());
+
+        // Non-conflicting multi-dir and multi-quality inputs must produce identical results
+        // regardless of argument order.
+        let dir_c = root.join("c");
+        let dir_d = root.join("d");
+        fs::create_dir_all(&dir_c).unwrap();
+        fs::create_dir_all(&dir_d).unwrap();
+        let seq1 = synthetic_dna(555, 250_000);
+        let seq2 = synthetic_dna(777, 250_000);
+        fs::write(dir_c.join("g1.fa"), to_fasta("c1", &seq1)).unwrap();
+        fs::write(dir_d.join("g2.fa"), to_fasta("c1", &seq2)).unwrap();
+        let qc = root.join("qc.tsv");
+        let qd = root.join("qd.tsv");
+        fs::write(&qc, "Name\tCompleteness\tContamination\ng1\t95.0\t1.0\n").unwrap();
+        fs::write(&qd, "Name\tCompleteness\tContamination\ng2\t88.0\t2.0\n").unwrap();
+
+        let files_fwd = discover_bin_fastas(&[dir_c.clone(), dir_d.clone()]).unwrap();
+        let files_rev = discover_bin_fastas(&[dir_d, dir_c]).unwrap();
+        assert_eq!(files_fwd, files_rev);
+
+        let qmap_fwd = load_quality_tsvs(&[qc.clone(), qd.clone()]).unwrap();
+        let qmap_rev = load_quality_tsvs(&[qd, qc]).unwrap();
+        assert_eq!(qmap_fwd.len(), qmap_rev.len());
+        for (k, v) in &qmap_fwd {
+            let rv = &qmap_rev[k];
+            assert!((v.completeness - rv.completeness).abs() < 1e-12);
+            assert!((v.contamination - rv.contamination).abs() < 1e-12);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_load_quality_tsvs_rejects_nonfinite_fields() {
+        let root = unique_tmp_dir("nonfinite");
+        let cases = [
+            ("nan_comp", "Name\tCompleteness\tContamination\nx\tNaN\t1.0\n"),
+            ("nan_cont", "Name\tCompleteness\tContamination\nx\t95.0\tNaN\n"),
+            ("inf_comp", "Name\tCompleteness\tContamination\nx\tinf\t1.0\n"),
+            ("inf_cont", "Name\tCompleteness\tContamination\nx\t95.0\t-inf\n"),
+        ];
+        for (name, body) in cases {
+            let p = root.join(format!("{}.tsv", name));
+            fs::write(&p, body).unwrap();
+            let err = load_quality_tsvs(&[p])
+                .expect_err(&format!("case {} must fail on non-finite quality value", name));
+            assert!(
+                err.contains("Non-finite") && err.contains(":2"),
+                "case {} expected file+line context, got: {}",
+                name,
+                err
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -663,7 +663,7 @@ impl<'a> BamRecordRef<'a> {
             let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let op = v & 0xf;
             if op == 0 || op == 2 || op == 3 || op == 7 || op == 8 {
-                rlen += (v >> 4) as i32;
+                rlen = rlen.saturating_add((v >> 4) as i32);
             }
         }
         rlen
@@ -689,13 +689,13 @@ impl<'a> BamRecordRef<'a> {
     pub fn end_pos(&self) -> i32 {
         let pos = self.pos();
         if (self.flag() & BAM_FUNMAP) != 0 {
-            return pos + 1;
+            return pos.saturating_add(1);
         }
         let rlen = self.ref_len();
         if rlen > 0 {
-            pos + rlen
+            pos.saturating_add(rlen)
         } else {
-            pos + 1
+            pos.saturating_add(1)
         }
     }
 

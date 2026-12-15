@@ -224,6 +224,8 @@ pub struct IoConfig {
     pub interleaved: Option<bool>,
     pub zip_level: i32,
     pub max_reads: Option<usize>,
+    /// Whether existing output files may be overwritten (`ow`/`overwrite`, default `true`).
+    pub overwrite: bool,
     /// Input Phred quality offset (`None` = auto-detect 33 vs 64, `Some(n)` = fixed offset).
     pub qin: Option<u8>,
 }
@@ -239,6 +241,7 @@ impl IoConfig {
         let interleaved = args.get_opt_bool(&["interleaved", "int"])?;
         let zip_level = args.zip_level()?;
         let max_reads = args.max_reads()?;
+        let overwrite = args.get_bool(&["ow", "overwrite"], true)?;
         let qin = match args.get(&["qin"]) {
             None => None,
             Some(v) if v.eq_ignore_ascii_case("auto") => None,
@@ -263,6 +266,7 @@ impl IoConfig {
             interleaved,
             zip_level,
             max_reads,
+            overwrite,
             qin,
         })
     }

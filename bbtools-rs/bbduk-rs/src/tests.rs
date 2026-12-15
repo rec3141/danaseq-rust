@@ -411,6 +411,7 @@ fn test_pair_reader_unequal_r1_r2_errors() {
         interleaved: None,
         zip_level: 1,
         max_reads: None,
+        overwrite: true,
         qin: Some(33),
     };
     let mut pr1 = PairReader::open(&cfg_r1_longer, false).unwrap();
@@ -780,6 +781,7 @@ fn test_qin_auto_parsing_and_phred64_conversion() {
         interleaved: Some(false),
         zip_level: 1,
         max_reads: None,
+        overwrite: true,
         qin: None,
     };
     let mut pr = PairReader::open(&cfg, false).unwrap();
@@ -808,4 +810,130 @@ fn test_wants_fasta_output_extensions() {
     for p in ["out.fq", "out.fastq", "out.fq.gz", "out.fastq.gz", "stdout.fq", "-"] {
         assert!(!wants_fasta_output(p), "expected FASTQ for {p}");
     }
+}
+
+#[test]
+fn test_pair_reader_qin_auto_samples_both_mates_symmetrically() {
+    let dir = std::env::temp_dir().join(format!(
+        "bbduk_rs_qin_auto_sym_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let high_q = dir.join("high_q.fq");
+    let low_q = dir.join("low_q.fq");
+    let extra_r2 = dir.join("extra_r2.fq");
+    let inter = dir.join("inter.fq");
+    std::fs::write(&high_q, "@p1/1\nAC\n+\nKK\n").unwrap();
+    std::fs::write(&low_q, "@p1/2\nGT\n+\n!!\n").unwrap();
+    std::fs::write(&extra_r2, "@p1/2\nGT\n+\n!!\n@p2/2\nTT\n+\n!!\n").unwrap();
+    std::fs::write(&inter, "@p1/1\nAC\n+\nKK\n@p1/2\nGT\n+\n!!\n").unwrap();
+
+    let mk_cfg = |in1: &std::path::Path, in2: Option<&std::path::Path>, max_reads: Option<usize>| {
+        IoConfig {
+            in1: Some(in1.to_string_lossy().into_owned()),
+            in2: in2.map(|p| p.to_string_lossy().into_owned()),
+            out1: None,
+            out2: None,
+            outm1: None,
+            outm2: None,
+            interleaved: if in2.is_none() { Some(true) } else { None },
+            zip_level: 1,
+            max_reads,
+            overwrite: true,
+            qin: None,
+        }
+    };
+
+    // Split (KK, !!) -> detects +33 and preserves KK and !!.
+    let mut pr_split = PairReader::open(&mk_cfg(&high_q, Some(&low_q), None), false).unwrap();
+    assert_eq!(pr_split.detected_qin(), 33);
+    let u_split = pr_split.next_unit().unwrap().expect("split pair");
+    assert_eq!(u_split.r1.qual, b"KK");
+    assert_eq!(u_split.r2.as_ref().unwrap().qual, b"!!");
+    assert!(pr_split.next_unit().unwrap().is_none());
+
+    // Reversed split (!!, KK) -> identical +33 decision.
+    let mut pr_rev = PairReader::open(&mk_cfg(&low_q, Some(&high_q), None), false).unwrap();
+    assert_eq!(pr_rev.detected_qin(), 33);
+    let u_rev = pr_rev.next_unit().unwrap().expect("reversed split pair");
+    assert_eq!(u_rev.r1.qual, b"!!");
+    assert_eq!(u_rev.r2.as_ref().unwrap().qual, b"KK");
+
+    // Interleaved matches split.
+    let mut pr_inter = PairReader::open(&mk_cfg(&inter, None, None), true).unwrap();
+    assert_eq!(pr_inter.detected_qin(), 33);
+    let u_inter = pr_inter.next_unit().unwrap().expect("interleaved pair");
+    assert_eq!(u_inter.r1.qual, b"KK");
+    assert_eq!(u_inter.r2.as_ref().unwrap().qual, b"!!");
+
+    // Unequal inputs still error under qin=auto.
+    let mut pr_unequal1 = PairReader::open(&mk_cfg(&high_q, Some(&extra_r2), None), false).unwrap();
+    assert!(pr_unequal1.next_unit().unwrap().is_some());
+    assert_eq!(
+        pr_unequal1.next_unit().expect_err("in1 < in2 must fail").kind(),
+        ErrorKind::UnexpectedEof
+    );
+
+    let mut pr_unequal2 = PairReader::open(&mk_cfg(&extra_r2, Some(&high_q), None), false).unwrap();
+    assert!(pr_unequal2.next_unit().unwrap().is_some());
+    assert_eq!(
+        pr_unequal2.next_unit().expect_err("in2 < in1 must fail").kind(),
+        ErrorKind::UnexpectedEof
+    );
+
+    // max_reads=1 stops cleanly after 1 pair without failing on trailing records.
+    let mut pr_lim = PairReader::open(&mk_cfg(&high_q, Some(&extra_r2), Some(1)), false).unwrap();
+    assert_eq!(pr_lim.detected_qin(), 33);
+    assert!(pr_lim.next_unit().unwrap().is_some());
+    assert!(pr_lim.next_unit().unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_pair_writer_finish_propagates_gzip_finalization_error() {
+    use crate::io::{FinishWrite, PairWriter};
+
+    /// Accepts up to `limit` bytes (enough for the 10-byte gzip header) then fails on subsequent writes.
+    struct LimitedSink {
+        written: usize,
+        limit: usize,
+    }
+    impl Write for LimitedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.limit {
+                return Err(std::io::Error::new(
+                    ErrorKind::Other,
+                    "simulated disk full at compressor finish",
+                ));
+            }
+            let allow = (self.limit - self.written).min(buf.len());
+            self.written += allow;
+            Ok(allow)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let gz = GzipWriter::new(LimitedSink { written: 0, limit: 10 }, 4).unwrap();
+    let sink: Box<dyn FinishWrite> = Box::new(gz);
+    let mut pw = PairWriter::from_sinks(Some(sink), None, false, false);
+    let rec = FastqRecord {
+        header: b"r1".to_vec(),
+        seq: b"ACGT".to_vec(),
+        qual: b"IIII".to_vec(),
+    };
+    pw.write_unit(&rec, None).unwrap();
+    // Flush does not finalize the gzip trailer; finish() must surface the final write failure.
+    pw.flush().unwrap();
+    let err = pw
+        .finish()
+        .expect_err("PairWriter::finish must propagate gzip finalization failure");
+    assert!(
+        err.to_string().contains("simulated disk full"),
+        "unexpected error: {err}"
+    );
 }

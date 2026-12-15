@@ -118,19 +118,42 @@ impl Dataset {
     }
 }
 
-struct SingleDepthTable {
-    n_samples: usize,
-    rows: HashMap<String, Vec<f32>>,
+pub(crate) struct SingleDepthTable {
+    pub(crate) n_samples: usize,
+    pub(crate) rows: HashMap<String, Vec<f32>>,
+}
+
+fn parse_finite_f32(tok: &str, path: &Path, line_no: usize, col_label: &str) -> Result<f32, String> {
+    let v = tok.parse::<f32>().map_err(|_| {
+        format!(
+            "Invalid float '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        )
+    })?;
+    if !v.is_finite() {
+        return Err(format!(
+            "Non-finite value '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(v)
 }
 
 /// Parses a single abundance file: JGI depth table, MaxBin2 2-col `contig\tdepth`,
 /// or multi-column plain TSV (plain or `.gz`, with or without header).
-fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
+pub(crate) fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
     let raw = open_maybe_gzip(path)
         .map_err(|e| format!("Failed to open abundance file {}: {}", path.display(), e))?;
     let mut reader = BufReader::with_capacity(1 << 20, raw);
 
     let mut first_line = String::new();
+    let mut first_line_no = 0usize;
     loop {
         first_line.clear();
         let n = reader
@@ -139,6 +162,7 @@ fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
         if n == 0 {
             return Err(format!("Empty abundance file: {}", path.display()));
         }
+        first_line_no += 1;
         if !first_line.trim().is_empty() {
             break;
         }
@@ -153,15 +177,15 @@ fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
         ));
     }
 
-    let is_jgi = cols.len() >= 3
-        && (cols[0].eq_ignore_ascii_case("contigName")
-            || cols[1].eq_ignore_ascii_case("contigLen")
-            || cols[2].eq_ignore_ascii_case("totalAvgDepth"));
+    let is_jgi_prefix = cols.len() >= 3
+        && cols[0].eq_ignore_ascii_case("contigName")
+        && cols[1].eq_ignore_ascii_case("contigLen")
+        && cols[2].eq_ignore_ascii_case("totalAvgDepth");
 
     let mut mean_cols = Vec::new();
     let first_is_data: bool;
 
-    if is_jgi {
+    if is_jgi_prefix {
         first_is_data = false;
         if cols.len() == 3 {
             // Only contigName, contigLen, totalAvgDepth present.
@@ -169,23 +193,41 @@ fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
         } else {
             let mut idx = 3usize;
             while idx < cols.len() {
-                if idx + 1 < cols.len() && cols[idx + 1].ends_with("-var") {
+                if idx + 1 < cols.len()
+                    && (cols[idx + 1].ends_with("-var") || cols[idx + 1].ends_with(".var"))
+                {
                     mean_cols.push(idx);
                     idx += 2;
-                } else if cols[idx].ends_with("-var") {
-                    idx += 1;
+                } else if cols[idx].ends_with("-var") || cols[idx].ends_with(".var") {
+                    return Err(format!(
+                        "Unexpected unpaired variance column '{}' in JGI abundance file {}",
+                        cols[idx],
+                        path.display()
+                    ));
                 } else {
                     mean_cols.push(idx);
                     idx += 1;
                 }
             }
             if mean_cols.is_empty() {
-                mean_cols.push(2);
+                return Err(format!(
+                    "No per-sample abundance columns found in JGI file {}",
+                    path.display()
+                ));
             }
         }
     } else {
         first_is_data = cols[1].parse::<f32>().is_ok();
-        let start_col = if !first_is_data && cols.len() >= 3 && cols[1].eq_ignore_ascii_case("length") {
+        let start_col = if !first_is_data
+            && (cols[1].eq_ignore_ascii_case("length")
+                || cols[1].eq_ignore_ascii_case("contigLen"))
+        {
+            if cols.len() < 3 {
+                return Err(format!(
+                    "Abundance file {} has metadata header without any depth columns",
+                    path.display()
+                ));
+            }
             2
         } else {
             1
@@ -205,31 +247,44 @@ fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
     let max_col = *mean_cols.iter().max().unwrap();
 
     let mut rows: HashMap<String, Vec<f32>> = HashMap::new();
-    let mut parse_line = |trimmed: &str| {
+    let mut parse_line = |trimmed: &str, line_no: usize| -> Result<(), String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            return;
+            return Ok(());
         }
         let parts = split_ws_or_tab(trimmed);
         if parts.len() <= max_col {
-            return;
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                max_col + 1
+            ));
         }
         let cname = parts[0];
         if cname.is_empty() {
-            return;
+            return Ok(());
         }
         let mut vals = Vec::with_capacity(n_samples);
         for &c in &mean_cols {
-            let v = parts[c].parse::<f32>().unwrap_or(0.0);
-            vals.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
+            let label = if first_is_data {
+                format!("col_{}", c + 1)
+            } else {
+                cols[c].to_string()
+            };
+            let v = parse_finite_f32(parts[c], path, line_no, &label)?;
+            vals.push(v.max(0.0));
         }
         rows.insert(cname.to_string(), vals);
+        Ok(())
     };
 
     if first_is_data {
-        parse_line(first_trimmed);
+        parse_line(first_trimmed, first_line_no)?;
     }
 
     let mut line = String::new();
+    let mut line_no = first_line_no;
     loop {
         line.clear();
         let n = reader
@@ -238,7 +293,8 @@ fn read_single_depth_file(path: &Path) -> Result<SingleDepthTable, String> {
         if n == 0 {
             break;
         }
-        parse_line(line.trim_end_matches(&['\r', '\n'][..]));
+        line_no += 1;
+        parse_line(line.trim_end_matches(&['\r', '\n'][..]), line_no)?;
     }
 
     Ok(SingleDepthTable { n_samples, rows })
@@ -488,6 +544,7 @@ pub fn load_features_tsv(
     let mut mean_depth = Vec::new();
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let n = reader
@@ -496,15 +553,29 @@ pub fn load_features_tsv(
         if n == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
         }
         let parts: Vec<&str> = trimmed.split('\t').collect();
         if parts.len() < cols.len() {
-            continue;
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                cols.len()
+            ));
         }
-        let length = parts[1].parse::<usize>().unwrap_or(0);
+        let length = parts[1].parse::<usize>().map_err(|_| {
+            format!(
+                "Invalid contig length '{}' at {}:{}",
+                parts[1],
+                path.display(),
+                line_no
+            )
+        })?;
         if length < min_contig_len {
             continue;
         }
@@ -513,13 +584,18 @@ pub fn load_features_tsv(
         let mut any_neg = false;
         let mut sum_pos = 0.0f64;
         for (k, &ci) in tnf_cols.iter().enumerate() {
-            let v = parts[ci].parse::<f32>().unwrap_or(0.0);
-            let v = if v.is_finite() { v } else { 0.0 };
+            let v = parse_finite_f32(parts[ci], path, line_no, cols[ci])?;
             if v < 0.0 {
                 any_neg = true;
             }
             raw_tnf[k] = v;
             sum_pos += v as f64;
+        }
+
+        let mut row_depths = Vec::with_capacity(n_samples);
+        for &ci in &d_cols {
+            let v = parse_finite_f32(parts[ci], path, line_no, cols[ci])?;
+            row_depths.push(v.max(0.0));
         }
 
         let freqs = if any_neg {
@@ -546,9 +622,7 @@ pub fn load_features_tsv(
 
         if n_samples > 0 {
             let mut sum_d = 0.0f64;
-            for &ci in &d_cols {
-                let v = parts[ci].parse::<f32>().unwrap_or(0.0);
-                let v = if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+            for v in row_depths {
                 depths.push(v);
                 log_depths.push(log1p_depth(v));
                 sum_d += v as f64;
@@ -953,11 +1027,18 @@ pub fn write_bin_fastas(
 
     let mut contig_to_bin: HashMap<&str, usize> = HashMap::new();
     let mut active_bins: HashSet<usize> = HashSet::new();
+    let mut expected_per_bin: HashMap<usize, usize> = HashMap::new();
     for (i, &opt_b) in assignments.iter().enumerate() {
         if let Some(b) = opt_b {
             if b < n_bins {
-                contig_to_bin.insert(dataset.names[i].as_str(), b);
+                if contig_to_bin.insert(dataset.names[i].as_str(), b).is_some() {
+                    return Err(format!(
+                        "Duplicate assigned contig ID '{}' in dataset; refusing ambiguous FASTA export",
+                        dataset.names[i]
+                    ));
+                }
                 active_bins.insert(b);
+                *expected_per_bin.entry(b).or_insert(0) += 1;
             }
         }
     }
@@ -965,39 +1046,13 @@ pub fn write_bin_fastas(
         return Ok(());
     }
 
-    let mut sorted_bins: Vec<usize> = active_bins.into_iter().collect();
-    sorted_bins.sort_unstable();
-
-    for &b in &sorted_bins {
-        if let Some(parent) = out_paths[b].parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("Failed to create bin FASTA dir {}: {}", parent.display(), e)
-                })?;
-            }
-        }
-    }
-
-    // Batch open file handles (max 128 at once) to avoid EMFILE on 500+ bin assemblies.
-    const MAX_OPEN_FILES: usize = 128;
-    for chunk in sorted_bins.chunks(MAX_OPEN_FILES) {
-        let mut writers: HashMap<usize, BufWriter<File>> = HashMap::with_capacity(chunk.len());
-        for &b in chunk {
-            let f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&out_paths[b])
-                .map_err(|e| format!("Failed to create {}: {}", out_paths[b].display(), e))?;
-            writers.insert(b, BufWriter::with_capacity(64 * 1024, f));
-        }
-
+    // Pass 1: validate complete, unambiguous 1-to-1 FASTA coverage before creating or truncating outputs.
+    {
         let raw = open_maybe_gzip(fasta_path)
             .map_err(|e| format!("Failed to open FASTA {}: {}", fasta_path.display(), e))?;
         let mut reader = BufReader::with_capacity(1 << 20, raw);
         let mut line = Vec::with_capacity(4096);
-        let mut active_bin: Option<usize> = None;
-
+        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(contig_to_bin.len());
         loop {
             line.clear();
             let n = reader
@@ -1013,23 +1068,187 @@ pub fn write_bin_fastas(
                     .next()
                     .unwrap_or(b"");
                 let id_str = String::from_utf8_lossy(id_bytes);
+                if let Some((&key, _)) = contig_to_bin.get_key_value(id_str.as_ref()) {
+                    let c = seen.entry(key).or_insert(0);
+                    *c += 1;
+                    if *c > 1 {
+                        return Err(format!(
+                            "Duplicate contig ID '{}' encountered in FASTA {}; refusing ambiguous bin FASTA export",
+                            key,
+                            fasta_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if seen.len() != contig_to_bin.len() {
+            let mut missing: Vec<&str> = contig_to_bin
+                .keys()
+                .copied()
+                .filter(|k| !seen.contains_key(k))
+                .collect();
+            missing.sort_unstable();
+            let sample = missing.first().copied().unwrap_or("");
+            return Err(format!(
+                "FASTA {} is missing {} of {} assigned contig(s) (first missing: '{}'); refusing to publish incomplete bin files",
+                fasta_path.display(),
+                missing.len(),
+                contig_to_bin.len(),
+                sample
+            ));
+        }
+    }
+
+    let mut sorted_bins: Vec<usize> = active_bins.into_iter().collect();
+    sorted_bins.sort_unstable();
+
+    for &b in &sorted_bins {
+        if let Some(parent) = out_paths[b].parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed to create bin FASTA dir {}: {}", parent.display(), e)
+                })?;
+            }
+        }
+    }
+
+    let stage_tag = format!(
+        ".tmp_maxbin_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+
+    // Stage all bin FASTA files first (batched to avoid EMFILE), then atomically rename into place.
+    let mut staged_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(sorted_bins.len());
+    const MAX_OPEN_FILES: usize = 128;
+    for chunk in sorted_bins.chunks(MAX_OPEN_FILES) {
+        let mut writers: HashMap<usize, (PathBuf, BufWriter<File>)> =
+            HashMap::with_capacity(chunk.len());
+        let mut emitted_chunk = 0usize;
+        let expected_chunk: usize = chunk.iter().map(|b| expected_per_bin[b]).sum();
+
+        for &b in chunk {
+            let final_p = &out_paths[b];
+            let tmp_name = format!(
+                "{}_{}",
+                stage_tag,
+                final_p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("bin_{}.fa", b))
+            );
+            let tmp_p = match final_p.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+                _ => PathBuf::from(tmp_name),
+            };
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_p)
+                .map_err(|e| {
+                    for (_, (p, _)) in &writers {
+                        let _ = fs::remove_file(p);
+                    }
+                    for (p, _) in &staged_pairs {
+                        let _ = fs::remove_file(p);
+                    }
+                    format!("Failed to create {}: {}", tmp_p.display(), e)
+                })?;
+            writers.insert(b, (tmp_p, BufWriter::with_capacity(64 * 1024, f)));
+        }
+
+        let cleanup_all =
+            |ws: &HashMap<usize, (PathBuf, BufWriter<File>)>, staged: &[(PathBuf, PathBuf)]| {
+                for (_, (p, _)) in ws {
+                    let _ = fs::remove_file(p);
+                }
+                for (p, _) in staged {
+                    let _ = fs::remove_file(p);
+                }
+            };
+
+        let raw = match open_maybe_gzip(fasta_path) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_all(&writers, &staged_pairs);
+                return Err(format!("Failed to open FASTA {}: {}", fasta_path.display(), e));
+            }
+        };
+        let mut reader = BufReader::with_capacity(1 << 20, raw);
+        let mut line = Vec::with_capacity(4096);
+        let mut active_bin: Option<usize> = None;
+
+        loop {
+            line.clear();
+            let n = match reader.read_until(b'\n', &mut line) {
+                Ok(n) => n,
+                Err(e) => {
+                    cleanup_all(&writers, &staged_pairs);
+                    return Err(format!("Error reading FASTA {}: {}", fasta_path.display(), e));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            if line.starts_with(b">") {
+                let trimmed = trim_ascii(&line[1..]);
+                let id_bytes = trimmed
+                    .split(|&b| b == b' ' || b == b'\t')
+                    .next()
+                    .unwrap_or(b"");
+                let id_str = String::from_utf8_lossy(id_bytes);
                 active_bin = contig_to_bin
                     .get(id_str.as_ref())
                     .copied()
                     .filter(|b| writers.contains_key(b));
+                if active_bin.is_some() {
+                    emitted_chunk += 1;
+                }
             }
             if let Some(b) = active_bin {
-                if let Some(w) = writers.get_mut(&b) {
-                    w.write_all(&line)
-                        .map_err(|e| format!("Failed writing bin FASTA: {}", e))?;
+                if let Some((_, w)) = writers.get_mut(&b) {
+                    if let Err(e) = w.write_all(&line) {
+                        cleanup_all(&writers, &staged_pairs);
+                        return Err(format!("Failed writing bin FASTA: {}", e));
+                    }
                 }
             }
         }
 
-        for (_, mut w) in writers {
-            w.flush()
-                .map_err(|e| format!("Failed flushing bin FASTA: {}", e))?;
+        if emitted_chunk != expected_chunk {
+            cleanup_all(&writers, &staged_pairs);
+            return Err(format!(
+                "FASTA export count mismatch: emitted {} records for {} assigned contigs",
+                emitted_chunk, expected_chunk
+            ));
         }
+
+        for (b, (tmp_p, mut w)) in writers {
+            if let Err(e) = w.flush() {
+                let _ = fs::remove_file(&tmp_p);
+                for (p, _) in &staged_pairs {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(format!("Failed flushing bin FASTA: {}", e));
+            }
+            drop(w);
+            staged_pairs.push((tmp_p, out_paths[b].clone()));
+        }
+    }
+
+    for (tmp_p, final_p) in staged_pairs {
+        fs::rename(&tmp_p, &final_p).map_err(|e| {
+            format!(
+                "Failed publishing bin FASTA {} -> {}: {}",
+                tmp_p.display(),
+                final_p.display(),
+                e
+            )
+        })?;
     }
 
     Ok(())

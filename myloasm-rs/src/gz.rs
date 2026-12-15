@@ -63,6 +63,18 @@ impl Read for GzReader {
             };
             return Err(io::Error::new(io::ErrorKind::Other, msg));
         }
+        if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    format!("truncated or corrupt gzip stream (zlib err {errnum})")
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+            }
+        }
         Ok(n as usize)
     }
 }

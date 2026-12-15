@@ -568,6 +568,21 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
             &header,
         )?)
     };
+    let mut unsel_sink = if cfg.count_only {
+        None
+    } else {
+        match cfg.unselected.as_deref() {
+            Some(p) => Some(RecordSink::open(
+                Some(p),
+                cfg.bam_out,
+                cfg.with_header,
+                cfg.compress_level,
+                cfg.threads,
+                &header,
+            )?),
+            None => None,
+        }
+    };
 
     let mut scratch = Vec::with_capacity(4096);
     for (tid, beg, end) in regions {
@@ -597,6 +612,8 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
                     } else if let Some(s) = sink.as_mut() {
                         s.write_record(rec, &header)?;
                     }
+                } else if let Some(u) = unsel_sink.as_mut() {
+                    u.write_record(rec, &header)?;
                 }
             }
             continue;
@@ -629,6 +646,8 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
                     } else if let Some(s) = sink.as_mut() {
                         s.write_record(rec, &header)?;
                     }
+                } else if let Some(u) = unsel_sink.as_mut() {
+                    u.write_record(rec, &header)?;
                 }
             }
         }
@@ -641,8 +660,13 @@ fn run_view_indexed(cfg: &ViewConfig, bam_path: &Path, bai_path: &Path) -> io::R
         };
         writeln!(out, "{}", count)?;
         out.flush()?;
-    } else if let Some(s) = sink {
-        s.finish()?;
+    } else {
+        if let Some(s) = sink {
+            s.finish()?;
+        }
+        if let Some(u) = unsel_sink {
+            u.finish()?;
+        }
     }
     Ok(())
 }

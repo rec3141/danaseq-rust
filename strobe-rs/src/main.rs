@@ -1,12 +1,11 @@
 //! CLI entry point for `strobe-rs` (`index` and `map` subcommands, plus Strobealign-compatible flags).
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
 use strobe_rs::align::AlignConfig;
-use strobe_rs::gz::open_writer;
+use strobe_rs::gz::{open_writer, validate_no_path_collisions};
 use strobe_rs::index::StrobeIndex;
 use strobe_rs::mapper::{estimate_read_len_for_input, run_mapping, MapConfig, ReadInput};
 use strobe_rs::sam::ReadGroup;
@@ -155,10 +154,18 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if positional.len() > 1 {
+        return Err(format!(
+            "index expects exactly 1 positional <ref.fasta> argument, got {}",
+            positional.len()
+        ));
+    }
     let ref_path = positional
         .first()
         .ok_or_else(|| "missing <ref.fasta> argument".to_string())?;
     let out_path = output.unwrap_or_else(|| format!("{}.stridx", ref_path));
+    validate_no_path_collisions(&[ref_path.as_str()], &[out_path.as_str()])
+        .map_err(|e| e.to_string())?;
 
     let mut params = StrobeParams::from_read_len(read_len);
     if let Some(k) = k_opt {
@@ -263,23 +270,23 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
             }
             "-A" => {
                 i += 1;
-                cfg.align.match_score = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.match_score = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-B" => {
                 i += 1;
-                cfg.align.mismatch_pen = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.mismatch_pen = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-O" => {
                 i += 1;
-                cfg.align.gap_open = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.gap_open = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-E" => {
                 i += 1;
-                cfg.align.gap_ext = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.gap_ext = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-L" => {
                 i += 1;
-                cfg.align.clip_pen = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.clip_pen = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-M" | "--max-seed-occ" => {
                 i += 1;
@@ -287,7 +294,7 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
             }
             "--min-score" => {
                 i += 1;
-                cfg.align.min_score = parse_usize(&next_arg(args, i, a)?, a)? as i32;
+                cfg.align.min_score = parse_nonneg_i32(&next_arg(args, i, a)?, a)?;
             }
             "-r" | "--read-len" => {
                 i += 1;
@@ -343,6 +350,18 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
     let ref_or_idx = positional
         .first()
         .ok_or_else(|| "missing <ref.stridx|ref.fasta> argument".to_string())?;
+    let pos_queries = &positional[1..];
+
+    let has_flag_inputs = r1_opt.is_some() || r2_opt.is_some();
+    if has_flag_inputs && !pos_queries.is_empty() {
+        return Err("cannot combine positional query arguments with -1/-2".to_string());
+    }
+    if r2_opt.is_some() && r1_opt.is_none() {
+        return Err("-2 requires -1".to_string());
+    }
+    if r1_opt.is_some() && r2_opt.is_some() && interleaved {
+        return Err("cannot combine --interleaved with both -1 and -2".to_string());
+    }
 
     let read_input = if let Some(r1) = r1_opt {
         if let Some(r2) = r2_opt {
@@ -352,17 +371,38 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
         } else {
             ReadInput::SingleEnd(r1)
         }
-    } else if positional.len() == 2 {
-        if interleaved {
-            ReadInput::Interleaved(positional[1].clone())
-        } else {
-            ReadInput::SingleEnd(positional[1].clone())
+    } else if interleaved {
+        if pos_queries.len() != 1 {
+            return Err(format!(
+                "--interleaved expects exactly 1 query file, got {}",
+                pos_queries.len()
+            ));
         }
-    } else if positional.len() >= 3 {
-        ReadInput::PairedEnd(positional[1].clone(), positional[2].clone())
+        ReadInput::Interleaved(pos_queries[0].clone())
     } else {
-        return Err("missing read FASTQ file argument(s)".to_string());
+        match pos_queries.len() {
+            1 => ReadInput::SingleEnd(pos_queries[0].clone()),
+            2 => ReadInput::PairedEnd(pos_queries[0].clone(), pos_queries[1].clone()),
+            0 => return Err("missing read FASTQ file argument(s)".to_string()),
+            n => return Err(format!("expected 1 or 2 query files, got {}", n)),
+        }
     };
+
+    // Preflight all input paths against the output destination before opening or truncating files.
+    let mut input_paths: Vec<String> = vec![ref_or_idx.clone()];
+    if let Some(ref idx_p) = explicit_idx {
+        input_paths.push(idx_p.clone());
+    } else if use_index {
+        input_paths.push(format!("{}.stridx", ref_or_idx));
+    }
+    match &read_input {
+        ReadInput::SingleEnd(p) | ReadInput::Interleaved(p) => input_paths.push(p.clone()),
+        ReadInput::PairedEnd(p1, p2) => {
+            input_paths.push(p1.clone());
+            input_paths.push(p2.clone());
+        }
+    }
+    validate_no_path_collisions(&input_paths, &[&output]).map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();
     let load_seqs = !cfg.aemb;
@@ -416,7 +456,9 @@ fn cmd_map(args: &[String], cmdline: &str) -> Result<(), String> {
     let mut writer = open_writer(&output).map_err(|e| format!("failed to open {}: {}", output, e))?;
     let stats = run_mapping(&index, &read_input, &cfg, &mut writer)
         .map_err(|e| format!("mapping error: {}", e))?;
-    writer.flush().map_err(|e| format!("flush error: {}", e))?;
+    writer
+        .finish()
+        .map_err(|e| format!("close/flush error: {}", e))?;
 
     let t_map = t_map0.elapsed().as_secs_f64();
     let rate = if t_map > 0.0 {
@@ -455,4 +497,22 @@ fn next_arg(args: &[String], idx: usize, flag: &str) -> Result<String, String> {
 fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
     val.parse::<usize>()
         .map_err(|_| format!("invalid integer for {}: {}", flag, val))
+}
+
+fn parse_nonneg_i32(val: &str, flag: &str) -> Result<i32, String> {
+    let parsed = val.parse::<i32>().map_err(|_| {
+        format!(
+            "invalid integer for {} (expected 0..={}): {}",
+            flag,
+            i32::MAX,
+            val
+        )
+    })?;
+    if parsed < 0 {
+        return Err(format!(
+            "invalid integer for {} (must be non-negative): {}",
+            flag, val
+        ));
+    }
+    Ok(parsed)
 }

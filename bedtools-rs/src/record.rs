@@ -679,6 +679,36 @@ pub fn fraction_passes(
     }
 }
 
+/// Evaluates minimum overlap fraction constraints (`-f`, `-F`, `-r`, `-e`) using the widened
+/// `effective_span` for zero-length features, keeping filter decisions consistent across commands.
+#[inline]
+pub fn overlap_fraction_passes(
+    a_s: u64,
+    a_e: u64,
+    b_s: u64,
+    b_e: u64,
+    min_f_a: Option<f64>,
+    min_f_b: Option<f64>,
+    reciprocal: bool,
+    either: bool,
+) -> bool {
+    if min_f_a.is_none() && min_f_b.is_none() {
+        return true;
+    }
+    let (ea_s, ea_e) = effective_span(a_s, a_e);
+    let (eb_s, eb_e) = effective_span(b_s, b_e);
+    let eff_ov = ea_e.min(eb_e).saturating_sub(ea_s.max(eb_s));
+    fraction_passes(
+        ea_e.saturating_sub(ea_s),
+        eb_e.saturating_sub(eb_s),
+        eff_ov,
+        min_f_a,
+        min_f_b,
+        reciprocal,
+        either,
+    )
+}
+
 /// Per-chromosome sorted interval index with prefix `max_end` for O(log N + k) range queries.
 pub struct ChromIndex {
     /// Sorted record indices into `FeatureTable::records`.

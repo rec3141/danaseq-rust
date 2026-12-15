@@ -108,8 +108,13 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
 }
 
 fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
-    val.parse::<f64>()
-        .map_err(|_| format!("Invalid float for {}: '{}'", flag, val))
+    let parsed = val
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid float for {}: '{}'", flag, val))?;
+    if !parsed.is_finite() {
+        return Err(format!("{} must be finite, got '{}'", flag, val));
+    }
+    Ok(parsed)
 }
 
 fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
@@ -505,6 +510,18 @@ fn run_derep_cli(args: &[String]) -> Result<(), String> {
         return Err("Missing required --quality argument".to_string());
     }
     let out_tsv = out_tsv.ok_or_else(|| "Missing required -o / --output argument".to_string())?;
+
+    if let Some(ref rdir) = reps_dir {
+        for bdir in &bins_dirs {
+            if derep::paths_refer_to_same_entry(bdir, rdir) {
+                return Err(format!(
+                    "--reps-dir '{}' refers to the same directory as --bins-dir '{}'; refusing to overwrite input directory",
+                    rdir.display(),
+                    bdir.display()
+                ));
+            }
+        }
+    }
 
     let t0 = Instant::now();
     let files = discover_bin_fastas(&bins_dirs)?;

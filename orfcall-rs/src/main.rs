@@ -1,8 +1,9 @@
 //! CLI entry point for `orfcall-rs`.
 
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
@@ -146,9 +147,23 @@ fn parse_args() -> Result<Cli, String> {
             "-q" | "--quiet" => {
                 quiet = true;
             }
-            // Accept Prodigal-style `-p meta` / `-f gff` flags gracefully for drop-in use.
-            "-p" | "-f" => {
-                let _ = next_val(&mut i, arg)?;
+            "-p" => {
+                let v = next_val(&mut i, arg)?;
+                if !matches!(v.as_str(), "meta" | "anon") {
+                    return Err(format!(
+                        "unsupported procedure '-p {}' (only 'meta'/'anon' is supported)",
+                        v
+                    ));
+                }
+            }
+            "-f" => {
+                let v = next_val(&mut i, arg)?;
+                if !matches!(v.as_str(), "gff" | "gff3") {
+                    return Err(format!(
+                        "unsupported output format '-f {}' (only 'gff'/'gff3' is supported)",
+                        v
+                    ));
+                }
             }
             other => {
                 return Err(format!("unrecognized argument '{}'", other));
@@ -174,6 +189,149 @@ fn parse_args() -> Result<Cli, String> {
     })
 }
 
+#[derive(Debug, Clone)]
+struct PathIdentity {
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+    resolved: Option<PathBuf>,
+}
+
+impl PathIdentity {
+    fn from_path(path_str: &str) -> Self {
+        let p = Path::new(path_str);
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+        };
+        let resolved = resolve_path_identity(p);
+        Self {
+            #[cfg(unix)]
+            dev_ino,
+            resolved,
+        }
+    }
+
+    fn aliases(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if let (Some(a), Some(b)) = (self.dev_ino, other.dev_ino) {
+            if a == b {
+                return true;
+            }
+        }
+        if let (Some(ref a), Some(ref b)) = (&self.resolved, &other.resolved) {
+            if a == b {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Resolves symlinks (including dangling symlinks) and parent directory aliases so
+/// direct, relative, and symlinked paths normalize to the same canonical target path.
+fn resolve_path_identity(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&cur).ok()?;
+                cur = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                };
+                if let Ok(c) = fs::canonicalize(&cur) {
+                    return Some(c);
+                }
+            }
+            _ => break,
+        }
+    }
+    // Canonicalize the deepest existing ancestor and re-append the non-existent tail.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = cur.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(probe) {
+            let mut out = c;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return Some(out);
+        }
+        let name = probe.file_name()?;
+        tail.push(name.to_os_string());
+        probe = probe.parent()?;
+    }
+}
+
+/// Rejects input/output and output/output path aliases before opening any output file.
+fn validate_path_collisions(cli: &Cli) -> io::Result<()> {
+    let input_id = if cli.input != "-" {
+        Some((cli.input.as_str(), PathIdentity::from_path(&cli.input)))
+    } else {
+        None
+    };
+
+    let outputs: Vec<(&str, &str)> = [
+        cli.out_faa.as_deref().map(|p| ("-a/--proteins", p)),
+        cli.out_fna.as_deref().map(|p| ("-d/--nucleotides", p)),
+        cli.out_gff.as_deref().map(|p| ("-o/--gff", p)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut seen_stdout: Option<&str> = None;
+    let mut seen_outputs: Vec<(&str, &str, PathIdentity)> = Vec::with_capacity(outputs.len());
+
+    for (flag, path) in outputs {
+        if path == "-" {
+            if let Some(prev_flag) = seen_stdout {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("output collision: {} and {} both target stdout ('-')", prev_flag, flag),
+                ));
+            }
+            seen_stdout = Some(flag);
+            continue;
+        }
+        let id = PathIdentity::from_path(path);
+        if let Some((in_path, ref in_id)) = input_id {
+            if id.aliases(in_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output collision: {} ('{}') aliases input file '{}'",
+                        flag, path, in_path
+                    ),
+                ));
+            }
+        }
+        for (prev_flag, prev_path, prev_id) in &seen_outputs {
+            if id.aliases(prev_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output collision: {} ('{}') aliases {} ('{}')",
+                        flag, path, prev_flag, prev_path
+                    ),
+                ));
+            }
+        }
+        seen_outputs.push((flag, path, id));
+    }
+
+    Ok(())
+}
+
 fn open_writer(path: &str) -> io::Result<Box<dyn Write>> {
     if path == "-" {
         Ok(Box::new(BufWriter::with_capacity(256 * 1024, io::stdout())))
@@ -185,6 +343,7 @@ fn open_writer(path: &str) -> io::Result<Box<dyn Write>> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_args().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    validate_path_collisions(&cli)?;
     let t0 = Instant::now();
 
     let reader = open_maybe_gz(&cli.input)?;

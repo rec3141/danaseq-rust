@@ -1400,6 +1400,7 @@ pub fn format_phylip_triangle<W: io::Write>(
     sketches: &[GenomeSketch],
     results: &[AniPairResult],
     as_distance: bool,
+    include_diagonal: bool,
 ) -> io::Result<()> {
     let n = sketches.len();
     let mut ani_mat = vec![vec![0.0f64; n]; n];
@@ -1414,7 +1415,8 @@ pub fn format_phylip_triangle<W: io::Write>(
     writeln!(writer, "{}", n)?;
     for i in 0..n {
         write!(writer, "{}", sketches[i].file_path)?;
-        for j in 0..i {
+        let col_end = if include_diagonal { i + 1 } else { i };
+        for j in 0..col_end {
             let val = if as_distance {
                 100.0 - ani_mat[i][j]
             } else {

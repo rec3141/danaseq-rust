@@ -1,14 +1,15 @@
 //! Multi-threaded `bbmerge` paired-end overlap merger and `ecco=t` overlap error corrector.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use crate::cli::{parse_bool, wants_fasta_output, IoConfig, ParsedArgs};
-use crate::io::{FastqRecord, PairReader, PairWriter, ReadUnit};
+use crate::io::{
+    create_output_file, validate_output_paths, FastqRecord, PairReader, PairWriter, ReadUnit,
+};
 use crate::kmer::COMPLEMENT_BYTE;
 use crate::qc::{find_best_overlap, revcomp_into, OverlapHit, OverlapParams};
 
@@ -172,17 +173,36 @@ pub fn run_bbmerge(args: &ParsedArgs) -> Result<(), String> {
     let t0 = Instant::now();
     let cfg = BbmergeConfig::from_args(args)?;
 
+    let input_paths: Vec<&str> = [cfg.io.in1.as_deref(), cfg.io.in2.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let output_paths: Vec<&str> = [
+        cfg.io.out1.as_deref(),
+        cfg.io.out2.as_deref(),
+        cfg.outu1.as_deref(),
+        cfg.outu2.as_deref(),
+        cfg.ihist_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    validate_output_paths(&input_paths, &output_paths, cfg.io.overwrite)
+        .map_err(|e| e.to_string())?;
+
     let mut reader = PairReader::open(&cfg.io, true).map_err(|e| e.to_string())?;
     let mut out_writer = PairWriter::open(
         cfg.io.out1.as_deref(),
         cfg.io.out2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
     let mut unmerged_writer = PairWriter::open(
         cfg.outu1.as_deref(),
         cfg.outu2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
 
@@ -303,13 +323,13 @@ pub fn run_bbmerge(args: &ParsedArgs) -> Result<(), String> {
         }
     }
 
-    out_writer.flush().map_err(|e| e.to_string())?;
-    unmerged_writer.flush().map_err(|e| e.to_string())?;
+    out_writer.finish().map_err(|e| e.to_string())?;
+    unmerged_writer.finish().map_err(|e| e.to_string())?;
     drop(out_writer);
     drop(unmerged_writer);
 
     if let Some(ref ihist_path) = ctx.cfg.ihist_path {
-        write_ihist(ihist_path, &total_stats).map_err(|e| e.to_string())?;
+        write_ihist(ihist_path, &total_stats, ctx.cfg.io.overwrite).map_err(|e| e.to_string())?;
     }
 
     let pct_joined = if total_stats.pairs_in == 0 {
@@ -584,8 +604,8 @@ pub fn error_correct_overlap(
     corrected
 }
 
-fn write_ihist(path: &str, stats: &MergeStats) -> io::Result<()> {
-    let f = File::create(path)?;
+fn write_ihist(path: &str, stats: &MergeStats, overwrite: bool) -> io::Result<()> {
+    let f = create_output_file(path, overwrite)?;
     let mut w = BufWriter::new(f);
 
     let total: u64 = stats.ihist.values().sum();

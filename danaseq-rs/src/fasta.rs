@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 /// Streams a FASTA file and writes only contigs with length `>= min_len` to `out_path`.
 /// Returns `(kept_contigs, kept_bp, total_contigs, total_bp)`.
@@ -156,83 +157,176 @@ pub fn read_contig2bin(path: &Path) -> Result<HashMap<String, String>, String> {
     Ok(map)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_path_follow(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let norm = normalize_lexical(&abs);
+    let mut cur = norm.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    normalize_lexical(&base)
+}
+
+fn canonical_entry_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => resolve_path_follow(parent).join(name),
+        _ => resolve_path_follow(&abs),
+    }
+}
+
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    let a_entry = canonical_entry_path(a);
+    let a_canon = resolve_path_follow(a);
+    let b_entry = canonical_entry_path(b);
+    let b_canon = resolve_path_follow(b);
+    if a_entry == b_entry || a_entry == b_canon || a_canon == b_canon || a_canon == b_entry {
+        return true;
+    }
+    let a_meta = fs::metadata(a).ok().map(|m| (m.dev(), m.ino()));
+    let b_meta = fs::metadata(b).ok().map(|m| (m.dev(), m.ino()));
+    if a_meta.is_some() && a_meta == b_meta {
+        return true;
+    }
+    let a_lmeta = fs::symlink_metadata(a).ok().map(|m| (m.dev(), m.ino()));
+    let b_lmeta = fs::symlink_metadata(b).ok().map(|m| (m.dev(), m.ino()));
+    if a_lmeta.is_some() && (a_lmeta == b_lmeta || a_lmeta == b_meta) {
+        return true;
+    }
+    if b_lmeta.is_some() && b_lmeta == a_meta {
+        return true;
+    }
+    false
+}
+
 /// Extracts per-bin FASTA files (`<bins_dir>/<bin_id>.fa`) from `fasta_path` + `c2b_path`.
 /// Returns `(num_bins_written, num_contigs_written, total_bp_written)`.
+#[cfg(test)]
 pub fn extract_bins_fasta(
     fasta_path: &Path,
     c2b_path: &Path,
     bins_dir: &Path,
 ) -> Result<(usize, usize, u64), String> {
+    extract_bins_fasta_protected(fasta_path, c2b_path, bins_dir, &[fasta_path, c2b_path])
+}
+
+/// Extracts per-bin FASTA files while preserving subdirectories, non-`.fa` sentinels,
+/// and every path listed in `protected_paths`.
+pub fn extract_bins_fasta_protected(
+    fasta_path: &Path,
+    c2b_path: &Path,
+    bins_dir: &Path,
+    protected_paths: &[&Path],
+) -> Result<(usize, usize, u64), String> {
     let c2b = read_contig2bin(c2b_path)?;
-    if bins_dir.exists() {
-        fs::remove_dir_all(bins_dir)
-            .map_err(|e| format!("failed to clean {}: {}", bins_dir.display(), e))?;
-    }
-    fs::create_dir_all(bins_dir)
-        .map_err(|e| format!("failed to create {}: {}", bins_dir.display(), e))?;
 
-    if c2b.is_empty() {
-        return Ok((0, 0, 0));
-    }
-
-    // Group contig sequences by bin on a single pass over the FASTA file.
+    // Group contig sequences by bin on a single pass over the FASTA file before touching bins_dir.
     let mut bin_seqs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let reader = BufReader::with_capacity(
-        1 << 18,
-        File::open(fasta_path)
-            .map_err(|e| format!("failed to open {}: {}", fasta_path.display(), e))?,
-    );
-
-    let mut cur_id: Option<String> = None;
-    let mut cur_bin: Option<String> = None;
-    let mut cur_seq = String::new();
     let mut n_contigs = 0usize;
     let mut total_bp = 0u64;
 
-    let flush = |id: Option<String>,
-                 bin: Option<String>,
-                 seq: &mut String,
-                 bins: &mut BTreeMap<String, Vec<(String, String)>>,
-                 n_contigs: &mut usize,
-                 total_bp: &mut u64| {
-        if let (Some(cid), Some(bid)) = (id, bin) {
-            *n_contigs += 1;
-            *total_bp += seq.len() as u64;
-            bins.entry(bid).or_default().push((cid, std::mem::take(seq)));
-        } else {
-            seq.clear();
-        }
-    };
+    if !c2b.is_empty() {
+        let reader = BufReader::with_capacity(
+            1 << 18,
+            File::open(fasta_path)
+                .map_err(|e| format!("failed to open {}: {}", fasta_path.display(), e))?,
+        );
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("read error in {}: {}", fasta_path.display(), e))?;
-        if let Some(rest) = line.strip_prefix('>') {
-            flush(
-                cur_id.take(),
-                cur_bin.take(),
-                &mut cur_seq,
-                &mut bin_seqs,
-                &mut n_contigs,
-                &mut total_bp,
-            );
-            let id = rest.trim().split_whitespace().next().unwrap_or("");
-            if let Some(bid) = c2b.get(id) {
-                cur_id = Some(id.to_string());
-                cur_bin = Some(bid.clone());
+        let mut cur_id: Option<String> = None;
+        let mut cur_bin: Option<String> = None;
+        let mut cur_seq = String::new();
+
+        let flush = |id: Option<String>,
+                     bin: Option<String>,
+                     seq: &mut String,
+                     bins: &mut BTreeMap<String, Vec<(String, String)>>,
+                     n_contigs: &mut usize,
+                     total_bp: &mut u64| {
+            if let (Some(cid), Some(bid)) = (id, bin) {
+                *n_contigs += 1;
+                *total_bp += seq.len() as u64;
+                bins.entry(bid).or_default().push((cid, std::mem::take(seq)));
+            } else {
+                seq.clear();
             }
-        } else if cur_bin.is_some() {
-            cur_seq.push_str(line.trim());
-        }
-    }
-    flush(
-        cur_id.take(),
-        cur_bin.take(),
-        &mut cur_seq,
-        &mut bin_seqs,
-        &mut n_contigs,
-        &mut total_bp,
-    );
+        };
 
+        for line_res in reader.lines() {
+            let line =
+                line_res.map_err(|e| format!("read error in {}: {}", fasta_path.display(), e))?;
+            if let Some(rest) = line.strip_prefix('>') {
+                flush(
+                    cur_id.take(),
+                    cur_bin.take(),
+                    &mut cur_seq,
+                    &mut bin_seqs,
+                    &mut n_contigs,
+                    &mut total_bp,
+                );
+                let id = rest.trim().split_whitespace().next().unwrap_or("");
+                if let Some(bid) = c2b.get(id) {
+                    cur_id = Some(id.to_string());
+                    cur_bin = Some(bid.clone());
+                }
+            } else if cur_bin.is_some() {
+                cur_seq.push_str(line.trim());
+            }
+        }
+        flush(
+            cur_id.take(),
+            cur_bin.take(),
+            &mut cur_seq,
+            &mut bin_seqs,
+            &mut n_contigs,
+            &mut total_bp,
+        );
+    }
+
+    // Validate planned per-bin output paths against protected inputs before mutating bins_dir.
+    let mut planned_outputs: Vec<(PathBuf, &Vec<(String, String)>)> =
+        Vec::with_capacity(bin_seqs.len());
     for (bid, entries) in &bin_seqs {
         let safe_name: String = bid
             .chars()
@@ -245,6 +339,49 @@ pub fn extract_bins_fasta(
             })
             .collect();
         let out_fa = bins_dir.join(format!("{}.fa", safe_name));
+        for prot in protected_paths {
+            if paths_collide(&out_fa, prot) {
+                return Err(format!(
+                    "refusing to overwrite protected input {} with bin FASTA {}",
+                    prot.display(),
+                    out_fa.display()
+                ));
+            }
+        }
+        planned_outputs.push((out_fa, entries));
+    }
+
+    fs::create_dir_all(bins_dir)
+        .map_err(|e| format!("failed to create {}: {}", bins_dir.display(), e))?;
+
+    // Remove only stale `.fa` bin files directly inside `bins_dir`, preserving subdirectories,
+    // non-`.fa` sentinels, and protected inputs.
+    if let Ok(entries) = fs::read_dir(bins_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_fa = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("fa"))
+                .unwrap_or(false);
+            if !is_fa {
+                continue;
+            }
+            let Ok(lmeta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if lmeta.is_dir() {
+                continue;
+            }
+            if protected_paths.iter().any(|prot| paths_collide(&p, prot)) {
+                continue;
+            }
+            fs::remove_file(&p)
+                .map_err(|e| format!("failed to remove stale bin file {}: {}", p.display(), e))?;
+        }
+    }
+
+    for (out_fa, entries) in planned_outputs {
         let mut w = BufWriter::with_capacity(
             1 << 16,
             File::create(&out_fa)

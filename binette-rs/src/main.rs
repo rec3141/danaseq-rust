@@ -177,9 +177,16 @@ fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
             }
             "--min-overlap-jaccard" => {
                 let v = next_val(&mut i, "--min-overlap-jaccard")?;
-                cfg.min_overlap_jaccard = v
+                let j = v
                     .parse::<f64>()
                     .map_err(|e| format!("Invalid --min-overlap-jaccard '{}': {}", v, e))?;
+                if !j.is_finite() || !(0.0..=1.0).contains(&j) {
+                    return Err(format!(
+                        "--min-overlap-jaccard must be finite and in [0.0, 1.0], got '{}'",
+                        v
+                    ));
+                }
+                cfg.min_overlap_jaccard = j;
             }
             "--min-consensus-frac" => {
                 let v = next_val(&mut i, "--min-consensus-frac")?;

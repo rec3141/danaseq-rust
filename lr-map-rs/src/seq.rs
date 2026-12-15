@@ -159,6 +159,13 @@ impl<R: BufRead> SeqReader<R> {
                         if first == b'>' || first == b'@' {
                             break self.line_buf.clone();
                         }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "malformed FASTA/FASTQ header: expected '@' or '>', got '{}'",
+                                first as char
+                            ),
+                        ));
                     }
                 }
             }
@@ -169,7 +176,7 @@ impl<R: BufRead> SeqReader<R> {
 
         if is_fastq {
             let mut seq = Vec::new();
-            let mut qual = Vec::new();
+            let mut seq_lines = 0usize;
             // Read sequence line(s) until '+'
             loop {
                 match self.read_trimmed_line()? {
@@ -184,18 +191,50 @@ impl<R: BufRead> SeqReader<R> {
                             break;
                         }
                         seq.extend_from_slice(&self.line_buf);
+                        seq_lines += 1;
                     }
                 }
             }
-            // Read quality line(s) matching seq length
-            while qual.len() < seq.len() {
-                match self.read_trimmed_line()? {
-                    None => break,
-                    Some(_) => qual.extend_from_slice(&self.line_buf),
+            // Read first quality line (a valid quality line may begin with '@').
+            let mut qual = Vec::with_capacity(seq.len());
+            match self.read_trimmed_line()? {
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("truncated FASTQ record for {} (missing quality)", name),
+                    ));
+                }
+                Some(_) => qual.extend_from_slice(&self.line_buf),
+            }
+            // Allow wrapped multi-line quality only when sequence was also multi-line wrapped.
+            if seq_lines > 1 {
+                while qual.len() < seq.len() {
+                    match self.read_trimmed_line()? {
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "truncated FASTQ quality shorter than sequence for {} (seq={}, qual={})",
+                                    name,
+                                    seq.len(),
+                                    qual.len()
+                                ),
+                            ));
+                        }
+                        Some(_) => qual.extend_from_slice(&self.line_buf),
+                    }
                 }
             }
             if qual.len() != seq.len() {
-                qual.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "FASTQ quality length ({}) does not match sequence length ({}) for {}",
+                        qual.len(),
+                        seq.len(),
+                        name
+                    ),
+                ));
             }
             Ok(Some(SeqRecord { name, seq, qual }))
         } else {

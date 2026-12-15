@@ -1122,4 +1122,43 @@ mod tests {
         // Untouched pass-through contig must remain in its active bin.
         assert_eq!(rows.get("short_untouched").map(String::as_str), Some("bin_untouched"));
     }
+
+    #[test]
+    fn test_noop_export_preserves_mixed_and_passthrough_only_bins() {
+        let model = make_marker_model_10();
+        let tnf_a = make_tnf_pattern(701, 0, 68);
+
+        let mut names = Vec::new();
+        let mut name_to_id = HashMap::new();
+        name_to_id.insert("long".to_string(), 0);
+        names.push("long".to_string());
+
+        let loaded = LoadedFeatures {
+            names,
+            name_to_id,
+            lengths: vec![13],
+            gc: vec![0.50],
+            tnf: tnf_a.to_vec(),
+            depths: vec![10.0],
+            n_samples: 1,
+        };
+        let cm = ContigMarkers::from_per_contig(1, vec![vec![]]);
+        let init_bins = vec![
+            ("long".to_string(), "A".to_string()),
+            ("short1".to_string(), "A".to_string()),
+            ("short2".to_string(), "B".to_string()),
+            ("short3".to_string(), "B".to_string()),
+        ];
+
+        let mut ws = Workspace::new(loaded, cm, model, vec![None], init_bins, 1);
+        let res = peel_contaminated_bins(&mut ws, 200_000, 15.0, 4, true, 1, 42);
+        assert_eq!(res.n_splits, 0);
+
+        let rows: HashMap<String, String> = ws.export_rows().into_iter().collect();
+        assert_eq!(rows.len(), 4, "expected lossless no-op export: {:?}", rows);
+        assert_eq!(rows.get("long").map(String::as_str), Some("A"));
+        assert_eq!(rows.get("short1").map(String::as_str), Some("A"));
+        assert_eq!(rows.get("short2").map(String::as_str), Some("B"));
+        assert_eq!(rows.get("short3").map(String::as_str), Some("B"));
+    }
 }

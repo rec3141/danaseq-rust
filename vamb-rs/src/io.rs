@@ -77,6 +77,28 @@ pub fn read_fasta(path: &Path, min_len: usize) -> Result<Vec<ContigRecord>, Stri
     Ok(records)
 }
 
+fn parse_finite_f32(tok: &str, path: &Path, line_no: usize, col_label: &str) -> Result<f32, String> {
+    let v = tok.parse::<f32>().map_err(|_| {
+        format!(
+            "Invalid float '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        )
+    })?;
+    if !v.is_finite() {
+        return Err(format!(
+            "Non-finite value '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(v)
+}
+
 /// Read a MetaBAT2 JGI depth table (`contigName contigLen totalAvgDepth s1 s1-var ...`)
 /// or a generic tab-separated depth table (`contig d1 d2 ...`).
 pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
@@ -94,25 +116,32 @@ pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
         return Err(format!("Depth file {} has fewer than 2 columns", path.display()));
     }
 
-    let is_jgi = cols.len() >= 3
-        && (cols[0].eq_ignore_ascii_case("contigName")
-            || cols[1].eq_ignore_ascii_case("contigLen")
-            || cols[2].eq_ignore_ascii_case("totalAvgDepth"));
+    let is_jgi_prefix = cols.len() >= 3
+        && cols[0].eq_ignore_ascii_case("contigName")
+        && cols[1].eq_ignore_ascii_case("contigLen")
+        && cols[2].eq_ignore_ascii_case("totalAvgDepth");
 
     let mut sample_col_indices = Vec::new();
     let mut sample_names = Vec::new();
-    if is_jgi {
-        // Pick per-sample depth columns (skip contigName, contigLen, totalAvgDepth, and *-var).
-        for (idx, &col) in cols.iter().enumerate().skip(3) {
-            if !col.ends_with("-var") && !col.ends_with(".var") {
-                sample_col_indices.push(idx);
-                sample_names.push(col.to_string());
-            }
-        }
-        // Fallback to totalAvgDepth when no per-sample columns exist.
-        if sample_col_indices.is_empty() {
+    if is_jgi_prefix {
+        if cols.len() == 3 {
+            // 3-column JGI summary: use aggregate totalAvgDepth only; never read contigLen as depth.
             sample_col_indices.push(2);
             sample_names.push(cols[2].to_string());
+        } else {
+            // Pick per-sample depth columns (skip contigName, contigLen, totalAvgDepth, and *-var).
+            for (idx, &col) in cols.iter().enumerate().skip(3) {
+                if !col.ends_with("-var") && !col.ends_with(".var") {
+                    sample_col_indices.push(idx);
+                    sample_names.push(col.to_string());
+                }
+            }
+            if sample_col_indices.is_empty() {
+                return Err(format!(
+                    "No per-sample depth columns found in JGI depth file {}",
+                    path.display()
+                ));
+            }
         }
     } else {
         // Check if first row is header or data (if col 1 parses as float, treat as headerless).
@@ -124,21 +153,34 @@ pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
             }
             let mut depths = HashMap::new();
             let mut vals = Vec::with_capacity(sample_col_indices.len());
-            for &idx in &sample_col_indices {
-                let v = cols[idx].parse::<f32>().unwrap_or(0.0);
-                vals.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+            for (si, &idx) in sample_col_indices.iter().enumerate() {
+                let v = parse_finite_f32(cols[idx], path, 1, &sample_names[si])?;
+                vals.push(v.max(0.0));
             }
             depths.insert(cols[0].to_string(), vals);
-            return read_depth_rows(&mut reader, &sample_col_indices, sample_names, depths);
+            return read_depth_rows(&mut reader, path, &sample_col_indices, sample_names, depths, 1);
         } else {
-            for (idx, &col) in cols.iter().enumerate().skip(1) {
+            let start_col = if cols[1].eq_ignore_ascii_case("length")
+                || cols[1].eq_ignore_ascii_case("contigLen")
+            {
+                if cols.len() < 3 {
+                    return Err(format!(
+                        "Depth file {} has metadata header without any depth columns",
+                        path.display()
+                    ));
+                }
+                2usize
+            } else {
+                1usize
+            };
+            for (idx, &col) in cols.iter().enumerate().skip(start_col) {
                 sample_col_indices.push(idx);
                 sample_names.push(col.to_string());
             }
         }
     }
 
-    read_depth_rows(&mut reader, &sample_col_indices, sample_names, HashMap::new())
+    read_depth_rows(&mut reader, path, &sample_col_indices, sample_names, HashMap::new(), 1)
 }
 
 /// Read a VAMB abundance TSV (`contigname\ts1\ts2...`).
@@ -166,9 +208,9 @@ pub fn read_abundance_tsv(path: &Path) -> Result<DepthTable, String> {
             sample_names.push(format!("s{}", idx - 1));
         }
         let mut vals = Vec::with_capacity(sample_col_indices.len());
-        for &idx in &sample_col_indices {
-            let v = cols[idx].parse::<f32>().unwrap_or(0.0);
-            vals.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        for (si, &idx) in sample_col_indices.iter().enumerate() {
+            let v = parse_finite_f32(cols[idx], path, 1, &sample_names[si])?;
+            vals.push(v.max(0.0));
         }
         depths.insert(cols[0].to_string(), vals);
     } else {
@@ -177,16 +219,19 @@ pub fn read_abundance_tsv(path: &Path) -> Result<DepthTable, String> {
             sample_names.push(col.to_string());
         }
     }
-    read_depth_rows(&mut reader, &sample_col_indices, sample_names, depths)
+    read_depth_rows(&mut reader, path, &sample_col_indices, sample_names, depths, 1)
 }
 
 fn read_depth_rows<R: BufRead>(
     reader: &mut R,
+    path: &Path,
     sample_col_indices: &[usize],
     sample_names: Vec<String>,
     mut depths: HashMap<String, Vec<f32>>,
+    mut line_no: usize,
 ) -> Result<DepthTable, String> {
     let n_samples = sample_col_indices.len();
+    let max_idx = sample_col_indices.iter().copied().max().unwrap_or(0);
     let mut line = String::new();
     loop {
         line.clear();
@@ -196,6 +241,7 @@ fn read_depth_rows<R: BufRead>(
         if n == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -204,13 +250,19 @@ fn read_depth_rows<R: BufRead>(
         if cols.is_empty() {
             continue;
         }
+        if cols.len() <= max_idx {
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                cols.len(),
+                max_idx + 1
+            ));
+        }
         let mut vals = Vec::with_capacity(n_samples);
-        for &idx in sample_col_indices {
-            let v = cols
-                .get(idx)
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.0);
-            vals.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        for (si, &idx) in sample_col_indices.iter().enumerate() {
+            let v = parse_finite_f32(cols[idx], path, line_no, &sample_names[si])?;
+            vals.push(v.max(0.0));
         }
         depths.insert(cols[0].to_string(), vals);
     }
@@ -265,6 +317,7 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
     let mut first_row_sum = 0.0f64;
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let bytes = reader
@@ -273,6 +326,7 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
         if bytes == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
@@ -282,15 +336,20 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
             Some(s) => s,
             None => continue,
         };
-        let clen: usize = match iter.next().and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => continue,
-        };
+        let len_tok = iter.next().ok_or_else(|| {
+            format!("Missing length column at {}:{}", path.display(), line_no)
+        })?;
+        let clen: usize = len_tok.parse().map_err(|_| {
+            format!(
+                "Invalid contig length '{}' at {}:{}",
+                len_tok,
+                path.display(),
+                line_no
+            )
+        })?;
         if clen < min_len {
             continue;
         }
-        // Depth columns appear consecutively right after length, followed by tnf columns.
-        // Fall back to indexed parsing only if column order differs.
         let mut row_d = Vec::with_capacity(n_samples);
         let mut row_t = Vec::with_capacity(tnf_dim);
         let mut col_idx = 2usize;
@@ -298,12 +357,11 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
         let mut t_pos = 0usize;
         for tok in iter {
             if d_pos < depth_cols.len() && col_idx == depth_cols[d_pos] {
-                let v = tok.parse::<f32>().unwrap_or(0.0);
-                row_d.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+                let v = parse_finite_f32(tok, path, line_no, cols[col_idx])?;
+                row_d.push(v.max(0.0));
                 d_pos += 1;
             } else if t_pos < tnf_cols.len() && col_idx == tnf_cols[t_pos] {
-                let v = tok.parse::<f32>().unwrap_or(0.0);
-                let vf = if v.is_finite() { v } else { 0.0 };
+                let vf = parse_finite_f32(tok, path, line_no, cols[col_idx])?;
                 if vf < 0.0 {
                     any_negative_tnf = true;
                 }
@@ -313,7 +371,15 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
             col_idx += 1;
         }
         if row_d.len() != n_samples || row_t.len() != tnf_dim {
-            continue;
+            return Err(format!(
+                "Too few columns at {}:{} (parsed {} depth and {} tnf values, expected {} and {})",
+                path.display(),
+                line_no,
+                row_d.len(),
+                row_t.len(),
+                n_samples,
+                tnf_dim
+            ));
         }
         if names.is_empty() {
             first_row_sum = row_t.iter().map(|&x| x as f64).sum();
@@ -472,24 +538,31 @@ pub fn write_contig2bin(path: &Path, assignments: &[(String, String)]) -> Result
     Ok(())
 }
 
-/// Write per-bin FASTA files (`<bin_id>.fa`) into `bins_dir`.
+/// Validate exact 1-to-1 FASTA coverage for all assigned contigs, stage per-bin FASTA files
+/// (`<bin_id>.fa`), and publish them atomically into `bins_dir`. Returns exact number of bin files written.
 pub fn write_bin_fastas(
     bins_dir: &Path,
     fasta_path: &Path,
     assignments: &[(String, String)],
 ) -> Result<usize, String> {
-    fs::create_dir_all(bins_dir)
-        .map_err(|e| format!("Failed to create bins dir {}: {}", bins_dir.display(), e))?;
-
     let mut contig_to_bin: HashMap<&str, &str> = HashMap::with_capacity(assignments.len());
     let mut bin_set: HashSet<&str> = HashSet::new();
     for (c, b) in assignments {
-        contig_to_bin.insert(c.as_str(), b.as_str());
+        if contig_to_bin.insert(c.as_str(), b.as_str()).is_some() {
+            return Err(format!(
+                "Duplicate assigned contig ID '{}' in assignments; refusing ambiguous FASTA export",
+                c
+            ));
+        }
         bin_set.insert(b.as_str());
     }
+    if contig_to_bin.is_empty() {
+        return Ok(0);
+    }
 
-    // Stream FASTA once and buffer per-bin sequences in memory before writing.
+    // Stream FASTA once, checking for duplicate or missing assigned IDs before touching outputs.
     let mut bin_seqs: HashMap<&str, Vec<(String, Vec<u8>)>> = HashMap::with_capacity(bin_set.len());
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(contig_to_bin.len());
     let file = File::open(fasta_path)
         .map_err(|e| format!("Failed to reopen FASTA {}: {}", fasta_path.display(), e))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -523,7 +596,16 @@ pub fn write_bin_fastas(
         if let Some(header) = trimmed.strip_prefix('>') {
             flush_rec(cur_name.take(), cur_bin.take(), &mut cur_seq, &mut bin_seqs);
             let id = header.split_whitespace().next().unwrap_or("");
-            if let Some(&b) = contig_to_bin.get(id) {
+            if let Some((&key, &b)) = contig_to_bin.get_key_value(id) {
+                let cnt = seen.entry(key).or_insert(0);
+                *cnt += 1;
+                if *cnt > 1 {
+                    return Err(format!(
+                        "Duplicate contig ID '{}' encountered in FASTA {}; refusing ambiguous bin FASTA export",
+                        key,
+                        fasta_path.display()
+                    ));
+                }
                 cur_name = Some(id.to_string());
                 cur_bin = Some(b);
             }
@@ -533,29 +615,97 @@ pub fn write_bin_fastas(
     }
     flush_rec(cur_name.take(), cur_bin.take(), &mut cur_seq, &mut bin_seqs);
 
-    let mut written = 0usize;
+    if seen.len() != contig_to_bin.len() {
+        let mut missing: Vec<&str> = contig_to_bin
+            .keys()
+            .copied()
+            .filter(|k| !seen.contains_key(k))
+            .collect();
+        missing.sort_unstable();
+        let sample = missing.first().copied().unwrap_or("");
+        return Err(format!(
+            "FASTA {} is missing {} of {} assigned contig(s) (first missing: '{}'); refusing to publish incomplete bin files",
+            fasta_path.display(),
+            missing.len(),
+            contig_to_bin.len(),
+            sample
+        ));
+    }
+
+    fs::create_dir_all(bins_dir)
+        .map_err(|e| format!("Failed to create bins dir {}: {}", bins_dir.display(), e))?;
+
+    let stage_tag = format!(
+        ".tmp_vamb_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+
+    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(bin_seqs.len());
     let mut bin_ids: Vec<&str> = bin_seqs.keys().copied().collect();
     bin_ids.sort_unstable();
     for bid in bin_ids {
-        let out_path = bins_dir.join(format!("{}.fa", bid));
-        let f = File::create(&out_path)
-            .map_err(|e| format!("Failed to create {}: {}", out_path.display(), e))?;
+        let final_path = bins_dir.join(format!("{}.fa", bid));
+        let tmp_path = bins_dir.join(format!("{}_{}.fa", stage_tag, bid));
+        let f = File::create(&tmp_path).map_err(|e| {
+            for (p, _) in &staged {
+                let _ = fs::remove_file(p);
+            }
+            format!("Failed to create {}: {}", tmp_path.display(), e)
+        })?;
         let mut w = BufWriter::with_capacity(256 * 1024, f);
         if let Some(recs) = bin_seqs.get(bid) {
             for (cname, seq) in recs {
-                writeln!(w, ">{}", cname)
-                    .map_err(|e| format!("Write error {}: {}", out_path.display(), e))?;
+                writeln!(w, ">{}", cname).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    for (p, _) in &staged {
+                        let _ = fs::remove_file(p);
+                    }
+                    format!("Write error {}: {}", tmp_path.display(), e)
+                })?;
                 for chunk in seq.chunks(80) {
-                    w.write_all(chunk)
-                        .map_err(|e| format!("Write error {}: {}", out_path.display(), e))?;
-                    w.write_all(b"\n")
-                        .map_err(|e| format!("Write error {}: {}", out_path.display(), e))?;
+                    w.write_all(chunk).map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        for (p, _) in &staged {
+                            let _ = fs::remove_file(p);
+                        }
+                        format!("Write error {}: {}", tmp_path.display(), e)
+                    })?;
+                    w.write_all(b"\n").map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        for (p, _) in &staged {
+                            let _ = fs::remove_file(p);
+                        }
+                        format!("Write error {}: {}", tmp_path.display(), e)
+                    })?;
                 }
             }
         }
-        w.flush()
-            .map_err(|e| format!("Flush error {}: {}", out_path.display(), e))?;
-        written += 1;
+        w.flush().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            for (p, _) in &staged {
+                let _ = fs::remove_file(p);
+            }
+            format!("Flush error {}: {}", tmp_path.display(), e)
+        })?;
+        drop(w);
+        staged.push((tmp_path, final_path));
+    }
+
+    let written = staged.len();
+    for (tmp_path, final_path) in staged {
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            format!(
+                "Failed publishing bin FASTA {} -> {}: {}",
+                tmp_path.display(),
+                final_path.display(),
+                e
+            )
+        })?;
     }
     Ok(written)
 }

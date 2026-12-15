@@ -59,15 +59,16 @@ pub fn read_fasta_reader<R: BufRead>(mut reader: R) -> io::Result<Vec<ProteinRec
                     cur_title.clear();
                 }
             }
-            let hdr = std::str::from_utf8(&line[1..])
-                .unwrap_or_default()
-                .trim();
-            let id = hdr
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or_default();
-            cur_id = id.to_string();
-            cur_title = hdr.to_string();
+            let raw_hdr = trim_ascii_whitespace(&line[1..]);
+            let (raw_id, _) = split_header_bytes(raw_hdr);
+            if raw_id.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FASTA record has empty sequence identifier",
+                ));
+            }
+            cur_id = String::from_utf8_lossy(raw_id).into_owned();
+            cur_title = sanitize_tabular_field(&String::from_utf8_lossy(raw_hdr));
             cur_seq.clear();
             in_record = true;
         } else if in_record {
@@ -98,4 +99,44 @@ fn trim_trailing_stop(seq: &mut Vec<u8>) {
     while seq.last() == Some(&23) {
         seq.pop();
     }
+}
+
+#[inline]
+fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
+fn split_header_bytes(hdr: &[u8]) -> (&[u8], &[u8]) {
+    match hdr.iter().position(|b| b.is_ascii_whitespace()) {
+        Some(pos) => (&hdr[..pos], &hdr[pos..]),
+        None => (hdr, b""),
+    }
+}
+
+/// Replaces tabular field/record delimiters (`\t`, `\r`, `\n`) with single spaces.
+pub fn sanitize_tabular_field(s: &str) -> String {
+    if !s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
 }

@@ -110,11 +110,14 @@ impl RawInflater {
         Ok(Self { strm })
     }
 
-    /// Inflates a raw DEFLATE slice into `dst`, appending exactly `expected_len` bytes when non-zero.
-    pub fn inflate_raw(&mut self, src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> io::Result<()> {
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
+    /// Inflates a raw DEFLATE slice into `dst`, verifying both uncompressed size and CRC32.
+    pub fn inflate_raw(
+        &mut self,
+        src: &[u8],
+        expected_len: usize,
+        expected_crc: u32,
+        dst: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::new(
@@ -158,12 +161,28 @@ impl RawInflater {
         }
 
         dst.truncate(start_len + written);
-        if expected_len != 0 && written != expected_len {
+        if written != expected_len {
+            dst.truncate(start_len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "BGZF inflated size mismatch: expected {}, got {}",
                     expected_len, written
+                ),
+            ));
+        }
+        let actual_crc = if written == 0 {
+            0u32
+        } else {
+            unsafe { crc32(0, dst[start_len..].as_ptr(), written as c_uint) as u32 }
+        };
+        if actual_crc != expected_crc {
+            dst.truncate(start_len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected {:#010x}, got {:#010x}",
+                    expected_crc, actual_crc
                 ),
             ));
         }
@@ -254,6 +273,7 @@ fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 /// A raw compressed BGZF block ready for raw-DEFLATE inflation.
 struct RawBgzfBlock {
     cdata: Vec<u8>,
+    crc32_val: u32,
     isize_val: usize,
 }
 
@@ -341,6 +361,12 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         ));
     }
 
+    let crc32_val = u32::from_le_bytes([
+        body[payload_end],
+        body[payload_end + 1],
+        body[payload_end + 2],
+        body[payload_end + 3],
+    ]);
     let isize_val = u32::from_le_bytes([
         body[payload_end + 4],
         body[payload_end + 5],
@@ -355,7 +381,11 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         body[payload_start..payload_end].to_vec()
     };
 
-    Ok(Some(RawBgzfBlock { cdata, isize_val }))
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        crc32_val,
+        isize_val,
+    }))
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
@@ -541,8 +571,12 @@ impl<R: Read> BgzfSeqReader<R> {
                     return Ok(false);
                 }
                 Some(block) => {
-                    self.inflater
-                        .inflate_raw(&block.cdata, block.isize_val, &mut self.buf)?;
+                    self.inflater.inflate_raw(
+                        &block.cdata,
+                        block.isize_val,
+                        block.crc32_val,
+                        &mut self.buf,
+                    )?;
                     if !self.buf.is_empty() {
                         return Ok(true);
                     }
@@ -610,7 +644,9 @@ impl BgzfParallelReader {
                     let mut out = Vec::with_capacity(total_out);
                     let mut err = None;
                     for b in &blocks {
-                        if let Err(e) = inflater.inflate_raw(&b.cdata, b.isize_val, &mut out) {
+                        if let Err(e) =
+                            inflater.inflate_raw(&b.cdata, b.isize_val, b.crc32_val, &mut out)
+                        {
                             err = Some(e);
                             break;
                         }
@@ -857,5 +893,75 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn bgzf_rejects_corrupt_crc_in_seq_and_parallel_paths() {
+        // Build a stored-DEFLATE BGZF block so mutating one payload byte keeps DEFLATE valid
+        // while breaking the trailer CRC32.
+        let payload = b"synthetic BAM payload bytes for CRC verification";
+        let len = payload.len() as u16;
+        let nlen = !len;
+        let mut cdata = Vec::with_capacity(5 + payload.len());
+        cdata.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        cdata.extend_from_slice(&len.to_le_bytes());
+        cdata.extend_from_slice(&nlen.to_le_bytes());
+        cdata.extend_from_slice(payload);
+
+        let crc = unsafe { crc32(0, payload.as_ptr(), payload.len() as c_uint) } as u32;
+        let isize_val = payload.len() as u32;
+        let bsize = (18 + cdata.len() + 8 - 1) as u16;
+
+        let mut valid_bgzf = Vec::new();
+        valid_bgzf.extend_from_slice(&[
+            0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 255, 6, 0, b'B', b'C', 2, 0,
+        ]);
+        valid_bgzf.extend_from_slice(&bsize.to_le_bytes());
+        let payload_offset = valid_bgzf.len() + 5;
+        valid_bgzf.extend_from_slice(&cdata);
+        valid_bgzf.extend_from_slice(&crc.to_le_bytes());
+        valid_bgzf.extend_from_slice(&isize_val.to_le_bytes());
+        write_bgzf_block(&[], &mut valid_bgzf).unwrap();
+
+        let mut corrupt_bgzf = valid_bgzf.clone();
+        corrupt_bgzf[payload_offset] ^= 0x04;
+
+        // Control succeeds in both sequential and parallel readers.
+        let mut seq_ok = BgzfSeqReader::new(Cursor::new(valid_bgzf.clone())).unwrap();
+        let mut out = Vec::new();
+        seq_ok.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ok_path = std::env::temp_dir().join(format!("covdepth_crc_ok_{}.bgz", ts));
+        let bad_path = std::env::temp_dir().join(format!("covdepth_crc_bad_{}.bgz", ts));
+        std::fs::write(&ok_path, &valid_bgzf).unwrap();
+        std::fs::write(&bad_path, &corrupt_bgzf).unwrap();
+
+        let mut par_ok = BgzfParallelReader::open(&ok_path, 4).unwrap();
+        let mut out_par = Vec::new();
+        par_ok.read_to_end(&mut out_par).unwrap();
+        assert_eq!(out_par, payload);
+
+        // Mutated payload must fail in both sequential and parallel readers.
+        let mut seq_bad = BgzfSeqReader::new(Cursor::new(corrupt_bgzf)).unwrap();
+        let mut out_bad = Vec::new();
+        let err_seq = seq_bad
+            .read_to_end(&mut out_bad)
+            .expect_err("corrupt BGZF CRC must fail in BgzfSeqReader");
+        assert_eq!(err_seq.kind(), io::ErrorKind::InvalidData);
+
+        let mut par_bad = BgzfParallelReader::open(&bad_path, 4).unwrap();
+        let mut out_par_bad = Vec::new();
+        let err_par = par_bad
+            .read_to_end(&mut out_par_bad)
+            .expect_err("corrupt BGZF CRC must fail in BgzfParallelReader");
+        assert_eq!(err_par.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_file(&ok_path);
+        let _ = std::fs::remove_file(&bad_path);
     }
 }

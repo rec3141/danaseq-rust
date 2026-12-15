@@ -113,7 +113,10 @@ impl<R: Read> Read for GzReader<R> {
         loop {
             if !self.refill()? {
                 self.eof = true;
-                return Ok(0);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated gzip stream: unexpected EOF before stream end",
+                ));
             }
             let avail_in = (self.in_len - self.in_pos) as c_uint;
             let avail_out = out.len().min(c_uint::MAX as usize) as c_uint;
@@ -180,5 +183,86 @@ pub fn open_maybe_gzip(path: &Path) -> io::Result<Box<dyn Read>> {
         )))
     } else {
         Ok(Box::new(BufReader::with_capacity(IO_BUF_SIZE, f2)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    extern "C" {
+        fn gzopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
+        fn gzwrite(file: *mut c_void, buf: *const c_void, len: c_uint) -> c_int;
+        fn gzclose(file: *mut c_void) -> c_int;
+    }
+
+    fn write_gzip_bytes(path: &Path, payload: &[u8]) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mode = CString::new("wb").unwrap();
+        let h = unsafe { gzopen(c_path.as_ptr(), mode.as_ptr()) };
+        assert!(!h.is_null());
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let chunk = (payload.len() - offset).min(i32::MAX as usize) as c_uint;
+            let n = unsafe { gzwrite(h, payload[offset..].as_ptr() as *const c_void, chunk) };
+            assert!(n > 0);
+            offset += n as usize;
+        }
+        assert_eq!(unsafe { gzclose(h) }, 0);
+    }
+
+    #[test]
+    fn test_gz_reader_rejects_truncated_and_missing_trailer() {
+        let dir = std::env::temp_dir().join(format!(
+            "maxbin_zlib_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b">c1\nACGTACGTACGT\n>c2\nTGCATGCATGCA\n".repeat(2048);
+        let intact = dir.join("intact.fa.gz");
+        write_gzip_bytes(&intact, &payload);
+        let raw_gz = std::fs::read(&intact).unwrap();
+        assert!(raw_gz.len() > 20);
+
+        // 1. Valid single-member gzip succeeds.
+        let mut out = Vec::new();
+        open_maybe_gzip(&intact).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+
+        // 2. Missing trailer (last 4 bytes removed) must return error.
+        let no_trailer = dir.join("no_trailer.fa.gz");
+        std::fs::write(&no_trailer, &raw_gz[..raw_gz.len() - 4]).unwrap();
+        out.clear();
+        assert!(open_maybe_gzip(&no_trailer).unwrap().read_to_end(&mut out).is_err());
+
+        // 3. Truncated payload (half bytes) must return error.
+        let half = dir.join("half.fa.gz");
+        std::fs::write(&half, &raw_gz[..raw_gz.len() / 2]).unwrap();
+        out.clear();
+        assert!(open_maybe_gzip(&half).unwrap().read_to_end(&mut out).is_err());
+
+        // 4. Valid two-member concatenated gzip succeeds; truncated second member fails.
+        let mut pair = Vec::with_capacity(raw_gz.len() * 2);
+        pair.extend_from_slice(&raw_gz);
+        pair.extend_from_slice(&raw_gz);
+        let valid_pair = dir.join("valid_pair.fa.gz");
+        std::fs::write(&valid_pair, &pair).unwrap();
+        out.clear();
+        open_maybe_gzip(&valid_pair).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), payload.len() * 2);
+
+        let broken_pair = dir.join("broken_pair.fa.gz");
+        std::fs::write(&broken_pair, &pair[..raw_gz.len() + raw_gz.len() / 2]).unwrap();
+        out.clear();
+        assert!(open_maybe_gzip(&broken_pair).unwrap().read_to_end(&mut out).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

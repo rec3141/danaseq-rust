@@ -14,7 +14,8 @@ use protalign_rs::marferret::{
     write_marferret_proteins,
 };
 use protalign_rs::search::{
-    default_outfmt_fields, format_outfmt6_line, search_queries, OutField, SearchOptions,
+    default_outfmt_fields, format_outfmt6_line, search_queries, validate_search_options, OutField,
+    SearchOptions,
 };
 use protalign_rs::seeds::{default_shapes, sensitive_shapes};
 
@@ -319,6 +320,8 @@ fn run_blastp(args: &[String]) -> io::Result<()> {
         }
         i += 1;
     }
+
+    validate_search_options(&opts)?;
 
     let db_path = db_path
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blastp requires --db <ref.pdbidx>"))?;

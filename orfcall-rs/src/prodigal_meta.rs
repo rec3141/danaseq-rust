@@ -13,8 +13,6 @@ use crate::fasta::{Contig, BASE_A, BASE_C, BASE_G, BASE_N, BASE_T};
 use crate::genetic_code::{GeneticCode, StartType};
 use crate::prodigal_models::{prodigal_meta_models, ProdigalModel};
 
-const MIN_GENE: i32 = 90;
-const MIN_EDGE_GENE: i32 = 60;
 const MAX_SAM_OVLP: i32 = 60;
 const MAX_OPP_OVLP: i32 = 200;
 const MAX_NODE_DIST: usize = 500;
@@ -271,18 +269,27 @@ fn prepare_sequence(contig: &Contig, do_mask: bool, sc: &mut ContigScratch) {
 
 /// Enumerate all candidate start/stop nodes on both strands for a translation table,
 /// sort in Prodigal's `(ndx ASC, strand DESC)` order, and precompute per-ORF GC content.
-fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScratch) {
+fn build_nodes(
+    slen: usize,
+    closed: bool,
+    trans_table: i32,
+    min_gene_bp: usize,
+    min_edge_gene_bp: usize,
+    sc: &mut ContigScratch,
+) {
     sc.nodes.clear();
     if slen < 3 {
         return;
     }
+    let min_gene = min_gene_bp.min(i32::MAX as usize) as i32;
+    let min_edge_gene = min_edge_gene_bp.min(i32::MAX as usize) as i32;
     let slen_i = slen as i32;
     let slmod = slen_i % 3;
 
     // Forward strand nodes.
     let mut last = [0i32; 3];
     let mut saw_start = [false; 3];
-    let mut min_dist = [MIN_EDGE_GENE; 3];
+    let mut min_dist = [min_edge_gene; 3];
     for i in 0..3i32 {
         let idx = ((i + slmod) % 3) as usize;
         last[idx] = slen_i + i;
@@ -309,7 +316,7 @@ fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScrat
                     ..Node::default()
                 });
             }
-            min_dist[fr] = MIN_GENE;
+            min_dist[fr] = min_gene;
             last[fr] = i;
             saw_start[fr] = false;
             continue;
@@ -340,7 +347,7 @@ fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScrat
             });
         } else if i <= 2
             && !closed
-            && (lpos - i) > MIN_EDGE_GENE
+            && (lpos - i) > min_edge_gene
             && !cross_mask(i, lpos, &sc.masks)
         {
             saw_start[fr] = true;
@@ -375,7 +382,7 @@ fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScrat
         let idx = ((i + slmod) % 3) as usize;
         last[idx] = slen_i + i;
         saw_start[i as usize] = false;
-        min_dist[i as usize] = MIN_EDGE_GENE;
+        min_dist[i as usize] = min_edge_gene;
         if !closed {
             while last[idx] + 2 > slen_i - 1 {
                 last[idx] -= 3;
@@ -399,7 +406,7 @@ fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScrat
                     ..Node::default()
                 });
             }
-            min_dist[fr] = MIN_GENE;
+            min_dist[fr] = min_gene;
             last[fr] = i;
             saw_start[fr] = false;
             continue;
@@ -430,7 +437,7 @@ fn build_nodes(slen: usize, closed: bool, trans_table: i32, sc: &mut ContigScrat
             });
         } else if i <= 2
             && !closed
-            && (lpos - i) > MIN_EDGE_GENE
+            && (lpos - i) > min_edge_gene
             && !cross_mask(slen_i - lpos - 1, slen_i - i - 1, &sc.masks)
         {
             saw_start[fr] = true;
@@ -1859,7 +1866,14 @@ fn call_contig_prodigal_meta_filtered(
             continue;
         }
         if model.trans_table != built_tt {
-            build_nodes(slen, cfg.closed_ends, model.trans_table, sc);
+            build_nodes(
+                slen,
+                cfg.closed_ends,
+                model.trans_table,
+                cfg.min_gene_bp,
+                cfg.min_edge_gene_bp,
+                sc,
+            );
             built_tt = model.trans_table;
         }
         if sc.nodes.is_empty() {

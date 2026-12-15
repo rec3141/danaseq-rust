@@ -174,9 +174,16 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 cfg.objective = ClusterObjective::from_str(&next_val(&mut i)?)?;
             }
             "--resolution" => {
-                cfg.resolution = next_val(&mut i)?
+                let raw = next_val(&mut i)?;
+                cfg.resolution = raw
                     .parse()
-                    .map_err(|_| "Invalid --resolution".to_string())?
+                    .map_err(|_| format!("Invalid --resolution '{}'", raw))?;
+                if !cfg.resolution.is_finite() || cfg.resolution <= 0.0 {
+                    return Err(format!(
+                        "--resolution must be a finite number > 0, got '{}'",
+                        raw
+                    ));
+                }
             }
             "--restarts" => {
                 cfg.restarts = next_val(&mut i)?
@@ -194,10 +201,27 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
     if cfg.fasta.is_none() && cfg.features_in.is_none() {
         return Err("Must provide either --fasta or --features".to_string());
     }
+    validate_output_options(&cfg)?;
     Ok(cfg)
 }
 
+fn validate_output_options(cfg: &Config) -> Result<(), String> {
+    if cfg.out_bins_dir.is_some() {
+        if cfg.features_in.is_some() {
+            return Err(
+                "--out-bins-dir is not supported in --features mode; use --fasta without --features to write per-bin FASTAs"
+                    .to_string(),
+            );
+        }
+        if cfg.fasta.is_none() {
+            return Err("--out-bins-dir requires --fasta input".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn run(cfg: &Config) -> Result<(), String> {
+    validate_output_options(cfg)?;
     let t0 = Instant::now();
 
     // Stage 1: Load inputs and extract canonical 136-dim TNF + depth features.
@@ -278,11 +302,30 @@ fn run(cfg: &Config) -> Result<(), String> {
         );
     }
 
+    if ds.x.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "Computed feature matrix contains non-finite values; refusing to emit assignments"
+                .to_string(),
+        );
+    }
+
     // Stage 2: Self-supervised contrastive MLP embedding.
     let t2 = Instant::now();
     let mut model = ContrastiveMlp::new(ds.feat_dim, cfg.seed);
     let final_loss = model.train(&ds, &marker_conflicts, cfg.epochs, cfg.seed, cfg.threads);
+    if !final_loss.is_finite() {
+        return Err(format!(
+            "Contrastive MLP training produced non-finite loss ({}); refusing to emit assignments",
+            final_loss
+        ));
+    }
     let emb = model.embed_all(&ds.x, ds.n_contigs, cfg.threads);
+    if emb.iter().any(|v| !v.is_finite()) {
+        return Err(
+            "Contrastive MLP produced non-finite embeddings; refusing to emit assignments"
+                .to_string(),
+        );
+    }
     let t_train = t2.elapsed().as_secs_f64();
     eprintln!(
         "[semibin-rs] Stage 2 contrastive MLP: {} epochs, final_loss={:.4}, emb={}x64 ({:.2}s)",
@@ -308,6 +351,12 @@ fn run(cfg: &Config) -> Result<(), String> {
         cfg.seed,
         cfg.threads,
     );
+    if !obj_score.is_finite() {
+        return Err(format!(
+            "Leiden clustering produced non-finite objective score ({}); refusing to emit assignments",
+            obj_score
+        ));
+    }
     let mut n_splits = 0usize;
     if let Some(ref m) = markers_opt {
         n_splits = recluster_with_markers(
@@ -367,14 +416,13 @@ fn run(cfg: &Config) -> Result<(), String> {
         bin_members.push((bin_id, members.clone()));
     }
 
-    write_contig2bin(&cfg.out, &assignments)?;
     if let Some(ref bin_dir) = cfg.out_bins_dir {
-        if let Some(ref contigs) = contigs_opt {
-            write_bin_fastas(bin_dir, contigs, &bin_members)?;
-        } else {
-            return Err("--out-bins-dir requires --fasta input".to_string());
-        }
+        let contigs = contigs_opt
+            .as_ref()
+            .ok_or_else(|| "--out-bins-dir is not supported in --features mode".to_string())?;
+        write_bin_fastas(bin_dir, contigs, &bin_members)?;
     }
+    write_contig2bin(&cfg.out, &assignments)?;
 
     eprintln!(
         "[semibin-rs] Done: {} bins (>={} kb), {} contigs binned ({:.2} Mb), total {:.2}s",
@@ -604,5 +652,222 @@ mod tests {
         let ds = build_features_from_contigs(&contigs, &partial_depths, 4000, 2)
             .expect("partial depth overlap should succeed");
         assert_eq!(ds.missing_depths, 2);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "semibin_rs_test_{}_{}_{}",
+            tag,
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_feat_tsv(path: &std::path::Path, rows: usize) {
+        let mut s = String::from("contig\tlength\td_0\tv_0");
+        for k in 0..136 {
+            s.push_str(&format!("\ttnf_{}", k));
+        }
+        s.push('\n');
+        for i in 0..rows {
+            s.push_str(&format!("r{}\t2300\t{}\t3", i, i + 1));
+            for k in 0..136 {
+                s.push_str(if k == i { "\t1" } else { "\t0" });
+            }
+            s.push('\n');
+        }
+        std::fs::write(path, s).unwrap();
+    }
+
+    #[test]
+    fn depth_header_schema_three_field_plain_and_paired() {
+        let dir = tmp_dir("depth_schema");
+
+        // 3-field JGI summary: contigLen must NOT be treated as a depth sample.
+        let jgi3 = dir.join("jgi3.tsv");
+        std::fs::write(&jgi3, "contigName\tcontigLen\ttotalAvgDepth\nr0\t3\t0\n").unwrap();
+        let dt3 = read_depths(&jgi3).unwrap();
+        assert_eq!(dt3.n_samples, 1);
+        assert!(!dt3.has_var);
+        assert_eq!(dt3.map["r0"].0, vec![0.0]);
+
+        // Plain TSV starting with contigName: preserve all 3 columns A, B, C.
+        let plain = dir.join("plain.tsv");
+        std::fs::write(&plain, "contigName\tA\tB\tC\nr0\t5\t0\t0\n").unwrap();
+        let dtp = read_depths(&plain).unwrap();
+        assert_eq!(dtp.n_samples, 3);
+        assert!(!dtp.has_var);
+        assert_eq!(dtp.map["r0"].0, vec![5.0, 0.0, 0.0]);
+
+        // Standard paired JGI table.
+        let paired = dir.join("paired.tsv");
+        std::fs::write(
+            &paired,
+            "contigName\tcontigLen\ttotalAvgDepth\ts1.bam\ts1.bam-var\ts2.bam\ts2.bam-var\n\
+             r0\t2300\t15.0\t10.0\t2.5\t20.0\t4.0\n",
+        )
+        .unwrap();
+        let dtv = read_depths(&paired).unwrap();
+        assert_eq!(dtv.n_samples, 2);
+        assert!(dtv.has_var);
+        assert_eq!(dtv.map["r0"].0, vec![10.0, 20.0]);
+        assert_eq!(dtv.map["r0"].1, vec![2.5, 4.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_nonfinite_inputs_and_cli_options_without_replacing_output() {
+        let dir = tmp_dir("nonfinite");
+        let out_tsv = dir.join("sentinel.tsv");
+        std::fs::write(&out_tsv, "SENTINEL\tKEEP\n").unwrap();
+
+        // Non-finite CLI --resolution must fail.
+        for bad in ["NaN", "inf", "-inf", "0"] {
+            let args = vec![
+                "semibin-rs".to_string(),
+                "--features".to_string(),
+                "f.tsv".to_string(),
+                "--out".to_string(),
+                out_tsv.to_string_lossy().into_owned(),
+                "--resolution".to_string(),
+                bad.to_string(),
+            ];
+            let err = parse_args_from(&args)
+                .err()
+                .expect("non-finite/non-positive resolution must fail");
+            assert!(err.contains("--resolution"), "unexpected error: {}", err);
+        }
+
+        // inf in depth cell of depths TSV must fail.
+        let bad_depth = dir.join("bad_depth.tsv");
+        std::fs::write(&bad_depth, "contigName\tA\nr0\tinf\n").unwrap();
+        assert!(read_depths(&bad_depth).is_err());
+
+        // inf in depth cell and NaN in TNF cell of features TSV must fail without touching sentinel.
+        let feat_ok = dir.join("feat_ok.tsv");
+        make_feat_tsv(&feat_ok, 8);
+        let ok_txt = std::fs::read_to_string(&feat_ok).unwrap();
+
+        let feat_inf = dir.join("feat_inf.tsv");
+        std::fs::write(&feat_inf, ok_txt.replacen("r0\t2300\t1\t", "r0\t2300\tinf\t", 1)).unwrap();
+        let cfg_inf = parse_args_from(&[
+            "semibin-rs".to_string(),
+            "--features".to_string(),
+            feat_inf.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            out_tsv.to_string_lossy().into_owned(),
+            "--epochs".to_string(),
+            "1".to_string(),
+            "--threads".to_string(),
+            "1".to_string(),
+            "--min-bin-bp".to_string(),
+            "1".to_string(),
+        ])
+        .unwrap();
+        assert!(run(&cfg_inf).is_err());
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        let feat_nan = dir.join("feat_nan.tsv");
+        std::fs::write(&feat_nan, ok_txt.replacen("r0\t2300\t1\t3\t1", "r0\t2300\t1\t3\tNaN", 1))
+            .unwrap();
+        let cfg_nan = parse_args_from(&[
+            "semibin-rs".to_string(),
+            "--features".to_string(),
+            feat_nan.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            out_tsv.to_string_lossy().into_owned(),
+            "--epochs".to_string(),
+            "1".to_string(),
+            "--threads".to_string(),
+            "1".to_string(),
+            "--min-bin-bp".to_string(),
+            "1".to_string(),
+        ])
+        .unwrap();
+        assert!(run(&cfg_nan).is_err());
+        assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_out_bins_dir_in_feature_mode_before_writes_for_populated_and_empty_tables() {
+        let dir = tmp_dir("feature_mode_bins_dir");
+        let out_tsv = dir.join("sentinel.tsv");
+        let bins_dir = dir.join("bins");
+        let fa = dir.join("a.fa");
+        std::fs::write(&fa, ">r0\nACGTACGT\n").unwrap();
+
+        let feat_pop = dir.join("pop.tsv");
+        make_feat_tsv(&feat_pop, 8);
+        let feat_empty = dir.join("empty.tsv");
+        make_feat_tsv(&feat_empty, 0);
+
+        for (feat_path, with_fa) in [
+            (&feat_pop, false),
+            (&feat_pop, true),
+            (&feat_empty, false),
+            (&feat_empty, true),
+        ] {
+            std::fs::write(&out_tsv, "SENTINEL\tKEEP\n").unwrap();
+            let mut argv = vec![
+                "semibin-rs".to_string(),
+                "--features".to_string(),
+                feat_path.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out_tsv.to_string_lossy().into_owned(),
+                "--out-bins-dir".to_string(),
+                bins_dir.to_string_lossy().into_owned(),
+                "--min-bin-bp".to_string(),
+                "1".to_string(),
+            ];
+            if with_fa {
+                argv.push("--fasta".to_string());
+                argv.push(fa.to_string_lossy().into_owned());
+            }
+            let err = parse_args_from(&argv)
+                .err()
+                .expect("--out-bins-dir with --features must fail at parse");
+            assert!(
+                err.contains("--features"),
+                "error should mention feature mode, got: {}",
+                err
+            );
+            assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+            assert!(!bins_dir.exists());
+
+            // Also verify direct run() rejects even for empty feature tables without touching sentinel.
+            let cfg = Config {
+                fasta: if with_fa { Some(fa.clone()) } else { None },
+                depths: None,
+                features_in: Some(feat_path.clone()),
+                save_features: None,
+                markers: None,
+                out: out_tsv.clone(),
+                out_bins_dir: Some(bins_dir.clone()),
+                bin_prefix: "semibin_rs".to_string(),
+                min_len: 1,
+                ml_min_len: 4000,
+                min_bin_bp: 1,
+                threads: 1,
+                seed: 42,
+                epochs: 1,
+                knn: DEFAULT_KNN,
+                objective: ClusterObjective::MapEquation,
+                resolution: 1.0,
+                restarts: 1,
+            };
+            let err = run(&cfg).expect_err("run() must reject --out-bins-dir in feature mode");
+            assert!(err.contains("--features"), "unexpected error: {}", err);
+            assert_eq!(std::fs::read_to_string(&out_tsv).unwrap(), "SENTINEL\tKEEP\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

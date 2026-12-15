@@ -1,9 +1,14 @@
 //! Zero-dependency streaming gzip (`libz`) and FASTQ/FASTA paired/interleaved I/O.
 
+use std::collections::HashMap;
+use std::env;
 use std::ffi::{c_char, c_int, c_void};
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
 use crate::cli::{is_stdin_spec, is_stdout_spec, wants_fasta_output, wants_gzip_output, IoConfig};
@@ -419,18 +424,188 @@ pub fn open_input_stream(path: &str) -> io::Result<Box<dyn Read + Send>> {
     }
 }
 
-/// Open a file or stdout with automatic `.gz` compression detection.
-pub fn open_output_stream(path: &str, zip_level: i32) -> io::Result<Box<dyn Write + Send>> {
-    let raw: Box<dyn Write + Send> = if is_stdout_spec(path) {
-        Box::new(BufWriter::with_capacity(IO_BUF_SIZE, io::stdout()))
+/// Output stream that supports explicit checked finalization (such as gzip trailer emission).
+pub trait FinishWrite: Write + Send {
+    fn finish(&mut self) -> io::Result<()>;
+}
+
+impl<W: Write + Send> FinishWrite for BufWriter<W> {
+    fn finish(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+impl<W: Write + Send> FinishWrite for GzipWriter<W> {
+    fn finish(&mut self) -> io::Result<()> {
+        GzipWriter::finish(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Canonical(PathBuf),
+}
+
+fn is_non_file_spec(spec: &str) -> bool {
+    is_stdin_spec(spec)
+        || is_stdout_spec(spec)
+        || spec.eq_ignore_ascii_case("null")
+        || spec.eq_ignore_ascii_case("none")
+        || spec == "/dev/null"
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_path_allowing_missing(path: &Path) -> io::Result<PathBuf> {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        let f = File::create(path)?;
-        Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f))
+        env::current_dir()?.join(path)
     };
-    if wants_gzip_output(path) {
-        Ok(Box::new(GzipWriter::new(raw, zip_level)?))
+    for _ in 0..32 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(target)
+                };
+            }
+            _ => break,
+        }
+    }
+    let normalized = normalize_lexical(&current);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = normalized.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return Ok(full);
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => return Ok(normalized),
+                }
+            }
+            None => return Ok(normalized),
+        }
+    }
+}
+
+fn path_identity(path: &Path) -> io::Result<PathIdentity> {
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(path) {
+        return Ok(PathIdentity::Inode(meta.dev(), meta.ino()));
+    }
+    Ok(PathIdentity::Canonical(canonicalize_path_allowing_missing(
+        path,
+    )?))
+}
+
+/// Preflights all output paths against inputs, one another, and `overwrite=false`
+/// before opening or truncating any destination file.
+pub fn validate_output_paths(
+    inputs: &[&str],
+    outputs: &[&str],
+    overwrite: bool,
+) -> io::Result<()> {
+    let mut input_ids: HashMap<PathIdentity, &str> = HashMap::new();
+    for &inp in inputs {
+        if is_non_file_spec(inp) {
+            continue;
+        }
+        let id = path_identity(Path::new(inp))?;
+        input_ids.entry(id).or_insert(inp);
+    }
+
+    let mut seen_outputs: HashMap<PathIdentity, &str> = HashMap::new();
+    for &out in outputs {
+        if is_non_file_spec(out) {
+            continue;
+        }
+        let p = Path::new(out);
+        let id = path_identity(p)?;
+        if let Some(&inp) = input_ids.get(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("output path '{out}' collides with input path '{inp}'"),
+            ));
+        }
+        if let Some(prev) = seen_outputs.insert(id, out) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate output destination '{out}' collides with '{prev}'"),
+            ));
+        }
+        if !overwrite && (p.exists() || fs::symlink_metadata(p).is_ok()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("output file '{out}' already exists (pass ow=t to overwrite)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create an output file, using exclusive creation (`O_CREAT | O_EXCL`) when `overwrite` is false.
+pub fn create_output_file(path: &str, overwrite: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
     } else {
-        Ok(raw)
+        opts.create_new(true);
+    }
+    opts.open(path)
+}
+
+/// Open a file or stdout with automatic `.gz` compression detection and checked finalization.
+pub fn open_output_stream(
+    path: &str,
+    zip_level: i32,
+    overwrite: bool,
+) -> io::Result<Box<dyn FinishWrite>> {
+    if is_stdout_spec(path) {
+        let raw = BufWriter::with_capacity(IO_BUF_SIZE, io::stdout());
+        if wants_gzip_output(path) {
+            Ok(Box::new(GzipWriter::new(raw, zip_level)?))
+        } else {
+            Ok(Box::new(raw))
+        }
+    } else {
+        let f = create_output_file(path, overwrite)?;
+        let raw = BufWriter::with_capacity(IO_BUF_SIZE, f);
+        if wants_gzip_output(path) {
+            Ok(Box::new(GzipWriter::new(raw, zip_level)?))
+        } else {
+            Ok(Box::new(raw))
+        }
     }
 }
 
@@ -737,9 +912,23 @@ pub struct PairReader {
     pub paired: bool,
     buffered: Vec<FastqRecord>,
     buf_idx: usize,
+    buffered2: Vec<FastqRecord>,
+    buf2_idx: usize,
     max_units: Option<usize>,
     read_units: usize,
     detected_qin: u8,
+}
+
+fn scan_qual_bytes(qual: &[u8], saw_lt_59: &mut bool, saw_gt_74: &mut bool) {
+    for &b in qual {
+        if b < 59 {
+            *saw_lt_59 = true;
+            break;
+        }
+        if b > 74 {
+            *saw_gt_74 = true;
+        }
+    }
 }
 
 impl PairReader {
@@ -750,17 +939,18 @@ impl PairReader {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing in= or in1="))?;
 
         let has_in2 = io_cfg.in2.is_some();
-        let mut r2 = match io_cfg.in2.as_deref() {
-            Some(in2) => Some(FastqReader::from_path(in2)?),
-            None => None,
-        };
 
-        let (mut r1, buffered, detected_qin) = if let Some(explicit_qin) = io_cfg.qin {
+        let (mut r1, r2, buffered, buffered2, detected_qin) = if let Some(explicit_qin) = io_cfg.qin {
             let mut reader = FastqReader::from_path(in1)?;
             reader.set_qin(explicit_qin);
-            if let Some(ref mut r2_reader) = r2 {
-                r2_reader.set_qin(explicit_qin);
-            }
+            let r2 = match io_cfg.in2.as_deref() {
+                Some(in2) => {
+                    let mut r = FastqReader::from_path(in2)?;
+                    r.set_qin(explicit_qin);
+                    Some(r)
+                }
+                None => None,
+            };
             let mut buf = Vec::new();
             let need_interleaved_probe = !has_in2
                 && !force_paired
@@ -775,44 +965,85 @@ impl PairReader {
                     }
                 }
             }
-            (reader, buf, explicit_qin)
+            (reader, r2, buf, Vec::new(), explicit_qin)
         } else {
-            // Auto-detect Phred+33 vs Phred+64 by scanning raw quality bytes from initial records.
+            // Auto-detect Phred+33 vs Phred+64 by scanning raw quality bytes across initial records
+            // from both mates when split paired inputs are supplied.
             let mut reader = FastqReader::from_path_raw(in1)?;
-            let mut raw_buf: Vec<(FastqRecord, bool)> = Vec::new();
-            let peek_limit = match io_cfg.max_reads {
-                Some(limit) => {
-                    let mult = if !has_in2 && (force_paired || io_cfg.interleaved != Some(false)) {
-                        2
-                    } else {
-                        1
-                    };
-                    limit.saturating_mul(mult).min(AUTO_QIN_PEEK)
-                }
-                None => AUTO_QIN_PEEK,
+            let mut r2 = match io_cfg.in2.as_deref() {
+                Some(in2) => Some(FastqReader::from_path_raw(in2)?),
+                None => None,
             };
+            let mut raw_buf1: Vec<(FastqRecord, bool)> = Vec::new();
+            let mut raw_buf2: Vec<(FastqRecord, bool)> = Vec::new();
             let mut saw_lt_59 = false;
             let mut saw_gt_74 = false;
-            while raw_buf.len() < peek_limit {
-                let Some((rec, is_fastq)) = reader.next_record_with_kind()? else {
-                    break;
+
+            if let Some(ref mut r2_reader) = r2 {
+                let pair_limit = match io_cfg.max_reads {
+                    Some(limit) => limit.min(AUTO_QIN_PEEK / 2),
+                    None => AUTO_QIN_PEEK / 2,
                 };
-                if is_fastq {
-                    for &b in &rec.qual {
-                        if b < 59 {
-                            saw_lt_59 = true;
+                for _ in 0..pair_limit {
+                    let rec1_opt = reader.next_record_with_kind()?;
+                    let rec2_opt = r2_reader.next_record_with_kind()?;
+                    match (rec1_opt, rec2_opt) {
+                        (Some((rec1, is_fq1)), Some((rec2, is_fq2))) => {
+                            if is_fq1 {
+                                scan_qual_bytes(&rec1.qual, &mut saw_lt_59, &mut saw_gt_74);
+                            }
+                            if is_fq2 {
+                                scan_qual_bytes(&rec2.qual, &mut saw_lt_59, &mut saw_gt_74);
+                            }
+                            raw_buf1.push((rec1, is_fq1));
+                            raw_buf2.push((rec2, is_fq2));
+                            if saw_lt_59 {
+                                break;
+                            }
+                        }
+                        (Some((rec1, is_fq1)), None) => {
+                            if is_fq1 {
+                                scan_qual_bytes(&rec1.qual, &mut saw_lt_59, &mut saw_gt_74);
+                            }
+                            raw_buf1.push((rec1, is_fq1));
                             break;
                         }
-                        if b > 74 {
-                            saw_gt_74 = true;
+                        (None, Some((rec2, is_fq2))) => {
+                            if is_fq2 {
+                                scan_qual_bytes(&rec2.qual, &mut saw_lt_59, &mut saw_gt_74);
+                            }
+                            raw_buf2.push((rec2, is_fq2));
+                            break;
                         }
+                        (None, None) => break,
                     }
                 }
-                raw_buf.push((rec, is_fastq));
-                if saw_lt_59 && (has_in2 || raw_buf.len() >= 2) {
-                    break;
+            } else {
+                let peek_limit = match io_cfg.max_reads {
+                    Some(limit) => {
+                        let mult = if force_paired || io_cfg.interleaved != Some(false) {
+                            2
+                        } else {
+                            1
+                        };
+                        limit.saturating_mul(mult).min(AUTO_QIN_PEEK)
+                    }
+                    None => AUTO_QIN_PEEK,
+                };
+                while raw_buf1.len() < peek_limit {
+                    let Some((rec, is_fastq)) = reader.next_record_with_kind()? else {
+                        break;
+                    };
+                    if is_fastq {
+                        scan_qual_bytes(&rec.qual, &mut saw_lt_59, &mut saw_gt_74);
+                    }
+                    raw_buf1.push((rec, is_fastq));
+                    if saw_lt_59 && raw_buf1.len() >= 2 {
+                        break;
+                    }
                 }
             }
+
             let detected = if !saw_lt_59 && saw_gt_74 { 64 } else { 33 };
             if detected != 33 {
                 eprintln!(
@@ -823,12 +1054,17 @@ impl PairReader {
             if let Some(ref mut r2_reader) = r2 {
                 r2_reader.set_qin(detected);
             }
-            let mut buf = Vec::with_capacity(raw_buf.len());
-            for (mut rec, is_fastq) in raw_buf {
+            let mut buf1 = Vec::with_capacity(raw_buf1.len());
+            for (mut rec, is_fastq) in raw_buf1 {
                 normalize_record_qualities(&mut rec, is_fastq, detected);
-                buf.push(rec);
+                buf1.push(rec);
             }
-            (reader, buf, detected)
+            let mut buf2 = Vec::with_capacity(raw_buf2.len());
+            for (mut rec, is_fastq) in raw_buf2 {
+                normalize_record_qualities(&mut rec, is_fastq, detected);
+                buf2.push(rec);
+            }
+            (reader, r2, buf1, buf2, detected)
         };
 
         let paired = if has_in2 {
@@ -858,6 +1094,8 @@ impl PairReader {
             paired,
             buffered,
             buf_idx: 0,
+            buffered2,
+            buf2_idx: 0,
             max_units: io_cfg.max_reads,
             read_units: 0,
             detected_qin,
@@ -881,6 +1119,22 @@ impl PairReader {
         self.r1.next_record()
     }
 
+    fn next_r2(&mut self) -> io::Result<Option<FastqRecord>> {
+        if self.buf2_idx < self.buffered2.len() {
+            let rec = self.buffered2[self.buf2_idx].clone();
+            self.buf2_idx += 1;
+            if self.buf2_idx == self.buffered2.len() {
+                self.buffered2.clear();
+                self.buf2_idx = 0;
+            }
+            return Ok(Some(rec));
+        }
+        match self.r2 {
+            Some(ref mut r2_reader) => r2_reader.next_record(),
+            None => Ok(None),
+        }
+    }
+
     pub fn peek_first_header(&mut self) -> io::Result<Option<Vec<u8>>> {
         if self.buf_idx < self.buffered.len() {
             return Ok(Some(self.buffered[self.buf_idx].header.clone()));
@@ -897,19 +1151,17 @@ impl PairReader {
         let rec1 = match self.next_r1()? {
             Some(r) => r,
             None => {
-                if let Some(ref mut r2_reader) = self.r2 {
-                    if r2_reader.next_record()?.is_some() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "in1 ended before in2",
-                        ));
-                    }
+                if self.r2.is_some() && self.next_r2()?.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "in1 ended before in2",
+                    ));
                 }
                 return Ok(None);
             }
         };
-        let rec2 = if let Some(ref mut r2_reader) = self.r2 {
-            match r2_reader.next_record()? {
+        let rec2 = if self.r2.is_some() {
+            match self.next_r2()? {
                 Some(r) => Some(r),
                 None => {
                     return Err(io::Error::new(
@@ -1037,22 +1289,27 @@ fn parse_ascii_i32(b: &[u8]) -> Option<i32> {
 /// Paired or single-file output sink (supports interleaved single file or split R1/R2 files,
 /// writing FASTA when the output path has a FASTA extension and FASTQ otherwise).
 pub struct PairWriter {
-    w1: Option<Box<dyn Write + Send>>,
-    w2: Option<Box<dyn Write + Send>>,
+    w1: Option<Box<dyn FinishWrite>>,
+    w2: Option<Box<dyn FinishWrite>>,
     fasta1: bool,
     fasta2: bool,
 }
 
 impl PairWriter {
-    pub fn open(out1: Option<&str>, out2: Option<&str>, zip_level: i32) -> io::Result<Self> {
+    pub fn open(
+        out1: Option<&str>,
+        out2: Option<&str>,
+        zip_level: i32,
+        overwrite: bool,
+    ) -> io::Result<Self> {
         let fasta1 = out1.map_or(false, wants_fasta_output);
         let fasta2 = out2.map_or(false, wants_fasta_output);
         let w1 = match out1 {
-            Some(p) => Some(open_output_stream(p, zip_level)?),
+            Some(p) => Some(open_output_stream(p, zip_level, overwrite)?),
             None => None,
         };
         let w2 = match out2 {
-            Some(p) => Some(open_output_stream(p, zip_level)?),
+            Some(p) => Some(open_output_stream(p, zip_level, overwrite)?),
             None => None,
         };
         Ok(Self {
@@ -1063,8 +1320,23 @@ impl PairWriter {
         })
     }
 
+    #[cfg(test)]
+    pub fn from_sinks(
+        w1: Option<Box<dyn FinishWrite>>,
+        w2: Option<Box<dyn FinishWrite>>,
+        fasta1: bool,
+        fasta2: bool,
+    ) -> Self {
+        Self {
+            w1,
+            w2,
+            fasta1,
+            fasta2,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        self.w1.is_some()
+        self.w1.is_some() || self.w2.is_some()
     }
 
     pub fn write_unit(&mut self, r1: &FastqRecord, r2: Option<&FastqRecord>) -> io::Result<()> {
@@ -1077,6 +1349,8 @@ impl PairWriter {
                     rec2.write_formatted(w1, self.fasta1)?;
                 }
             }
+        } else if let (Some(ref mut w2), Some(rec2)) = (&mut self.w2, r2) {
+            rec2.write_formatted(w2, self.fasta2)?;
         }
         Ok(())
     }
@@ -1093,10 +1367,15 @@ impl PairWriter {
             } else if !buf2.is_empty() {
                 w1.write_all(buf2)?;
             }
+        } else if let Some(ref mut w2) = self.w2 {
+            if !buf2.is_empty() {
+                w2.write_all(buf2)?;
+            }
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(ref mut w1) = self.w1 {
             w1.flush()?;
@@ -1105,6 +1384,27 @@ impl PairWriter {
             w2.flush()?;
         }
         Ok(())
+    }
+
+    /// Explicitly finalizes compressors and flushes both output streams, returning any I/O error.
+    pub fn finish(&mut self) -> io::Result<()> {
+        let mut first_err: Option<io::Error> = None;
+        if let Some(ref mut w1) = self.w1 {
+            if let Err(e) = w1.finish() {
+                first_err = Some(e);
+            }
+        }
+        if let Some(ref mut w2) = self.w2 {
+            if let Err(e) = w2.finish() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

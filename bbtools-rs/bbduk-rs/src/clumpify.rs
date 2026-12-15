@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use crate::cli::{IoConfig, ParsedArgs};
 use crate::io::{
-    header_first_token_colons, parse_illumina_coord, IlluminaCoord, PairReader, PairWriter,
-    ReadUnit,
+    header_first_token_colons, parse_illumina_coord, validate_output_paths, IlluminaCoord,
+    PairReader, PairWriter, ReadUnit,
 };
 use crate::kmer::BASE_TO_2BIT;
 
@@ -70,11 +70,23 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
     let t0 = Instant::now();
     let cfg = ClumpifyConfig::from_args(args)?;
 
+    let input_paths: Vec<&str> = [cfg.io.in1.as_deref(), cfg.io.in2.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let output_paths: Vec<&str> = [cfg.io.out1.as_deref(), cfg.io.out2.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    validate_output_paths(&input_paths, &output_paths, cfg.io.overwrite)
+        .map_err(|e| e.to_string())?;
+
     let mut reader = PairReader::open(&cfg.io, false).map_err(|e| e.to_string())?;
     let mut writer = PairWriter::open(
         cfg.io.out1.as_deref(),
         cfg.io.out2.as_deref(),
         cfg.io.zip_level,
+        cfg.io.overwrite,
     )
     .map_err(|e| e.to_string())?;
 
@@ -105,7 +117,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
                 .write_unit(&unit.r1, unit.r2.as_ref())
                 .map_err(|e| e.to_string())?;
         }
-        writer.flush().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
         print_clumpify_summary(
             in_units,
             in_units,
@@ -130,7 +142,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
         }
-        writer.flush().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
         print_clumpify_summary(
             in_units,
             kept_units,
@@ -167,7 +179,7 @@ pub fn run_clumpify(args: &ParsedArgs) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
     print_clumpify_summary(
         in_units,
         kept_units,

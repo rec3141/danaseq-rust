@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use crate::fastx::{write_record, write_wrapped, FastxReader, Record};
-use crate::io_util::{AutoReader, AutoWriter};
+use crate::io_util::{validate_no_path_collisions, AutoReader, AutoWriter};
 use crate::seq_ops::{
     build_byte_table, complement_in_place, dna2rna_in_place, remove_gaps, rna2dna_in_place,
     to_lower_in_place, to_upper_in_place,
@@ -67,6 +67,7 @@ pub fn run_seq(args: &SeqArgs) -> io::Result<()> {
         args.files.clone()
     };
 
+    validate_no_path_collisions(&inputs, &[&args.out_file])?;
     let gap_table = build_byte_table(&args.gap_letters);
     let mut out = AutoWriter::create(&args.out_file)?;
     let mut rec = Record::default();

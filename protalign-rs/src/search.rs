@@ -182,6 +182,38 @@ fn diag_slot_idx(seq_id: u32, diag: i32) -> usize {
     ((x ^ (x >> 32)) as usize) & DIAG_CACHE_MASK
 }
 
+/// Validates `SearchOptions` before performing alignment work.
+pub fn validate_search_options(opts: &SearchOptions) -> io::Result<()> {
+    if opts.max_target_seqs == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--max-target-seqs (-k) must be >= 1",
+        ));
+    }
+    if !opts.max_evalue.is_finite() || opts.max_evalue <= 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--evalue (-e) must be a finite value > 0, got {}",
+                opts.max_evalue
+            ),
+        ));
+    }
+    for (name, v) in [
+        ("--min-pident", opts.min_pident),
+        ("--query-cover", opts.min_qcov),
+        ("--subject-cover", opts.min_scov),
+    ] {
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} must be a finite value in [0, 100], got {}", name, v),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Runs the two-stage DIAMOND-style protein search for `queries` against `.pdbidx` at `db_path`.
 /// Returns a flat vector of hits ordered by `(query_idx, -raw_score, evalue, subject_idx)`.
 pub fn search_queries(
@@ -190,6 +222,7 @@ pub fn search_queries(
     queries: &[ProteinRecord],
     opts: &SearchOptions,
 ) -> io::Result<Vec<SearchHit>> {
+    validate_search_options(opts)?;
     if queries.is_empty() || meta.num_seqs == 0 {
         return Ok(Vec::new());
     }
@@ -197,7 +230,7 @@ pub fn search_queries(
     let threads = opts.threads.max(1);
     let typical_min_raw =
         min_raw_score_for_evalue(250, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
-    let stage1_min_ungapped = (typical_min_raw * 34 / 100).clamp(24, 38);
+    let stage1_min_ungapped = (((typical_min_raw as i64) * 34) / 100).clamp(24, 38) as i32;
 
     // Precompute low-complexity masked query views (when enabled) and Murphy-11 reduced sequences.
     let query_masked: Vec<Vec<u8>> = if opts.masking {
@@ -452,7 +485,7 @@ fn align_query_candidates(
             .then_with(|| a.diag.cmp(&b.diag))
     });
 
-    let min_chain_score = (min_raw * 38 / 100).clamp(24, 44);
+    let min_chain_score = (((min_raw as i64) * 38) / 100).clamp(24, 44) as i32;
     let mut groups: Vec<SubjectGroup> = Vec::new();
     let mut idx = 0usize;
     while idx < sorted.len() {
@@ -607,7 +640,7 @@ fn align_query_candidates(
                     .then_with(|| a.subject_idx.cmp(&b.subject_idx))
             });
             hits.truncate(opts.max_target_seqs);
-            worst_kept_score = hits.last().unwrap().raw_score;
+            worst_kept_score = hits.last().map(|h| h.raw_score).unwrap_or(min_raw);
         } else if hits.len() == opts.max_target_seqs {
             worst_kept_score = hits
                 .iter()
@@ -648,6 +681,19 @@ pub fn format_evalue(ev: f64) -> String {
     }
 }
 
+fn push_sanitized_tab_field(dst: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        dst.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '\t' | '\r' | '\n' => dst.push(' '),
+            other => dst.push(other),
+        }
+    }
+}
+
 /// Formats a single `SearchHit` as a tab-separated `--outfmt 6` line.
 pub fn format_outfmt6_line(
     hit: &SearchHit,
@@ -661,8 +707,8 @@ pub fn format_outfmt6_line(
             line.push('\t');
         }
         match field {
-            OutField::Qseqid => line.push_str(&queries[hit.query_idx].id),
-            OutField::Sseqid => line.push_str(meta.id(hit.subject_idx)),
+            OutField::Qseqid => push_sanitized_tab_field(&mut line, &queries[hit.query_idx].id),
+            OutField::Sseqid => push_sanitized_tab_field(&mut line, meta.id(hit.subject_idx)),
             OutField::Pident => line.push_str(&format!("{:.1}", hit.pident)),
             OutField::Length => line.push_str(&hit.aln_len.to_string()),
             OutField::Mismatch => line.push_str(&hit.mismatches.to_string()),
@@ -674,7 +720,7 @@ pub fn format_outfmt6_line(
             OutField::Evalue => line.push_str(&format_evalue(hit.evalue)),
             OutField::Bitscore => line.push_str(&format_bitscore(hit.bitscore)),
             OutField::Score => line.push_str(&hit.raw_score.to_string()),
-            OutField::Stitle => line.push_str(meta.title(hit.subject_idx)),
+            OutField::Stitle => push_sanitized_tab_field(&mut line, meta.title(hit.subject_idx)),
             OutField::Qlen => line.push_str(&hit.qlen.to_string()),
             OutField::Slen => line.push_str(&hit.slen.to_string()),
             OutField::Qcovhsp => line.push_str(&format!("{:.1}", hit.qcovhsp)),

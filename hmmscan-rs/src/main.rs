@@ -46,6 +46,24 @@ fn main() {
     }
 }
 
+fn parse_finite_f64(raw: &str, flag: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let v = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid float for {}: '{}'", flag, raw))?;
+    if !v.is_finite() {
+        return Err(format!("{} requires a finite float, got '{}'", flag, raw).into());
+    }
+    Ok(v)
+}
+
+fn parse_prob_f64(raw: &str, flag: &str) -> Result<f64, Box<dyn std::error::Error>> {
+    let v = parse_finite_f64(raw, flag)?;
+    if !(0.0..=1.0).contains(&v) {
+        return Err(format!("{} must be in [0, 1], got '{}'", flag, raw).into());
+    }
+    Ok(v)
+}
+
 fn set_cutoff_flag(
     cutoff_flag: &mut Option<&'static str>,
     target: &mut CutoffMode,
@@ -117,42 +135,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-E" | "--evalue" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("-E requires a float value")?;
-                set_cutoff_flag(
-                    &mut cutoff_flag,
-                    &mut cfg.cutoff,
-                    "-E",
-                    CutoffMode::Evalue(v.parse::<f64>()?),
-                )?;
+                let e = parse_finite_f64(v, "-E")?;
+                if e < 0.0 {
+                    return Err(format!("-E must be >= 0, got '{}'", v).into());
+                }
+                set_cutoff_flag(&mut cutoff_flag, &mut cfg.cutoff, "-E", CutoffMode::Evalue(e))?;
             }
             "-T" | "--score" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("-T requires a float value")?;
-                set_cutoff_flag(
-                    &mut cutoff_flag,
-                    &mut cfg.cutoff,
-                    "-T",
-                    CutoffMode::Score(v.parse::<f64>()?),
-                )?;
+                let t = parse_finite_f64(v, "-T")?;
+                set_cutoff_flag(&mut cutoff_flag, &mut cfg.cutoff, "-T", CutoffMode::Score(t))?;
             }
             "--domT" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("--domT requires a float value")?;
-                cfg.dom_score_thresh = Some(v.parse::<f64>()?);
+                cfg.dom_score_thresh = Some(parse_finite_f64(v, "--domT")?);
             }
             "--F1" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("--F1 requires a float value")?;
-                cfg.f1 = v.parse::<f64>()?;
+                cfg.f1 = parse_prob_f64(v, "--F1")?;
             }
             "--F2" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("--F2 requires a float value")?;
-                cfg.f2 = v.parse::<f64>()?;
+                cfg.f2 = parse_prob_f64(v, "--F2")?;
             }
             "--F3" => {
                 idx += 1;
                 let v = raw_args.get(idx).ok_or("--F3 requires a float value")?;
-                cfg.f3 = v.parse::<f64>()?;
+                cfg.f3 = parse_prob_f64(v, "--F3")?;
             }
             "--threads" | "--cpu" => {
                 idx += 1;

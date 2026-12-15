@@ -132,47 +132,66 @@ pub fn read_depths(path: &Path) -> Result<DepthTable, String> {
     };
 
     let mut map: HashMap<String, (Vec<f32>, Vec<f32>)> = HashMap::new();
-    let mut parse_row = |line: &str| {
+    let mut line_no = 0usize;
+    let parse_f32_finite = |tok: &str, col_idx: usize, row: usize| -> Result<f32, String> {
+        let v = tok.parse::<f32>().map_err(|_| {
+            format!(
+                "Invalid float '{}' at {} line {} column {}",
+                tok,
+                path.display(),
+                row,
+                col_idx + 1
+            )
+        })?;
+        if !v.is_finite() {
+            return Err(format!(
+                "Non-finite float '{}' at {} line {} column {}",
+                tok,
+                path.display(),
+                row,
+                col_idx + 1
+            ));
+        }
+        Ok(v)
+    };
+    let mut parse_row = |line: &str, row: usize| -> Result<(), String> {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
-            return;
+            return Ok(());
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
         let needed = start_col + if has_var { 2 * n_samples } else { n_samples };
         if cols.len() < needed {
-            return;
+            return Ok(());
         }
         let cname = cols[0].split_whitespace().next().unwrap_or("");
         if cname.is_empty() {
-            return;
+            return Ok(());
         }
         let mut means = Vec::with_capacity(n_samples);
         let mut vars = Vec::with_capacity(n_samples);
         if has_var {
             for s in 0..n_samples {
-                let m = cols[start_col + 2 * s]
-                    .parse::<f32>()
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                let v = cols[start_col + 2 * s + 1]
-                    .parse::<f32>()
-                    .unwrap_or(0.0)
+                let m = parse_f32_finite(cols[start_col + 2 * s], start_col + 2 * s, row)?.max(0.0);
+                let v = parse_f32_finite(cols[start_col + 2 * s + 1], start_col + 2 * s + 1, row)?
                     .max(0.0);
                 means.push(m);
                 vars.push(v);
             }
         } else {
             for s in 0..n_samples {
-                let m = cols[start_col + s].parse::<f32>().unwrap_or(0.0).max(0.0);
+                let m = parse_f32_finite(cols[start_col + s], start_col + s, row)?.max(0.0);
                 means.push(m);
                 vars.push(0.0);
             }
         }
         map.insert(cname.to_string(), (means, vars));
+        Ok(())
     };
 
+    line_no += 1;
     if first_line_is_data {
-        parse_row(&header);
+        parse_row(&header, line_no)?;
     }
 
     let mut buf = String::new();
@@ -184,7 +203,8 @@ pub fn read_depths(path: &Path) -> Result<DepthTable, String> {
         if r == 0 {
             break;
         }
-        parse_row(&buf);
+        line_no += 1;
+        parse_row(&buf, line_no)?;
     }
 
     Ok(DepthTable {
@@ -248,6 +268,7 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedFeatu
     let mut depth_var = Vec::new();
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let r = reader
@@ -256,6 +277,7 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedFeatu
         if r == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
@@ -271,27 +293,81 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedFeatu
         if len < min_len {
             continue;
         }
-        names.push(parts[0].to_string());
-        lengths.push(len);
-
+        let mut row_d = Vec::with_capacity(n_samples);
         for &idx in &d_cols {
-            let v = parts[idx].parse::<f32>().unwrap_or(0.0);
-            depth_mean.push(if v.is_finite() { v.max(0.0) } else { 0.0 });
+            let v = parts[idx].parse::<f32>().map_err(|_| {
+                format!(
+                    "Invalid float '{}' in column '{}' at {} line {}",
+                    parts[idx],
+                    cols[idx],
+                    path.display(),
+                    line_no
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Found non-finite value '{}' in column '{}' at {} line {}",
+                    parts[idx],
+                    cols[idx],
+                    path.display(),
+                    line_no
+                ));
+            }
+            row_d.push(v.max(0.0));
         }
+        let mut row_v = Vec::with_capacity(n_samples);
         if has_var {
             for &idx in &v_cols {
-                let v = parts[idx].parse::<f32>().unwrap_or(0.0);
-                depth_var.push(if v.is_finite() { v.max(0.0) } else { 0.0 });
+                let v = parts[idx].parse::<f32>().map_err(|_| {
+                    format!(
+                        "Invalid float '{}' in column '{}' at {} line {}",
+                        parts[idx],
+                        cols[idx],
+                        path.display(),
+                        line_no
+                    )
+                })?;
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Found non-finite value '{}' in column '{}' at {} line {}",
+                        parts[idx],
+                        cols[idx],
+                        path.display(),
+                        line_no
+                    ));
+                }
+                row_v.push(v.max(0.0));
             }
         } else {
-            for _ in 0..n_samples {
-                depth_var.push(0.0);
-            }
+            row_v.resize(n_samples, 0.0);
         }
+        let mut row_tnf = Vec::with_capacity(136);
         for &idx in &tnf_cols {
-            let v = parts[idx].parse::<f32>().unwrap_or(0.0);
-            clr_tnf.push(if v.is_finite() { v } else { 0.0 });
+            let v = parts[idx].parse::<f32>().map_err(|_| {
+                format!(
+                    "Invalid float '{}' in column '{}' at {} line {}",
+                    parts[idx],
+                    cols[idx],
+                    path.display(),
+                    line_no
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Found non-finite value '{}' in column '{}' at {} line {}",
+                    parts[idx],
+                    cols[idx],
+                    path.display(),
+                    line_no
+                ));
+            }
+            row_tnf.push(v);
         }
+        names.push(parts[0].to_string());
+        lengths.push(len);
+        depth_mean.extend_from_slice(&row_d);
+        depth_var.extend_from_slice(&row_v);
+        clr_tnf.extend_from_slice(&row_tnf);
     }
 
     Ok(PrecomputedFeatures {

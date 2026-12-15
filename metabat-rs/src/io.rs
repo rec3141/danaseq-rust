@@ -125,15 +125,37 @@ impl Dataset {
     }
 }
 
-struct DepthTable {
-    n_samples: usize,
-    has_var: bool,
+pub(crate) struct DepthTable {
+    pub(crate) n_samples: usize,
+    pub(crate) has_var: bool,
     /// Maps contig name -> (means, vars).
-    rows: HashMap<String, (Vec<f32>, Vec<f32>)>,
+    pub(crate) rows: HashMap<String, (Vec<f32>, Vec<f32>)>,
+}
+
+fn parse_finite_f32(tok: &str, path: &Path, line_no: usize, col_label: &str) -> Result<f32, String> {
+    let v = tok.parse::<f32>().map_err(|_| {
+        format!(
+            "Invalid float '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        )
+    })?;
+    if !v.is_finite() {
+        return Err(format!(
+            "Non-finite value '{}' in column '{}' at {}:{}",
+            tok,
+            col_label,
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(v)
 }
 
 /// Reads a JGI `jgi_summarize_bam_contig_depths` table or a plain `contig\td1\td2...` TSV.
-fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
+pub(crate) fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open depths {}: {}", path.display(), e))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut header = String::new();
@@ -149,36 +171,60 @@ fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
         return Err(format!("Depth file {} has fewer than 2 columns", path.display()));
     }
 
-    let is_jgi = cols.len() >= 4
-        && (cols[0].eq_ignore_ascii_case("contigName")
-            || cols[1].eq_ignore_ascii_case("contigLen")
-            || cols[2].eq_ignore_ascii_case("totalAvgDepth"));
+    let is_jgi_prefix = cols.len() >= 3
+        && cols[0].eq_ignore_ascii_case("contigName")
+        && cols[1].eq_ignore_ascii_case("contigLen")
+        && cols[2].eq_ignore_ascii_case("totalAvgDepth");
 
     let mut mean_cols = Vec::new();
     let mut var_cols = Vec::new();
     let has_var: bool;
 
-    if is_jgi {
-        let mut idx = 3usize;
-        let mut detected_var = false;
-        while idx < cols.len() {
-            if idx + 1 < cols.len() && cols[idx + 1].ends_with("-var") {
-                mean_cols.push(idx);
-                var_cols.push(idx + 1);
-                detected_var = true;
-                idx += 2;
-            } else if cols[idx].ends_with("-var") {
-                idx += 1;
-            } else {
-                mean_cols.push(idx);
-                idx += 1;
+    if is_jgi_prefix {
+        if cols.len() == 3 {
+            // 3-column JGI summary: use aggregate totalAvgDepth only; never read contigLen as depth.
+            mean_cols.push(2);
+            has_var = false;
+        } else {
+            let mut idx = 3usize;
+            let mut detected_var = false;
+            while idx < cols.len() {
+                if idx + 1 < cols.len()
+                    && (cols[idx + 1].ends_with("-var") || cols[idx + 1].ends_with(".var"))
+                {
+                    mean_cols.push(idx);
+                    var_cols.push(idx + 1);
+                    detected_var = true;
+                    idx += 2;
+                } else if cols[idx].ends_with("-var") || cols[idx].ends_with(".var") {
+                    return Err(format!(
+                        "Unexpected unpaired variance column '{}' in JGI depth file {}",
+                        cols[idx],
+                        path.display()
+                    ));
+                } else {
+                    mean_cols.push(idx);
+                    idx += 1;
+                }
             }
+            has_var = detected_var && var_cols.len() == mean_cols.len();
         }
-        has_var = detected_var && var_cols.len() == mean_cols.len();
     } else {
         // Check whether first line is numeric data (headerless) or a header row.
         let first_is_header = cols[1].parse::<f32>().is_err();
-        let start_col = if cols.len() >= 3 && cols[1].eq_ignore_ascii_case("length") {
+        if !first_is_header {
+            // Re-open to include line 1 as data.
+            return read_headerless_depths(path, 1, cols.len() - 1);
+        }
+        let start_col = if cols[1].eq_ignore_ascii_case("length")
+            || cols[1].eq_ignore_ascii_case("contigLen")
+        {
+            if cols.len() < 3 {
+                return Err(format!(
+                    "Depth file {} has metadata header without any depth columns",
+                    path.display()
+                ));
+            }
             2
         } else {
             1
@@ -187,10 +233,6 @@ fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
             mean_cols.push(c);
         }
         has_var = false;
-        if !first_is_header {
-            // Re-open to include line 1 as data.
-            return read_headerless_depths(path, start_col, mean_cols.len());
-        }
     }
 
     let n_samples = mean_cols.len();
@@ -200,6 +242,7 @@ fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
 
     let mut rows = HashMap::new();
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let n = reader
@@ -208,25 +251,34 @@ fn read_jgi_depths(path: &Path) -> Result<DepthTable, String> {
         if n == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
         }
         let parts: Vec<&str> = trimmed.split('\t').collect();
-        if parts.len() <= mean_cols[n_samples - 1] {
-            continue;
+        if parts.len() <= mean_cols[n_samples - 1]
+            || (has_var && parts.len() <= var_cols[n_samples - 1])
+        {
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                mean_cols[n_samples - 1].max(var_cols.last().copied().unwrap_or(0)) + 1
+            ));
         }
         let mut means = Vec::with_capacity(n_samples);
         for &c in &mean_cols {
-            let v = parts[c].parse::<f32>().unwrap_or(0.0);
-            means.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
+            let v = parse_finite_f32(parts[c], path, line_no, cols[c])?;
+            means.push(v.max(0.0));
         }
         let mut vars = Vec::new();
         if has_var {
             vars.reserve(n_samples);
             for &c in &var_cols {
-                let v = parts.get(c).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                vars.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
+                let v = parse_finite_f32(parts[c], path, line_no, cols[c])?;
+                vars.push(v.max(0.0));
             }
         }
         rows.insert(parts[0].to_string(), (means, vars));
@@ -243,19 +295,27 @@ fn read_headerless_depths(path: &Path, start_col: usize, n_samples: usize) -> Re
     let file = File::open(path).map_err(|e| format!("Failed to open depths {}: {}", path.display(), e))?;
     let reader = BufReader::with_capacity(1 << 20, file);
     let mut rows = HashMap::new();
-    for line_res in reader.lines() {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
         let line = line_res.map_err(|e| format!("Error reading {}: {}", path.display(), e))?;
         if line.is_empty() {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < start_col + n_samples {
-            continue;
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected at least {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                start_col + n_samples
+            ));
         }
         let mut means = Vec::with_capacity(n_samples);
         for c in start_col..(start_col + n_samples) {
-            let v = parts[c].parse::<f32>().unwrap_or(0.0);
-            means.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
+            let label = format!("col_{}", c + 1);
+            let v = parse_finite_f32(parts[c], path, line_no, &label)?;
+            means.push(v.max(0.0));
         }
         rows.insert(parts[0].to_string(), (means, Vec::new()));
     }
@@ -349,7 +409,15 @@ pub fn load_fasta_and_depths(
     flush(&cur_name, &cur_seq);
 
     if let Some(dp) = depths_path {
-        if missing_depths > 0 {
+        if !names.is_empty() && missing_depths == names.len() {
+            return Err(format!(
+                "Depth file {} matched 0 of {} contigs (>={} bp) from {}; check contig IDs",
+                dp.display(),
+                names.len(),
+                min_contig_len,
+                fasta_path.display()
+            ));
+        } else if missing_depths > 0 {
             eprintln!(
                 "[metabat-rs] WARNING: {}/{} contigs (>={} bp) are missing from depth file {}; defaulting missing coverages to 0.0",
                 missing_depths,
@@ -425,6 +493,7 @@ pub fn load_features_tsv(path: &Path, min_contig_len: usize) -> Result<Dataset, 
     let mut vars = Vec::new();
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let n = reader
@@ -433,15 +502,29 @@ pub fn load_features_tsv(path: &Path, min_contig_len: usize) -> Result<Dataset, 
         if n == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
         }
         let parts: Vec<&str> = trimmed.split('\t').collect();
         if parts.len() < cols.len() {
-            continue;
+            return Err(format!(
+                "Too few columns at {}:{} (found {}, expected {})",
+                path.display(),
+                line_no,
+                parts.len(),
+                cols.len()
+            ));
         }
-        let length = parts[1].parse::<usize>().unwrap_or(0);
+        let length = parts[1].parse::<usize>().map_err(|_| {
+            format!(
+                "Invalid contig length '{}' at {}:{}",
+                parts[1],
+                path.display(),
+                line_no
+            )
+        })?;
         if length < min_contig_len {
             continue;
         }
@@ -450,13 +533,26 @@ pub fn load_features_tsv(path: &Path, min_contig_len: usize) -> Result<Dataset, 
         let mut any_neg = false;
         let mut sum_pos = 0.0f64;
         for (k, &ci) in tnf_cols.iter().enumerate() {
-            let v = parts[ci].parse::<f32>().unwrap_or(0.0);
-            let v = if v.is_finite() { v } else { 0.0 };
+            let v = parse_finite_f32(parts[ci], path, line_no, cols[ci])?;
             if v < 0.0 {
                 any_neg = true;
             }
             raw_tnf[k] = v;
             sum_pos += v as f64;
+        }
+
+        let mut row_depths = Vec::with_capacity(n_samples);
+        for &ci in &d_cols {
+            let v = parse_finite_f32(parts[ci], path, line_no, cols[ci])?;
+            row_depths.push(v.max(0.0));
+        }
+        let mut row_vars = Vec::new();
+        if has_var {
+            row_vars.reserve(n_samples);
+            for &ci in &v_cols {
+                let v = parse_finite_f32(parts[ci], path, line_no, cols[ci])?;
+                row_vars.push(v.max(0.0));
+            }
         }
 
         let mut freqs = [0.0f32; TNF_DIM];
@@ -489,16 +585,9 @@ pub fn load_features_tsv(path: &Path, min_contig_len: usize) -> Result<Dataset, 
         tnf_freqs.push(freqs);
         tnf_hellinger.push(hell);
         len_var.push(tnf_len_var_term(length));
-
-        for &ci in &d_cols {
-            let v = parts[ci].parse::<f32>().unwrap_or(0.0);
-            depths.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
-        }
+        depths.extend_from_slice(&row_depths);
         if has_var {
-            for &ci in &v_cols {
-                let v = parts[ci].parse::<f32>().unwrap_or(0.0);
-                vars.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
-            }
+            vars.extend_from_slice(&row_vars);
         }
     }
 
@@ -556,7 +645,9 @@ pub fn write_contig2bin(
     Ok((max_bin, pairs.len()))
 }
 
-/// Streams the source FASTA once to write per-bin FASTA files into `bins_dir`.
+/// Validates that every assigned contig ID exists uniquely in `fasta_path`, then streams the
+/// source FASTA into staged files and publishes per-bin FASTA files into `bins_dir`.
+/// Returns the exact number of FASTA contig records emitted.
 pub fn write_bin_fastas(
     fasta_path: &Path,
     bins_dir: &Path,
@@ -564,32 +655,106 @@ pub fn write_bin_fastas(
     assignments: &[Option<usize>],
     bin_prefix: &str,
 ) -> Result<usize, String> {
-    fs::create_dir_all(bins_dir)
-        .map_err(|e| format!("Failed to create bins dir {}: {}", bins_dir.display(), e))?;
-
     let mut contig_to_bin: HashMap<&str, usize> = HashMap::new();
     for (i, &bid_opt) in assignments.iter().enumerate() {
         if let Some(bid) = bid_opt {
-            contig_to_bin.insert(names[i].as_str(), bid);
+            if contig_to_bin.insert(names[i].as_str(), bid).is_some() {
+                return Err(format!(
+                    "Duplicate assigned contig ID '{}' in dataset; refusing ambiguous FASTA export",
+                    names[i]
+                ));
+            }
         }
     }
     if contig_to_bin.is_empty() {
         return Ok(0);
     }
 
+    // Pass 1: validate complete, unambiguous 1-to-1 coverage before creating or modifying outputs.
+    {
+        let file = File::open(fasta_path)
+            .map_err(|e| format!("Failed to open FASTA {}: {}", fasta_path.display(), e))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(contig_to_bin.len());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Error reading FASTA {}: {}", fasta_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            if let Some(hdr) = line.strip_prefix('>') {
+                let id = hdr.split_whitespace().next().unwrap_or("");
+                if let Some((&key, _)) = contig_to_bin.get_key_value(id) {
+                    let c = seen.entry(key).or_insert(0);
+                    *c += 1;
+                    if *c > 1 {
+                        return Err(format!(
+                            "Duplicate contig ID '{}' encountered in FASTA {}; refusing ambiguous bin FASTA export",
+                            id,
+                            fasta_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if seen.len() != contig_to_bin.len() {
+            let mut missing: Vec<&str> = contig_to_bin
+                .keys()
+                .copied()
+                .filter(|k| !seen.contains_key(k))
+                .collect();
+            missing.sort_unstable();
+            let sample = missing.first().copied().unwrap_or("");
+            return Err(format!(
+                "FASTA {} is missing {} of {} assigned contig(s) (first missing: '{}'); refusing to publish incomplete bin files",
+                fasta_path.display(),
+                missing.len(),
+                contig_to_bin.len(),
+                sample
+            ));
+        }
+    }
+
+    fs::create_dir_all(bins_dir)
+        .map_err(|e| format!("Failed to create bins dir {}: {}", bins_dir.display(), e))?;
+
+    let stage_tag = format!(
+        ".tmp_metabat_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+
     let file = File::open(fasta_path)
         .map_err(|e| format!("Failed to re-open FASTA {}: {}", fasta_path.display(), e))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut writers: HashMap<usize, BufWriter<File>> = HashMap::new();
+    let mut writers: HashMap<usize, (std::path::PathBuf, std::path::PathBuf, BufWriter<File>)> =
+        HashMap::new();
+
+    let cleanup = |ws: &HashMap<usize, (std::path::PathBuf, std::path::PathBuf, BufWriter<File>)>| {
+        for (_, (tmp, _, _)) in ws {
+            let _ = fs::remove_file(tmp);
+        }
+    };
 
     let mut line = String::new();
     let mut cur_bin: Option<usize> = None;
+    let mut emitted_records = 0usize;
 
     loop {
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Error reading FASTA {}: {}", fasta_path.display(), e))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => {
+                cleanup(&writers);
+                return Err(format!("Error reading FASTA {}: {}", fasta_path.display(), e));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -597,29 +762,69 @@ pub fn write_bin_fastas(
             let id = hdr.split_whitespace().next().unwrap_or("");
             cur_bin = contig_to_bin.get(id).copied();
             if let Some(bid) = cur_bin {
-                let w = match writers.entry(bid) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let out_path = bins_dir.join(format!("{}_{:04}.fa", bin_prefix, bid));
-                        let f = File::create(&out_path)
-                            .map_err(|err| format!("Failed to create {}: {}", out_path.display(), err))?;
-                        e.insert(BufWriter::with_capacity(64 << 10, f))
+                emitted_records += 1;
+                if !writers.contains_key(&bid) {
+                    let final_path = bins_dir.join(format!("{}_{:04}.fa", bin_prefix, bid));
+                    let tmp_path = bins_dir.join(format!("{}_{}_{:04}.fa", stage_tag, bin_prefix, bid));
+                    let f = match File::create(&tmp_path) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            cleanup(&writers);
+                            return Err(format!("Failed to create {}: {}", tmp_path.display(), err));
+                        }
+                    };
+                    writers.insert(bid, (tmp_path, final_path, BufWriter::with_capacity(64 << 10, f)));
+                }
+                if let Some((_, _, w)) = writers.get_mut(&bid) {
+                    if let Err(e) = w.write_all(line.as_bytes()) {
+                        cleanup(&writers);
+                        return Err(format!("Failed writing bin FASTA: {}", e));
                     }
-                };
-                w.write_all(line.as_bytes())
-                    .map_err(|e| format!("Failed writing bin FASTA: {}", e))?;
+                }
             }
         } else if let Some(bid) = cur_bin {
-            if let Some(w) = writers.get_mut(&bid) {
-                w.write_all(line.as_bytes())
-                    .map_err(|e| format!("Failed writing bin FASTA: {}", e))?;
+            if let Some((_, _, w)) = writers.get_mut(&bid) {
+                if let Err(e) = w.write_all(line.as_bytes()) {
+                    cleanup(&writers);
+                    return Err(format!("Failed writing bin FASTA: {}", e));
+                }
             }
         }
     }
 
-    for (_, mut w) in writers {
-        w.flush()
-            .map_err(|e| format!("Failed flushing bin FASTA: {}", e))?;
+    if emitted_records != contig_to_bin.len() {
+        cleanup(&writers);
+        return Err(format!(
+            "FASTA export count mismatch: emitted {} records for {} assigned contigs",
+            emitted_records,
+            contig_to_bin.len()
+        ));
     }
-    Ok(contig_to_bin.len())
+
+    let mut to_publish: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(writers.len());
+    for (_, (tmp, final_p, mut w)) in writers {
+        if let Err(e) = w.flush() {
+            let _ = fs::remove_file(&tmp);
+            for (t, _) in &to_publish {
+                let _ = fs::remove_file(t);
+            }
+            return Err(format!("Failed flushing bin FASTA: {}", e));
+        }
+        drop(w);
+        to_publish.push((tmp, final_p));
+    }
+
+    for (tmp, final_p) in to_publish {
+        fs::rename(&tmp, &final_p).map_err(|e| {
+            format!(
+                "Failed publishing bin FASTA {} -> {}: {}",
+                tmp.display(),
+                final_p.display(),
+                e
+            )
+        })?;
+    }
+
+    Ok(emitted_records)
 }

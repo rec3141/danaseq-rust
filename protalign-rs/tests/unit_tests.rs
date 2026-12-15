@@ -745,3 +745,243 @@ fn test_seg_masking_and_cbs_reduce_low_complexity_and_biased_scores() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn make_stored_gzip_member(data: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let crc = !crc;
+    let mut out = Vec::with_capacity(18 + data.len() + 16);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn gzip_reader_rejects_partial_and_trailerless_members() {
+    use protalign_rs::zlib::open_maybe_gzip;
+    use std::io::Read;
+
+    let dir = tmp_dir("gz_strict");
+    let payload: Vec<u8> = b"row1\n".repeat(100);
+    let gz_500 = make_stored_gzip_member(&payload);
+    let gz_3 = make_stored_gzip_member(b"abc");
+
+    // 1. Valid single member (500 bytes).
+    let p_ok = dir.join("ok.gz");
+    fs::write(&p_ok, &gz_500).unwrap();
+    let mut out = Vec::new();
+    open_maybe_gzip(&p_ok).unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(out, payload);
+
+    // 2. First 18 compressed bytes must error.
+    let p_18 = dir.join("p18.gz");
+    fs::write(&p_18, &gz_500[..18]).unwrap();
+    let mut out2 = Vec::new();
+    assert!(open_maybe_gzip(&p_18).unwrap().read_to_end(&mut out2).is_err());
+
+    // 3. Missing 8-byte trailer must error.
+    let p_notrail = dir.join("notrail.gz");
+    fs::write(&p_notrail, &gz_500[..gz_500.len() - 8]).unwrap();
+    let mut out3 = Vec::new();
+    assert!(open_maybe_gzip(&p_notrail).unwrap().read_to_end(&mut out3).is_err());
+
+    // 4. Complete 3-byte member followed by trailerless 500-byte member must error.
+    let mut bad_concat = gz_3.clone();
+    bad_concat.extend_from_slice(&gz_500[..gz_500.len() - 8]);
+    let p_bad = dir.join("bad_concat.gz");
+    fs::write(&p_bad, &bad_concat).unwrap();
+    let mut out4 = Vec::new();
+    assert!(open_maybe_gzip(&p_bad).unwrap().read_to_end(&mut out4).is_err());
+
+    // 5. Complete concatenated members (3 + 500 = 503 bytes) succeed.
+    let mut good_concat = gz_3;
+    good_concat.extend_from_slice(&gz_500);
+    let p_good = dir.join("good_concat.gz");
+    fs::write(&p_good, &good_concat).unwrap();
+    let mut out5 = Vec::new();
+    open_maybe_gzip(&p_good).unwrap().read_to_end(&mut out5).unwrap();
+    assert_eq!(out5.len(), 503);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_and_negative_limits_rejected_consistently_on_empty_and_nonempty_inputs() {
+    use std::process::Command;
+
+    let dir = tmp_dir("zero_limits");
+    let seq = "MKALIVLGLVLLSVTVQGKVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
+    let ref_fa = dir.join("ref.faa");
+    let qry_fa = dir.join("qry.faa");
+    let empty_fa = dir.join("empty.faa");
+    let idx_path = dir.join("ref.pdbidx");
+    fs::write(&ref_fa, format!(">s1\n{}\n", seq)).unwrap();
+    fs::write(&qry_fa, format!(">q1\n{}\n", seq)).unwrap();
+    fs::write(&empty_fa, "").unwrap();
+
+    let records = protalign_rs::fasta::read_fasta_file(&ref_fa).unwrap();
+    let shapes = default_shapes();
+    protalign_rs::index::build_index_parallel(&records, &shapes, 2000, 1, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+    let nonempty_q = protalign_rs::fasta::read_fasta_file(&qry_fa).unwrap();
+    let empty_q: Vec<ProteinRecord> = Vec::new();
+
+    // Library API rejects -k 0, -e 0, -e -1, -e NaN on both empty and nonempty query slices.
+    let bad_opts = [
+        SearchOptions {
+            max_target_seqs: 0,
+            ..Default::default()
+        },
+        SearchOptions {
+            max_evalue: 0.0,
+            ..Default::default()
+        },
+        SearchOptions {
+            max_evalue: -1.0,
+            ..Default::default()
+        },
+        SearchOptions {
+            max_evalue: f64::NAN,
+            ..Default::default()
+        },
+    ];
+    for opts in &bad_opts {
+        assert!(
+            search_queries(&meta, &idx_path, &empty_q, opts).is_err(),
+            "empty queries must reject {:?}",
+            (opts.max_target_seqs, opts.max_evalue)
+        );
+        assert!(
+            search_queries(&meta, &idx_path, &nonempty_q, opts).is_err(),
+            "nonempty queries must reject {:?}",
+            (opts.max_target_seqs, opts.max_evalue)
+        );
+    }
+
+    // CLI rejects -k 0, -e 0, -e -1e-5, -e NaN before reading files on both empty and nonempty queries.
+    let bin = env!("CARGO_BIN_EXE_protalign-rs");
+    for qpath in [&empty_fa, &qry_fa] {
+        for bad_flags in [
+            &["-k", "0"][..],
+            &["-e", "0"][..],
+            &["-e", "-1e-5"][..],
+            &["-e", "NaN"][..],
+        ] {
+            let out = Command::new(bin)
+                .args(["blastp", "-d"])
+                .arg(&idx_path)
+                .arg("-q")
+                .arg(qpath)
+                .args(bad_flags)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "CLI must reject {:?} on {:?}",
+                bad_flags,
+                qpath
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fasta_invalid_utf8_preserves_ids_and_stitle_normalizes_tabs() {
+    use protalign_rs::fasta::read_fasta_reader;
+    use protalign_rs::search::{format_outfmt6_line, OutField, SearchHit};
+
+    // 1. Valid ASCII IDs with 0xFF in description stay nonempty and distinct.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b">zz desc ");
+    raw.push(0xff);
+    raw.extend_from_slice(b"\nACDEFGHIKLMNPQRSTVWY\n>yy other ");
+    raw.push(0xfe);
+    raw.extend_from_slice(b"\nWYVTSRQPNMLKIHGFEDCA\n");
+
+    let recs = read_fasta_reader(std::io::Cursor::new(raw)).unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].id, "zz");
+    assert_eq!(recs[1].id, "yy");
+    assert_ne!(recs[0].id, recs[1].id);
+
+    // 2. Tab in FASTA header (`>id\tdesc`) must not shift tabular outfmt 6 columns.
+    let dir = tmp_dir("stitle_tabs");
+    let idx_path = dir.join("tab.pdbidx");
+    let tab_recs = read_fasta_reader(std::io::Cursor::new(
+        b">id\tdesc\textra\nMKALIVLGLVLLSVTVQGKVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGY\n".as_slice(),
+    ))
+    .unwrap();
+    assert_eq!(tab_recs[0].id, "id");
+    assert!(!tab_recs[0].title.contains('\t'));
+
+    let shapes = default_shapes();
+    protalign_rs::index::build_index_parallel(&tab_recs, &shapes, 2000, 1, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    // Also test format_outfmt6_line directly when metadata title contains a raw tab.
+    let mut meta_raw_tab = PdbIndexMeta::open(&idx_path).unwrap();
+    meta_raw_tab.title_bytes = b"id\tdesc".to_vec();
+    meta_raw_tab.title_offsets = vec![0, 7];
+
+    let mock_hit = SearchHit {
+        query_idx: 0,
+        subject_idx: 0,
+        raw_score: 100,
+        bitscore: 50.0,
+        evalue: 1.0,
+        pident: 100.0,
+        aln_len: 50,
+        mismatches: 0,
+        gap_opens: 0,
+        qstart: 1,
+        qend: 50,
+        sstart: 1,
+        send: 50,
+        qlen: 50,
+        slen: 50,
+        qcovhsp: 100.0,
+        scovhsp: 100.0,
+    };
+    let fields = [OutField::Qseqid, OutField::Stitle, OutField::Evalue];
+    for m in [&meta, &meta_raw_tab] {
+        let line = format_outfmt6_line(&mock_hit, &tab_recs, m, &fields);
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            cols.len(),
+            3,
+            "stitle with tabs must not shift outfmt 6 columns: {:?}",
+            line
+        );
+        assert_eq!(cols[0], "id");
+        assert!(!cols[1].contains('\t'));
+        assert_eq!(cols[2], "1.0000");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

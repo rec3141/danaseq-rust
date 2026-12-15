@@ -108,8 +108,16 @@ impl<R: Read> GzReader<R> {
             return Ok(true);
         }
         self.in_pos = 0;
-        self.in_len = self.inner.read(&mut self.in_buf)?;
-        Ok(self.in_len > 0)
+        loop {
+            match self.inner.read(&mut self.in_buf) {
+                Ok(n) => {
+                    self.in_len = n;
+                    return Ok(n > 0);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -127,13 +135,14 @@ impl<R: Read> Read for GzReader<R> {
             return Ok(0);
         }
         loop {
-            if !self.refill()? {
-                self.eof = true;
-                return Ok(0);
-            }
+            let has_input = self.refill()?;
             let avail_in = (self.in_len - self.in_pos) as c_uint;
             let avail_out = out.len().min(c_uint::MAX as usize) as c_uint;
-            self.strm.next_in = unsafe { self.in_buf.as_ptr().add(self.in_pos) };
+            self.strm.next_in = if avail_in > 0 {
+                unsafe { self.in_buf.as_ptr().add(self.in_pos) }
+            } else {
+                std::ptr::null()
+            };
             self.strm.avail_in = avail_in;
             self.strm.next_out = out.as_mut_ptr();
             self.strm.avail_out = avail_out;
@@ -167,8 +176,17 @@ impl<R: Read> Read for GzReader<R> {
                 if produced > 0 {
                     return Ok(produced);
                 }
-                if consumed == 0 && self.in_pos == self.in_len {
-                    continue;
+                if !has_input {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream before end-of-member trailer",
+                    ));
+                }
+                if consumed == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("zlib inflate stalled with code {}", ret),
+                    ));
                 }
                 continue;
             }
@@ -257,4 +275,107 @@ pub fn gzip_compress(data: &[u8]) -> io::Result<Vec<u8>> {
     }
     res?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_payload() -> Vec<u8> {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(65_536);
+        for _ in 0..65_536 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.push((x >> 56) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn accepts_valid_single_and_concatenated_gzip_streams() {
+        let payload = sample_payload();
+        let gz = gzip_compress(&payload).unwrap();
+
+        let mut single = Vec::new();
+        GzReader::new(Cursor::new(&gz))
+            .unwrap()
+            .read_to_end(&mut single)
+            .unwrap();
+        assert_eq!(single, payload);
+
+        let mut pair = gz.clone();
+        pair.extend_from_slice(&gz);
+        let mut decoded_pair = Vec::new();
+        GzReader::new(Cursor::new(&pair))
+            .unwrap()
+            .read_to_end(&mut decoded_pair)
+            .unwrap();
+        let mut expected_pair = payload.clone();
+        expected_pair.extend_from_slice(&payload);
+        assert_eq!(decoded_pair, expected_pair);
+    }
+
+    #[test]
+    fn rejects_truncated_and_corrupted_gzip_streams() {
+        let payload = sample_payload();
+        let gz = gzip_compress(&payload).unwrap();
+        assert!(gz.len() > 16);
+
+        // Missing 8-byte CRC32 + ISIZE trailer.
+        let no_trailer = &gz[..gz.len() - 8];
+        let mut out = Vec::new();
+        let err = GzReader::new(Cursor::new(no_trailer))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Truncated half stream.
+        let half = &gz[..gz.len() / 2];
+        out.clear();
+        let err = GzReader::new(Cursor::new(half))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Valid first member followed by truncated second member.
+        let mut pair_trunc = gz.clone();
+        pair_trunc.extend_from_slice(&gz[..gz.len() / 2]);
+        out.clear();
+        let err = GzReader::new(Cursor::new(&pair_trunc))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Corrupted CRC32 trailer byte.
+        let mut bad_crc = gz.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        out.clear();
+        let err = GzReader::new(Cursor::new(&bad_crc))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Empty stream has no gzip member.
+        out.clear();
+        let err = GzReader::new(Cursor::new(&[] as &[u8]))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Valid member followed by trailing garbage bytes.
+        let mut trailing_junk = gz.clone();
+        trailing_junk.extend_from_slice(b"junk");
+        out.clear();
+        assert!(GzReader::new(Cursor::new(&trailing_junk))
+            .unwrap()
+            .read_to_end(&mut out)
+            .is_err());
+    }
 }

@@ -1183,3 +1183,276 @@ fn test_view_pg_header_emission_and_no_pg() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_view_indexed_writes_unselected_output_for_regions_and_unplaced() {
+    use samtools_rs::cmd_view::parse_view_args;
+    use samtools_rs::sam::AlignmentReader;
+
+    let dir = temp_dir("view_indexed_unsel");
+    let sam_in = dir.join("in.sam");
+    let bam_in = dir.join("in.bam");
+
+    let sam = concat!(
+        "@HD\tVN:1.6\tSO:coordinate\n",
+        "@SQ\tSN:a\tLN:1000\n",
+        "r_high\t0\ta\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n",
+        "r_low\t0\ta\t20\t30\t10M\t*\t0\t0\tTGCATGCATG\tIIIIIIIIII\n",
+        "u_r1\t68\t*\t0\t0\t*\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\n",
+        "u_r2\t132\t*\t0\t0\t*\t*\t0\t0\tCCCCCCCCCC\tIIIIIIIIII\n",
+    );
+    fs::write(&sam_in, sam).unwrap();
+
+    let cfg_mk = parse_view_args(&[
+        "-b".into(),
+        "-o".into(),
+        bam_in.to_string_lossy().into_owned(),
+        sam_in.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    run_view(&cfg_mk).unwrap();
+
+    let collect_qnames = |bam: &Path| -> Vec<String> {
+        let mut r = AlignmentReader::open(Some(bam.to_str().unwrap()), 1, None).unwrap();
+        let mut out = Vec::new();
+        while let Some(rec) = r.next_record().unwrap() {
+            out.push(String::from_utf8_lossy(rec.qname_bytes()).into_owned());
+        }
+        out
+    };
+
+    // Linear path on region `a` with -q 61 (all rejected) and -q 50 (one selected, one rejected).
+    let lin_pass = dir.join("lin_pass.bam");
+    let lin_rej = dir.join("lin_rej.bam");
+    let lin_u_pass = dir.join("lin_u_pass.bam");
+    let lin_u_rej = dir.join("lin_u_rej.bam");
+
+    run_view(
+        &parse_view_args(&[
+            "-b".into(),
+            "-q".into(),
+            "50".into(),
+            "-U".into(),
+            lin_rej.to_string_lossy().into_owned(),
+            "-o".into(),
+            lin_pass.to_string_lossy().into_owned(),
+            bam_in.to_string_lossy().into_owned(),
+            "a".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    run_view(
+        &parse_view_args(&[
+            "-b".into(),
+            "-f".into(),
+            "64".into(),
+            "-U".into(),
+            lin_u_rej.to_string_lossy().into_owned(),
+            "-o".into(),
+            lin_u_pass.to_string_lossy().into_owned(),
+            bam_in.to_string_lossy().into_owned(),
+            "*".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Index the BAM and overwrite a pre-existing stale -U file.
+    build_bai(&bam_in, &dir.join("in.bam.bai"), 1).unwrap();
+
+    let idx_pass = dir.join("idx_pass.bam");
+    let idx_rej = dir.join("idx_rej.bam");
+    fs::write(&idx_rej, b"old").unwrap();
+
+    run_view(
+        &parse_view_args(&[
+            "-b".into(),
+            "-q".into(),
+            "50".into(),
+            "-U".into(),
+            idx_rej.to_string_lossy().into_owned(),
+            "-o".into(),
+            idx_pass.to_string_lossy().into_owned(),
+            bam_in.to_string_lossy().into_owned(),
+            "a".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(collect_qnames(&idx_pass), collect_qnames(&lin_pass));
+    assert_eq!(collect_qnames(&idx_rej), collect_qnames(&lin_rej));
+    assert_eq!(collect_qnames(&idx_pass), vec!["r_high"]);
+    assert_eq!(collect_qnames(&idx_rej), vec!["r_low"]);
+
+    // Indexed path where all records are rejected (-q 61) overwrites stale -U file.
+    let idx_all_pass = dir.join("idx_all_pass.bam");
+    let idx_all_rej = dir.join("idx_all_rej.bam");
+    fs::write(&idx_all_rej, b"old").unwrap();
+    run_view(
+        &parse_view_args(&[
+            "-b".into(),
+            "-q".into(),
+            "61".into(),
+            "-U".into(),
+            idx_all_rej.to_string_lossy().into_owned(),
+            "-o".into(),
+            idx_all_pass.to_string_lossy().into_owned(),
+            bam_in.to_string_lossy().into_owned(),
+            "a".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(collect_qnames(&idx_all_pass).is_empty());
+    assert_eq!(collect_qnames(&idx_all_rej), vec!["r_high", "r_low"]);
+
+    // Indexed unplaced-record branch `*` also populates -U identically.
+    let idx_u_pass = dir.join("idx_u_pass.bam");
+    let idx_u_rej = dir.join("idx_u_rej.bam");
+    fs::write(&idx_u_rej, b"old").unwrap();
+    run_view(
+        &parse_view_args(&[
+            "-b".into(),
+            "-f".into(),
+            "64".into(),
+            "-U".into(),
+            idx_u_rej.to_string_lossy().into_owned(),
+            "-o".into(),
+            idx_u_pass.to_string_lossy().into_owned(),
+            bam_in.to_string_lossy().into_owned(),
+            "*".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(collect_qnames(&idx_u_pass), collect_qnames(&lin_u_pass));
+    assert_eq!(collect_qnames(&idx_u_rej), collect_qnames(&lin_u_rej));
+    assert_eq!(collect_qnames(&idx_u_pass), vec!["u_r1"]);
+    assert_eq!(collect_qnames(&idx_u_rej), vec!["u_r2"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bai_rejects_coordinates_beyond_2_pow_29_without_partial_index() {
+    use samtools_rs::cmd_view::parse_view_args;
+
+    let dir = temp_dir("bai_coord_limit");
+    let make_bam = |name: &str, pos1: u64, cigar: &str, seq: &str, qual: &str| -> PathBuf {
+        let sam_p = dir.join(format!("{}.sam", name));
+        let bam_p = dir.join(format!("{}.bam", name));
+        let sam = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:a\tLN:1100000000\nr1\t0\ta\t{}\t60\t{}\t*\t0\t0\t{}\t{}\n",
+            pos1, cigar, seq, qual
+        );
+        fs::write(&sam_p, sam).unwrap();
+        run_view(
+            &parse_view_args(&[
+                "-b".into(),
+                "-o".into(),
+                bam_p.to_string_lossy().into_owned(),
+                sam_p.to_string_lossy().into_owned(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        bam_p
+    };
+
+    // 1. Last representable 1-based position 2^29 = 536870912 (0-based [536870911, 536870912)).
+    let ok_bam = make_bam("last_ok", 536_870_912, "1M", "A", "I");
+    let ok_bai = dir.join("last_ok.bam.bai");
+    build_bai(&ok_bam, &ok_bai, 1).unwrap();
+    assert!(ok_bai.exists());
+    let cnt_out = dir.join("cnt_ok.txt");
+    run_view(
+        &parse_view_args(&[
+            "-c".into(),
+            "-o".into(),
+            cnt_out.to_string_lossy().into_owned(),
+            ok_bam.to_string_lossy().into_owned(),
+            "a:536870912-536870912".into(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&cnt_out).unwrap().trim(), "1");
+
+    // 2. Interval crossing the 2^29 boundary: [536870911, 536870913).
+    let cross_bam = make_bam("cross", 536_870_912, "2M", "AC", "II");
+    let cross_bai = dir.join("cross.bam.bai");
+    assert!(
+        build_bai(&cross_bam, &cross_bai, 1).is_err(),
+        "interval crossing 2^29 must be rejected by BAI builder"
+    );
+    assert!(
+        !cross_bai.exists(),
+        "failed build_bai must not publish a partial BAI"
+    );
+
+    // 3. Single 1M record at 1-based position 1,073,741,825 (bin wraps u16 without validation).
+    let far_bam = make_bam("far", 1_073_741_825, "1M", "A", "I");
+    let far_bai = dir.join("far.bam.bai");
+    assert!(
+        build_bai(&far_bam, &far_bai, 1).is_err(),
+        "record at 1,073,741,825 must be rejected by BAI builder"
+    );
+    assert!(
+        !far_bai.exists(),
+        "failed build_bai must not publish a partial BAI"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_faidx_rejects_internal_blank_lines_and_short_fetches() {
+    let dir = temp_dir("faidx_blank");
+
+    // Internal blank line must fail indexing.
+    let bad_fa = dir.join("blank.fa");
+    let bad_fai = dir.join("blank.fa.fai");
+    fs::write(&bad_fa, b">a\nACGT\n\nTGCA\n").unwrap();
+    assert!(
+        build_fai(&bad_fa, &bad_fai).is_err(),
+        "internal blank line must be rejected by build_fai"
+    );
+    assert!(!bad_fai.exists());
+
+    // A stale/malformed .fai pointing over the internal blank line must fail fetch instead of returning 3 bases.
+    let mut f = File::open(&bad_fa).unwrap();
+    let stale_entry = samtools_rs::cmd_faidx::FaiEntry {
+        name: "a".into(),
+        length: 8,
+        offset: 3,
+        linebases: 4,
+        linewidth: 5,
+    };
+    assert!(
+        fetch_fasta_slice(&mut f, &stale_entry, 4, 8).is_err(),
+        "fetch_fasta_slice must reject short read caused by stray newlines"
+    );
+
+    // Ordinary terminal newlines (including trailing blank lines between records and at EOF) still succeed.
+    let ok_fa = dir.join("ok.fa");
+    let ok_fai = dir.join("ok.fa.fai");
+    fs::write(&ok_fa, b">a\nACGT\nTGCA\n\n>b\nGGGG\n\n").unwrap();
+    let entries = build_fai(&ok_fa, &ok_fai).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].length, 8);
+    assert_eq!(entries[1].length, 4);
+    let mut f_ok = File::open(&ok_fa).unwrap();
+    assert_eq!(
+        fetch_fasta_slice(&mut f_ok, &entries[0], 4, 8).unwrap(),
+        b"TGCA"
+    );
+    assert_eq!(
+        fetch_fasta_slice(&mut f_ok, &entries[1], 0, 4).unwrap(),
+        b"GGGG"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

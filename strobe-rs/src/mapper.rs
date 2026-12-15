@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::align::{
@@ -861,6 +862,7 @@ fn run_sam_se<W: Write + Send>(
     let (work_tx, work_rx) = mpsc::sync_channel::<(u64, Vec<FastqRecord>)>(threads * 2);
     let (res_tx, res_rx) = mpsc::sync_channel::<(u64, Vec<u8>, MapStats)>(threads * 2);
     let work_rx = Arc::new(Mutex::new(work_rx));
+    let cancel = Arc::new(AtomicBool::new(false));
     let rg_id = cfg.rg.id.as_deref();
 
     let mut total_stats = MapStats::default();
@@ -869,9 +871,13 @@ fn run_sam_se<W: Write + Send>(
         for _ in 0..threads {
             let rx = Arc::clone(&work_rx);
             let tx = res_tx.clone();
+            let worker_cancel = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut scratch = AlignScratch::new();
                 loop {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let item = {
                         let guard = rx.lock().unwrap();
                         guard.recv()
@@ -879,6 +885,9 @@ fn run_sam_se<W: Write + Send>(
                     let Ok((chunk_id, recs)) = item else {
                         break;
                     };
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut buf = Vec::with_capacity(recs.len() * 320);
                     let mut st = MapStats::default();
                     for rec in &recs {
@@ -903,12 +912,18 @@ fn run_sam_se<W: Write + Send>(
                 }
             });
         }
+        // Release the outer receiver owner so workers exiting disconnects `work_tx` immediately.
+        drop(work_rx);
         drop(res_tx);
 
         // Reader thread streams chunks into work_tx.
+        let reader_cancel = Arc::clone(&cancel);
         let reader_handle = scope.spawn(move || -> io::Result<()> {
             let mut chunk_id = 0u64;
             loop {
+                if reader_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let mut chunk = Vec::with_capacity(SE_CHUNK_SIZE);
                 for _ in 0..SE_CHUNK_SIZE {
                     match reader.next_record(false)? {
@@ -916,7 +931,7 @@ fn run_sam_se<W: Write + Send>(
                         None => break,
                     }
                 }
-                if chunk.is_empty() {
+                if chunk.is_empty() || reader_cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 if work_tx.send((chunk_id, chunk)).is_err() {
@@ -930,21 +945,38 @@ fn run_sam_se<W: Write + Send>(
         // Current thread writes chunks in deterministic chunk_id order.
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut next_id = 0u64;
+        let mut write_err: Option<io::Error> = None;
         for (cid, buf, st) in res_rx {
             total_stats.merge(&st);
             if cid == next_id {
-                out.write_all(&buf)?;
+                if let Err(e) = out.write_all(&buf) {
+                    write_err = Some(e);
+                    break;
+                }
                 next_id += 1;
                 while let Some(b) = pending.remove(&next_id) {
-                    out.write_all(&b)?;
+                    if let Err(e) = out.write_all(&b) {
+                        write_err = Some(e);
+                        break;
+                    }
                     next_id += 1;
+                }
+                if write_err.is_some() {
+                    break;
                 }
             } else {
                 pending.insert(cid, buf);
             }
         }
+        if let Some(e) = write_err {
+            cancel.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
         for (_, b) in pending {
-            out.write_all(&b)?;
+            if let Err(e) = out.write_all(&b) {
+                cancel.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
         }
 
         reader_handle.join().expect("reader thread panicked")?;
@@ -1150,14 +1182,19 @@ fn run_sam_pe<W: Write + Send>(
         mpsc::sync_channel::<(u64, Vec<(FastqRecord, FastqRecord)>)>(threads * 2);
     let (res_tx, res_rx) = mpsc::sync_channel::<(u64, Vec<u8>, MapStats)>(threads * 2);
     let work_rx = Arc::new(Mutex::new(work_rx));
+    let cancel = Arc::new(AtomicBool::new(false));
 
     std::thread::scope(|scope| -> io::Result<()> {
         for _ in 0..threads {
             let rx = Arc::clone(&work_rx);
             let tx = res_tx.clone();
+            let worker_cancel = Arc::clone(&cancel);
             scope.spawn(move || {
                 let mut ps = PairScratch::new();
                 loop {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let item = {
                         let guard = rx.lock().unwrap();
                         guard.recv()
@@ -1165,6 +1202,9 @@ fn run_sam_pe<W: Write + Send>(
                     let Ok((chunk_id, pairs)) = item else {
                         break;
                     };
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut buf = Vec::with_capacity(pairs.len() * 640);
                     let mut st = MapStats::default();
                     for (r1, r2) in &pairs {
@@ -1190,19 +1230,28 @@ fn run_sam_pe<W: Write + Send>(
                 }
             });
         }
+        // Release the outer receiver owner so workers exiting disconnects `work_tx` immediately.
+        drop(work_rx);
         drop(res_tx);
 
+        let reader_cancel = Arc::clone(&cancel);
         let reader_handle = scope.spawn(move || -> io::Result<()> {
             let mut chunk_id = 0u64;
             for chunk in bootstrap_chunks {
+                if reader_cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if work_tx.send((chunk_id, chunk)).is_err() {
                     return Ok(());
                 }
                 chunk_id += 1;
             }
             loop {
+                if reader_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let chunk = preader.read_chunk(PE_CHUNK_SIZE)?;
-                if chunk.is_empty() {
+                if chunk.is_empty() || reader_cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 if work_tx.send((chunk_id, chunk)).is_err() {
@@ -1215,21 +1264,38 @@ fn run_sam_pe<W: Write + Send>(
 
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut next_id = 0u64;
+        let mut write_err: Option<io::Error> = None;
         for (cid, buf, st) in res_rx {
             total_stats.merge(&st);
             if cid == next_id {
-                out.write_all(&buf)?;
+                if let Err(e) = out.write_all(&buf) {
+                    write_err = Some(e);
+                    break;
+                }
                 next_id += 1;
                 while let Some(b) = pending.remove(&next_id) {
-                    out.write_all(&b)?;
+                    if let Err(e) = out.write_all(&b) {
+                        write_err = Some(e);
+                        break;
+                    }
                     next_id += 1;
+                }
+                if write_err.is_some() {
+                    break;
                 }
             } else {
                 pending.insert(cid, buf);
             }
         }
+        if let Some(e) = write_err {
+            cancel.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
         for (_, b) in pending {
-            out.write_all(&b)?;
+            if let Err(e) = out.write_all(&b) {
+                cancel.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
         }
 
         reader_handle.join().expect("reader thread panicked")?;
@@ -1355,6 +1421,7 @@ fn run_aemb_se<W: Write + Send>(
                         (local_counts, tot, mapped)
                     }));
                 }
+                drop(work_rx);
 
                 let reader_res: io::Result<()> = (|| {
                     loop {
@@ -1458,6 +1525,7 @@ fn run_aemb_pe<W: Write + Send>(
                         (local_counts, tot, mapped, proper)
                     }));
                 }
+                drop(work_rx);
 
                 let reader_res: io::Result<()> = (|| {
                     loop {

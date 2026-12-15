@@ -79,34 +79,72 @@ pub struct SearchResult {
     pub stats: SearchStats,
 }
 
-/// Validates that every profile defines the requested GA/TC/NC bit-score cutoff.
+/// Validates search thresholds and verifies every profile defines finite requested GA/TC/NC cutoffs.
 pub fn validate_cutoffs(profiles: &[Profile], cfg: &SearchConfig) -> Result<(), String> {
-    let (label, missing): (&str, Option<&str>) = match cfg.cutoff {
-        CutoffMode::Evalue(_) | CutoffMode::Score(_) => return Ok(()),
+    for (name, v) in [("--F1", cfg.f1), ("--F2", cfg.f2), ("--F3", cfg.f3)] {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(format!(
+                "{} must be a finite probability in [0, 1], got {}",
+                name, v
+            ));
+        }
+    }
+    if let Some(d) = cfg.dom_score_thresh {
+        if !d.is_finite() {
+            return Err(format!("--domT must be finite, got {}", d));
+        }
+    }
+    match cfg.cutoff {
+        CutoffMode::Evalue(e) => {
+            if !e.is_finite() || e < 0.0 {
+                return Err(format!("-E must be a finite value >= 0, got {}", e));
+            }
+            return Ok(());
+        }
+        CutoffMode::Score(t) => {
+            if !t.is_finite() {
+                return Err(format!("-T must be finite, got {}", t));
+            }
+            return Ok(());
+        }
+        CutoffMode::CutGa | CutoffMode::CutTc | CutoffMode::CutNc => {}
+    }
+
+    let (label, bad): (&str, Option<(&str, &str)>) = match cfg.cutoff {
         CutoffMode::CutGa => (
             "GA",
-            profiles
-                .iter()
-                .find(|p| p.ga.is_none())
-                .map(|p| p.name.as_str()),
+            profiles.iter().find_map(|p| match p.ga {
+                None => Some((p.name.as_str(), "unavailable")),
+                Some(c) if !c.seq.is_finite() || !c.dom.is_finite() => {
+                    Some((p.name.as_str(), "non-finite"))
+                }
+                _ => None,
+            }),
         ),
         CutoffMode::CutTc => (
             "TC",
-            profiles
-                .iter()
-                .find(|p| p.tc.is_none())
-                .map(|p| p.name.as_str()),
+            profiles.iter().find_map(|p| match p.tc {
+                None => Some((p.name.as_str(), "unavailable")),
+                Some(c) if !c.seq.is_finite() || !c.dom.is_finite() => {
+                    Some((p.name.as_str(), "non-finite"))
+                }
+                _ => None,
+            }),
         ),
         CutoffMode::CutNc => (
             "NC",
-            profiles
-                .iter()
-                .find(|p| p.nc.is_none())
-                .map(|p| p.name.as_str()),
+            profiles.iter().find_map(|p| match p.nc {
+                None => Some((p.name.as_str(), "unavailable")),
+                Some(c) if !c.seq.is_finite() || !c.dom.is_finite() => {
+                    Some((p.name.as_str(), "non-finite"))
+                }
+                _ => None,
+            }),
         ),
+        CutoffMode::Evalue(_) | CutoffMode::Score(_) => unreachable!(),
     };
-    if let Some(name) = missing {
-        return Err(format!("{} bit thresholds unavailable on model {}", label, name));
+    if let Some((name, reason)) = bad {
+        return Err(format!("{} bit thresholds {} on model {}", label, reason, name));
     }
     Ok(())
 }
@@ -546,6 +584,30 @@ pub fn write_tblout<W: Write>(
     w.flush()
 }
 
+/// Escapes a string as an RFC 8259 JSON string literal (including surrounding quotes).
+fn json_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Writes a structured JSON summary of the search run.
 pub fn write_summary_json<W: Write>(
     mut w: W,
@@ -554,9 +616,38 @@ pub fn write_summary_json<W: Write>(
     query_file: &str,
     target_file: &str,
 ) -> io::Result<()> {
+    for (name, v) in [
+        ("f1", cfg.f1),
+        ("f2", cfg.f2),
+        ("f3", cfg.f3),
+        ("elapsed_sec", stats.elapsed_sec),
+    ] {
+        if !v.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("non-finite float '{}' in summary JSON: {}", name, v),
+            ));
+        }
+    }
     let cut_str = match cfg.cutoff {
-        CutoffMode::Evalue(e) => format!("evalue:{}", e),
-        CutoffMode::Score(t) => format!("score:{}", t),
+        CutoffMode::Evalue(e) => {
+            if !e.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("non-finite evalue cutoff in summary JSON: {}", e),
+                ));
+            }
+            format!("evalue:{}", e)
+        }
+        CutoffMode::Score(t) => {
+            if !t.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("non-finite score cutoff in summary JSON: {}", t),
+                ));
+            }
+            format!("score:{}", t)
+        }
         CutoffMode::CutGa => "cut_ga".to_string(),
         CutoffMode::CutTc => "cut_tc".to_string(),
         CutoffMode::CutNc => "cut_nc".to_string(),
@@ -579,10 +670,10 @@ pub fn write_summary_json<W: Write>(
 
     writeln!(w, "{{")?;
     writeln!(w, "  \"tool\": \"hmmscan-rs\",")?;
-    writeln!(w, "  \"version\": \"{}\",", env!("CARGO_PKG_VERSION"))?;
-    writeln!(w, "  \"query_file\": {:?},", query_file)?;
-    writeln!(w, "  \"target_file\": {:?},", target_file)?;
-    writeln!(w, "  \"cutoff_mode\": {:?},", cut_str)?;
+    writeln!(w, "  \"version\": {},", json_escape_string(env!("CARGO_PKG_VERSION")))?;
+    writeln!(w, "  \"query_file\": {},", json_escape_string(query_file))?;
+    writeln!(w, "  \"target_file\": {},", json_escape_string(target_file))?;
+    writeln!(w, "  \"cutoff_mode\": {},", json_escape_string(&cut_str))?;
     writeln!(w, "  \"threads\": {},", cfg.threads)?;
     writeln!(w, "  \"f1\": {},", cfg.f1)?;
     writeln!(w, "  \"f2\": {},", cfg.f2)?;

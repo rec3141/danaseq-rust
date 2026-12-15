@@ -125,6 +125,7 @@ struct DepthHistogram {
     high: BTreeMap<u32, u64>,
     total_eff_bases: u64,
     covered_bases: u64,
+    full_depth_sum: u64,
 }
 
 const LOW_HIST_CAP: usize = 4096;
@@ -165,6 +166,7 @@ impl DepthHistogram {
             let d = cov.max(0) as u32;
             if d > 0 {
                 self.covered_bases += 1;
+                self.full_depth_sum += d as u64;
             }
             if pos >= eff_lo && pos < eff_hi {
                 self.add_depth(d, 1);
@@ -750,6 +752,25 @@ pub fn load_bins_from_dir(dir: &Path, ext_filter: Option<&str>) -> io::Result<Ve
     load_bins_from_files(&files)
 }
 
+/// Rejects duplicate bin display identifiers before profiling so distinct bins cannot collide.
+pub fn validate_unique_bin_names(bins: &[GenomeBin]) -> io::Result<()> {
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(bins.len());
+    for (idx, b) in bins.iter().enumerate() {
+        if let Some(prev) = seen.insert(b.name.as_str(), idx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate genome bin identifier '{}' (bins #{} and #{}); use unique bin names",
+                    b.name,
+                    prev + 1,
+                    idx + 1
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Loads genome bin definitions from an explicit list of FASTA files.
 pub fn load_bins_from_files(files: &[PathBuf]) -> io::Result<Vec<GenomeBin>> {
     let mut bins = Vec::with_capacity(files.len());
@@ -768,6 +789,7 @@ pub fn load_bins_from_files(files: &[PathBuf]) -> io::Result<Vec<GenomeBin>> {
         let contigs = read_fasta_contig_headers(p)?;
         bins.push(GenomeBin { name, contigs });
     }
+    validate_unique_bin_names(&bins)?;
     Ok(bins)
 }
 
@@ -847,6 +869,9 @@ fn probe_bam_auto_id(path: &Path, cfg: &CovermConfig, max_samples: usize) -> io:
 
         if ref_id < 0 || pos < 0 || (flag & flag_mask) != 0 || mapq < cfg.min_mapq || n_cigar_op == 0
         {
+            continue;
+        }
+        if cfg.proper_pairs_only && (flag & 0x3) != 0x3 {
             continue;
         }
         let cigar_off = 32 + l_read_name;
@@ -971,10 +996,13 @@ fn finalize_entities(
 
     // Compare primary passing reads against total primary reads so secondary/supplementary
     // alignments cannot inflate mapped_pct or suppress unmapped_pct.
+    // When end-exclusion zeros interior means for all passing entities, fall back to
+    // full-length mean depth (then primary read counts) so nonempty samples sum to 100%.
     let unmapped_pct = if total_primary_reads > 0 {
         let mapped_pct = (100.0 * (passing_primary_reads as f64)
             / (total_primary_reads as f64))
             .clamp(0.0, 100.0);
+        let mut distributed_mapped_pct = 0.0f64;
         if passing_mean_sum > 0.0 {
             for i in 0..n {
                 if passing[i] {
@@ -982,9 +1010,37 @@ fn finalize_entities(
                         mapped_pct * (entities[i].mean / passing_mean_sum);
                 }
             }
+            distributed_mapped_pct = mapped_pct;
+        } else if passing_primary_reads > 0 {
+            let mut full_means = vec![0.0f64; n];
+            let mut full_mean_sum = 0.0f64;
+            for i in 0..n {
+                if passing[i] && lengths[i] > 0 {
+                    let fm = (hists[i].full_depth_sum as f64) / (lengths[i] as f64);
+                    full_means[i] = fm;
+                    full_mean_sum += fm;
+                }
+            }
+            if full_mean_sum > 0.0 {
+                for i in 0..n {
+                    if passing[i] {
+                        entities[i].relative_abundance =
+                            mapped_pct * (full_means[i] / full_mean_sum);
+                    }
+                }
+                distributed_mapped_pct = mapped_pct;
+            } else {
+                for i in 0..n {
+                    if passing[i] {
+                        entities[i].relative_abundance = mapped_pct
+                            * ((primary_read_counts[i] as f64) / (passing_primary_reads as f64));
+                    }
+                }
+                distributed_mapped_pct = mapped_pct;
+            }
         }
         if is_genome_mode {
-            (100.0 - mapped_pct).max(0.0)
+            (100.0 - distributed_mapped_pct).max(0.0)
         } else {
             0.0
         }
@@ -1195,7 +1251,7 @@ fn profile_bam_pass(
         if (flag & skip_flag_mask) != 0 || ref_id < 0 || pos < 0 || mapq < cfg.min_mapq {
             continue;
         }
-        if cfg.proper_pairs_only && (flag & 0x1) != 0 && (flag & 0x2) == 0 {
+        if cfg.proper_pairs_only && (flag & 0x3) != 0x3 {
             continue;
         }
         let cid = ref_id as usize;
@@ -1454,7 +1510,7 @@ fn profile_sam_file(
         if (flag & skip_flag_mask) != 0 || rname == "*" || pos1 == 0 || cigar == "*" || mapq < cfg.min_mapq {
             continue;
         }
-        if cfg.proper_pairs_only && (flag & 0x1) != 0 && (flag & 0x2) == 0 {
+        if cfg.proper_pairs_only && (flag & 0x3) != 0x3 {
             continue;
         }
         let Some(&cid) = name_to_cid.get(rname) else {
@@ -1602,21 +1658,32 @@ fn build_entity_mapping(
 
 /// Unifies entity names across multiple BAM/SAM profiles in first-seen order and
 /// reindexes each sample's metrics vector so differing `@SQ` order or contig subsets
-/// align by name without swapping rows or panicking.
+/// align by name without swapping rows or panicking. Rejects duplicate entity names
+/// within any single sample so rows are never silently overwritten.
 fn reconcile_multi_bam_entities(
     items: Vec<(Vec<String>, SampleProfile)>,
-) -> (Vec<String>, Vec<SampleProfile>) {
+) -> io::Result<(Vec<String>, Vec<SampleProfile>)> {
     if items.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut entity_names: Vec<String> = Vec::new();
     let mut name_to_idx: HashMap<String, usize> = HashMap::new();
-    for (names, _) in &items {
-        for name in names {
+    for (names, prof) in &items {
+        let mut seen_in_sample: HashMap<&str, usize> = HashMap::with_capacity(names.len());
+        for (idx, name) in names.iter().enumerate() {
+            if seen_in_sample.insert(name.as_str(), idx).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "duplicate entity identifier '{}' in sample '{}'",
+                        name, prof.sample_name
+                    ),
+                ));
+            }
             if !name_to_idx.contains_key(name) {
-                let idx = entity_names.len();
-                name_to_idx.insert(name.clone(), idx);
+                let new_idx = entity_names.len();
+                name_to_idx.insert(name.clone(), new_idx);
                 entity_names.push(name.clone());
             }
         }
@@ -1624,7 +1691,7 @@ fn reconcile_multi_bam_entities(
 
     if items.iter().all(|(names, _)| names == &entity_names) {
         let profiles = items.into_iter().map(|(_, p)| p).collect();
-        return (entity_names, profiles);
+        return Ok((entity_names, profiles));
     }
 
     let n_entities = entity_names.len();
@@ -1641,7 +1708,7 @@ fn reconcile_multi_bam_entities(
         prof.entities = reindexed;
         profiles.push(prof);
     }
-    (entity_names, profiles)
+    Ok((entity_names, profiles))
 }
 
 /// Profiles multiple BAM/SAM files in parallel, preserving deterministic sample & entity ordering.
@@ -1656,6 +1723,9 @@ pub fn profile_multi_bam(
             "at least one BAM/SAM file is required",
         ));
     }
+    if let Some(bin_list) = bins {
+        validate_unique_bin_names(bin_list)?;
+    }
 
     let threads = cfg.threads.max(1);
     if bam_paths.len() == 1 || threads == 1 {
@@ -1665,7 +1735,7 @@ pub fn profile_multi_bam(
             let (names, prof) = profile_alignment_file(p, bins, cfg, bgzf_t)?;
             items.push((names, prof));
         }
-        return Ok(reconcile_multi_bam_entities(items));
+        return reconcile_multi_bam_entities(items);
     }
 
     let bam_workers = threads.min(bam_paths.len());
@@ -1704,7 +1774,7 @@ pub fn profile_multi_bam(
     items.sort_unstable_by_key(|(i, _, _)| *i);
     let ordered: Vec<(Vec<String>, SampleProfile)> =
         items.into_iter().map(|(_, n, p)| (n, p)).collect();
-    Ok(reconcile_multi_bam_entities(ordered))
+    reconcile_multi_bam_entities(ordered)
 }
 
 /// Formats CoverM-compatible multi-sample abundance TSV (`Genome` or `Contig` first column).

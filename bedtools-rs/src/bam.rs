@@ -16,6 +16,7 @@ pub struct BamRef {
 /// Raw BGZF block prior to inflation.
 struct RawBgzfBlock {
     cdata: Vec<u8>,
+    crc32_val: u32,
     isize_val: usize,
 }
 
@@ -44,10 +45,19 @@ impl BgzfStream {
 
     fn read_one_raw_block(&mut self) -> io::Result<Option<RawBgzfBlock>> {
         let mut hdr = [0u8; 12];
-        match self.reader.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        let mut filled = 0usize;
+        while filled < hdr.len() {
+            let n = self.reader.read(&mut hdr[filled..])?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated BGZF header ({filled} of 12 bytes)"),
+                ));
+            }
+            filled += n;
         }
         if hdr[0] != 31 || hdr[1] != 139 || hdr[2] != 8 || (hdr[3] & 4) == 0 {
             return Err(io::Error::new(
@@ -91,9 +101,14 @@ impl BgzfStream {
         self.reader.read_exact(&mut cdata)?;
         let mut trailer = [0u8; 8];
         self.reader.read_exact(&mut trailer)?;
+        let crc32_val = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
         let isize_val =
             u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]) as usize;
-        Ok(Some(RawBgzfBlock { cdata, isize_val }))
+        Ok(Some(RawBgzfBlock {
+            cdata,
+            crc32_val,
+            isize_val,
+        }))
     }
 
     fn refill(&mut self) -> io::Result<bool> {
@@ -115,6 +130,10 @@ impl BgzfStream {
                 Some(b) => {
                     if b.isize_val > 0 {
                         raw_blocks.push(b);
+                    } else {
+                        let mut inf = RawInflater::new()?;
+                        let mut tmp = Vec::new();
+                        inf.inflate_block(&b.cdata, &mut tmp, 0, b.crc32_val)?;
                     }
                 }
                 None => {
@@ -133,7 +152,7 @@ impl BgzfStream {
             self.inflated.reserve(n);
             for b in &raw_blocks {
                 let mut out = Vec::new();
-                inf.inflate_block(&b.cdata, &mut out, b.isize_val)?;
+                inf.inflate_block(&b.cdata, &mut out, b.isize_val, b.crc32_val)?;
                 self.inflated.push(out);
             }
         } else {
@@ -148,7 +167,7 @@ impl BgzfStream {
                         let mut out_chunk = Vec::with_capacity(chunk.len());
                         for b in chunk {
                             let mut out = Vec::new();
-                            inf.inflate_block(&b.cdata, &mut out, b.isize_val)?;
+                            inf.inflate_block(&b.cdata, &mut out, b.isize_val, b.crc32_val)?;
                             out_chunk.push(out);
                         }
                         Ok(out_chunk)
@@ -373,16 +392,13 @@ impl BamReader {
                 }
             }
 
+            let cigar_bytes =
+                resolve_effective_cigar(&self.rec_buf[..block_size], cigar_off, n_cigar_op);
+
             if !split_on_n && !split_on_d {
                 let mut ref_len = 0u64;
-                for i in 0..n_cigar_op {
-                    let o = cigar_off + i * 4;
-                    let w = u32::from_le_bytes([
-                        self.rec_buf[o],
-                        self.rec_buf[o + 1],
-                        self.rec_buf[o + 2],
-                        self.rec_buf[o + 3],
-                    ]);
+                for chunk in cigar_bytes.chunks_exact(4) {
+                    let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     let op = w & 0xf;
                     if matches!(op, 0 | 2 | 3 | 7 | 8) {
                         ref_len += (w >> 4) as u64;
@@ -404,14 +420,8 @@ impl BamReader {
                 let mut cur = start;
                 let mut blk_start: Option<u64> = None;
                 let mut blk_end = start;
-                for i in 0..n_cigar_op {
-                    let o = cigar_off + i * 4;
-                    let w = u32::from_le_bytes([
-                        self.rec_buf[o],
-                        self.rec_buf[o + 1],
-                        self.rec_buf[o + 2],
-                        self.rec_buf[o + 3],
-                    ]);
+                for chunk in cigar_bytes.chunks_exact(4) {
+                    let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     let op = w & 0xf;
                     let len = (w >> 4) as u64;
                     match op {
@@ -478,6 +488,73 @@ impl BamReader {
             }
         }
     }
+}
+
+/// Returns the byte length of a BAM auxiliary field payload starting after `(tag, val_type)`.
+fn aux_value_len(vtype: u8, data: &[u8]) -> Option<usize> {
+    match vtype {
+        b'A' | b'c' | b'C' => (data.len() >= 1).then_some(1),
+        b's' | b'S' => (data.len() >= 2).then_some(2),
+        b'i' | b'I' | b'f' => (data.len() >= 4).then_some(4),
+        b'Z' | b'H' => data.iter().position(|&b| b == 0).map(|p| p + 1),
+        b'B' => {
+            if data.len() < 5 {
+                return None;
+            }
+            let elem_size = match data[0] {
+                b'c' | b'C' => 1usize,
+                b's' | b'S' => 2,
+                b'i' | b'I' | b'f' => 4,
+                _ => return None,
+            };
+            let count = u32::from_le_bytes([data[1], data[2], data[3], data[4]]) as usize;
+            let total = 5usize.checked_add(count.checked_mul(elem_size)?)?;
+            (data.len() >= total).then_some(total)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the SAMv1 `CG:B:I` long-CIGAR auxiliary array when the core CIGAR holds
+/// the 2-operation `(l_seq)S(ref_len)N` placeholder; otherwise returns the core CIGAR bytes.
+fn resolve_effective_cigar<'a>(rec: &'a [u8], cigar_off: usize, n_cigar_op: usize) -> &'a [u8] {
+    let cigar_end = cigar_off + n_cigar_op * 4;
+    let core = &rec[cigar_off..cigar_end];
+    if n_cigar_op != 2 || core.len() < 8 {
+        return core;
+    }
+    let l_seq = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
+    let op0 = u32::from_le_bytes([core[0], core[1], core[2], core[3]]);
+    let op1 = u32::from_le_bytes([core[4], core[5], core[6], core[7]]);
+    if (op0 & 0xf) != 4 || ((op0 >> 4) as usize) != l_seq || (op1 & 0xf) != 3 {
+        return core;
+    }
+    let aux_start = cigar_end + (l_seq + 1) / 2 + l_seq;
+    if aux_start >= rec.len() {
+        return core;
+    }
+    let aux = &rec[aux_start..];
+    let mut i = 0usize;
+    while i + 3 <= aux.len() {
+        let k0 = aux[i];
+        let k1 = aux[i + 1];
+        let vtype = aux[i + 2];
+        i += 3;
+        let Some(val_len) = aux_value_len(vtype, &aux[i..]) else {
+            break;
+        };
+        if k0 == b'C' && k1 == b'G' && vtype == b'B' && val_len >= 5 && aux[i] == b'I' {
+            let count =
+                u32::from_le_bytes([aux[i + 1], aux[i + 2], aux[i + 3], aux[i + 4]]) as usize;
+            let data_start = i + 5;
+            let data_end = data_start + count * 4;
+            if data_end <= i + val_len {
+                return &aux[data_start..data_end];
+            }
+        }
+        i += val_len;
+    }
+    core
 }
 
 /// Encodes raw bytes into one or more BGZF blocks plus EOF marker (used for unit tests).

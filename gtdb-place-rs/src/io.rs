@@ -1,7 +1,7 @@
 //! File I/O with native `libz` gzip streaming, FASTA/FAA parsing, and GTDB TSV loaders.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ extern "C" {
     fn gzbuffer(file: *mut c_void, size: c_uint) -> c_int;
     fn gzread(file: *mut c_void, buf: *mut c_void, len: c_uint) -> c_int;
     fn gzclose(file: *mut c_void) -> c_int;
+    fn gzerror(file: *mut c_void, errnum: *mut c_int) -> *const c_char;
 }
 
 /// Streaming gzip reader backed by system `libz`.
@@ -36,6 +37,19 @@ impl GzReader {
         }
         Ok(Self { handle })
     }
+
+    fn last_gz_error(&self) -> io::Error {
+        let mut errnum: c_int = 0;
+        let msg = unsafe {
+            let ptr = gzerror(self.handle, &mut errnum);
+            if ptr.is_null() {
+                "unknown zlib error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        io::Error::new(io::ErrorKind::Other, format!("zlib error ({errnum}): {msg}"))
+    }
 }
 
 impl Read for GzReader {
@@ -46,7 +60,22 @@ impl Read for GzReader {
         let len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzread(self.handle, buf.as_mut_ptr() as *mut c_void, len) };
         if n < 0 {
-            Err(io::Error::new(io::ErrorKind::Other, "gzread error"))
+            Err(self.last_gz_error())
+        } else if n == 0 {
+            let mut errnum: c_int = 0;
+            let ptr = unsafe { gzerror(self.handle, &mut errnum) };
+            if errnum != 0 {
+                let msg = if ptr.is_null() {
+                    "truncated gzip stream".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("zlib EOF error ({errnum}): {msg}"),
+                ));
+            }
+            Ok(0)
         } else {
             Ok(n as usize)
         }
@@ -181,7 +210,8 @@ fn matches_fasta_ext(name: &str, ext_filter: Option<&str>) -> bool {
         || strip_suffix_ci(base, ".fasta").is_some()
 }
 
-/// Collects `(genome_id, path)` pairs from a directory in deterministic sorted order.
+/// Collects `(genome_id, path)` pairs from a directory in deterministic sorted order,
+/// rejecting duplicate genome IDs.
 pub fn collect_fasta_files(
     dir: &Path,
     ext_filter: Option<&str>,
@@ -205,14 +235,26 @@ pub fn collect_fasta_files(
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in files.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(format!(
+                "duplicate genome ID '{}' in {}: '{}' collides with '{}'",
+                pair[0].0,
+                dir.display(),
+                pair[0].1.display(),
+                pair[1].1.display()
+            ));
+        }
+    }
     Ok(files)
 }
 
-/// Builds a map from `genome_id` to protein `.faa[.gz]` file path inside a directory.
+/// Builds a map from `genome_id` to protein `.faa[.gz]` file path inside a directory,
+/// rejecting duplicate protein stems.
 pub fn collect_protein_files(dir: &Path) -> Result<HashMap<String, PathBuf>, String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read proteins directory {}: {}", dir.display(), e))?;
-    let mut map = HashMap::new();
+    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("directory entry error: {}", e))?;
         let path = entry.path();
@@ -228,10 +270,22 @@ pub fn collect_protein_files(dir: &Path) -> Result<HashMap<String, PathBuf>, Str
             || strip_suffix_ci(base, ".fa").is_some()
             || strip_suffix_ci(base, ".fasta").is_some()
         {
-            map.insert(genome_stem(&path), path);
+            files.push((genome_stem(&path), path));
         }
     }
-    Ok(map)
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in files.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(format!(
+                "duplicate protein file ID '{}' in {}: '{}' collides with '{}'",
+                pair[0].0,
+                dir.display(),
+                pair[0].1.display(),
+                pair[1].1.display()
+            ));
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 /// Reads a 2-column GTDB taxonomy TSV (`genome_id\td__...;p__...;...;s__...`).
@@ -353,4 +407,133 @@ fn parse_red_dict_into(dict_str: &str, out: &mut [f64; 7]) -> Result<(), String>
     }
     out[6] = 1.0;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gzip_reader_valid_truncated_missing_footer_and_bad_trailer() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gtdb_place_rs_gz_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut payload = String::new();
+        for i in 0..20_000u32 {
+            payload.push_str(&format!("line_{:05}_ACGTACGT\n", i));
+        }
+        let payload_bytes = payload.as_bytes();
+
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(payload_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let gz_bytes = output.stdout;
+        assert!(gz_bytes.len() > 64);
+
+        // 1. Intact control succeeds with full uncompressed payload.
+        let valid_path = dir.join("valid.txt.gz");
+        fs::write(&valid_path, &gz_bytes).unwrap();
+        let mut out = Vec::new();
+        open_maybe_gz(&valid_path).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload_bytes);
+
+        // 2. Truncated payload returns an error.
+        let half_path = dir.join("half.txt.gz");
+        fs::write(&half_path, &gz_bytes[..gz_bytes.len() / 2]).unwrap();
+        let mut buf = Vec::new();
+        assert!(
+            open_maybe_gz(&half_path).unwrap().read_to_end(&mut buf).is_err(),
+            "truncated gzip payload must return error"
+        );
+
+        // 3. Missing 8-byte footer returns an error.
+        let no_footer_path = dir.join("no_footer.txt.gz");
+        fs::write(&no_footer_path, &gz_bytes[..gz_bytes.len() - 8]).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&no_footer_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream missing footer must return error"
+        );
+
+        // 4. Corrupted trailer CRC byte returns an error.
+        let mut bad_crc = gz_bytes.clone();
+        let crc_idx = bad_crc.len() - 6;
+        bad_crc[crc_idx] ^= 0xff;
+        let bad_crc_path = dir.join("bad_crc.txt.gz");
+        fs::write(&bad_crc_path, &bad_crc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&bad_crc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "gzip stream with corrupted trailer must return error"
+        );
+
+        // 5. Concatenated multi-member gzip succeeds and truncated second member fails.
+        let mut pair = gz_bytes.clone();
+        pair.extend_from_slice(&gz_bytes);
+        let pair_path = dir.join("pair.txt.gz");
+        fs::write(&pair_path, &pair).unwrap();
+        buf.clear();
+        open_maybe_gz(&pair_path).unwrap().read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), payload_bytes.len() * 2);
+
+        let mut pair_trunc = gz_bytes.clone();
+        pair_trunc.extend_from_slice(&gz_bytes[..gz_bytes.len() / 2]);
+        let pair_trunc_path = dir.join("pair_trunc.txt.gz");
+        fs::write(&pair_trunc_path, &pair_trunc).unwrap();
+        buf.clear();
+        assert!(
+            open_maybe_gz(&pair_trunc_path).unwrap().read_to_end(&mut buf).is_err(),
+            "multi-member gzip with truncated second member must return error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_collect_fasta_and_protein_files_reject_duplicate_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "gtdb_place_rs_dup_ids_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let genomes_dir = root.join("genomes");
+        let proteins_dir = root.join("proteins");
+        fs::create_dir_all(&genomes_dir).unwrap();
+        fs::create_dir_all(&proteins_dir).unwrap();
+
+        let fna = genomes_dir.join("sample.fna");
+        let fna_gz = genomes_dir.join("sample.fna.gz");
+        fs::write(&fna, ">c1\nACGT\n").unwrap();
+        fs::write(&fna_gz, b"dummy").unwrap();
+
+        let err_fa = collect_fasta_files(&genomes_dir, None).unwrap_err();
+        assert!(err_fa.contains("sample"));
+        assert!(err_fa.contains(&fna.display().to_string()));
+        assert!(err_fa.contains(&fna_gz.display().to_string()));
+
+        let faa = proteins_dir.join("sample.faa");
+        let faa_gz = proteins_dir.join("sample.faa.gz");
+        fs::write(&faa, ">p1\nMAAA\n").unwrap();
+        fs::write(&faa_gz, b"dummy").unwrap();
+
+        let err_prot = collect_protein_files(&proteins_dir).unwrap_err();
+        assert!(err_prot.contains("sample"));
+        assert!(err_prot.contains(&faa.display().to_string()));
+        assert!(err_prot.contains(&faa_gz.display().to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
