@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 
-use crate::vcf::{VcfHeader, VcfRecord};
+use crate::vcf::{FieldNumber, VcfHeader, VcfRecord};
 use crate::zlib::{open_input, open_output, OutputMode};
 
 struct MergeOpts {
@@ -163,12 +163,100 @@ fn remap_gt_string(gt: &str, alt_map: &[usize]) -> String {
     out
 }
 
+/// Remaps a per-sample FORMAT field value according to its VCF `Number=` cardinality (`R`, `A`, `G`).
+fn remap_format_value(
+    raw: &str,
+    tag: &str,
+    header: &VcfHeader,
+    amap: &[usize],
+    merged_n_alt: usize,
+) -> String {
+    if raw == "." || raw.is_empty() {
+        return ".".to_string();
+    }
+    let num = header
+        .format_number
+        .get(tag)
+        .cloned()
+        .unwrap_or_else(|| match tag {
+            "AD" | "ADF" | "ADR" => FieldNumber::PerAllAllele,
+            "PL" | "GL" => FieldNumber::PerGenotype,
+            _ => FieldNumber::Other,
+        });
+    match num {
+        FieldNumber::PerAllAllele => {
+            let parts: Vec<&str> = raw.split(',').collect();
+            let mut out = vec!["."; 1 + merged_n_alt];
+            if let Some(&r0) = parts.first() {
+                out[0] = r0;
+            }
+            for (ai, &mapped) in amap.iter().enumerate() {
+                if let Some(&v) = parts.get(ai + 1) {
+                    if mapped < out.len() {
+                        out[mapped] = v;
+                    }
+                }
+            }
+            out.join(",")
+        }
+        FieldNumber::PerAlt => {
+            if merged_n_alt == 0 {
+                return ".".to_string();
+            }
+            let parts: Vec<&str> = raw.split(',').collect();
+            let mut out = vec!["."; merged_n_alt];
+            for (ai, &mapped) in amap.iter().enumerate() {
+                if let Some(&v) = parts.get(ai) {
+                    if mapped > 0 && mapped <= merged_n_alt {
+                        out[mapped - 1] = v;
+                    }
+                }
+            }
+            out.join(",")
+        }
+        FieldNumber::PerGenotype => {
+            let old_n = 1 + amap.len();
+            let new_n = 1 + merged_n_alt;
+            let parts: Vec<&str> = raw.split(',').collect();
+            if parts.len() == old_n * (old_n + 1) / 2 {
+                let mut out = vec!["."; new_n * (new_n + 1) / 2];
+                for b in 0..old_n {
+                    for a in 0..=b {
+                        let old_idx = b * (b + 1) / 2 + a;
+                        let na = if a == 0 { 0 } else { amap[a - 1] };
+                        let nb = if b == 0 { 0 } else { amap[b - 1] };
+                        let (lo, hi) = if na <= nb { (na, nb) } else { (nb, na) };
+                        let new_idx = hi * (hi + 1) / 2 + lo;
+                        if new_idx < out.len() {
+                            out[new_idx] = parts[old_idx];
+                        }
+                    }
+                }
+                out.join(",")
+            } else if parts.len() == old_n {
+                let mut out = vec!["."; new_n];
+                out[0] = parts[0];
+                for (ai, &mapped) in amap.iter().enumerate() {
+                    if mapped < out.len() {
+                        out[mapped] = parts[ai + 1];
+                    }
+                }
+                out.join(",")
+            } else {
+                raw.to_string()
+            }
+        }
+        _ => raw.to_string(),
+    }
+}
+
 /// Merges a cohort of records sharing the same `(chrom, pos)` into one unified VCF record.
 fn merge_site_group(
     present: &[(usize, VcfRecord)],
     n_files: usize,
     samples_per_file: &[usize],
     missing_to_ref: bool,
+    header: &VcfHeader,
 ) -> VcfRecord {
     // Longest REF determines the common reference span at this position.
     let longest_ref = present
@@ -262,7 +350,13 @@ fn merge_site_group(
                             out_toks.push(remap_gt_string(gt_raw, amap));
                         } else {
                             let val = opt_pos.and_then(|p| toks.get(p).copied()).unwrap_or(".");
-                            out_toks.push(val.to_string());
+                            out_toks.push(remap_format_value(
+                                val,
+                                &format_keys[ki],
+                                header,
+                                amap,
+                                merged_alts.len(),
+                            ));
                         }
                     }
                     merged_samples.push(out_toks.join(":"));
@@ -277,15 +371,18 @@ fn merge_site_group(
         }
     }
 
-    // Merge site metadata: ID, max QUAL, FILTER, INFO (compute AN/AC + sum DP).
+    // Merge site metadata: ID, max QUAL, FILTER, and all INFO fields.
     let first = &present[0].1;
     let mut id_parts: Vec<&str> = Vec::new();
     let mut best_qual: Option<f64> = None;
     let mut best_qual_raw = ".".to_string();
     let mut any_pass = false;
     let mut non_pass_filters: Vec<&str> = Vec::new();
-    let mut dp_sum: u64 = 0;
-    let mut has_dp = false;
+
+    // Collect INFO entries per participating record in first-seen key order.
+    let mut info_key_order: Vec<String> = Vec::new();
+    let mut info_key_seen: HashSet<String> = HashSet::new();
+    let mut per_rec_info: Vec<HashMap<&str, Option<&str>>> = Vec::with_capacity(present.len());
 
     for (_, r) in present {
         if r.id != "." && !id_parts.contains(&r.id.as_str()) {
@@ -306,12 +403,23 @@ fn merge_site_group(
                 }
             }
         }
-        if let Some(dp_s) = crate::vcf::info_get_str(&r.info, "DP") {
-            if let Ok(dp) = dp_s.parse::<u64>() {
-                dp_sum += dp;
-                has_dp = true;
+        let mut kv_map: HashMap<&str, Option<&str>> = HashMap::new();
+        if r.info != "." && !r.info.is_empty() {
+            for tok in r.info.split(';') {
+                if tok.is_empty() {
+                    continue;
+                }
+                let (k, v_opt) = match tok.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (tok, None),
+                };
+                if info_key_seen.insert(k.to_string()) {
+                    info_key_order.push(k.to_string());
+                }
+                kv_map.insert(k, v_opt);
             }
         }
+        per_rec_info.push(kv_map);
     }
 
     let merged_id = if id_parts.is_empty() {
@@ -327,7 +435,7 @@ fn merge_site_group(
         ".".to_string()
     };
 
-    // Compute cohort AN and AC from merged GTs.
+    // Compute cohort AN and AC from merged GTs (used only if AN/AC appear in input INFO).
     let mut an = 0u64;
     let mut ac = vec![0u64; merged_alts.len()];
     for s in &merged_samples {
@@ -341,19 +449,129 @@ fn merge_site_group(
             }
         }
     }
-    let mut info_parts = Vec::new();
-    if has_dp {
-        info_parts.push(format!("DP={dp_sum}"));
+
+    let mut info_parts = Vec::with_capacity(info_key_order.len());
+    for key in &info_key_order {
+        if key == "DP" {
+            let mut dp_sum = 0u64;
+            let mut any_num = false;
+            let mut first_raw: Option<&str> = None;
+            for kv in &per_rec_info {
+                if let Some(Some(v)) = kv.get("DP") {
+                    if first_raw.is_none() && *v != "." {
+                        first_raw = Some(*v);
+                    }
+                    if let Ok(dp) = v.parse::<u64>() {
+                        dp_sum += dp;
+                        any_num = true;
+                    }
+                }
+            }
+            if any_num {
+                info_parts.push(format!("DP={dp_sum}"));
+            } else if let Some(v) = first_raw {
+                info_parts.push(format!("DP={v}"));
+            }
+            continue;
+        }
+        if key == "AN" {
+            info_parts.push(format!("AN={an}"));
+            continue;
+        }
+        if key == "AC" {
+            if !ac.is_empty() {
+                let ac_str = ac
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                info_parts.push(format!("AC={ac_str}"));
+            }
+            continue;
+        }
+
+        let num = header
+            .info_number
+            .get(key.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                if key == "AF" {
+                    FieldNumber::PerAlt
+                } else {
+                    FieldNumber::Other
+                }
+            });
+
+        // Flag INFO tags (no `=` value).
+        let is_flag = num == FieldNumber::Flag
+            || per_rec_info
+                .iter()
+                .filter_map(|kv| kv.get(key.as_str()))
+                .all(|v| v.is_none());
+        if is_flag {
+            info_parts.push(key.clone());
+            continue;
+        }
+
+        match num {
+            FieldNumber::PerAlt => {
+                if !merged_alts.is_empty() {
+                    let mut slots = vec!["."; merged_alts.len()];
+                    for (pi, kv) in per_rec_info.iter().enumerate() {
+                        if let Some(Some(v)) = kv.get(key.as_str()) {
+                            let amap = &alt_maps[pi];
+                            for (ai, tok) in v.split(',').enumerate() {
+                                if tok != "." && !tok.is_empty() {
+                                    if let Some(&mapped) = amap.get(ai) {
+                                        if mapped > 0 && mapped <= slots.len() && slots[mapped - 1] == "." {
+                                            slots[mapped - 1] = tok;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    info_parts.push(format!("{key}={}", slots.join(",")));
+                }
+            }
+            FieldNumber::PerAllAllele => {
+                let mut slots = vec!["."; 1 + merged_alts.len()];
+                for (pi, kv) in per_rec_info.iter().enumerate() {
+                    if let Some(Some(v)) = kv.get(key.as_str()) {
+                        let amap = &alt_maps[pi];
+                        let parts: Vec<&str> = v.split(',').collect();
+                        if let Some(&r0) = parts.first() {
+                            if r0 != "." && !r0.is_empty() && slots[0] == "." {
+                                slots[0] = r0;
+                            }
+                        }
+                        for (ai, &mapped) in amap.iter().enumerate() {
+                            if let Some(&tok) = parts.get(ai + 1) {
+                                if tok != "." && !tok.is_empty() && mapped < slots.len() && slots[mapped] == "." {
+                                    slots[mapped] = tok;
+                                }
+                            }
+                        }
+                    }
+                }
+                info_parts.push(format!("{key}={}", slots.join(",")));
+            }
+            _ => {
+                if let Some(val) = per_rec_info
+                    .iter()
+                    .filter_map(|kv| kv.get(key.as_str()).and_then(|v| *v))
+                    .find(|v| !v.is_empty() && *v != ".")
+                {
+                    info_parts.push(format!("{key}={val}"));
+                }
+            }
+        }
     }
-    info_parts.push(format!("AN={an}"));
-    if !ac.is_empty() {
-        let ac_str = ac
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        info_parts.push(format!("AC={ac_str}"));
-    }
+    let merged_info = if info_parts.is_empty() {
+        ".".to_string()
+    } else {
+        info_parts.join(";")
+    };
 
     VcfRecord {
         chrom: first.chrom.clone(),
@@ -364,7 +582,7 @@ fn merge_site_group(
         qual: best_qual,
         qual_raw: best_qual_raw,
         filter: merged_filter,
-        info: info_parts.join(";"),
+        info: merged_info,
         format: if merged_samples.is_empty() {
             String::new()
         } else {
@@ -435,12 +653,6 @@ pub fn run(args: &[String]) -> io::Result<()> {
         merged_header.add_meta_if_missing("##fileformat=VCFv4.2");
     }
     merged_header.add_meta_if_missing(
-        "##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">",
-    );
-    merged_header.add_meta_if_missing(
-        "##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\">",
-    );
-    merged_header.add_meta_if_missing(
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
     );
 
@@ -500,7 +712,13 @@ pub fn run(args: &[String]) -> io::Result<()> {
             }
         }
 
-        let merged = merge_site_group(&group, n_files, &samples_per_file, opts.missing_to_ref);
+        let merged = merge_site_group(
+            &group,
+            n_files,
+            &samples_per_file,
+            opts.missing_to_ref,
+            &merged_header,
+        );
         merged.write_to(&mut *writer)?;
     }
 

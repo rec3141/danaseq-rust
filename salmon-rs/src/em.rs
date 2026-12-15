@@ -3,6 +3,8 @@
 
 pub const MAX_FRAG_LEN: usize = 1500;
 pub const GC_BINS: usize = 25;
+pub const DEFAULT_FLD_MEAN: f64 = 250.0;
+pub const DEFAULT_FLD_SD: f64 = 25.0;
 
 /// Configuration for the EM/VBEM quantification solver.
 #[derive(Clone, Debug)]
@@ -11,7 +13,13 @@ pub struct EmConfig {
     pub tol: f64,
     pub vbem: bool,
     pub vb_prior: f64,
+    /// When false (default, matching Salmon), `vb_prior` is multiplied by transcript effective length.
+    pub per_transcript_prior: bool,
     pub gc_bias: bool,
+    /// Prior mean fragment length used for single-end libraries and low-count PE fallback (Salmon `--fldMean`).
+    pub fld_mean_prior: f64,
+    /// Prior fragment length SD used for single-end libraries and low-count PE fallback (Salmon `--fldSD`).
+    pub fld_sd_prior: f64,
 }
 
 impl Default for EmConfig {
@@ -21,7 +29,10 @@ impl Default for EmConfig {
             tol: 1e-6,
             vbem: false,
             vb_prior: 0.01,
+            per_transcript_prior: false,
             gc_bias: false,
+            fld_mean_prior: DEFAULT_FLD_MEAN,
+            fld_sd_prior: DEFAULT_FLD_SD,
         }
     }
 }
@@ -62,7 +73,7 @@ pub fn digamma(mut x: f64) -> f64 {
 }
 
 /// Computes empirical FLD summary `(mean, sd)` from a fragment-length histogram.
-pub fn fld_mean_sd(fld_hist: &[u64], fallback_mean: f64) -> (f64, f64, u64) {
+pub fn fld_mean_sd(fld_hist: &[u64], fallback_mean: f64, fallback_sd: f64) -> (f64, f64, u64) {
     let mut n = 0u64;
     let mut sum = 0.0f64;
     for (len, &cnt) in fld_hist.iter().enumerate() {
@@ -71,8 +82,8 @@ pub fn fld_mean_sd(fld_hist: &[u64], fallback_mean: f64) -> (f64, f64, u64) {
             sum += (len as f64) * (cnt as f64);
         }
     }
-    if n == 0 {
-        return (fallback_mean, 0.0, 0);
+    if n < 10 {
+        return (fallback_mean, fallback_sd, n);
     }
     let mean = sum / (n as f64);
     let mut var_sum = 0.0f64;
@@ -86,15 +97,13 @@ pub fn fld_mean_sd(fld_hist: &[u64], fallback_mean: f64) -> (f64, f64, u64) {
     (mean, sd, n)
 }
 
-/// Computes per-transcript effective lengths from transcript lengths and the empirical FLD.
-///
-/// For transcripts longer than the FLD support this reduces to `max(1.0, len - mean_fld + 1.0)`.
-/// For shorter transcripts within the FLD support it uses the truncated FLD mean, and falls back
-/// to transcript length when the transcript is shorter than the observed FLD support.
+/// Computes per-transcript effective lengths from transcript lengths and either the empirical FLD
+/// or Salmon's truncated Gaussian prior `(mean_fld, sd_fld)` when `< 10` paired fragments are observed.
 pub fn compute_effective_lengths(
     tx_lengths: &[u32],
     fld_hist: &[u64],
     mean_fld: f64,
+    sd_fld: f64,
 ) -> Vec<f64> {
     let max_l = fld_hist.len().saturating_sub(1);
     let mut cum_n = vec![0u64; max_l + 1];
@@ -108,6 +117,28 @@ pub fn compute_effective_lengths(
         cum_sum[l] = running_s;
     }
 
+    // Precompute truncated discrete Gaussian FLD prior when empirical FLD has < 10 observations.
+    let prior_max_l = ((mean_fld + 5.0 * sd_fld.max(0.0)).ceil() as usize).min(MAX_FRAG_LEN);
+    let (prior_cum_w, prior_cum_ws) = if running_n < 10 && sd_fld > 0.0 && prior_max_l >= 1 {
+        let mut cw = vec![0.0f64; prior_max_l + 1];
+        let mut cws = vec![0.0f64; prior_max_l + 1];
+        let inv_2s2 = 0.5 / (sd_fld * sd_fld);
+        let mut rw = 0.0f64;
+        let mut rws = 0.0f64;
+        for l in 1..=prior_max_l {
+            let d = (l as f64) - mean_fld;
+            let w = (-d * d * inv_2s2).exp();
+            rw += w;
+            rws += (l as f64) * w;
+            cw[l] = rw;
+            cws[l] = rws;
+        }
+        (cw, cws)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let prior_total_w = prior_cum_w.last().copied().unwrap_or(0.0);
+
     let mut eff = Vec::with_capacity(tx_lengths.len());
     for &len_u32 in tx_lengths {
         let len = len_u32 as f64;
@@ -120,6 +151,20 @@ pub fn compute_effective_lengths(
                 let frac = (c as f64) / (running_n as f64);
                 if frac > 1e-3 && c > 0 {
                     let trunc_mean = cum_sum[l_idx] / (c as f64);
+                    (len - trunc_mean + 1.0).max(1.0)
+                } else {
+                    len.max(1.0)
+                }
+            }
+        } else if prior_total_w > 0.0 {
+            let l_idx = len_u32 as usize;
+            if l_idx > prior_max_l {
+                (len - mean_fld + 1.0).max(1.0)
+            } else {
+                let w = prior_cum_w[l_idx];
+                let frac = w / prior_total_w;
+                if frac > 1e-3 && w > 0.0 {
+                    let trunc_mean = prior_cum_ws[l_idx] / w;
                     (len - trunc_mean + 1.0).max(1.0)
                 } else {
                     len.max(1.0)
@@ -195,11 +240,12 @@ pub fn run_em(
     eq_classes: &[(Vec<u32>, u64)],
     fld_hist: &[u64],
     mean_fld: f64,
+    sd_fld: f64,
     obs_gc: &[u64; GC_BINS],
     cfg: &EmConfig,
 ) -> EmResult {
     let n_tx = tx_lengths.len();
-    let base_eff = compute_effective_lengths(tx_lengths, fld_hist, mean_fld);
+    let base_eff = compute_effective_lengths(tx_lengths, fld_hist, mean_fld, sd_fld);
 
     // Initialize transcript counts by uniform fractional split over each equivalence class.
     let mut alpha = vec![0.0f64; n_tx];
@@ -267,8 +313,13 @@ pub fn run_em(
         iters_run = iter;
 
         if cfg.vbem {
-            let prior = cfg.vb_prior.max(1e-6);
+            let base_prior = cfg.vb_prior.max(1e-6);
             for &i in &active_ids {
+                let prior = if cfg.per_transcript_prior {
+                    base_prior
+                } else {
+                    (base_prior * eff_lengths[i]).max(1e-6)
+                };
                 let a = alpha[i] + prior;
                 theta[i] = digamma(a).exp() * inv_eff[i];
             }

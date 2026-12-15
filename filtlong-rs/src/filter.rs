@@ -12,7 +12,8 @@ use std::thread;
 use crate::fastq::{write_record, FastqReader, FastqRecord};
 use crate::gzip::{has_gz_extension, AutoReader, AutoWriter};
 use crate::quality::{
-    compute_read_quality, err_to_phred, filtlong_composite_score, ScoreWeights, NANO_HQ_MAX_ERR,
+    compute_mean_quality_only, compute_read_quality, err_to_phred, filtlong_composite_score,
+    ScoreWeights, NANO_HQ_MAX_ERR,
 };
 
 #[derive(Debug, Clone)]
@@ -23,6 +24,8 @@ pub struct FilterConfig {
     pub max_length: Option<usize>,
     pub min_mean_q: f64,
     pub min_window_q: f64,
+    pub min_mean_acc: f64,
+    pub min_window_acc: f64,
     pub window_size: usize,
     pub target_bases: Option<u64>,
     pub keep_percent: Option<f64>,
@@ -45,10 +48,12 @@ impl Default for FilterConfig {
         Self {
             inputs: Vec::new(),
             output: None,
-            min_length: 1000,
+            min_length: 0,
             max_length: None,
-            min_mean_q: 7.0,
+            min_mean_q: 0.0,
             min_window_q: 0.0,
+            min_mean_acc: 0.0,
+            min_window_acc: 0.0,
             window_size: 250,
             target_bases: None,
             keep_percent: None,
@@ -314,7 +319,7 @@ fn run_single_pass(
 ) -> io::Result<FilterStats> {
     let min_q = effective_min_mean_q(cfg);
     let check_hq = cfg.nano_hq || cfg.nano_hq_check;
-    let check_window = cfg.min_window_q > 0.0;
+    let check_window = cfg.min_window_q > 0.0 || cfg.min_window_acc > 0.0;
     let mut seen_ids: Option<HashSet<Vec<u8>>> = if cfg.dedupe {
         Some(HashSet::new())
     } else {
@@ -464,7 +469,7 @@ fn process_single_pass_record<W: Write>(
     }
 
     let qual_slice = &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop];
-    let need_qual = min_q > 0.0 || check_window || check_hq;
+    let need_qual = min_q > 0.0 || cfg.min_mean_acc > 0.0 || check_window || check_hq;
     if need_qual {
         let win = if check_window { cfg.window_size } else { 0 };
         let m = compute_read_quality(qual_slice, win);
@@ -472,11 +477,15 @@ fn process_single_pass_record<W: Write>(
             stats.unfit_reads += 1;
             stats.unfit_bases += eff_len as u64;
         }
-        if min_q > 0.0 && m.mean_phred_q < min_q {
+        if (min_q > 0.0 && m.mean_phred_q < min_q)
+            || (cfg.min_mean_acc > 0.0 && m.mean_acc < cfg.min_mean_acc)
+        {
             stats.low_q_reads += 1;
             return Ok(false);
         }
-        if check_window && m.min_window_phred_q < cfg.min_window_q {
+        if (cfg.min_window_q > 0.0 && m.min_window_phred_q < cfg.min_window_q)
+            || (cfg.min_window_acc > 0.0 && m.min_window_acc < cfg.min_window_acc)
+        {
             stats.low_win_q_reads += 1;
             return Ok(false);
         }
@@ -499,8 +508,9 @@ fn run_two_pass(
     let check_hq = cfg.nano_hq || cfg.nano_hq_check;
     let mut stats = FilterStats::default();
 
-    // Pass 1: stream all inputs, filter by length/Q/window-Q, collect compact candidates.
-    let candidates = if cfg.threads >= 2 {
+    // Pass 1: stream all inputs, filter by length/Q/window-Q, collect compact candidates
+    // and global min/max mean accuracy across all reads (matching Filtlong score scaling).
+    let (candidates, min_acc, max_acc) = if cfg.threads >= 2 {
         pass1_pipelined(cfg, inputs, exclude_set, min_q, check_hq, &mut stats)?
     } else {
         pass1_serial(cfg, inputs, exclude_set, min_q, check_hq, &mut stats)?
@@ -510,19 +520,6 @@ fn run_two_pass(
         let w = AutoWriter::create(cfg.output.as_deref(), cfg.gzip_level)?;
         w.finish()?;
         return Ok(stats);
-    }
-
-    // Compute min/max mean accuracy across all passing candidates for Filtlong score scaling.
-    let mut min_acc = f64::INFINITY;
-    let mut max_acc = f64::NEG_INFINITY;
-    for c in &candidates {
-        let a = c.mean_acc as f64;
-        if a < min_acc {
-            min_acc = a;
-        }
-        if a > max_acc {
-            max_acc = a;
-        }
     }
 
     let mut scored: Vec<ScoredRead> = Vec::with_capacity(candidates.len());
@@ -559,7 +556,7 @@ fn run_two_pass(
     let budget_t = cfg.target_bases.unwrap_or(u64::MAX);
     let budget_p = cfg
         .keep_percent
-        .map(|p| ((stats.passing_bases as f64) * (p.clamp(0.0, 100.0) / 100.0)).round() as u64)
+        .map(|p| ((stats.input_bases as f64) * (p.clamp(0.0, 100.0) / 100.0)).round() as u64)
         .unwrap_or(u64::MAX);
     let budget = budget_t.min(budget_p);
 
@@ -589,6 +586,15 @@ fn run_two_pass(
     Ok(stats)
 }
 
+fn record_acc_bounds(min_acc: &mut f64, max_acc: &mut f64, acc: f64) {
+    if acc < *min_acc {
+        *min_acc = acc;
+    }
+    if acc > *max_acc {
+        *max_acc = acc;
+    }
+}
+
 fn pass1_serial(
     cfg: &FilterConfig,
     inputs: &[PathBuf],
@@ -596,13 +602,15 @@ fn pass1_serial(
     min_q: f64,
     check_hq: bool,
     stats: &mut FilterStats,
-) -> io::Result<Vec<ReadCandidate>> {
+) -> io::Result<(Vec<ReadCandidate>, f64, f64)> {
     let mut seen_ids: Option<HashSet<Vec<u8>>> = if cfg.dedupe {
         Some(HashSet::new())
     } else {
         None
     };
     let mut candidates = Vec::new();
+    let mut min_acc = f64::INFINITY;
+    let mut max_acc = f64::NEG_INFINITY;
     let mut rec = FastqRecord::default();
     let mut read_idx = 0u64;
 
@@ -632,11 +640,25 @@ fn pass1_serial(
             let crop_total = cfg.headcrop.saturating_add(cfg.tailcrop);
             let eff_len = raw_len.saturating_sub(crop_total);
             if eff_len < cfg.min_length || eff_len == 0 {
+                if !rec.qual.is_empty() {
+                    let qslice = if eff_len > 0 {
+                        &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop]
+                    } else {
+                        &rec.qual[..]
+                    };
+                    let (mean_err, _) = compute_mean_quality_only(qslice);
+                    let acc = ((1.0 - mean_err) * 100.0).clamp(0.0, 100.0);
+                    record_acc_bounds(&mut min_acc, &mut max_acc, acc);
+                }
                 stats.short_reads += 1;
                 continue;
             }
             if let Some(max_l) = cfg.max_length {
                 if eff_len > max_l {
+                    let qslice = &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop];
+                    let (mean_err, _) = compute_mean_quality_only(qslice);
+                    let acc = ((1.0 - mean_err) * 100.0).clamp(0.0, 100.0);
+                    record_acc_bounds(&mut min_acc, &mut max_acc, acc);
                     stats.long_reads += 1;
                     continue;
                 }
@@ -644,15 +666,20 @@ fn pass1_serial(
 
             let qual_slice = &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop];
             let m = compute_read_quality(qual_slice, cfg.window_size);
+            record_acc_bounds(&mut min_acc, &mut max_acc, m.mean_acc);
             if check_hq && m.mean_err > NANO_HQ_MAX_ERR {
                 stats.unfit_reads += 1;
                 stats.unfit_bases += eff_len as u64;
             }
-            if min_q > 0.0 && m.mean_phred_q < min_q {
+            if (min_q > 0.0 && m.mean_phred_q < min_q)
+                || (cfg.min_mean_acc > 0.0 && m.mean_acc < cfg.min_mean_acc)
+            {
                 stats.low_q_reads += 1;
                 continue;
             }
-            if cfg.min_window_q > 0.0 && m.min_window_phred_q < cfg.min_window_q {
+            if (cfg.min_window_q > 0.0 && m.min_window_phred_q < cfg.min_window_q)
+                || (cfg.min_window_acc > 0.0 && m.min_window_acc < cfg.min_window_acc)
+            {
                 stats.low_win_q_reads += 1;
                 continue;
             }
@@ -668,7 +695,7 @@ fn pass1_serial(
         }
     }
 
-    Ok(candidates)
+    Ok((candidates, min_acc, max_acc))
 }
 
 /// Pipelined Pass 1: thread 1 decompresses & parses FASTQ into flat quality batches;
@@ -680,7 +707,7 @@ fn pass1_pipelined(
     min_q: f64,
     check_hq: bool,
     stats: &mut FilterStats,
-) -> io::Result<Vec<ReadCandidate>> {
+) -> io::Result<(Vec<ReadCandidate>, f64, f64)> {
     let (work_tx, work_rx) = mpsc::sync_channel::<QualBatch>(4);
     let (pool_tx, pool_rx) = mpsc::sync_channel::<QualBatch>(4);
     for _ in 0..4 {
@@ -689,9 +716,13 @@ fn pass1_pipelined(
 
     let window_size = cfg.window_size;
     let min_win_q = cfg.min_window_q;
+    let min_mean_acc = cfg.min_mean_acc;
+    let min_win_acc = cfg.min_window_acc;
 
     struct WorkerOutcome {
         candidates: Vec<ReadCandidate>,
+        min_acc: f64,
+        max_acc: f64,
         low_q_reads: u64,
         low_win_q_reads: u64,
         unfit_reads: u64,
@@ -700,10 +731,12 @@ fn pass1_pipelined(
         passing_bases: u64,
     }
 
-    let (prod_res, worker_out) = thread::scope(|s| {
+    let (prod_res, prod_min_acc, prod_max_acc, worker_out) = thread::scope(|s| {
         let worker = s.spawn(move || -> WorkerOutcome {
             let mut out = WorkerOutcome {
                 candidates: Vec::new(),
+                min_acc: f64::INFINITY,
+                max_acc: f64::NEG_INFINITY,
                 low_q_reads: 0,
                 low_win_q_reads: 0,
                 unfit_reads: 0,
@@ -715,15 +748,20 @@ fn pass1_pipelined(
                 for &(read_idx, start, len) in &batch.items {
                     let qslice = &batch.quals[start..start + len];
                     let m = compute_read_quality(qslice, window_size);
+                    record_acc_bounds(&mut out.min_acc, &mut out.max_acc, m.mean_acc);
                     if check_hq && m.mean_err > NANO_HQ_MAX_ERR {
                         out.unfit_reads += 1;
                         out.unfit_bases += len as u64;
                     }
-                    if min_q > 0.0 && m.mean_phred_q < min_q {
+                    if (min_q > 0.0 && m.mean_phred_q < min_q)
+                        || (min_mean_acc > 0.0 && m.mean_acc < min_mean_acc)
+                    {
                         out.low_q_reads += 1;
                         continue;
                     }
-                    if min_win_q > 0.0 && m.min_window_phred_q < min_win_q {
+                    if (min_win_q > 0.0 && m.min_window_phred_q < min_win_q)
+                        || (min_win_acc > 0.0 && m.min_window_acc < min_win_acc)
+                    {
                         out.low_win_q_reads += 1;
                         continue;
                     }
@@ -746,6 +784,8 @@ fn pass1_pipelined(
         } else {
             None
         };
+        let mut prod_min_acc = f64::INFINITY;
+        let mut prod_max_acc = f64::NEG_INFINITY;
         let mut rec = FastqRecord::default();
         let mut read_idx = 0u64;
         let mut batch = pool_rx.recv().unwrap_or_else(|_| QualBatch::with_capacity());
@@ -778,11 +818,25 @@ fn pass1_pipelined(
                     let crop_total = cfg.headcrop.saturating_add(cfg.tailcrop);
                     let eff_len = raw_len.saturating_sub(crop_total);
                     if eff_len < cfg.min_length || eff_len == 0 {
+                        if !rec.qual.is_empty() {
+                            let qslice = if eff_len > 0 {
+                                &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop]
+                            } else {
+                                &rec.qual[..]
+                            };
+                            let (mean_err, _) = compute_mean_quality_only(qslice);
+                            let acc = ((1.0 - mean_err) * 100.0).clamp(0.0, 100.0);
+                            record_acc_bounds(&mut prod_min_acc, &mut prod_max_acc, acc);
+                        }
                         stats.short_reads += 1;
                         continue;
                     }
                     if let Some(max_l) = cfg.max_length {
                         if eff_len > max_l {
+                            let qslice = &rec.qual[cfg.headcrop..raw_len - cfg.tailcrop];
+                            let (mean_err, _) = compute_mean_quality_only(qslice);
+                            let acc = ((1.0 - mean_err) * 100.0).clamp(0.0, 100.0);
+                            record_acc_bounds(&mut prod_min_acc, &mut prod_max_acc, acc);
                             stats.long_reads += 1;
                             continue;
                         }
@@ -809,7 +863,7 @@ fn pass1_pipelined(
 
         drop(work_tx);
         let worker_out = worker.join().expect("scoring worker thread panicked");
-        (prod_res, worker_out)
+        (prod_res, prod_min_acc, prod_max_acc, worker_out)
     });
 
     prod_res?;
@@ -819,7 +873,9 @@ fn pass1_pipelined(
     stats.unfit_bases += worker_out.unfit_bases;
     stats.passing_reads += worker_out.passing_reads;
     stats.passing_bases += worker_out.passing_bases;
-    Ok(worker_out.candidates)
+    let min_acc = prod_min_acc.min(worker_out.min_acc);
+    let max_acc = prod_max_acc.max(worker_out.max_acc);
+    Ok((worker_out.candidates, min_acc, max_acc))
 }
 
 fn pass2_emit(cfg: &FilterConfig, inputs: &[PathBuf], selected: &BitSet) -> io::Result<()> {

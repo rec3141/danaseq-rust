@@ -71,6 +71,29 @@ pub struct QualBin {
 pub struct IddBin {
     pub n_sites: u64,
     pub n_genotypes: u64,
+    pub vaf_sum: f64,
+    pub vaf_count: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AfBin {
+    pub n_snps: u64,
+    pub n_ts: u64,
+    pub n_tv: u64,
+    pub n_indels: u64,
+}
+
+impl AfBin {
+    fn merge(&mut self, o: &Self) {
+        self.n_snps += o.n_snps;
+        self.n_ts += o.n_ts;
+        self.n_tv += o.n_tv;
+        self.n_indels += o.n_indels;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.n_snps == 0 && self.n_indels == 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,8 +111,11 @@ pub struct StatsAccum {
     pub ts_1st: u64,
     pub tv_1st: u64,
     pub sub12: [u64; 12],
+    pub sis: AfBin,
+    pub af: BTreeMap<usize, AfBin>,
     pub idd: BTreeMap<i64, IddBin>,
-    pub qual: BTreeMap<i64, QualBin>,
+    /// QUAL bins keyed by `Option<i64>` (`None` = missing `.`, `Some(q10)` = `round(qual * 10)`).
+    pub qual: BTreeMap<Option<i64>, QualBin>,
     pub dp_gt: BTreeMap<u32, u64>,
     pub dp_site: BTreeMap<u32, u64>,
     pub dp_gt_over: u64,
@@ -121,10 +147,16 @@ impl StatsAccum {
         for i in 0..12 {
             self.sub12[i] += o.sub12[i];
         }
+        self.sis.merge(&o.sis);
+        for (&k, v) in &o.af {
+            self.af.entry(k).or_default().merge(v);
+        }
         for (&k, v) in &o.idd {
             let e = self.idd.entry(k).or_default();
             e.n_sites += v.n_sites;
             e.n_genotypes += v.n_genotypes;
+            e.vaf_sum += v.vaf_sum;
+            e.vaf_count += v.vaf_count;
         }
         for (&k, v) in &o.qual {
             let e = self.qual.entry(k).or_default();
@@ -161,6 +193,7 @@ impl StatsAccum {
         let mut alt_indel_len: Vec<Option<i64>> = Vec::with_capacity(4);
 
         let mut has_snp = false;
+        let mut has_pure_snp = false;
         let mut has_mnp = false;
         let mut has_indel = false;
         let mut has_other = false;
@@ -182,21 +215,25 @@ impl StatsAccum {
                         if let Some((rb, altb)) = extract_snp_bases(r, ab) {
                             let ts = is_transition(rb, altb);
                             alt_snp_ts.push(Some(ts));
-                            if ts {
-                                self.ts += 1;
-                                if ai == 0 {
-                                    self.ts_1st += 1;
-                                    first_alt_ts = true;
+                            // Match bcftools stats: TSTV and ST count unpadded single-base SNPs.
+                            if r.len() == 1 && ab.len() == 1 {
+                                has_pure_snp = true;
+                                if ts {
+                                    self.ts += 1;
+                                    if ai == 0 {
+                                        self.ts_1st += 1;
+                                        first_alt_ts = true;
+                                    }
+                                } else {
+                                    self.tv += 1;
+                                    if ai == 0 {
+                                        self.tv_1st += 1;
+                                        first_alt_tv = true;
+                                    }
                                 }
-                            } else {
-                                self.tv += 1;
-                                if ai == 0 {
-                                    self.tv_1st += 1;
-                                    first_alt_tv = true;
+                                if let Some(sidx) = sub12_index(rb, altb) {
+                                    self.sub12[sidx] += 1;
                                 }
-                            }
-                            if let Some(sidx) = sub12_index(rb, altb) {
-                                self.sub12[sidx] += 1;
                             }
                         } else {
                             alt_snp_ts.push(None);
@@ -246,23 +283,26 @@ impl StatsAccum {
             }
         }
 
-        // QUAL histogram (bcftools integer floor buckets clamped at 999).
-        if let Some(q) = rec.qual {
-            if q.is_finite() && q >= 0.0 {
-                let qbin = (q.floor() as i64).clamp(0, 999);
-                let qb = self.qual.entry(qbin).or_default();
-                if has_snp {
-                    qb.n_snps += 1;
-                    if first_alt_ts {
-                        qb.n_ts_1st += 1;
-                    }
-                    if first_alt_tv {
-                        qb.n_tv_1st += 1;
-                    }
+        // QUAL histogram (bcftools 0.1-resolution buckets capped at 999.0, plus missing `.`).
+        if has_pure_snp || has_indel {
+            let qkey = match rec.qual {
+                Some(q) if q.is_finite() && q >= 0.0 => {
+                    Some(((q * 10.0).round() as i64).clamp(0, 9990))
                 }
-                if has_indel {
-                    qb.n_indels += 1;
+                _ => None,
+            };
+            let qb = self.qual.entry(qkey).or_default();
+            if has_pure_snp {
+                qb.n_snps += 1;
+                if first_alt_ts {
+                    qb.n_ts_1st += 1;
                 }
+                if first_alt_tv {
+                    qb.n_tv_1st += 1;
+                }
+            }
+            if has_indel {
+                qb.n_indels += 1;
             }
         }
 
@@ -277,13 +317,14 @@ impl StatsAccum {
             }
         }
 
-        // Per-sample PSC & FMT/DP.
+        // Per-sample PSC, SiS, AF, IDD genotypes/VAF & FMT/DP.
         if sample_indices.is_empty() || rec.samples_raw.is_none() {
             return;
         }
         let gt_idx = rec.format_idx("GT");
         let dp_idx = rec.format_idx("DP");
-        if gt_idx.is_none() && dp_idx.is_none() {
+        let ad_idx = rec.format_idx("AD");
+        if gt_idx.is_none() && dp_idx.is_none() && ad_idx.is_none() {
             return;
         }
 
@@ -298,9 +339,10 @@ impl StatsAccum {
                 .collect()
         };
 
-        // First pass to compute per-allele AC across selected samples for singleton detection.
+        // First pass to compute per-allele AC and AN across selected samples for SiS / AF / singletons.
         let n_alleles_total = 1 + alt_types.len();
         let mut ac = vec![0u64; n_alleles_total];
+        let mut an = 0u64;
         let mut parsed_gts: Vec<Vec<Option<usize>>> = Vec::with_capacity(selected_samples.len());
         if let Some(gi) = gt_idx {
             for &s in &selected_samples {
@@ -309,9 +351,56 @@ impl StatsAccum {
                 for a in alleles.iter().flatten() {
                     if *a < ac.len() {
                         ac[*a] += 1;
+                        an += 1;
                     }
                 }
                 parsed_gts.push(alleles);
+            }
+        }
+
+        // Accumulate SiS and AF site-level bins using the primary SNP or indel ALT allele count.
+        if an > 0 && !alt_types.is_empty() {
+            let site_ac = if has_pure_snp {
+                ac.get(1).copied().unwrap_or(0)
+            } else if has_indel {
+                alt_types
+                    .iter()
+                    .position(|&vt| vt == VariantType::Indel)
+                    .and_then(|idx| ac.get(idx + 1).copied())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if site_ac > 0 {
+                let af = site_ac as f64 / an as f64;
+                let af_bin = if site_ac == 1 {
+                    0usize
+                } else {
+                    ((af * 100.0).floor() as usize).saturating_sub(1).min(99)
+                };
+                let target_af = self.af.entry(af_bin).or_default();
+                if has_pure_snp {
+                    target_af.n_snps += 1;
+                    if first_alt_ts {
+                        target_af.n_ts += 1;
+                    } else if first_alt_tv {
+                        target_af.n_tv += 1;
+                    }
+                } else if has_indel {
+                    target_af.n_indels += 1;
+                }
+                if site_ac == 1 {
+                    if has_pure_snp {
+                        self.sis.n_snps += 1;
+                        if first_alt_ts {
+                            self.sis.n_ts += 1;
+                        } else if first_alt_tv {
+                            self.sis.n_tv += 1;
+                        }
+                    } else if has_indel {
+                        self.sis.n_indels += 1;
+                    }
+                }
             }
         }
 
@@ -319,19 +408,38 @@ impl StatsAccum {
             if out_i >= self.psc.len() {
                 break;
             }
-            // Genotype depth.
-            if let Some(di) = dp_idx {
-                if let Some(dp_s) = sample_sub(s, di) {
-                    if let Ok(dp) = dp_s.parse::<u32>() {
-                        if dp > DP_MAX_BIN {
-                            self.dp_gt_over += 1;
-                        } else {
-                            *self.dp_gt.entry(dp).or_insert(0) += 1;
-                        }
-                        self.psc[out_i].dp_sum += dp as u64;
-                        self.psc[out_i].dp_count += 1;
-                    }
+
+            // Parse optional FORMAT/AD vector once per sample (used for IDD VAF and DP fallback).
+            let ad_vals: Option<Vec<u64>> = ad_idx.and_then(|ai| {
+                let ad_s = sample_sub(s, ai)?;
+                if ad_s == "." || ad_s.is_empty() {
+                    return None;
                 }
+                let mut vals = Vec::new();
+                for tok in ad_s.split(',') {
+                    vals.push(tok.parse::<u64>().unwrap_or(0));
+                }
+                if vals.is_empty() { None } else { Some(vals) }
+            });
+
+            // Genotype depth: FORMAT/DP, falling back to sum(FORMAT/AD) when DP is absent.
+            let sample_dp: Option<u32> = dp_idx
+                .and_then(|di| sample_sub(s, di))
+                .and_then(|dp_s| dp_s.parse::<u32>().ok())
+                .or_else(|| {
+                    ad_vals.as_ref().and_then(|vs| {
+                        let sum: u64 = vs.iter().sum();
+                        if sum > 0 { Some(sum.min(u32::MAX as u64) as u32) } else { None }
+                    })
+                });
+            if let Some(dp) = sample_dp {
+                if dp > DP_MAX_BIN {
+                    self.dp_gt_over += 1;
+                } else {
+                    *self.dp_gt.entry(dp).or_insert(0) += 1;
+                }
+                self.psc[out_i].dp_sum += dp as u64;
+                self.psc[out_i].dp_count += 1;
             }
 
             if let Some(alleles) = parsed_gts.get(out_i) {
@@ -343,7 +451,38 @@ impl StatsAccum {
                 if alleles.len() == 1 {
                     match alleles[0] {
                         Some(0) => psc.n_hap_ref += 1,
-                        Some(_) => psc.n_hap_alt += 1,
+                        Some(a) => {
+                            psc.n_hap_alt += 1;
+                            if a > 0 && a <= alt_types.len() {
+                                if alt_types[a - 1] == VariantType::Indel {
+                                    psc.n_indels += 1;
+                                    if let Some(ilen) = alt_indel_len[a - 1] {
+                                        let ib = self.idd.entry(ilen).or_default();
+                                        if let Some(ad) = &ad_vals {
+                                            let tot: u64 = ad.iter().sum();
+                                            if tot > 0 {
+                                                ib.n_genotypes += 1;
+                                                ib.vaf_sum +=
+                                                    ad.get(a).copied().unwrap_or(0) as f64 / tot as f64;
+                                                ib.vaf_count += 1;
+                                            }
+                                        } else {
+                                            ib.n_genotypes += 1;
+                                        }
+                                    }
+                                }
+                                if let Some(ts) = alt_snp_ts[a - 1] {
+                                    if ts {
+                                        psc.n_transitions += 1;
+                                    } else {
+                                        psc.n_transversions += 1;
+                                    }
+                                }
+                                if ac.get(a).copied() == Some(1) {
+                                    psc.n_singletons += 1;
+                                }
+                            }
+                        }
                         None => psc.n_missing += 1,
                     }
                     continue;
@@ -361,6 +500,7 @@ impl StatsAccum {
                     continue;
                 }
                 let mut carries_indel = false;
+                let mut carries_snp = false;
                 let mut seen_alt_bits: u64 = 0;
                 let mut has_singleton = false;
                 for &a in &called {
@@ -369,11 +509,28 @@ impl StatsAccum {
                         let first_time = bit == 0 || (seen_alt_bits & bit) == 0;
                         seen_alt_bits |= bit;
                         if first_time {
-                            if alt_types[a - 1] == VariantType::Indel {
-                                carries_indel = true;
-                                if let Some(ilen) = alt_indel_len[a - 1] {
-                                    self.idd.entry(ilen).or_default().n_genotypes += 1;
+                            match alt_types[a - 1] {
+                                VariantType::Indel => {
+                                    carries_indel = true;
+                                    if let Some(ilen) = alt_indel_len[a - 1] {
+                                        let ib = self.idd.entry(ilen).or_default();
+                                        if let Some(ad) = &ad_vals {
+                                            let tot: u64 = ad.iter().sum();
+                                            if tot > 0 {
+                                                ib.n_genotypes += 1;
+                                                ib.vaf_sum +=
+                                                    ad.get(a).copied().unwrap_or(0) as f64 / tot as f64;
+                                                ib.vaf_count += 1;
+                                            }
+                                        } else {
+                                            ib.n_genotypes += 1;
+                                        }
+                                    }
                                 }
+                                VariantType::Snp => {
+                                    carries_snp = true;
+                                }
+                                _ => {}
                             }
                             if let Some(ts) = alt_snp_ts[a - 1] {
                                 if ts {
@@ -393,7 +550,7 @@ impl StatsAccum {
                 }
                 if carries_indel {
                     psc.n_indels += 1;
-                } else {
+                } else if carries_snp {
                     let first_a = called[0];
                     if called.iter().all(|&a| a == first_a) {
                         psc.n_non_ref_hom += 1;
@@ -632,17 +789,64 @@ fn write_tsv<W: Write + ?Sized>(
         acc.ts, acc.tv, titv, acc.ts_1st, acc.tv_1st, titv_1st
     )?;
 
+    if !sample_names.is_empty() {
+        writeln!(w, "# SiS, Singleton stats:")?;
+        writeln!(
+            w,
+            "# SiS\t[2]id\t[3]allele count\t[4]number of SNPs\t[5]number of transitions\t[6]number of transversions\t[7]number of indels\t[8]repeat-consistent\t[9]repeat-inconsistent\t[10]not applicable"
+        )?;
+        if !acc.sis.is_empty() {
+            writeln!(
+                w,
+                "SiS\t0\t1\t{}\t{}\t{}\t{}\t0\t0\t{}",
+                acc.sis.n_snps, acc.sis.n_ts, acc.sis.n_tv, acc.sis.n_indels, acc.sis.n_indels
+            )?;
+        }
+
+        writeln!(w, "# AF, Stats by non-reference allele frequency:")?;
+        writeln!(
+            w,
+            "# AF\t[2]id\t[3]allele frequency\t[4]number of SNPs\t[5]number of transitions\t[6]number of transversions\t[7]number of indels\t[8]repeat-consistent\t[9]repeat-inconsistent\t[10]not applicable"
+        )?;
+        for (&bin, ab) in &acc.af {
+            if !ab.is_empty() {
+                writeln!(
+                    w,
+                    "AF\t0\t{:.6}\t{}\t{}\t{}\t{}\t0\t0\t{}",
+                    bin as f64 / 100.0,
+                    ab.n_snps,
+                    ab.n_ts,
+                    ab.n_tv,
+                    ab.n_indels,
+                    ab.n_indels
+                )?;
+            }
+        }
+    }
+
     writeln!(w, "# QUAL, Quality distribution:")?;
     writeln!(
         w,
         "# QUAL\t[2]id\t[3]Quality\t[4]number of SNPs\t[5]number of transitions (1st ALT)\t[6]number of transversions (1st ALT)\t[7]number of indels"
     )?;
-    for (&q, qb) in &acc.qual {
-        writeln!(
-            w,
-            "QUAL\t0\t{q}.0\t{}\t{}\t{}\t{}",
-            qb.n_snps, qb.n_ts_1st, qb.n_tv_1st, qb.n_indels
-        )?;
+    for (&qkey, qb) in &acc.qual {
+        match qkey {
+            None => writeln!(
+                w,
+                "QUAL\t0\t.\t{}\t{}\t{}\t{}",
+                qb.n_snps, qb.n_ts_1st, qb.n_tv_1st, qb.n_indels
+            )?,
+            Some(q10) => writeln!(
+                w,
+                "QUAL\t0\t{}.{}\t{}\t{}\t{}\t{}",
+                q10 / 10,
+                q10 % 10,
+                qb.n_snps,
+                qb.n_ts_1st,
+                qb.n_tv_1st,
+                qb.n_indels
+            )?,
+        }
     }
 
     writeln!(w, "# IDD, InDel distribution:")?;
@@ -651,7 +855,16 @@ fn write_tsv<W: Write + ?Sized>(
         "# IDD\t[2]id\t[3]length (deletions negative)\t[4]number of sites\t[5]number of genotypes\t[6]mean VAF"
     )?;
     for (&len, ib) in &acc.idd {
-        writeln!(w, "IDD\t0\t{len}\t{}\t{}\t.", ib.n_sites, ib.n_genotypes)?;
+        if ib.vaf_count > 0 {
+            let mean_vaf = ib.vaf_sum / ib.vaf_count as f64;
+            writeln!(
+                w,
+                "IDD\t0\t{len}\t{}\t{}\t{mean_vaf:.2}",
+                ib.n_sites, ib.n_genotypes
+            )?;
+        } else {
+            writeln!(w, "IDD\t0\t{len}\t{}\t{}\t.", ib.n_sites, ib.n_genotypes)?;
+        }
     }
 
     writeln!(w, "# ST, Substitution types:")?;

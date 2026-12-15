@@ -154,11 +154,16 @@ pub fn run_quant_matrix(cfg: &MatrixConfig) -> Result<MatrixSummary, String> {
             let mut c_col = Vec::with_capacity(rows.len());
             let mut t_col = Vec::with_capacity(rows.len());
             for (name, tpm, reads) in rows {
-                let idx = gene_order.len();
-                gene_idx.insert(name.clone(), idx);
-                gene_order.push(name);
-                c_col.push(reads);
-                t_col.push(tpm);
+                if let Some(&idx) = gene_idx.get(&name) {
+                    c_col[idx] += reads;
+                    t_col[idx] += tpm;
+                } else {
+                    let idx = gene_order.len();
+                    gene_idx.insert(name.clone(), idx);
+                    gene_order.push(name);
+                    c_col.push(reads);
+                    t_col.push(tpm);
+                }
             }
             counts_cols.push(c_col);
             tpm_cols.push(t_col);
@@ -167,8 +172,8 @@ pub fn run_quant_matrix(cfg: &MatrixConfig) -> Result<MatrixSummary, String> {
             let mut t_col = vec![0.0f64; gene_order.len()];
             for (name, tpm, reads) in rows {
                 if let Some(&idx) = gene_idx.get(&name) {
-                    c_col[idx] = reads;
-                    t_col[idx] = tpm;
+                    c_col[idx] += reads;
+                    t_col[idx] += tpm;
                 } else {
                     let idx = gene_order.len();
                     gene_idx.insert(name.clone(), idx);

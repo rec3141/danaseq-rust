@@ -15,6 +15,9 @@ enum HaplotypeMode {
     SiteAlt,
     Hap1,
     Hap2,
+    Hap1IupacUnphased,
+    Hap2IupacUnphased,
+    Iupac,
     RefOnHet,
     AltOnAny,
 }
@@ -79,17 +82,23 @@ fn parse_args(args: &[String]) -> io::Result<ConsensusOpts> {
                 i += 1;
                 let v = next_arg(args, i, a)?;
                 opts.haplotype = Some(match v.as_str() {
-                    "1" | "p1" | "1pIu" => HaplotypeMode::Hap1,
-                    "2" | "p2" | "2pIu" => HaplotypeMode::Hap2,
+                    "1" | "p1" => HaplotypeMode::Hap1,
+                    "2" | "p2" => HaplotypeMode::Hap2,
+                    "1pIu" => HaplotypeMode::Hap1IupacUnphased,
+                    "2pIu" => HaplotypeMode::Hap2IupacUnphased,
+                    "I" | "i" => HaplotypeMode::Iupac,
                     "R" | "r" => HaplotypeMode::RefOnHet,
                     "A" | "a" => HaplotypeMode::AltOnAny,
                     other => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("unsupported --haplotype '{other}' (expected 1|2|R|A)"),
+                            format!("unsupported --haplotype '{other}' (expected 1|2|1pIu|2pIu|I|R|A)"),
                         ));
                     }
                 });
+            }
+            "-I" | "--iupac-codes" => {
+                opts.haplotype = Some(HaplotypeMode::Iupac);
             }
             "-s" | "--sample" => {
                 i += 1;
@@ -172,46 +181,146 @@ fn load_mask_bed(path: &str) -> io::Result<HashMap<String, Vec<(usize, usize)>>>
     Ok(map)
 }
 
-/// Selects the allele index (`0` = REF, `k > 0` = k-th ALT) directly from a borrowed VCF record.
+/// Returns the IUPAC ambiguity code for a set of A/C/G/T bases.
+fn iupac_from_bases(bases: &[u8]) -> u8 {
+    let mut mask = 0u8;
+    for &b in bases {
+        match b.to_ascii_uppercase() {
+            b'A' => mask |= 1,
+            b'C' => mask |= 2,
+            b'G' => mask |= 4,
+            b'T' => mask |= 8,
+            _ => return b'N',
+        }
+    }
+    match mask {
+        1 => b'A',
+        2 => b'C',
+        4 => b'G',
+        8 => b'T',
+        3 => b'M',  // A/C
+        5 => b'R',  // A/G
+        9 => b'W',  // A/T
+        6 => b'S',  // C/G
+        10 => b'Y', // C/T
+        12 => b'K', // G/T
+        7 => b'V',  // A/C/G
+        11 => b'H', // A/C/T
+        13 => b'D', // A/G/T
+        14 => b'B', // C/G/T
+        _ => b'N',
+    }
+}
+
+/// Selected allele representation for a VCF record: either a single allele index (`0`=REF, `k`=k-th ALT)
+/// or an explicit IUPAC single-base substitution string for heterozygous SNPs.
+enum SelectedAllele {
+    Index(usize),
+    Literal(Vec<u8>),
+}
+
+/// Resolves allele sequence slice for index `idx` (`0` = REF, `k` = k-th ALT).
+fn allele_seq<'a>(rec: &'a VcfRecordRef<'a>, idx: usize) -> Option<&'a str> {
+    if idx == 0 {
+        Some(rec.ref_allele)
+    } else {
+        rec.alt_raw.split(',').nth(idx - 1)
+    }
+}
+
+/// Attempts to build a per-position IUPAC consensus sequence across heterozygous equal-length alleles.
+fn build_iupac_seq(rec: &VcfRecordRef<'_>, called: &[usize]) -> Option<Vec<u8>> {
+    let ref_len = rec.ref_allele.len();
+    let mut seqs: Vec<&[u8]> = Vec::with_capacity(called.len());
+    for &a in called {
+        let s = allele_seq(rec, a)?;
+        if s == "*" || s == "." || s.starts_with('<') || s.len() != ref_len {
+            return None;
+        }
+        seqs.push(s.as_bytes());
+    }
+    let mut out = Vec::with_capacity(ref_len);
+    for pos in 0..ref_len {
+        let bases: Vec<u8> = seqs.iter().map(|s| s[pos]).collect();
+        out.push(iupac_from_bases(&bases));
+    }
+    Some(out)
+}
+
+/// Selects the allele (or IUPAC code) directly from a borrowed VCF record.
 #[inline]
-fn select_allele_index_ref(
+fn select_allele_ref(
     rec: &VcfRecordRef<'_>,
     sample_idx: Option<usize>,
     hap: HaplotypeMode,
-) -> Option<usize> {
+) -> Option<SelectedAllele> {
     if rec.alt_raw == "." || rec.alt_raw.is_empty() {
         return None;
     }
     if hap == HaplotypeMode::SiteAlt {
-        return Some(1);
+        return Some(SelectedAllele::Index(1));
     }
     let si = sample_idx?;
     let gt_pos = rec.format_idx("GT")?;
     let sample_s = rec.samples_iter().nth(si)?;
     let gt_s = sample_sub(sample_s, gt_pos)?;
+    let is_phased = gt_s.contains('|');
     let alleles = parse_gt_alleles(gt_s);
     if alleles.is_empty() {
         return None;
     }
+    let called: Vec<usize> = alleles.iter().filter_map(|&a| a).collect();
+    let is_het = called.len() >= 2 && called.iter().any(|&a| a != called[0]);
+
     match hap {
-        HaplotypeMode::SiteAlt => Some(1),
-        HaplotypeMode::Hap1 => alleles[0],
-        HaplotypeMode::Hap2 => alleles.get(1).copied().unwrap_or(alleles[0]),
+        HaplotypeMode::SiteAlt => Some(SelectedAllele::Index(1)),
+        HaplotypeMode::Hap1 => alleles[0].map(SelectedAllele::Index),
+        HaplotypeMode::Hap2 => alleles.get(1).copied().unwrap_or(alleles[0]).map(SelectedAllele::Index),
+        HaplotypeMode::Hap1IupacUnphased => {
+            if is_het && !is_phased {
+                if let Some(seq) = build_iupac_seq(rec, &called) {
+                    return Some(SelectedAllele::Literal(seq));
+                }
+            }
+            alleles[0].map(SelectedAllele::Index)
+        }
+        HaplotypeMode::Hap2IupacUnphased => {
+            if is_het && !is_phased {
+                if let Some(seq) = build_iupac_seq(rec, &called) {
+                    return Some(SelectedAllele::Literal(seq));
+                }
+            }
+            alleles.get(1).copied().unwrap_or(alleles[0]).map(SelectedAllele::Index)
+        }
+        HaplotypeMode::Iupac => {
+            if called.is_empty() {
+                return None;
+            }
+            if is_het {
+                if let Some(seq) = build_iupac_seq(rec, &called) {
+                    return Some(SelectedAllele::Literal(seq));
+                }
+                if let Some(a) = called.iter().copied().find(|&a| a > 0) {
+                    return Some(SelectedAllele::Index(a));
+                }
+                return Some(SelectedAllele::Index(0));
+            }
+            Some(SelectedAllele::Index(called[0]))
+        }
         HaplotypeMode::RefOnHet => {
-            let called: Vec<usize> = alleles.iter().filter_map(|&a| a).collect();
             if called.is_empty() {
                 None
             } else if called[0] > 0 && called.iter().all(|&a| a == called[0]) {
-                Some(called[0])
+                Some(SelectedAllele::Index(called[0]))
             } else {
-                Some(0)
+                Some(SelectedAllele::Index(0))
             }
         }
         HaplotypeMode::AltOnAny => {
-            if let Some(a) = alleles.iter().filter_map(|&x| x).find(|&a| a > 0) {
-                Some(a)
+            if let Some(a) = called.iter().copied().find(|&a| a > 0) {
+                Some(SelectedAllele::Index(a))
             } else {
-                Some(0)
+                Some(SelectedAllele::Index(0))
             }
         }
     }
@@ -296,7 +405,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         } else {
             0
         };
-        let hm = opts.haplotype.unwrap_or(HaplotypeMode::AltOnAny);
+        // Default to IUPAC codes for heterozygous genotypes when samples are present (matching bcftools consensus).
+        let hm = opts.haplotype.unwrap_or(HaplotypeMode::Iupac);
         (Some(si), hm)
     };
 
@@ -317,22 +427,32 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 return Ok(());
             }
         }
-        let Some(allele_idx) = select_allele_index_ref(&rec, sample_idx, hap_mode) else {
+        let Some(selected) = select_allele_ref(&rec, sample_idx, hap_mode) else {
             return Ok(());
         };
-        if allele_idx == 0 || rec.pos == 0 {
+        if rec.pos == 0 {
             return Ok(());
         }
-        let Some(alt_s) = rec.alt_raw.split(',').nth(allele_idx - 1) else {
-            return Ok(());
+        let alt_owned: Vec<u8>;
+        let ab: &[u8] = match selected {
+            SelectedAllele::Index(0) => return Ok(()),
+            SelectedAllele::Index(allele_idx) => {
+                let Some(alt_s) = rec.alt_raw.split(',').nth(allele_idx - 1) else {
+                    return Ok(());
+                };
+                if alt_s == "*" || alt_s == "." || alt_s.starts_with('<') {
+                    return Ok(());
+                }
+                alt_s.as_bytes()
+            }
+            SelectedAllele::Literal(bytes) => {
+                alt_owned = bytes;
+                &alt_owned
+            }
         };
-        if alt_s == "*" || alt_s == "." || alt_s.starts_with('<') {
-            return Ok(());
-        }
 
         // Trim identical leading anchor bases so adjacent deletions and insertions do not falsely overlap.
         let rb = rec.ref_allele.as_bytes();
-        let ab = alt_s.as_bytes();
         let mut lead = 0usize;
         while lead < rb.len() && lead < ab.len() && rb[lead].eq_ignore_ascii_case(&ab[lead]) {
             lead += 1;

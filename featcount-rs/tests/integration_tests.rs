@@ -769,3 +769,127 @@ chr1\tsrc\tCDS\t601\t900\t.\t-\t0\tlocus_tag=G2
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_gene_depths_unsorted_multi_interval_and_reentered_contig() {
+    let dir = temp_dir("gd_multi_iv");
+    let gff = "\
+##gff-version 3
+c1\tsrc\tCDS\t101\t200\t.\t+\t0\tlocus_tag=GX
+c1\tsrc\tCDS\t301\t400\t.\t+\t0\tlocus_tag=GX
+c2\tsrc\tCDS\t101\t200\t.\t+\t0\tlocus_tag=GY
+";
+    let ann = parse_annotation_reader(
+        Cursor::new(gff),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ann.genes[0].length, 200);
+
+    // 1. One 300M read starting at 101 spans both merged intervals [100,200) and [300,400) of GX.
+    // Both SO:coordinate and SO:unsorted must yield depth_sum = 200 (mean 1.00), covered = 200, reads = 1.
+    let sam_sorted = dir.join("sorted.sam");
+    fs::write(
+        &sam_sorted,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:c1\tLN:1000\n\
+         @SQ\tSN:c2\tLN:1000\n\
+         r1\t0\tc1\t101\t60\t300M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    let sam_unsorted = dir.join("unsorted.sam");
+    fs::write(
+        &sam_unsorted,
+        "@HD\tVN:1.6\tSO:unsorted\n\
+         @SQ\tSN:c1\tLN:1000\n\
+         @SQ\tSN:c2\tLN:1000\n\
+         r1\t0\tc1\t101\t60\t300M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+
+    let dcfg = GeneDepthConfig::default();
+    let ds = compute_gene_depths(&ann, &[sam_sorted], None, &dcfg).unwrap();
+    let du = compute_gene_depths(&ann, &[sam_unsorted], None, &dcfg).unwrap();
+    assert_eq!(ds[0].depth_sums[0], 200);
+    assert_eq!(du[0].depth_sums[0], 200);
+    assert_eq!(du[0].covered_bases[0], 200);
+    assert_eq!(du[0].read_counts[0], 1);
+
+    // 2. File tagged SO:coordinate whose contig c1 is re-entered after c2:
+    // read1 covers [100,200) of GX (100 bp), read2 on c2, read3 covers [300,400) of GX (100 bp).
+    // Exact union breadth must be 200 (not max(100, 100) = 100).
+    let sam_reenter = dir.join("reenter.sam");
+    fs::write(
+        &sam_reenter,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:c1\tLN:1000\n\
+         @SQ\tSN:c2\tLN:1000\n\
+         r1\t0\tc1\t101\t60\t100M\t*\t0\t0\t*\t*\n\
+         r2\t0\tc2\t101\t60\t50M\t*\t0\t0\t*\t*\n\
+         r3\t0\tc1\t301\t60\t100M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    let dr = compute_gene_depths(&ann, &[sam_reenter], None, &dcfg).unwrap();
+    assert_eq!(dr[0].depth_sums[0], 200);
+    assert_eq!(dr[0].covered_bases[0], 200);
+    assert_eq!(dr[0].read_counts[0], 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multicontig_metafeature_and_empty_annotation_error() {
+    let dir = temp_dir("multicontig_empty");
+
+    // 1. SAF meta-feature GX spanning two contigs c1 and c2.
+    let saf = "GeneID\tChr\tStart\tEnd\tStrand\nGX\tc1\t101\t200\t+\nGX\tc2\t101\t200\t+\n";
+    let ann = parse_annotation_reader(
+        Cursor::new(saf),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ann.genes.len(), 1);
+    assert_eq!(ann.genes[0].contig, "c1;c2");
+    assert_eq!(ann.genes[0].length, 200);
+
+    let sam = dir.join("t2.sam");
+    fs::write(
+        &sam,
+        "@HD\tVN:1.6\tSO:coordinate\n\
+         @SQ\tSN:c1\tLN:1000\n\
+         @SQ\tSN:c2\tLN:1000\n\
+         r1\t0\tc1\t101\t60\t50M\t*\t0\t0\t*\t*\n\
+         r2\t0\tc2\t101\t60\t50M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    let res = count_bams(&ann, &[sam.clone()], None, &CountConfig::default(), false).unwrap();
+    assert_eq!(res[0].counts[0], 2.0);
+    assert_eq!(res[0].summary.assigned, 2);
+    assert_eq!(res[0].summary.unassigned_no_features, 0);
+
+    let gd = compute_gene_depths(&ann, &[sam], None, &GeneDepthConfig::default()).unwrap();
+    assert_eq!(gd[0].depth_sums[0], 100);
+    assert_eq!(gd[0].covered_bases[0], 100);
+    assert_eq!(gd[0].read_counts[0], 2);
+
+    // 2. Zero usable features (headerless SAF parsed as GFF, or GFF without ID attributes) must error.
+    let nohdr = "GX\tc1\t101\t200\t+\n";
+    assert!(parse_annotation_reader(
+        Cursor::new(nohdr),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        false,
+    )
+    .is_err());
+
+    let noid = "c1\tsrc\tCDS\t101\t200\t.\t+\t0\tproduct=foo\n";
+    assert!(parse_annotation_reader(
+        Cursor::new(noid),
+        &AnnotationConfig::for_count("CDS", "locus_tag"),
+        false,
+    )
+    .is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

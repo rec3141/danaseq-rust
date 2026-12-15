@@ -645,6 +645,89 @@ fn dup_key(rec: &VcfRecord, mode: RmDup) -> Option<String> {
     }
 }
 
+/// Swaps allele `0` and `swap_allele` in a GT string while preserving phasing separators.
+fn swap_gt_allele_zero(gt: &str, swap_allele: usize) -> String {
+    let mut out = String::with_capacity(gt.len());
+    let bytes = gt.as_bytes();
+    let mut start = 0usize;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' || bytes[i] == b'|' {
+            let tok = &gt[start..i];
+            if let Ok(a) = tok.parse::<usize>() {
+                if a == 0 {
+                    out.push_str(&swap_allele.to_string());
+                } else if a == swap_allele {
+                    out.push('0');
+                } else {
+                    out.push_str(tok);
+                }
+            } else {
+                out.push_str(tok);
+            }
+            if i < bytes.len() {
+                out.push(bytes[i] as char);
+            }
+            start = i + 1;
+        }
+    }
+    out
+}
+
+/// Applies `bcftools norm -c s` REF correction: if `expected_ref` matches an ALT allele, swaps
+/// REF with that ALT, recodes sample genotypes (`0 <-> k`), and updates INFO/AC when present.
+fn set_ref_from_fasta(rec: &mut VcfRecord, expected_ref: &str) {
+    if let Some(alt_idx) = rec
+        .alts
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case(expected_ref))
+    {
+        let old_ref = std::mem::replace(&mut rec.ref_allele, expected_ref.to_string());
+        rec.alts[alt_idx] = old_ref;
+        let swap_allele = alt_idx + 1;
+
+        if let Some(gt_pos) = rec.format.split(':').position(|k| k == "GT") {
+            let mut ac = vec![0u64; rec.alts.len()];
+            for s in &mut rec.samples {
+                let mut toks: Vec<String> = s.split(':').map(|x| x.to_string()).collect();
+                if let Some(gt) = toks.get_mut(gt_pos) {
+                    *gt = swap_gt_allele_zero(gt, swap_allele);
+                    for a in parse_gt_alleles(gt).into_iter().flatten() {
+                        if a > 0 && a <= ac.len() {
+                            ac[a - 1] += 1;
+                        }
+                    }
+                }
+                *s = toks.join(":");
+            }
+            if !rec.samples.is_empty() && rec.info != "." && !rec.info.is_empty() {
+                let ac_str = ac
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut changed_info = false;
+                let parts: Vec<String> = rec
+                    .info
+                    .split(';')
+                    .map(|tok| {
+                        if tok.starts_with("AC=") {
+                            changed_info = true;
+                            format!("AC={ac_str}")
+                        } else {
+                            tok.to_string()
+                        }
+                    })
+                    .collect();
+                if changed_info {
+                    rec.info = parts.join(";");
+                }
+            }
+        }
+    } else {
+        rec.ref_allele = expected_ref.to_string();
+    }
+}
+
 /// Runs `bcftools-rs norm`.
 pub fn run(args: &[String]) -> io::Result<()> {
     let opts = parse_args(args)?;
@@ -778,7 +861,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
                             return Ok(());
                         }
                         CheckRef::Set => {
-                            rec.ref_allele = String::from_utf8_lossy(expected).to_string();
+                            let expected_s = String::from_utf8_lossy(expected).to_string();
+                            set_ref_from_fasta(&mut rec, &expected_s);
                             ref_ok = true;
                         }
                         CheckRef::Warn => {}

@@ -344,7 +344,7 @@ fn solve_component_maxcut(
     let seed = deg_abs
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
         .map(|(i, _)| i)
         .unwrap_or(0);
     let mut signs_bfs = vec![0i8; m];
@@ -352,12 +352,12 @@ fn solve_component_maxcut(
     let mut q = VecDeque::new();
     q.push_back(seed);
     while let Some(u) = q.pop_front() {
-        // Traverse strongest edges first to minimize initial switch errors.
+        // Traverse strongest edges first (tie-breaking by neighbor index) for deterministic propagation.
         let mut nbrs = local_adj[u].clone();
         nbrs.sort_by(|a, b| {
             b.1.abs()
-                .partial_cmp(&a.1.abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.1.abs())
+                .then_with(|| a.0.cmp(&b.0))
         });
         for (v, w) in nbrs {
             if signs_bfs[v] == 0 {
@@ -517,6 +517,11 @@ fn solve_contig_phase(
             }
         }
     }
+    // Sort adjacency lists by neighbor index so traversal and floating-point summation are
+    // invariant to HashMap iteration order.
+    for list in &mut adj {
+        list.sort_unstable_by_key(|&(v, _)| v);
+    }
 
     // Connected components (phase blocks) of nodes with at least one edge.
     let mut visited = vec![false; n];
@@ -602,7 +607,7 @@ fn solve_contig_phase(
             if let Some(b) = block_of[sidx] {
                 let c = counts_per_block.entry(b).or_insert(0);
                 *c += 1;
-                if *c > best_cnt {
+                if *c > best_cnt || (*c == best_cnt && best_block.is_some_and(|bb| b < bb)) {
                     best_cnt = *c;
                     best_block = Some(b);
                 }

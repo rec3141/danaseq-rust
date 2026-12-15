@@ -13,6 +13,7 @@ use crate::zlib::{open_input, open_output, OutputMode};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollapseMode {
     None,
+    Some,
     All,
     Snps,
     Indels,
@@ -128,7 +129,8 @@ fn parse_args(args: &[String]) -> io::Result<IsecOpts> {
                 let v = next_arg(args, i, a)?;
                 opts.collapse = match v.to_ascii_lowercase().as_str() {
                     "none" => CollapseMode::None,
-                    "all" | "any" | "some" => CollapseMode::All,
+                    "some" => CollapseMode::Some,
+                    "all" | "any" => CollapseMode::All,
                     "snps" => CollapseMode::Snps,
                     "indels" => CollapseMode::Indels,
                     "both" => CollapseMode::Both,
@@ -188,6 +190,21 @@ fn parse_args(args: &[String]) -> io::Result<IsecOpts> {
     Ok(opts)
 }
 
+/// Trims identical trailing anchor bases down to length 1 so padded and unpadded alleles at the
+/// same POS compare identically (matching htslib `bcf_sr_regions` allele normalization).
+fn normalize_allele_pair(ref_a: &str, alt_a: &str) -> (String, String) {
+    let mut rb = ref_a.to_ascii_uppercase().into_bytes();
+    let mut ab = alt_a.to_ascii_uppercase().into_bytes();
+    while rb.len() > 1 && ab.len() > 1 && rb.last() == ab.last() {
+        rb.pop();
+        ab.pop();
+    }
+    (
+        String::from_utf8(rb).unwrap_or_default(),
+        String::from_utf8(ab).unwrap_or_default(),
+    )
+}
+
 /// Lightweight parsed head of a single VCF record line for low-memory streaming k-way merge.
 struct RawSite {
     chrom: String,
@@ -195,6 +212,10 @@ struct RawSite {
     ref_allele: String,
     alt_raw: String,
     raw_line: String,
+    /// Sorted unique normalized `(REF, ALT)` allele pairs for set-based matching.
+    norm_alleles: Vec<(String, String)>,
+    has_snp: bool,
+    has_indel: bool,
 }
 
 impl RawSite {
@@ -204,68 +225,72 @@ impl RawSite {
         let pos = rec.pos;
         let ref_allele = rec.ref_allele.to_string();
         let alt_raw = rec.alt_raw.to_string();
+        let mut norm_alleles = Vec::new();
+        let mut has_snp = false;
+        let mut has_indel = false;
+        if alt_raw != "." && !alt_raw.is_empty() {
+            for alt in alt_raw.split(',') {
+                if alt.is_empty() || alt == "." {
+                    continue;
+                }
+                match classify_allele(ref_allele.as_bytes(), alt.as_bytes()) {
+                    VariantType::Snp => has_snp = true,
+                    VariantType::Indel => has_indel = true,
+                    _ => {}
+                }
+                norm_alleles.push(normalize_allele_pair(&ref_allele, alt));
+            }
+            norm_alleles.sort_unstable();
+            norm_alleles.dedup();
+        }
         Ok(Self {
             chrom,
             pos,
             ref_allele,
             alt_raw,
             raw_line: line,
+            norm_alleles,
+            has_snp,
+            has_indel,
         })
     }
 
-    fn match_key(&self, collapse: CollapseMode) -> (String, String) {
-        let first_alt = self.alt_raw.split(',').next().unwrap_or(".");
-        let primary = classify_allele(self.ref_allele.as_bytes(), first_alt.as_bytes());
+    fn has_shared_alt(&self, other: &Self) -> bool {
+        if self.norm_alleles.is_empty() && other.norm_alleles.is_empty() {
+            return self.ref_allele.eq_ignore_ascii_case(&other.ref_allele);
+        }
+        self.norm_alleles
+            .iter()
+            .any(|a| other.norm_alleles.binary_search(a).is_ok())
+    }
+
+    fn matches(&self, other: &Self, collapse: CollapseMode) -> bool {
         match collapse {
-            CollapseMode::None => (
-                self.ref_allele.to_ascii_uppercase(),
-                self.alt_raw.to_ascii_uppercase(),
-            ),
-            CollapseMode::All => (String::new(), String::new()),
-            CollapseMode::Snps => {
-                if primary == VariantType::Snp {
-                    ("SNP".to_string(), String::new())
+            CollapseMode::All => true,
+            CollapseMode::None => {
+                if self.norm_alleles.is_empty() && other.norm_alleles.is_empty() {
+                    self.ref_allele.eq_ignore_ascii_case(&other.ref_allele)
                 } else {
-                    (
-                        self.ref_allele.to_ascii_uppercase(),
-                        self.alt_raw.to_ascii_uppercase(),
-                    )
+                    self.norm_alleles == other.norm_alleles
                 }
             }
+            CollapseMode::Some => self.has_shared_alt(other),
+            CollapseMode::Snps => (self.has_snp && other.has_snp) || self.has_shared_alt(other),
             CollapseMode::Indels => {
-                if primary == VariantType::Indel {
-                    ("INDEL".to_string(), String::new())
-                } else {
-                    (
-                        self.ref_allele.to_ascii_uppercase(),
-                        self.alt_raw.to_ascii_uppercase(),
-                    )
-                }
+                (self.has_indel && other.has_indel) || self.has_shared_alt(other)
             }
-            CollapseMode::Both => match primary {
-                VariantType::Snp => ("SNP".to_string(), String::new()),
-                VariantType::Indel => ("INDEL".to_string(), String::new()),
-                _ => (
-                    self.ref_allele.to_ascii_uppercase(),
-                    self.alt_raw.to_ascii_uppercase(),
-                ),
-            },
+            CollapseMode::Both => {
+                (self.has_snp && other.has_snp)
+                    || (self.has_indel && other.has_indel)
+                    || self.has_shared_alt(other)
+            }
         }
     }
 
     fn eval_bucket(&self) -> &'static str {
-        let mut has_indel = false;
-        let mut has_snp = false;
-        for a in self.alt_raw.split(',') {
-            match classify_allele(self.ref_allele.as_bytes(), a.as_bytes()) {
-                VariantType::Indel => has_indel = true,
-                VariantType::Snp => has_snp = true,
-                _ => {}
-            }
-        }
-        if has_indel {
+        if self.has_indel {
             "indel"
-        } else if has_snp {
+        } else if self.has_snp {
             "snp"
         } else {
             "other"
@@ -557,8 +582,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
     // Process one `(contig_ord, pos)` coordinate at a time in file-index order (matching bcftools isec).
     while let Some(&Reverse((cur_c, cur_p, _))) = heap.peek() {
-        // Group alleles at `(cur_c, cur_p)` in order of first appearance across files 0..n_files.
-        let mut groups: Vec<((String, String), Vec<Option<RawSite>>)> = Vec::with_capacity(2);
+        // Group compatible records at `(cur_c, cur_p)` in order of first appearance across files 0..n_files.
+        let mut groups: Vec<Vec<Option<RawSite>>> = Vec::with_capacity(2);
 
         while let Some(&Reverse((c_ord, pos, fi))) = heap.peek() {
             if c_ord != cur_c || pos != cur_p {
@@ -566,16 +591,19 @@ pub fn run(args: &[String]) -> io::Result<()> {
             }
             heap.pop();
             let site = head[fi].take().unwrap();
-            let mkey = site.match_key(opts.collapse);
 
-            if let Some((_, slots)) = groups.iter_mut().find(|(k, _)| *k == mkey) {
-                if slots[fi].is_none() {
-                    slots[fi] = Some(site);
-                }
+            if let Some(slots) = groups.iter_mut().find(|slots| {
+                slots[fi].is_none()
+                    && slots
+                        .iter()
+                        .flatten()
+                        .any(|rep| rep.matches(&site, opts.collapse))
+            }) {
+                slots[fi] = Some(site);
             } else {
                 let mut slots: Vec<Option<RawSite>> = (0..n_files).map(|_| None).collect();
                 slots[fi] = Some(site);
-                groups.push((mkey, slots));
+                groups.push(slots);
             }
 
             if let Some(nxt) = streams[fi].next_site()? {
@@ -587,7 +615,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             }
         }
 
-        for (_, slots) in groups {
+        for slots in groups {
             if n_files == 2 {
                 let in_a = slots[0].is_some();
                 let in_b = slots[1].is_some();

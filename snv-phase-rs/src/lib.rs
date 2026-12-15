@@ -736,4 +736,65 @@ mod tests {
         assert_eq!(n_modes, 1);
         assert_eq!(call, StrainCall::Clonal);
     }
+
+    #[test]
+    fn test_phase_three_strain_determinism_across_runs() {
+        // Construct a 3-strain contig with tied conflicting edge weights so HashMap ordering
+        // would produce different local optima unless adjacency and tie-breaks are deterministic.
+        let tmp = TempDir::new("phase_det3");
+        let len = 300usize;
+        let ref_seq = make_random_genome(len, 901);
+        let mut h1 = ref_seq.clone();
+        let mut h2 = ref_seq.clone();
+        let mut h3 = ref_seq.clone();
+        let snv_positions = [30usize, 60, 90, 120, 150, 180, 210, 240];
+        for (i, &p) in snv_positions.iter().enumerate() {
+            let alt = alt_base(ref_seq[p]);
+            // Mix 3 equal-abundance haplotypes so adjacent SNVs have tied |w| conflicts.
+            match i % 3 {
+                0 => {
+                    h1[p] = alt;
+                }
+                1 => {
+                    h2[p] = alt;
+                }
+                _ => {
+                    h3[p] = alt;
+                }
+            }
+        }
+
+        let cigar = vec![((len as u32) << 4) | (CIGAR_M as u32)];
+        let qual = vec![35u8; len];
+        let mut recs = Vec::new();
+        let names: Vec<String> = (0..60).map(|i| format!("r3_{i}")).collect();
+        for i in 0..20 {
+            recs.push((0usize, 0usize, 0u16, 60u8, names[i].as_str(), cigar.as_slice(), h1.as_slice(), Some(qual.as_slice())));
+            recs.push((0usize, 0usize, 0u16, 60u8, names[20 + i].as_str(), cigar.as_slice(), h2.as_slice(), Some(qual.as_slice())));
+            recs.push((0usize, 0usize, 0u16, 60u8, names[40 + i].as_str(), cigar.as_slice(), h3.as_slice(), Some(qual.as_slice())));
+        }
+
+        let bam_path = tmp.path.join("three_strain.bam");
+        fs::write(&bam_path, build_bgzf_bam(&[("c1", len)], true, &recs).unwrap()).unwrap();
+        let fasta = vec![FastaContig {
+            name: "c1".to_string(),
+            seq: ref_seq,
+        }];
+        let bins = HashMap::new();
+        let pcfg = PhaseConfig::default();
+
+        let first = run_phase(&bam_path, &fasta, &bins, None, &pcfg).unwrap();
+        assert_eq!(first.phased_snvs.len(), snv_positions.len());
+        let first_signs: Vec<i8> = first.phased_snvs.iter().map(|s| s.phase_sign).collect();
+        let first_ha = first.contigs[0].hap_a_fragments;
+        let first_hb = first.contigs[0].hap_b_fragments;
+
+        for _ in 0..15 {
+            let cur = run_phase(&bam_path, &fasta, &bins, None, &pcfg).unwrap();
+            let cur_signs: Vec<i8> = cur.phased_snvs.iter().map(|s| s.phase_sign).collect();
+            assert_eq!(cur_signs, first_signs);
+            assert_eq!(cur.contigs[0].hap_a_fragments, first_ha);
+            assert_eq!(cur.contigs[0].hap_b_fragments, first_hb);
+        }
+    }
 }

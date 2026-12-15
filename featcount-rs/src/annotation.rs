@@ -36,18 +36,37 @@ impl Strand {
 #[derive(Debug, Clone)]
 pub struct Gene {
     pub id: String,
+    /// Semicolon-delimited contig name(s) in first-seen order (single name for standard single-contig genes).
     pub contig: String,
     pub contig_id: usize,
-    /// 1-based inclusive start (minimum across member intervals).
+    /// 1-based inclusive start on the first contig (minimum across member intervals).
     pub start: u32,
-    /// 1-based inclusive end (maximum across member intervals).
+    /// 1-based inclusive end on the first contig (maximum across member intervals).
     pub end: u32,
     pub strand: Strand,
-    /// Merged non-overlapping length in bp.
+    /// Merged non-overlapping length in bp summed across all contigs.
     pub length: u32,
     pub feature_type: String,
     /// 0-based half-open merged intervals belonging to this gene on `contig_id`.
     pub intervals: Vec<(u32, u32)>,
+    /// Per-contig 0-based half-open merged intervals `(contig_id, intervals)` across all contigs.
+    pub contig_intervals: Vec<(usize, Vec<(u32, u32)>)>,
+}
+
+impl Gene {
+    /// Returns the merged 0-based half-open intervals of this gene on `cid`, if any.
+    #[inline]
+    pub fn intervals_on(&self, cid: usize) -> &[(u32, u32)] {
+        if self.contig_intervals.len() == 1 && self.contig_id == cid {
+            return &self.intervals;
+        }
+        for (c, ivs) in &self.contig_intervals {
+            if *c == cid {
+                return ivs.as_slice();
+            }
+        }
+        &[]
+    }
 }
 
 /// One indexed 0-based half-open interval pointing to its owning gene.
@@ -401,11 +420,10 @@ fn merge_intervals(ivs: &mut Vec<(u32, u32)>) -> u32 {
 
 struct PendingGene {
     id: String,
-    contig: String,
-    contig_id: usize,
     strand: Strand,
     feature_type: String,
-    intervals: Vec<(u32, u32)>,
+    /// Per-contig interval groups in first-seen contig order: `(contig_id, contig_name, intervals)`.
+    by_contig: Vec<(usize, String, Vec<(u32, u32)>)>,
 }
 
 /// Loads a GFF3, GTF, or SAF annotation file (plain or `.gz`) and constructs per-contig interval indices.
@@ -564,31 +582,54 @@ pub fn parse_annotation_reader<R: BufRead>(
         );
     }
 
+    if pending_genes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no usable features were loaded from annotation",
+        ));
+    }
+
     let mut per_contig_ivs: Vec<Vec<IndexedInterval>> = vec![Vec::new(); contig_names.len()];
     let mut genes = Vec::with_capacity(pending_genes.len());
 
-    for (gene_idx, mut pg) in pending_genes.into_iter().enumerate() {
-        let length = merge_intervals(&mut pg.intervals);
-        let start_1 = pg.intervals.first().map(|&(s, _)| s + 1).unwrap_or(1);
-        let end_1 = pg.intervals.last().map(|&(_, e)| e).unwrap_or(start_1);
-        for &(s, e) in &pg.intervals {
-            per_contig_ivs[pg.contig_id].push(IndexedInterval {
-                start: s,
-                end: e,
-                gene_idx: gene_idx as u32,
-                strand: pg.strand,
-            });
+    for (gene_idx, pg) in pending_genes.into_iter().enumerate() {
+        let mut total_length = 0u32;
+        let mut contig_label = String::new();
+        let mut contig_intervals = Vec::with_capacity(pg.by_contig.len());
+        let first_cid = pg.by_contig[0].0;
+
+        for (ci, (cid, cname, mut ivs)) in pg.by_contig.into_iter().enumerate() {
+            if ci > 0 {
+                contig_label.push(';');
+            }
+            contig_label.push_str(&cname);
+            total_length = total_length.saturating_add(merge_intervals(&mut ivs));
+            for &(s, e) in &ivs {
+                per_contig_ivs[cid].push(IndexedInterval {
+                    start: s,
+                    end: e,
+                    gene_idx: gene_idx as u32,
+                    strand: pg.strand,
+                });
+            }
+            contig_intervals.push((cid, ivs));
         }
+
+        let primary_ivs = contig_intervals[0].1.clone();
+        let start_1 = primary_ivs.first().map(|&(s, _)| s + 1).unwrap_or(1);
+        let end_1 = primary_ivs.last().map(|&(_, e)| e).unwrap_or(start_1);
+
         genes.push(Gene {
             id: pg.id,
-            contig: pg.contig,
-            contig_id: pg.contig_id,
+            contig: contig_label,
+            contig_id: first_cid,
             start: start_1,
             end: end_1,
             strand: pg.strand,
-            length,
+            length: total_length,
             feature_type: pg.feature_type,
-            intervals: pg.intervals,
+            intervals: primary_ivs,
+            contig_intervals,
         });
     }
 
@@ -630,20 +671,20 @@ fn add_feature(
 
     if let Some(&gidx) = gene_id_to_idx.get(&gid) {
         let g = &mut pending_genes[gidx];
-        // Only merge additional exons that reside on the same contig as the gene's first feature.
-        if g.contig_id == contig_id {
-            g.intervals.push((start_0, end_0));
+        if let Some((_, _, ivs)) = g.by_contig.iter_mut().find(|(cid, _, _)| *cid == contig_id) {
+            ivs.push((start_0, end_0));
+        } else {
+            g.by_contig
+                .push((contig_id, seqid.to_string(), vec![(start_0, end_0)]));
         }
     } else {
         let gidx = pending_genes.len();
         gene_id_to_idx.insert(gid.clone(), gidx);
         pending_genes.push(PendingGene {
             id: gid,
-            contig: seqid.to_string(),
-            contig_id,
             strand,
             feature_type: ftype.to_string(),
-            intervals: vec![(start_0, end_0)],
+            by_contig: vec![(contig_id, seqid.to_string(), vec![(start_0, end_0)])],
         });
     }
 }

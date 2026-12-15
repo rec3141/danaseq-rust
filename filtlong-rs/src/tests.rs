@@ -539,3 +539,110 @@ fn dedupe_exclude_ids_and_nano_hq_filtering() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filtlong_defaults_accuracy_scale_and_all_input_normalization() {
+    let dir = temp_dir("filtlong_compat");
+    let inp = dir.join("in.fq");
+    let out_def = dir.join("out_default.fq");
+    let out_acc = dir.join("out_acc.fq");
+    let out_kp1 = dir.join("out_kp1.fq");
+    let out_kp2 = dir.join("out_kp2.fq");
+
+    // 5 reads totaling 10,000 bp:
+    //   r_short: 500 bp Q30 (acc=99.90%) -> fails min_length 1000
+    //   r_lowq:  2000 bp Q5  (acc=68.38%) -> fails min_mean_q 80
+    //   r_mid1:  2000 bp Q10 (acc=90.00%)
+    //   r_mid2:  3000 bp Q15 (acc=96.84%)
+    //   r_high:  2500 bp Q20 (acc=99.00%)
+    let s_short = seq_str('A', 500);
+    let q_short = q_str(30, 500);
+    let s_lowq = seq_str('C', 2000);
+    let q_lowq = q_str(5, 2000);
+    let s_mid1 = seq_str('G', 2000);
+    let q_mid1 = q_str(10, 2000);
+    let s_mid2 = seq_str('T', 3000);
+    let q_mid2 = q_str(15, 3000);
+    let s_high = seq_str('A', 2500);
+    let q_high = q_str(20, 2500);
+
+    write_fq(
+        &inp,
+        &[
+            ("r_short", &s_short, &q_short),
+            ("r_lowq", &s_lowq, &q_lowq),
+            ("r_mid1", &s_mid1, &q_mid1),
+            ("r_mid2", &s_mid2, &q_mid2),
+            ("r_high", &s_high, &q_high),
+        ],
+        false,
+    );
+
+    // 1. Default FilterConfig applies no hard filters (all 5 reads kept, including 500 bp and Q5).
+    let mut cfg_def = FilterConfig::default();
+    cfg_def.inputs = vec![inp.clone()];
+    cfg_def.output = Some(out_def.clone());
+    cfg_def.threads = 1;
+    let st_def = run_filter(&cfg_def).unwrap();
+    assert_eq!(st_def.kept_reads, 5);
+    assert_eq!(st_def.kept_bases, 10_000);
+
+    // 2. Filtlong CLI underscore flags --min_mean_q 90 and --min_window_q 80 use 0-100% accuracy.
+    let cli_args: Vec<String> = [
+        "--min_mean_q",
+        "90",
+        "--min_window_q",
+        "80",
+        "-o",
+        out_acc.to_str().unwrap(),
+        inp.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let cfg_acc = crate::parse_filter_args(&cli_args).unwrap().unwrap();
+    assert!((cfg_acc.min_mean_acc - 90.0).abs() < 1e-9);
+    assert!((cfg_acc.min_window_acc - 80.0).abs() < 1e-9);
+    assert_eq!(cfg_acc.min_mean_q, 0.0);
+    assert_eq!(cfg_acc.min_length, 0);
+    let st_acc = run_filter(&cfg_acc).unwrap();
+    // Keeps r_short (99.9%), r_mid1 (90.0%), r_mid2 (96.84%), r_high (99.0%); drops only r_lowq (68.38%).
+    assert_eq!(st_acc.kept_reads, 4);
+    assert_eq!(st_acc.low_q_reads, 1);
+
+    // 3. --keep_percent 50 computes target = 50% of all 10,000 input bases = 5,000 bp (not 50% of 7,500 passing),
+    //    and min/max accuracy scaling includes r_short (99.9%) and r_lowq (68.38%), selecting r_mid2 + r_high = 5,500 bp.
+    let kp_args: Vec<String> = [
+        "--min_length",
+        "1000",
+        "--min_mean_q",
+        "80",
+        "--keep_percent",
+        "50",
+        "-j",
+        "1",
+        "-o",
+        out_kp1.to_str().unwrap(),
+        inp.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut cfg_kp = crate::parse_filter_args(&kp_args).unwrap().unwrap();
+    let st_kp1 = run_filter(&cfg_kp).unwrap();
+    assert_eq!(st_kp1.kept_reads, 2);
+    assert_eq!(st_kp1.kept_bases, 5500);
+    let txt_kp1 = read_all_string(&out_kp1);
+    let hdrs1: Vec<&str> = txt_kp1.lines().step_by(4).collect();
+    assert_eq!(hdrs1, vec!["@r_mid2", "@r_high"]);
+
+    // Verify 2-thread pipelined mode produces identical results.
+    cfg_kp.threads = 2;
+    cfg_kp.output = Some(out_kp2.clone());
+    let st_kp2 = run_filter(&cfg_kp).unwrap();
+    assert_eq!(st_kp2.kept_reads, st_kp1.kept_reads);
+    assert_eq!(st_kp2.kept_bases, st_kp1.kept_bases);
+    assert_eq!(read_all_string(&out_kp2), txt_kp1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

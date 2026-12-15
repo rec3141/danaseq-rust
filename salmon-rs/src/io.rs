@@ -650,21 +650,30 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 }
 
 /// Extracts CDS (or specified feature-type) nucleotide sequences from an assembly FASTA + GFF3.
+///
+/// Multi-segment features sharing `(contig, name, feature_type, strand)` are spliced in transcript
+/// order; any remaining name collisions (e.g. under `--feature-type '*'`) are disambiguated with a
+/// `#N` suffix so every emitted target has a unique name.
 pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
     assembly_path: P,
     gff_path: Q,
     feature_type: &str,
 ) -> Result<Vec<FastaRecord>, String> {
-    // Parse feature intervals grouped by contig first.
-    struct FeatureSpec {
-        name: String,
+    struct FeatureSegment {
         start: usize, // 0-based inclusive
         end: usize,   // 0-based exclusive
+    }
+    struct FeatureGroup {
+        name: String,
+        ftype: String,
         is_minus: bool,
-        order: usize,
+        first_order: usize,
+        segments: Vec<FeatureSegment>,
     }
 
-    let mut per_contig: FxHashMap<String, Vec<FeatureSpec>> = fx_hashmap_with_capacity(16384);
+    let mut per_contig: FxHashMap<String, Vec<FeatureGroup>> = fx_hashmap_with_capacity(16384);
+    let mut group_idx_map: FxHashMap<(String, String, String, bool), usize> =
+        fx_hashmap_with_capacity(16384);
     let mut reader = open_reader(gff_path.as_ref())?;
     let mut line = String::with_capacity(512);
     let mut order = 0usize;
@@ -716,36 +725,61 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
             .or_else(|| extract_gff_attr(attrs, "gene_id"))
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{seqid}_{start_1}_{end_1}"));
-        per_contig
-            .entry(seqid.to_string())
-            .or_default()
-            .push(FeatureSpec {
-                name,
+        let is_minus = strand == "-";
+        let key = (seqid.to_string(), name.clone(), ftype.to_string(), is_minus);
+        let groups = per_contig.entry(seqid.to_string()).or_default();
+        if let Some(&gidx) = group_idx_map.get(&key) {
+            groups[gidx].segments.push(FeatureSegment {
                 start: start_1 - 1,
                 end: end_1,
-                is_minus: strand == "-",
-                order,
             });
+        } else {
+            let gidx = groups.len();
+            group_idx_map.insert(key, gidx);
+            groups.push(FeatureGroup {
+                name,
+                ftype: ftype.to_string(),
+                is_minus,
+                first_order: order,
+                segments: vec![FeatureSegment {
+                    start: start_1 - 1,
+                    end: end_1,
+                }],
+            });
+        }
         order += 1;
     }
 
-    let mut extracted: Vec<(usize, FastaRecord)> = Vec::with_capacity(order);
+    let mut extracted: Vec<(usize, String, FastaRecord)> = Vec::with_capacity(group_idx_map.len());
     let mut fa = FastaReader::open(assembly_path)?;
     while let Some(rec) = fa.next_record()? {
-        if let Some(specs) = per_contig.remove(&rec.name) {
+        if let Some(groups) = per_contig.remove(&rec.name) {
             let clen = rec.seq.len();
-            for spec in specs {
-                if spec.end <= clen && spec.start < spec.end {
-                    let sub = &rec.seq[spec.start..spec.end];
-                    let seq = if spec.is_minus {
-                        reverse_complement(sub)
+            for mut grp in groups {
+                grp.segments.retain(|s| s.end <= clen && s.start < s.end);
+                if grp.segments.is_empty() {
+                    continue;
+                }
+                if grp.is_minus {
+                    grp.segments.sort_unstable_by(|a, b| b.start.cmp(&a.start));
+                } else {
+                    grp.segments.sort_unstable_by_key(|s| s.start);
+                }
+                let mut seq = Vec::new();
+                for seg in &grp.segments {
+                    let sub = &rec.seq[seg.start..seg.end];
+                    if grp.is_minus {
+                        seq.extend_from_slice(&reverse_complement(sub));
                     } else {
-                        sub.to_vec()
-                    };
+                        seq.extend_from_slice(sub);
+                    }
+                }
+                if !seq.is_empty() {
                     extracted.push((
-                        spec.order,
+                        grp.first_order,
+                        grp.ftype,
                         FastaRecord {
-                            name: spec.name,
+                            name: grp.name,
                             seq,
                         },
                     ));
@@ -753,6 +787,29 @@ pub fn extract_cds_from_assembly_gff<P: AsRef<Path>, Q: AsRef<Path>>(
             }
         }
     }
-    extracted.sort_unstable_by_key(|(ord, _)| *ord);
-    Ok(extracted.into_iter().map(|(_, rec)| rec).collect())
+    extracted.sort_unstable_by_key(|(ord, _, _)| *ord);
+
+    // Ensure globally unique names across contigs / feature types.
+    let mut name_counts: FxHashMap<String, usize> = fx_hashmap_with_capacity(extracted.len());
+    let mut out = Vec::with_capacity(extracted.len());
+    for (_, ftype, mut rec) in extracted {
+        let base = rec.name.clone();
+        let mut n = {
+            let cnt = name_counts.entry(base.clone()).or_insert(0);
+            *cnt += 1;
+            *cnt
+        };
+        if n > 1 {
+            let mut candidate = format!("{base}#{ftype}#{n}");
+            while name_counts.contains_key(&candidate) {
+                n += 1;
+                candidate = format!("{base}#{ftype}#{n}");
+            }
+            name_counts.insert(base, n);
+            name_counts.insert(candidate.clone(), 1);
+            rec.name = candidate;
+        }
+        out.push(rec);
+    }
+    Ok(out)
 }

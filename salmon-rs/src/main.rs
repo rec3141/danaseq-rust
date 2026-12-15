@@ -69,7 +69,10 @@ OPTIONS:
         --em-iters <INT>       Maximum EM / VBEM iterations [default: 200]
         --em-tol <FLOAT>       EM convergence tolerance [default: 1e-6]
         --vbem                 Use Variational Bayes EM (VBEM) with Dirichlet prior
-        --vb-prior <FLOAT>     VBEM Dirichlet prior alpha0 [default: 0.01]
+        --vb-prior <FLOAT>     VBEM Dirichlet prior (per-nt unless --perTranscriptPrior) [default: 0.01]
+        --perTranscriptPrior   Interpret --vb-prior per transcript instead of per nucleotide
+        --fldMean <FLOAT>      Prior fragment length mean for SE / low-count PE [default: 250]
+        --fldSD <FLOAT>        Prior fragment length SD for SE / low-count PE [default: 25]
         --gc-bias              Apply fragment GC-bias correction to effective lengths
         --max-frag-len <INT>   Maximum concordant paired-end fragment length [default: 1500]
         --strict-concordant    Disable orphan rescue for boundary-crossing read pairs
@@ -251,11 +254,26 @@ fn cmd_quant(args: &[String]) -> Result<(), String> {
             "--vbem" => {
                 em.vbem = true;
             }
-            "--vb-prior" => {
+            "--vb-prior" | "--vbPrior" => {
                 let v = next_arg(args, &mut i, "--vb-prior")?;
                 em.vb_prior = v
                     .parse()
                     .map_err(|_| format!("Invalid float for --vb-prior: {v}"))?;
+            }
+            "--perTranscriptPrior" | "--per-transcript-prior" => {
+                em.per_transcript_prior = true;
+            }
+            "--fldMean" | "--fld-mean" => {
+                let v = next_arg(args, &mut i, "--fldMean")?;
+                em.fld_mean_prior = v
+                    .parse()
+                    .map_err(|_| format!("Invalid float for --fldMean: {v}"))?;
+            }
+            "--fldSD" | "--fld-sd" => {
+                let v = next_arg(args, &mut i, "--fldSD")?;
+                em.fld_sd_prior = v
+                    .parse()
+                    .map_err(|_| format!("Invalid float for --fldSD: {v}"))?;
             }
             "--gc-bias" => {
                 em.gc_bias = true;

@@ -12,6 +12,8 @@ enum Token {
     RParen,
     And,
     Or,
+    SameAnd,
+    SameOr,
     Not,
     Eq,
     Ne,
@@ -71,7 +73,7 @@ fn tokenize(input: &str) -> io::Result<Vec<Token>> {
                     out.push(Token::And);
                     i += 2;
                 } else {
-                    out.push(Token::And);
+                    out.push(Token::SameAnd);
                     i += 1;
                 }
             }
@@ -80,7 +82,7 @@ fn tokenize(input: &str) -> io::Result<Vec<Token>> {
                     out.push(Token::Or);
                     i += 2;
                 } else {
-                    out.push(Token::Or);
+                    out.push(Token::SameOr);
                     i += 1;
                 }
             }
@@ -156,6 +158,8 @@ fn tokenize(input: &str) -> io::Result<Vec<Token>> {
                             Token::LParen
                                 | Token::And
                                 | Token::Or
+                                | Token::SameAnd
+                                | Token::SameOr
                                 | Token::Not
                                 | Token::Eq
                                 | Token::Ne
@@ -221,9 +225,20 @@ fn tokenize(input: &str) -> io::Result<Vec<Token>> {
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'%' | b'.' => {
                 let start = i;
+                let mut in_bracket = false;
                 while i < bytes.len() {
                     let c = bytes[i];
-                    if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':' | b'[' | b']') {
+                    if c == b'[' {
+                        in_bracket = true;
+                        i += 1;
+                    } else if c == b']' && in_bracket {
+                        in_bracket = false;
+                        i += 1;
+                    } else if in_bracket
+                        && (c.is_ascii_alphanumeric() || matches!(c, b':' | b'*' | b'-' | b','))
+                    {
+                        i += 1;
+                    } else if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':') {
                         i += 1;
                     } else if c == b'/' {
                         // Keep `INFO/TAG` and `FMT/TAG` as single field identifiers.
@@ -301,9 +316,20 @@ enum FieldRef {
     Type,
     NAlt,
     Ilen,
-    Info { tag: String, idx: Option<usize> },
-    Fmt { tag: String, idx: Option<usize> },
-    Auto { tag: String, idx: Option<usize> },
+    Info {
+        tag: String,
+        idx: Option<usize>,
+    },
+    Fmt {
+        tag: String,
+        sample_idx: Option<usize>,
+        val_idx: Option<usize>,
+    },
+    Auto {
+        tag: String,
+        sample_idx: Option<usize>,
+        val_idx: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -318,7 +344,9 @@ enum ValExpr {
 #[derive(Clone, Debug)]
 enum BoolExpr {
     Or(Box<BoolExpr>, Box<BoolExpr>),
+    SameOr(Box<BoolExpr>, Box<BoolExpr>),
     And(Box<BoolExpr>, Box<BoolExpr>),
+    SameAnd(Box<BoolExpr>, Box<BoolExpr>),
     Not(Box<BoolExpr>),
     Cmp(CmpOp, ValExpr, ValExpr),
     Truthy(ValExpr),
@@ -354,7 +382,7 @@ impl FilterExpr {
     /// Evaluates the expression against a parsed VCF record.
     #[inline]
     pub fn eval(&self, rec: &VcfRecordRef<'_>) -> bool {
-        eval_bool(&self.root, rec)
+        eval_bool(&self.root, rec, None)
     }
 }
 
@@ -379,21 +407,41 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> io::Result<BoolExpr> {
-        let mut left = self.parse_and()?;
+        let mut left = self.parse_same_or()?;
         while matches!(self.peek(), Some(Token::Or)) {
             self.next();
-            let right = self.parse_and()?;
+            let right = self.parse_same_or()?;
             left = BoolExpr::Or(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
+    fn parse_same_or(&mut self) -> io::Result<BoolExpr> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek(), Some(Token::SameOr)) {
+            self.next();
+            let right = self.parse_and()?;
+            left = BoolExpr::SameOr(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
     fn parse_and(&mut self) -> io::Result<BoolExpr> {
-        let mut left = self.parse_not()?;
+        let mut left = self.parse_same_and()?;
         while matches!(self.peek(), Some(Token::And)) {
             self.next();
-            let right = self.parse_not()?;
+            let right = self.parse_same_and()?;
             left = BoolExpr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_same_and(&mut self) -> io::Result<BoolExpr> {
+        let mut left = self.parse_not()?;
+        while matches!(self.peek(), Some(Token::SameAnd)) {
+            self.next();
+            let right = self.parse_not()?;
+            left = BoolExpr::SameAnd(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -530,7 +578,7 @@ impl Parser {
                     };
                     return Ok(ValExpr::Func(f, Box::new(arg)));
                 }
-                Ok(ValExpr::Field(parse_field_ref(&name)))
+                Ok(ValExpr::Field(parse_field_ref(&name)?))
             }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -540,29 +588,51 @@ impl Parser {
     }
 }
 
-fn split_tag_index(raw: &str) -> (String, Option<usize>) {
-    if let Some(lb) = raw.find('[') {
-        if let Some(rb) = raw[lb..].find(']') {
-            let tag = raw[..lb].to_string();
-            let inside = &raw[lb + 1..lb + rb];
-            let idx = inside
-                .rsplit(':')
-                .next()
-                .and_then(|s| s.parse::<usize>().ok());
-            return (tag, idx);
-        }
+fn parse_opt_index(s: &str) -> io::Result<Option<usize>> {
+    let t = s.trim();
+    if t.is_empty() || t == "*" {
+        Ok(None)
+    } else {
+        t.parse::<usize>().map(Some).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid subscript index '{t}'"),
+            )
+        })
     }
-    (raw.to_string(), None)
 }
 
-fn parse_field_ref(name: &str) -> FieldRef {
+/// Parses `TAG`, `TAG[i]`, or `TAG[i:j]` into `(tag, first_idx, second_idx, has_colon)`.
+fn split_tag_subscripts(raw: &str) -> io::Result<(String, Option<usize>, Option<usize>, bool)> {
+    if let Some(lb) = raw.find('[') {
+        let rb = raw[lb..].find(']').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unclosed '[' subscript in '{raw}'"),
+            )
+        })?;
+        let tag = raw[..lb].to_string();
+        let inside = &raw[lb + 1..lb + rb];
+        if let Some((left, right)) = inside.split_once(':') {
+            let a = parse_opt_index(left)?;
+            let b = parse_opt_index(right)?;
+            return Ok((tag, a, b, true));
+        }
+        let a = parse_opt_index(inside)?;
+        return Ok((tag, a, None, false));
+    }
+    Ok((raw.to_string(), None, None, false))
+}
+
+fn parse_field_ref(name: &str) -> io::Result<FieldRef> {
     let trimmed = name.trim_start_matches('%');
     if let Some(rest) = trimmed
         .strip_prefix("INFO/")
         .or_else(|| trimmed.strip_prefix("info/"))
     {
-        let (tag, idx) = split_tag_index(rest);
-        return FieldRef::Info { tag, idx };
+        let (tag, a, b, has_colon) = split_tag_subscripts(rest)?;
+        let idx = if has_colon { b } else { a };
+        return Ok(FieldRef::Info { tag, idx });
     }
     if let Some(rest) = trimmed
         .strip_prefix("FMT/")
@@ -570,10 +640,14 @@ fn parse_field_ref(name: &str) -> FieldRef {
         .or_else(|| trimmed.strip_prefix("FORMAT/"))
         .or_else(|| trimmed.strip_prefix("format/"))
     {
-        let (tag, idx) = split_tag_index(rest);
-        return FieldRef::Fmt { tag, idx };
+        let (tag, sample_idx, val_idx, _) = split_tag_subscripts(rest)?;
+        return Ok(FieldRef::Fmt {
+            tag,
+            sample_idx,
+            val_idx,
+        });
     }
-    match trimmed.to_ascii_uppercase().as_str() {
+    Ok(match trimmed.to_ascii_uppercase().as_str() {
         "QUAL" => FieldRef::Qual,
         "POS" => FieldRef::Pos,
         "CHROM" => FieldRef::Chrom,
@@ -585,10 +659,14 @@ fn parse_field_ref(name: &str) -> FieldRef {
         "N_ALT" => FieldRef::NAlt,
         "ILEN" => FieldRef::Ilen,
         _ => {
-            let (tag, idx) = split_tag_index(trimmed);
-            FieldRef::Auto { tag, idx }
+            let (tag, sample_idx, val_idx, _) = split_tag_subscripts(trimmed)?;
+            FieldRef::Auto {
+                tag,
+                sample_idx,
+                val_idx,
+            }
         }
-    }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -667,22 +745,30 @@ fn parse_csv_value(raw: &str, idx: Option<usize>) -> Value {
     }
 }
 
-fn eval_fmt_tag(rec: &VcfRecordRef<'_>, tag: &str, idx: Option<usize>) -> Value {
+fn eval_fmt_tag(
+    rec: &VcfRecordRef<'_>,
+    tag: &str,
+    sample_sub_idx: Option<usize>,
+    val_idx: Option<usize>,
+    active_sample: Option<usize>,
+) -> Value {
     let fidx = match rec.format_idx(tag) {
         Some(i) => i,
         None => return Value::Missing,
     };
+    let target_sample = sample_sub_idx.or(active_sample);
     let mut nums = Vec::new();
     let mut strs = Vec::new();
     let mut all_num = true;
-    for s in rec.samples_iter() {
+
+    let mut push_sample = |s: &str| {
         let Some(field) = sample_sub(s, fidx) else {
-            continue;
+            return;
         };
         if field == "." || field.is_empty() {
-            continue;
+            return;
         }
-        if let Some(sub_i) = idx {
+        if let Some(sub_i) = val_idx {
             if let Some(tok) = field.split(',').nth(sub_i) {
                 if tok != "." && !tok.is_empty() {
                     if let Ok(n) = tok.parse::<f64>() {
@@ -706,7 +792,18 @@ fn eval_fmt_tag(rec: &VcfRecordRef<'_>, tag: &str, idx: Option<usize>) -> Value 
                 strs.push(tok.to_string());
             }
         }
+    };
+
+    if let Some(si) = target_sample {
+        if let Some(s) = rec.samples_iter().nth(si) {
+            push_sample(s);
+        }
+    } else {
+        for s in rec.samples_iter() {
+            push_sample(s);
+        }
     }
+
     if strs.is_empty() {
         Value::Missing
     } else if all_num {
@@ -716,7 +813,7 @@ fn eval_fmt_tag(rec: &VcfRecordRef<'_>, tag: &str, idx: Option<usize>) -> Value 
     }
 }
 
-fn eval_field(f: &FieldRef, rec: &VcfRecordRef<'_>) -> Value {
+fn eval_field(f: &FieldRef, rec: &VcfRecordRef<'_>, active_sample: Option<usize>) -> Value {
     match f {
         FieldRef::Qual => match rec.qual {
             Some(q) => Value::Num(q),
@@ -791,27 +888,35 @@ fn eval_field(f: &FieldRef, rec: &VcfRecordRef<'_>) -> Value {
             Some("") => Value::Flag(true),
             Some(v) => parse_csv_value(v, *idx),
         },
-        FieldRef::Fmt { tag, idx } => eval_fmt_tag(rec, tag, *idx),
-        FieldRef::Auto { tag, idx } => {
+        FieldRef::Fmt {
+            tag,
+            sample_idx,
+            val_idx,
+        } => eval_fmt_tag(rec, tag, *sample_idx, *val_idx, active_sample),
+        FieldRef::Auto {
+            tag,
+            sample_idx,
+            val_idx,
+        } => {
             if tag == "GT" {
-                return eval_fmt_tag(rec, "GT", *idx);
+                return eval_fmt_tag(rec, "GT", *sample_idx, *val_idx, active_sample);
             }
             match info_get_str(rec.info, tag) {
                 Some("") => Value::Flag(true),
-                Some(v) => parse_csv_value(v, *idx),
-                None => eval_fmt_tag(rec, tag, *idx),
+                Some(v) => parse_csv_value(v, val_idx.or(*sample_idx)),
+                None => eval_fmt_tag(rec, tag, *sample_idx, *val_idx, active_sample),
             }
         }
     }
 }
 
-fn eval_val(expr: &ValExpr, rec: &VcfRecordRef<'_>) -> Value {
+fn eval_val(expr: &ValExpr, rec: &VcfRecordRef<'_>, active_sample: Option<usize>) -> Value {
     match expr {
         ValExpr::Num(n) => Value::Num(*n),
         ValExpr::Str(s) => Value::Str(s.clone()),
-        ValExpr::Field(f) => eval_field(f, rec),
+        ValExpr::Field(f) => eval_field(f, rec, active_sample),
         ValExpr::Func(func, inner) => {
-            let v = eval_val(inner, rec);
+            let v = eval_val(inner, rec, active_sample);
             match func {
                 AggFn::Strlen => {
                     let ss = v.as_strs();
@@ -854,8 +959,8 @@ fn eval_val(expr: &ValExpr, rec: &VcfRecordRef<'_>) -> Value {
             }
         }
         ValExpr::Arith(op, a, b) => {
-            let av = eval_val(a, rec).as_nums();
-            let bv = eval_val(b, rec).as_nums();
+            let av = eval_val(a, rec, active_sample).as_nums();
+            let bv = eval_val(b, rec, active_sample).as_nums();
             if av.is_empty() || bv.is_empty() {
                 return Value::Missing;
             }
@@ -921,9 +1026,15 @@ fn is_gt_field(expr: &ValExpr) -> bool {
     )
 }
 
-fn eval_cmp(op: CmpOp, lhs: &ValExpr, rhs: &ValExpr, rec: &VcfRecordRef<'_>) -> bool {
-    let lv = eval_val(lhs, rec);
-    let rv = eval_val(rhs, rec);
+fn eval_cmp(
+    op: CmpOp,
+    lhs: &ValExpr,
+    rhs: &ValExpr,
+    rec: &VcfRecordRef<'_>,
+    active_sample: Option<usize>,
+) -> bool {
+    let lv = eval_val(lhs, rec, active_sample);
+    let rv = eval_val(rhs, rec, active_sample);
 
     // Special semantic genotype matching for `GT="het"`, `GT="hom"`, etc.
     if is_gt_field(lhs) {
@@ -1004,13 +1115,39 @@ fn eval_cmp(op: CmpOp, lhs: &ValExpr, rhs: &ValExpr, rec: &VcfRecordRef<'_>) -> 
     }
 }
 
-fn eval_bool(expr: &BoolExpr, rec: &VcfRecordRef<'_>) -> bool {
+fn eval_bool(expr: &BoolExpr, rec: &VcfRecordRef<'_>, active_sample: Option<usize>) -> bool {
     match expr {
-        BoolExpr::Or(a, b) => eval_bool(a, rec) || eval_bool(b, rec),
-        BoolExpr::And(a, b) => eval_bool(a, rec) && eval_bool(b, rec),
-        BoolExpr::Not(a) => !eval_bool(a, rec),
-        BoolExpr::Cmp(op, lhs, rhs) => eval_cmp(*op, lhs, rhs, rec),
-        BoolExpr::Truthy(v) => match eval_val(v, rec) {
+        BoolExpr::Or(a, b) => eval_bool(a, rec, active_sample) || eval_bool(b, rec, active_sample),
+        BoolExpr::And(a, b) => eval_bool(a, rec, active_sample) && eval_bool(b, rec, active_sample),
+        BoolExpr::SameAnd(a, b) => {
+            if active_sample.is_some() {
+                eval_bool(a, rec, active_sample) && eval_bool(b, rec, active_sample)
+            } else {
+                let n_samples = rec.samples_iter().count();
+                if n_samples == 0 {
+                    eval_bool(a, rec, None) && eval_bool(b, rec, None)
+                } else {
+                    (0..n_samples)
+                        .any(|si| eval_bool(a, rec, Some(si)) && eval_bool(b, rec, Some(si)))
+                }
+            }
+        }
+        BoolExpr::SameOr(a, b) => {
+            if active_sample.is_some() {
+                eval_bool(a, rec, active_sample) || eval_bool(b, rec, active_sample)
+            } else {
+                let n_samples = rec.samples_iter().count();
+                if n_samples == 0 {
+                    eval_bool(a, rec, None) || eval_bool(b, rec, None)
+                } else {
+                    (0..n_samples)
+                        .any(|si| eval_bool(a, rec, Some(si)) || eval_bool(b, rec, Some(si)))
+                }
+            }
+        }
+        BoolExpr::Not(a) => !eval_bool(a, rec, active_sample),
+        BoolExpr::Cmp(op, lhs, rhs) => eval_cmp(*op, lhs, rhs, rec, active_sample),
+        BoolExpr::Truthy(v) => match eval_val(v, rec, active_sample) {
             Value::Missing => false,
             Value::Flag(b) => b,
             Value::Num(n) => n != 0.0,

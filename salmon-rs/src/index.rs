@@ -193,9 +193,18 @@ impl SqiIndex {
         let mut tx_names = Vec::with_capacity(n_tx);
         let mut tx_lengths = Vec::with_capacity(n_tx);
         let mut tx_gc = Vec::with_capacity(n_tx);
+        let mut seen_names = crate::io::fx_hashmap_with_capacity::<&str, usize>(n_tx);
         let mut total_bases = 0u64;
 
-        for rec in &records {
+        for (i, rec) in records.iter().enumerate() {
+            if let Some(prev) = seen_names.insert(rec.name.as_str(), i) {
+                return Err(format!(
+                    "Duplicate transcript name '{}' at records {} and {}",
+                    rec.name,
+                    prev + 1,
+                    i + 1
+                ));
+            }
             tx_names.push(rec.name.clone());
             tx_lengths.push(rec.seq.len() as u32);
             tx_gc.push(gc_fraction(&rec.seq));

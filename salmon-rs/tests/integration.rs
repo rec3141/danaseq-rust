@@ -1014,3 +1014,122 @@ fn test_low_complexity_microsatellite_rejection() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_duplicate_target_names_gff_splicing_and_matrix_aggregation() {
+    let dir = temp_dir("dup_names_matrix");
+    let mut rng = Rng::new(777);
+    let s1 = random_dna(&mut rng, 500, 0.50);
+    let s2 = random_dna(&mut rng, 500, 0.50);
+
+    // 1. Building an index from a FASTA with duplicate target names must fail cleanly.
+    let dup_fa = dir.join("tx_dup.fa");
+    write_fasta(&dup_fa, &[("G001", &s1), ("G001", &s2)]);
+    assert!(SqiIndex::build_from_fasta(&dup_fa, None, "CDS", &IndexConfig::default()).is_err());
+
+    // 2. Multi-segment CDS and --feature-type '*' from GFF produce unique target names.
+    let asm_fa = dir.join("asm.fa");
+    let contig = random_dna(&mut rng, 1500, 0.50);
+    write_fasta(&asm_fa, &[("c1", &contig)]);
+    let gff = dir.join("multi.gff3");
+    fs::write(
+        &gff,
+        "##gff-version 3\n\
+         c1\tsrc\tgene\t101\t600\t.\t+\t.\tlocus_tag=G_SPLIT\n\
+         c1\tsrc\tCDS\t101\t300\t.\t+\t0\tlocus_tag=G_SPLIT\n\
+         c1\tsrc\tCDS\t401\t600\t.\t+\t0\tlocus_tag=G_SPLIT\n",
+    )
+    .unwrap();
+    let (idx_cds, _) =
+        SqiIndex::build_from_fasta(&asm_fa, Some(&gff), "CDS", &IndexConfig::default()).unwrap();
+    assert_eq!(idx_cds.tx_names, vec!["G_SPLIT"]);
+    assert_eq!(idx_cds.tx_lengths, vec![400]);
+
+    let (idx_star, _) =
+        SqiIndex::build_from_fasta(&asm_fa, Some(&gff), "*", &IndexConfig::default()).unwrap();
+    assert_eq!(idx_star.tx_names.len(), 2);
+    assert_ne!(idx_star.tx_names[0], idx_star.tx_names[1]);
+
+    // 3. quant-matrix aggregates duplicate rows consistently across samples instead of zeroing earlier rows.
+    let q1 = dir.join("s1_quant.sf");
+    let q2 = dir.join("s2_quant.sf");
+    let q_txt = "\
+Name\tLength\tEffectiveLength\tTPM\tNumReads
+G001\t600\t351.000\t500000.000000\t10.000
+G002\t600\t351.000\t300000.000000\t14.000
+G002\t600\t351.000\t200000.000000\t11.500
+";
+    fs::write(&q1, q_txt).unwrap();
+    fs::write(&q2, q_txt).unwrap();
+    let out_dir = dir.join("qm");
+    let summary = run_quant_matrix(&MatrixConfig {
+        inputs: vec![q1, q2],
+        sample_names: vec!["S1".into(), "S2".into()],
+        out_dir: Some(out_dir.clone()),
+        counts_out: None,
+        tpm_out: None,
+        round_counts: false,
+    })
+    .unwrap();
+    assert_eq!(summary.n_genes, 2);
+    let mat = fs::read_to_string(out_dir.join("counts_matrix.tsv")).unwrap();
+    assert!(mat.contains("G002\t25.500\t25.500\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_single_end_fld_prior_and_vbem_per_nucleotide_prior() {
+    let dir = temp_dir("se_fld_vbem");
+    let mut rng = Rng::new(888);
+    // Transcript length 632 bp: with Salmon default FLD prior (mean=250, sd=25), EffectiveLength = 632 - 250 + 1 = 383.
+    let s1 = random_dna(&mut rng, 632, 0.50);
+    let s2 = random_dna(&mut rng, 1200, 0.50);
+
+    let fa_path = dir.join("tx.fa");
+    write_fasta(&fa_path, &[("G001", &s1), ("G002", &s2)]);
+    let idx_path = dir.join("tx.sqi");
+    let (idx, _) = SqiIndex::build_from_fasta(&fa_path, None, "CDS", &IndexConfig::default()).unwrap();
+    idx.save(&idx_path).unwrap();
+
+    let mut reads = Vec::new();
+    for _ in 0..100 {
+        let start = rng.next_usize(s1.len() - 100);
+        reads.push(s1[start..start + 100].to_vec());
+    }
+    for _ in 0..100 {
+        let start = rng.next_usize(s2.len() - 100);
+        reads.push(s2[start..start + 100].to_vec());
+    }
+    let fq = dir.join("se.fq");
+    write_fastq_single(&fq, &reads);
+
+    let out_dir = dir.join("se_out");
+    let summary = run_quant(&QuantConfig {
+        index_path: idx_path,
+        input: ReadInput::Single { reads: fq },
+        out_dir: out_dir.clone(),
+        libtype: LibType::SF,
+        threads: 1,
+        max_frag_len: 1000,
+        allow_orphans: true,
+        em: EmConfig {
+            vbem: true,
+            ..EmConfig::default()
+        },
+        bins_path: None,
+        gff_path: None,
+    })
+    .unwrap();
+    assert!((summary.frag_len_mean - 250.0).abs() < 1e-6);
+    assert!((summary.frag_len_sd - 25.0).abs() < 1e-6);
+
+    let qsf = fs::read_to_string(out_dir.join("quant.sf")).unwrap();
+    let lines: Vec<&str> = qsf.lines().collect();
+    let g1_eff: f64 = lines[1].split('\t').nth(2).unwrap().parse().unwrap();
+    let g2_eff: f64 = lines[2].split('\t').nth(2).unwrap().parse().unwrap();
+    assert!((g1_eff - 383.0).abs() < 1e-3, "expected 383.0, got {g1_eff}");
+    assert!((g2_eff - 951.0).abs() < 1e-3, "expected 951.0, got {g2_eff}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

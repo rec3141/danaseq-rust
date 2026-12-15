@@ -66,7 +66,9 @@ pub fn compute_gene_depths(
     // Precompute per-annotation-contig gene lists for fast contig finalization.
     let mut contig_genes: Vec<Vec<usize>> = vec![Vec::new(); ann.contig_names.len()];
     for (gi, g) in ann.genes.iter().enumerate() {
-        contig_genes[g.contig_id].push(gi);
+        for &(cid, _) in &g.contig_intervals {
+            contig_genes[cid].push(gi);
+        }
     }
 
     let jobs = cfg.threads.max(1).min(n_bams);
@@ -141,6 +143,26 @@ fn compute_single_bam_gene_depths(
     cfg: &GeneDepthConfig,
     bgzf_threads: usize,
 ) -> io::Result<SampleGeneDepths> {
+    compute_single_bam_gene_depths_inner(
+        ann,
+        contig_genes,
+        bam_path,
+        sample_name,
+        cfg,
+        bgzf_threads,
+        false,
+    )
+}
+
+fn compute_single_bam_gene_depths_inner(
+    ann: &Annotation,
+    contig_genes: &[Vec<usize>],
+    bam_path: &Path,
+    sample_name: &str,
+    cfg: &GeneDepthConfig,
+    bgzf_threads: usize,
+    force_unsorted: bool,
+) -> io::Result<SampleGeneDepths> {
     let mut reader = AlignReader::open(bam_path, bgzf_threads)?;
     let bam_contigs = reader.header().contigs.clone();
     let n_genes = ann.genes.len();
@@ -177,9 +199,10 @@ fn compute_single_bam_gene_depths(
     let mut sweep_last_start: u32 = 0;
 
     // Fallback storage when a BAM is not coordinate-sorted (or contigs appear out of order).
-    let mut unsorted_mode = !reader.header().coordinate_sorted;
-    let mut unsorted_events: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
+    let mut unsorted_mode = force_unsorted || !reader.header().coordinate_sorted;
+    let mut unsorted_events: HashMap<(usize, usize), Vec<(u32, u32)>> = HashMap::new();
     let mut hit_genes: Vec<u32> = Vec::with_capacity(8);
+    let mut block_genes: Vec<u32> = Vec::with_capacity(8);
 
     while reader.next_record(decode_opts, &mut rec)? {
         if rec.is_unmapped() || (rec.flag & cfg.exclude_flags) != 0 || rec.mapq < cfg.min_mapq {
@@ -201,6 +224,7 @@ fn compute_single_bam_gene_depths(
             if let Some(prev_cid) = cur_ann_cid.take() {
                 finalize_contig_diff(
                     ann,
+                    prev_cid,
                     &contig_genes[prev_cid],
                     &diff,
                     &mut cov_buf,
@@ -212,7 +236,20 @@ fn compute_single_bam_gene_depths(
             }
 
             if visited_ann_contigs[ann_cid] {
-                // This contig appeared earlier; switch to per-gene interval accumulation for any re-entered contigs.
+                // Re-entered contig in a file tagged SO:coordinate: re-stream in unsorted mode
+                // from the start when reading a seekable file so breadth is an exact union.
+                if bam_path != Path::new("-") {
+                    drop(reader);
+                    return compute_single_bam_gene_depths_inner(
+                        ann,
+                        contig_genes,
+                        bam_path,
+                        sample_name,
+                        cfg,
+                        bgzf_threads,
+                        true,
+                    );
+                }
                 unsorted_mode = true;
             } else {
                 cur_ref = rid;
@@ -220,7 +257,7 @@ fn compute_single_bam_gene_depths(
                 let clen = bam_contigs[rid as usize].len as usize;
                 let max_gene_end = contig_genes[ann_cid]
                     .iter()
-                    .map(|&gi| ann.genes[gi].end as usize)
+                    .filter_map(|&gi| ann.genes[gi].intervals_on(ann_cid).last().map(|&(_, e)| e as usize))
                     .max()
                     .unwrap_or(0);
                 cur_contig_len = clen.max(max_gene_end);
@@ -265,24 +302,31 @@ fn compute_single_bam_gene_depths(
                 }
             }
         } else {
-            // Unsorted fallback: clip each block to overlapping genes directly.
+            // Unsorted fallback: emit each block at most once per overlapping gene so multi-interval
+            // genes spanned by a single alignment block are never double-counted.
             hit_genes.clear();
             let mut local_cursor = 0usize;
             let mut local_last = u32::MAX;
             for &(bs, be) in &rec.blocks {
+                block_genes.clear();
                 cidx.for_each_overlapping_sweep(
                     &mut local_cursor,
                     &mut local_last,
                     bs,
                     be,
-                    |gi| {
-                        hit_genes.push(gi);
-                        unsorted_events
-                            .entry(gi as usize)
-                            .or_default()
-                            .push((bs, be));
-                    },
+                    |gi| block_genes.push(gi),
                 );
+                if block_genes.len() > 1 {
+                    block_genes.sort_unstable();
+                    block_genes.dedup();
+                }
+                for &gi in &block_genes {
+                    hit_genes.push(gi);
+                    unsorted_events
+                        .entry((gi as usize, ann_cid))
+                        .or_default()
+                        .push((bs, be));
+                }
             }
             if hit_genes.len() == 1 {
                 read_counts[hit_genes[0] as usize] += 1;
@@ -299,6 +343,7 @@ fn compute_single_bam_gene_depths(
     if let Some(prev_cid) = cur_ann_cid.take() {
         finalize_contig_diff(
             ann,
+            prev_cid,
             &contig_genes[prev_cid],
             &diff,
             &mut cov_buf,
@@ -310,10 +355,14 @@ fn compute_single_bam_gene_depths(
 
     if !unsorted_events.is_empty() {
         let mut local_diff: Vec<i32> = Vec::new();
-        for (gi, blocks) in unsorted_events {
+        for ((gi, cid), blocks) in unsorted_events {
             let g = &ann.genes[gi];
-            let g_start = g.start.saturating_sub(1);
-            let g_end = g.end;
+            let ivs = g.intervals_on(cid);
+            if ivs.is_empty() {
+                continue;
+            }
+            let g_start = ivs[0].0;
+            let g_end = ivs[ivs.len() - 1].1;
             let span = (g_end.saturating_sub(g_start)) as usize;
             if span == 0 {
                 continue;
@@ -328,7 +377,6 @@ fn compute_single_bam_gene_depths(
                     local_diff[(e - g_start) as usize] -= 1;
                 }
             }
-            // Merge into any previously finalized bases for re-entered genes via exact interval scan.
             let mut cur = 0i32;
             let mut dsum = 0u64;
             let mut cov_cnt = 0u32;
@@ -336,10 +384,10 @@ fn compute_single_bam_gene_depths(
             for offset in 0..span {
                 cur += local_diff[offset];
                 let pos = g_start + offset as u32;
-                while iv_idx < g.intervals.len() && g.intervals[iv_idx].1 <= pos {
+                while iv_idx < ivs.len() && ivs[iv_idx].1 <= pos {
                     iv_idx += 1;
                 }
-                if iv_idx < g.intervals.len() && pos >= g.intervals[iv_idx].0 {
+                if iv_idx < ivs.len() && pos >= ivs[iv_idx].0 {
                     let c = cur.max(0) as u32;
                     dsum += c as u64;
                     if c >= cfg.min_depth {
@@ -348,7 +396,7 @@ fn compute_single_bam_gene_depths(
                 }
             }
             depth_sums[gi] += dsum;
-            covered_bases[gi] = covered_bases[gi].max(cov_cnt).min(g.length);
+            covered_bases[gi] = covered_bases[gi].saturating_add(cov_cnt).min(g.length);
         }
     }
 
@@ -361,8 +409,10 @@ fn compute_single_bam_gene_depths(
 }
 
 /// Converts a contig difference array into exact per-gene depth sums and covered base counts.
+#[allow(clippy::too_many_arguments)]
 fn finalize_contig_diff(
     ann: &Annotation,
+    cid: usize,
     gene_indices: &[usize],
     diff: &[i32],
     cov_buf: &mut Vec<u32>,
@@ -378,7 +428,7 @@ fn finalize_contig_diff(
     let mut max_end = 0usize;
     for &gi in gene_indices {
         let g = &ann.genes[gi];
-        for &(s, e) in &g.intervals {
+        for &(s, e) in g.intervals_on(cid) {
             let su = (s as usize).min(contig_len);
             let eu = (e as usize).min(contig_len);
             if su < min_start {
@@ -409,7 +459,7 @@ fn finalize_contig_diff(
         let g = &ann.genes[gi];
         let mut dsum = 0u64;
         let mut cov_cnt = 0u32;
-        for &(s, e) in &g.intervals {
+        for &(s, e) in g.intervals_on(cid) {
             let su = (s as usize).min(max_end);
             let eu = (e as usize).min(max_end);
             if su < eu {
@@ -421,8 +471,8 @@ fn finalize_contig_diff(
                 }
             }
         }
-        depth_sums[gi] = dsum;
-        covered_bases[gi] = cov_cnt;
+        depth_sums[gi] += dsum;
+        covered_bases[gi] = covered_bases[gi].saturating_add(cov_cnt).min(g.length);
     }
 }
 

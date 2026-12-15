@@ -158,8 +158,6 @@ struct WorkerAccum {
     num_mapped: u64,
     num_concordant: u64,
     num_orphan_rescued: u64,
-    read_len_sum: u64,
-    read_len_n: u64,
 }
 
 impl WorkerAccum {
@@ -172,8 +170,6 @@ impl WorkerAccum {
             num_mapped: 0,
             num_concordant: 0,
             num_orphan_rescued: 0,
-            read_len_sum: 0,
-            read_len_n: 0,
         }
     }
 
@@ -191,8 +187,6 @@ impl WorkerAccum {
         self.num_mapped += other.num_mapped;
         self.num_concordant += other.num_concordant;
         self.num_orphan_rescued += other.num_orphan_rescued;
-        self.read_len_sum += other.read_len_sum;
-        self.read_len_n += other.read_len_n;
         for (dst, src) in self.fld_hist.iter_mut().zip(other.fld_hist.iter()) {
             *dst += *src;
         }
@@ -566,8 +560,6 @@ fn process_single_batch(
 ) {
     for seq in batch {
         accum.num_processed += 1;
-        accum.read_len_sum += seq.len() as u64;
-        accum.read_len_n += 1;
 
         map_single_read(
             index,
@@ -623,8 +615,6 @@ fn process_paired_batch(
 ) {
     for (s1, s2) in batch {
         accum.num_processed += 1;
-        accum.read_len_sum += (s1.len() + s2.len()) as u64;
-        accum.read_len_n += 2;
 
         let n_m1 = map_single_read(
             index,
@@ -846,17 +836,11 @@ pub fn run_quant_with_index(index: &SqiIndex, cfg: &QuantConfig) -> Result<Quant
     let mut eq_classes: Vec<(Vec<u32>, u64)> = accum.eq_counts.into_iter().collect();
     eq_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let fallback_mean = if accum.read_len_n > 0 {
-        let mean_rl = accum.read_len_sum as f64 / accum.read_len_n as f64;
-        match cfg.input {
-            ReadInput::Paired { .. } => (mean_rl * 1.5).max(200.0),
-            ReadInput::Single { .. } => mean_rl.max(50.0),
-        }
-    } else {
-        200.0
-    };
+    let fallback_mean = cfg.em.fld_mean_prior.max(1.0);
+    let fallback_sd = cfg.em.fld_sd_prior.max(0.0);
 
-    let (frag_len_mean, frag_len_sd, _fld_n) = fld_mean_sd(&accum.fld_hist, fallback_mean);
+    let (frag_len_mean, frag_len_sd, _fld_n) =
+        fld_mean_sd(&accum.fld_hist, fallback_mean, fallback_sd);
 
     let em_res = run_em(
         &index.tx_lengths,
@@ -864,6 +848,7 @@ pub fn run_quant_with_index(index: &SqiIndex, cfg: &QuantConfig) -> Result<Quant
         &eq_classes,
         &accum.fld_hist,
         frag_len_mean,
+        frag_len_sd,
         &accum.obs_gc,
         &cfg.em,
     );

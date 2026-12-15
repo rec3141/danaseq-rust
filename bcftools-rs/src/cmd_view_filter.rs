@@ -5,7 +5,8 @@ use std::io::{self, BufRead, Write};
 
 use crate::expr::FilterExpr;
 use crate::vcf::{
-    parse_type_mask, resolve_sample_indices, Region, VcfHeader, VcfRecordRef,
+    parse_gt_alleles, parse_type_mask, resolve_sample_indices, sample_sub, Region, VcfHeader,
+    VcfRecordRef,
 };
 use crate::zlib::{open_input, open_output, OutputMode};
 
@@ -29,6 +30,7 @@ struct ViewFilterOpts {
     min_alleles: Option<usize>,
     max_alleles: Option<usize>,
     samples_spec: Option<String>,
+    no_update: bool,
     regions: Option<Vec<Region>>,
     include_expr: Option<FilterExpr>,
     exclude_expr: Option<FilterExpr>,
@@ -63,6 +65,7 @@ fn parse_args(args: &[String], mode: Mode) -> io::Result<ViewFilterOpts> {
             }
             "-H" | "--no-header" => opts.no_header = true,
             "-h" | "--header-only" => opts.header_only = true,
+            "-I" | "--no-update" => opts.no_update = true,
             "--no-version" => {}
             "-f" | "--apply-filters" => {
                 i += 1;
@@ -232,32 +235,104 @@ fn passes_record(rec: &VcfRecordRef<'_>, opts: &ViewFilterOpts) -> bool {
     true
 }
 
+/// Recomputes `AC` and `AN` INFO fields over the kept sample subset (matching `bcftools view -s`).
+fn recompute_subset_info(rec: &VcfRecordRef<'_>, kept_samples: &[&str]) -> String {
+    let Some(gt_idx) = rec.format_idx("GT") else {
+        return rec.info.to_string();
+    };
+    let n_alt = rec.n_alt();
+    let mut an = 0u64;
+    let mut ac = vec![0u64; n_alt];
+    for &s in kept_samples {
+        if let Some(gt_s) = sample_sub(s, gt_idx) {
+            for a in parse_gt_alleles(gt_s).into_iter().flatten() {
+                an += 1;
+                if a > 0 && a <= n_alt {
+                    ac[a - 1] += 1;
+                }
+            }
+        }
+    }
+    let ac_str = ac
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut out_parts: Vec<String> = Vec::new();
+    let mut saw_ac = false;
+    let mut saw_an = false;
+    if rec.info != "." && !rec.info.is_empty() {
+        for tok in rec.info.split(';') {
+            if tok.is_empty() {
+                continue;
+            }
+            let key = tok.split_once('=').map(|(k, _)| k).unwrap_or(tok);
+            if key == "AC" {
+                saw_ac = true;
+                if n_alt > 0 {
+                    out_parts.push(format!("AC={ac_str}"));
+                }
+            } else if key == "AN" {
+                saw_an = true;
+                out_parts.push(format!("AN={an}"));
+            } else {
+                out_parts.push(tok.to_string());
+            }
+        }
+    }
+    if !saw_ac && n_alt > 0 {
+        out_parts.push(format!("AC={ac_str}"));
+    }
+    if !saw_an {
+        out_parts.push(format!("AN={an}"));
+    }
+    if out_parts.is_empty() {
+        ".".to_string()
+    } else {
+        out_parts.join(";")
+    }
+}
+
 fn write_subset_or_rewritten<W: Write + ?Sized>(
     writer: &mut W,
     rec: &VcfRecordRef<'_>,
     new_filter: Option<&str>,
     sample_indices: Option<&[usize]>,
+    update_ac_an: bool,
 ) -> io::Result<()> {
     let filt = new_filter.unwrap_or(rec.filter);
+    let kept_samples: Option<Vec<&str>> = if rec.format.is_some() {
+        sample_indices.map(|idxs| {
+            let all_samples: Vec<&str> = rec.samples_iter().collect();
+            idxs.iter()
+                .map(|&si| all_samples.get(si).copied().unwrap_or("."))
+                .collect()
+        })
+    } else {
+        None
+    };
+
+    let info_owned = match (&kept_samples, update_ac_an) {
+        (Some(ks), true) => Some(recompute_subset_info(rec, ks)),
+        _ => None,
+    };
+    let info_s = info_owned.as_deref().unwrap_or(rec.info);
+
     write!(
         writer,
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        rec.chrom, rec.pos, rec.id, rec.ref_allele, rec.alt_raw, rec.qual_raw, filt, rec.info
+        rec.chrom, rec.pos, rec.id, rec.ref_allele, rec.alt_raw, rec.qual_raw, filt, info_s
     )?;
     if let Some(fmt) = rec.format {
-        match sample_indices {
-            Some(idxs) => {
-                if !idxs.is_empty() {
+        match kept_samples {
+            Some(ks) => {
+                if !ks.is_empty() {
                     writer.write_all(b"\t")?;
                     writer.write_all(fmt.as_bytes())?;
-                    let all_samples: Vec<&str> = rec.samples_iter().collect();
-                    for &si in idxs {
+                    for s in ks {
                         writer.write_all(b"\t")?;
-                        if let Some(s) = all_samples.get(si) {
-                            writer.write_all(s.as_bytes())?;
-                        } else {
-                            writer.write_all(b".")?;
-                        }
+                        writer.write_all(s.as_bytes())?;
                     }
                 }
             }
@@ -286,6 +361,22 @@ pub fn run(args: &[String], mode: Mode) -> io::Result<()> {
         None => None,
     };
 
+    let update_ac_an = sample_indices.is_some() && !opts.no_update;
+    if update_ac_an {
+        if !header.info_number.contains_key("AC") {
+            header.add_meta_if_missing(
+                "##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\">",
+            );
+        }
+        if !header.info_number.contains_key("AN") {
+            header.add_meta_if_missing(
+                "##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">",
+            );
+        }
+    }
+    if mode == Mode::Filter && !header.meta_lines.iter().any(|l| l.starts_with("##FILTER=<ID=PASS,")) {
+        header.add_meta_if_missing("##FILTER=<ID=PASS,Description=\"All filters passed\">");
+    }
     if let Some(sf) = &opts.soft_filter {
         let meta = format!(
             "##FILTER=<ID={sf},Description=\"Set if not passing bcftools-rs filter\">"
@@ -309,8 +400,19 @@ pub fn run(args: &[String], mode: Mode) -> io::Result<()> {
         let rec = VcfRecordRef::parse(trimmed)?;
         let passed = passes_record(&rec, &opts);
         if passed {
-            if let Some(idxs) = &sample_indices {
-                write_subset_or_rewritten(&mut **writer, &rec, None, Some(idxs))?;
+            let pass_filt = if mode == Mode::Filter && rec.filter == "." {
+                Some("PASS")
+            } else {
+                None
+            };
+            if sample_indices.is_some() || pass_filt.is_some() {
+                write_subset_or_rewritten(
+                    &mut **writer,
+                    &rec,
+                    pass_filt,
+                    sample_indices.as_deref(),
+                    update_ac_an,
+                )?;
             } else {
                 writer.write_all(trimmed.as_bytes())?;
                 writer.write_all(b"\n")?;
@@ -330,6 +432,7 @@ pub fn run(args: &[String], mode: Mode) -> io::Result<()> {
                 &rec,
                 Some(&new_filt),
                 sample_indices.as_deref(),
+                update_ac_an,
             )?;
         }
         Ok(())

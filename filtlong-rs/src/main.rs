@@ -46,13 +46,15 @@ fn print_filter_help() {
          \tfiltlong-rs filter [OPTIONS] [INPUT.fq[.gz] ...]\n\
          \n\
          OPTIONS:\n\
-         \t-l, --min-length <N>        Minimum read length after crop (default: 1000; suffixes k/m/g)\n\
+         \t-l, --min-length <N>        Minimum read length after crop (default: 0; suffixes k/m/g)\n\
          \t-L, --max-length <N>        Maximum read length after crop (optional)\n\
-         \t-q, --min-mean-q <F>        Minimum exact Phred mean Q (default: 7.0; 0 disables)\n\
+         \t-q, --min-mean-q <F>        Minimum exact Phred mean Q (default: 0.0; disabled)\n\
          \t    --min-window-q <F>      Minimum sliding-window Phred Q (default: 0.0; disabled)\n\
+         \t    --min_mean_q <F>        Filtlong-compatible minimum mean accuracy % (0-100 scale)\n\
+         \t    --min_window_q <F>      Filtlong-compatible minimum window accuracy % (0-100 scale)\n\
          \t-w, --window-size <N>       Sliding window size in bp (default: 250)\n\
          \t-t, --target-bases <N>      Keep top-scoring reads up to N bp (two-pass; suffixes k/m/g)\n\
-         \t-p, --keep-percent <F>      Keep top-scoring reads up to F% of passing bases (two-pass)\n\
+         \t-p, --keep-percent <F>      Keep top-scoring reads up to F% of input bases (two-pass)\n\
          \t    --length-weight <F>     Weight for length score (default: 1.0)\n\
          \t    --mean-q-weight <F>     Weight for mean quality score (default: 1.0)\n\
          \t    --window-q-weight <F>   Weight for window quality score (default: 1.0)\n\
@@ -129,17 +131,37 @@ fn parse_filter_args(args: &[String]) -> Result<Option<FilterConfig>, String> {
                 let v = next_arg(args, &mut i, a)?;
                 cfg.max_length = Some(parse_bp_arg(&v)? as usize);
             }
-            "-q" | "--min-mean-q" | "--min_mean_q" => {
+            "-q" | "--min-mean-q" => {
                 let v = next_arg(args, &mut i, a)?;
                 cfg.min_mean_q = v
                     .parse::<f64>()
                     .map_err(|_| format!("invalid float for {a}: '{v}'"))?;
             }
-            "--min-window-q" | "--min_window_q" => {
+            "--min_mean_q" => {
+                let v = next_arg(args, &mut i, a)?;
+                let acc = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid float for {a}: '{v}'"))?;
+                if !acc.is_finite() || !(0.0..=100.0).contains(&acc) {
+                    return Err(format!("{a} must be in [0, 100] accuracy %, got {acc}"));
+                }
+                cfg.min_mean_acc = acc;
+            }
+            "--min-window-q" => {
                 let v = next_arg(args, &mut i, a)?;
                 cfg.min_window_q = v
                     .parse::<f64>()
                     .map_err(|_| format!("invalid float for {a}: '{v}'"))?;
+            }
+            "--min_window_q" => {
+                let v = next_arg(args, &mut i, a)?;
+                let acc = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid float for {a}: '{v}'"))?;
+                if !acc.is_finite() || !(0.0..=100.0).contains(&acc) {
+                    return Err(format!("{a} must be in [0, 100] accuracy %, got {acc}"));
+                }
+                cfg.min_window_acc = acc;
             }
             "-w" | "--window-size" | "--window_size" => {
                 let v = next_arg(args, &mut i, a)?;
