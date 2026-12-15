@@ -9,7 +9,7 @@ use bandage_rs::gfa::{revcomp, GfaGraph};
 use bandage_rs::image::{build_svg_string, ColorMode, ImageConfig};
 use bandage_rs::info::{analyze_graph, format_info_json, write_components_tsv};
 use bandage_rs::querypaths::{load_fasta, search_queries, QueryConfig, QuerySeq};
-use bandage_rs::reduce::{select_subgraph, write_reduced_gfa, ReduceConfig};
+use bandage_rs::reduce::{select_subgraph, select_subgraph_checked, write_reduced_gfa, ReduceConfig};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bandage_rs_test_{}_{}", std::process::id(), name));
@@ -592,6 +592,185 @@ fn test_cli_end_to_end_subcommands() {
     assert!(st_img.status.success());
     let svg_txt = fs::read_to_string(&svg_path).unwrap();
     assert!(svg_txt.contains("</svg>"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_image_truncated_multi_node_cycle_does_not_panic() {
+    let dir = temp_dir("image_trunc_cycle");
+    let gfa_path = dir.join("cycle10.gfa");
+    let mut gfa = String::from("H\tVN:Z:1.0\n");
+    for i in 0..10usize {
+        // Varying lengths ensure non-contiguous longest-segment selection when truncated.
+        let len = if i % 2 == 0 { 600 + i * 20 } else { 200 + i * 10 };
+        let seq = String::from_utf8(make_dna(700 + i as u64, len)).unwrap();
+        gfa.push_str(&format!("S\tn{i}\t{seq}\tdp:f:30.0\n"));
+    }
+    for i in 0..10usize {
+        gfa.push_str(&format!("L\tn{i}\t+\tn{}\t+\t0M\n", (i + 1) % 10));
+    }
+    fs::write(&gfa_path, gfa).unwrap();
+
+    let graph = GfaGraph::from_file(&gfa_path).unwrap();
+    let info = analyze_graph(&graph, 1);
+    assert_eq!(info.multi_node_circular, 1);
+
+    for max_nodes in [1usize, 3, 5, 9, 10] {
+        let cfg = ImageConfig {
+            width: 800,
+            height: 600,
+            color: ColorMode::Circular,
+            labels: true,
+            max_nodes,
+            min_component_bp: 0,
+            title: format!("Cycle cap {max_nodes}"),
+            threads: 1,
+        };
+        let (svg, stats) = build_svg_string(&graph, &info, None, &cfg);
+        assert_eq!(stats.rendered_nodes, max_nodes);
+        assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(svg.trim_end().ends_with("</svg>"));
+    }
+
+    // Verify CLI invocation with `--max-nodes 5`.
+    let bin = env!("CARGO_BIN_EXE_bandage-rs");
+    let svg_out = dir.join("c10_5.svg");
+    let out = Command::new(bin)
+        .args([
+            "image",
+            gfa_path.to_str().unwrap(),
+            "-o",
+            svg_out.to_str().unwrap(),
+            "--max-nodes",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(svg_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_reduce_rejects_unresolved_nodes_and_bin_id() {
+    let dir = temp_dir("reduce_unresolved");
+    let gfa_path = dir.join("small.gfa");
+    let bins_path = dir.join("bins.tsv");
+    fs::write(
+        &gfa_path,
+        "H\tVN:Z:1.0\nS\tn0\tACGTACGTAC\nS\tn1\tTGCATGCATG\nL\tn0\t+\tn1\t+\t0M\n",
+    )
+    .unwrap();
+    fs::write(&bins_path, "contig\tbin\nn0\tbinA\n").unwrap();
+
+    let graph = GfaGraph::from_file(&gfa_path).unwrap();
+    let bins = graph.load_bins_tsv(&bins_path).unwrap();
+
+    // Library API: select_subgraph does not fall back to keep-all on unresolved seeds.
+    let cfg_typo = ReduceConfig {
+        scope: String::new(),
+        seed_names: vec!["n_typo".to_string()],
+        bin_id: None,
+        distance: 1,
+        min_component_bp: 0,
+    };
+    let (kept_typo, seeds_typo) = select_subgraph(&graph, &cfg_typo, None);
+    assert_eq!(seeds_typo, 0);
+    assert!(kept_typo.iter().all(|&k| !k));
+    assert!(select_subgraph_checked(&graph, &cfg_typo, None).is_err());
+
+    let cfg_bin = ReduceConfig {
+        scope: String::new(),
+        seed_names: Vec::new(),
+        bin_id: Some("binZ".to_string()),
+        distance: 1,
+        min_component_bp: 0,
+    };
+    assert!(select_subgraph_checked(&graph, &cfg_bin, Some(&bins)).is_err());
+
+    // CLI invocations must exit non-zero and not write output files.
+    let bin = env!("CARGO_BIN_EXE_bandage-rs");
+    for (tag, extra) in [
+        ("typo", vec!["--nodes", "n_typo", "--distance", "1"]),
+        (
+            "binZ",
+            vec!["--bins", bins_path.to_str().unwrap(), "--bin-id", "binZ"],
+        ),
+        (
+            "around_typo",
+            vec!["--scope", "aroundnodes", "--nodes", "n_typo"],
+        ),
+    ] {
+        let out_gfa = dir.join(format!("out_{tag}.gfa"));
+        let mut cmd = Command::new(bin);
+        cmd.arg("reduce")
+            .arg(gfa_path.to_str().unwrap())
+            .arg(out_gfa.to_str().unwrap());
+        for a in extra {
+            cmd.arg(a);
+        }
+        let res = cmd.output().unwrap();
+        assert!(!res.status.success(), "case={tag} unexpectedly succeeded");
+        assert!(!out_gfa.exists(), "case={tag} wrote output on error");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_duplicate_segments_rejected_and_softmask_case_preserved() {
+    let dir = temp_dir("dup_and_case");
+
+    // 1) Duplicate S lines must be rejected instead of double-counted.
+    let dup_path = dir.join("dup.gfa");
+    fs::write(
+        &dup_path,
+        "H\tVN:Z:1.0\nS\ta\tACGTACGTAC\nS\ta\tTTTTTTTTTTTTTTTT\n",
+    )
+    .unwrap();
+    let err = GfaGraph::from_file(&dup_path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("duplicate"));
+
+    // 2) Soft-masked lowercase bases are preserved by reduce and matched by querypaths.
+    let lower_path = dir.join("lower.gfa");
+    let seq_upper = make_dna(9001, 200);
+    let mut seq_mixed = seq_upper.clone();
+    for b in &mut seq_mixed[20..120] {
+        *b = b.to_ascii_lowercase();
+    }
+    let mixed_str = String::from_utf8(seq_mixed.clone()).unwrap();
+    fs::write(&lower_path, format!("H\tVN:Z:1.0\nS\tm\t{mixed_str}\n")).unwrap();
+
+    let graph = GfaGraph::from_file(&lower_path).unwrap();
+    assert_eq!(graph.segments[0].seq, seq_mixed);
+
+    let red_path = dir.join("lower_red.gfa");
+    let cfg = ReduceConfig {
+        scope: "aroundnodes".to_string(),
+        seed_names: vec!["m".to_string()],
+        bin_id: None,
+        distance: 0,
+        min_component_bp: 0,
+    };
+    let (kept, seeds) = select_subgraph_checked(&graph, &cfg, None).unwrap();
+    write_reduced_gfa(&graph, &kept, seeds, &red_path, None).unwrap();
+    let red_txt = fs::read_to_string(&red_path).unwrap();
+    assert!(red_txt.contains(&format!("S\tm\t{mixed_str}")));
+
+    // Uppercase query matches soft-masked segment at 100% identity.
+    let hits = search_queries(
+        &graph,
+        &[QuerySeq {
+            id: "q_soft".to_string(),
+            seq: seq_upper,
+        }],
+        &QueryConfig::default(),
+    );
+    assert_eq!(hits.len(), 1);
+    assert!((hits[0].identity_pct - 100.0).abs() < 1e-6);
 
     let _ = fs::remove_dir_all(&dir);
 }

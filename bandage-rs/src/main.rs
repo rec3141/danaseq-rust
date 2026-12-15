@@ -12,7 +12,7 @@ use bandage_rs::info::{analyze_graph, format_info_json, format_info_text, write_
 use bandage_rs::querypaths::{
     format_hits_json, load_fasta, search_queries, write_hits_tsv, QueryConfig,
 };
-use bandage_rs::reduce::{select_subgraph, write_reduced_gfa, ReduceConfig};
+use bandage_rs::reduce::{select_subgraph_checked, write_reduced_gfa, ReduceConfig};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -117,6 +117,7 @@ fn run_reduce(args: &[String]) {
     let mut out_path: Option<PathBuf> = None;
     let mut scope = String::new();
     let mut seed_names: Vec<String> = Vec::new();
+    let mut nodes_flag_passed = false;
     let mut bins_path: Option<PathBuf> = None;
     let mut bin_id: Option<String> = None;
     let mut distance = 2usize;
@@ -148,6 +149,7 @@ OPTIONS:
                 scope = next_arg(args, &mut i, "--scope");
             }
             "--nodes" => {
+                nodes_flag_passed = true;
                 let raw = next_arg(args, &mut i, "--nodes");
                 for tok in raw.split(',') {
                     let t = tok.trim();
@@ -207,6 +209,10 @@ OPTIONS:
         die("--bin-id requires --bins <bins.tsv>");
     }
 
+    if nodes_flag_passed && seed_names.is_empty() {
+        die("--nodes requires at least one non-empty segment or path name");
+    }
+
     let cfg = ReduceConfig {
         scope,
         seed_names,
@@ -214,7 +220,8 @@ OPTIONS:
         distance,
         min_component_bp,
     };
-    let (kept, seed_count) = select_subgraph(&graph, &cfg, bins.as_ref());
+    let (kept, seed_count) =
+        select_subgraph_checked(&graph, &cfg, bins.as_ref()).unwrap_or_else(|e| die(&e));
     let stats = write_reduced_gfa(&graph, &kept, seed_count, &out_path, fasta_out.as_deref())
         .unwrap_or_else(|e| die(&format!("failed to write {}: {e}", out_path.display())));
 

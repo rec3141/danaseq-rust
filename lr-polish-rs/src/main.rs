@@ -122,8 +122,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 cfg.window = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --window '{}'", v))?;
-                if cfg.window == 0 {
-                    return Err("--window must be > 0".to_string());
+                if cfg.window == 0 || cfg.window > u32::MAX as usize {
+                    return Err(format!(
+                        "--window must be in 1..={}",
+                        u32::MAX
+                    ));
                 }
             }
             "--overlap" => {

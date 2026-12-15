@@ -297,7 +297,7 @@ pub enum ReadRecordStatus {
     /// A passing primary alignment was decoded into `rec`.
     Record,
     /// A record was filtered out (unmapped, low MAPQ, secondary, supplementary, or non-target).
-    Filtered { ref_id: i32 },
+    Filtered { ref_id: i32, pos: i32 },
     /// Reached end of stream.
     Eof,
 }
@@ -374,7 +374,7 @@ impl BamReader {
             || (ref_id as usize) >= target_mask.len()
             || !target_mask[ref_id as usize]
         {
-            return Ok(ReadRecordStatus::Filtered { ref_id });
+            return Ok(ReadRecordStatus::Filtered { ref_id, pos });
         }
 
         let cigar_start = 32 + l_read_name;
@@ -530,51 +530,55 @@ impl SamReader {
         rec: &mut AlignRecord,
     ) -> io::Result<ReadRecordStatus> {
         let line_owned;
-        let line_str: &str = if let Some(pending) = self.pending_line.take() {
-            line_owned = pending;
-            &line_owned
-        } else {
+        let trimmed: &str = loop {
+            if let Some(pending) = self.pending_line.take() {
+                let t = pending.trim_end_matches(&['\r', '\n'][..]);
+                if t.is_empty() || t.starts_with('@') {
+                    continue;
+                }
+                line_owned = pending;
+                break line_owned.trim_end_matches(&['\r', '\n'][..]);
+            }
             self.line_buf.clear();
             let n = self.reader.read_line(&mut self.line_buf)?;
             if n == 0 {
                 return Ok(ReadRecordStatus::Eof);
             }
-            &self.line_buf
+            let t = self.line_buf.trim_end_matches(&['\r', '\n'][..]);
+            if t.is_empty() || t.starts_with('@') {
+                continue;
+            }
+            break t;
         };
-
-        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() || trimmed.starts_with('@') {
-            return Ok(ReadRecordStatus::Filtered { ref_id: -1 });
-        }
 
         let mut fields = trimmed.split('\t');
         let _qname = fields.next();
         let flag_s = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let rname = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let pos_s = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let mapq_s = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let cigar_s = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let _rnext = fields.next();
         let _pnext = fields.next();
         let _tlen = fields.next();
         let seq_s = match fields.next() {
             Some(s) => s,
-            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1 }),
+            None => return Ok(ReadRecordStatus::Filtered { ref_id: -1, pos: -1 }),
         };
         let qual_s = fields.next().unwrap_or("*");
 
@@ -590,6 +594,11 @@ impl SamReader {
         };
         let mapq: u8 = mapq_s.parse().unwrap_or(0);
         let pos_1based: usize = pos_s.parse().unwrap_or(0);
+        let pos_0based: i32 = if pos_1based == 0 {
+            -1
+        } else {
+            (pos_1based - 1).min(i32::MAX as usize) as i32
+        };
 
         if ref_id_i32 < 0
             || pos_1based == 0
@@ -601,7 +610,10 @@ impl SamReader {
             || (ref_id_i32 as usize) >= target_mask.len()
             || !target_mask[ref_id_i32 as usize]
         {
-            return Ok(ReadRecordStatus::Filtered { ref_id: ref_id_i32 });
+            return Ok(ReadRecordStatus::Filtered {
+                ref_id: ref_id_i32,
+                pos: pos_0based,
+            });
         }
 
         rec.clear();

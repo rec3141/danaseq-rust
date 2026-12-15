@@ -213,8 +213,7 @@ impl GfaGraph {
                         };
                         if keep_seq {
                             for &b in seq_bytes {
-                                let up = b.to_ascii_uppercase();
-                                match up {
+                                match b.to_ascii_uppercase() {
                                     b'G' | b'C' => {
                                         gc_cnt += 1;
                                         acgt_cnt += 1;
@@ -224,7 +223,8 @@ impl GfaGraph {
                                     }
                                     _ => {}
                                 }
-                                s.push(up);
+                                // Preserve original base case (including soft-masking) for lossless export.
+                                s.push(b);
                             }
                         } else {
                             for &b in seq_bytes {
@@ -258,6 +258,12 @@ impl GfaGraph {
                         None
                     };
 
+                    if seg_index.contains_key(&id) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("duplicate GFA segment name: '{id}'"),
+                        ));
+                    }
                     let idx = segments.len();
                     seg_index.insert(id.clone(), idx);
                     segments.push(Segment {

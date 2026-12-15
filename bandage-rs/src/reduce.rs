@@ -28,6 +28,57 @@ pub struct ReduceStats {
     pub kept_bp: usize,
 }
 
+/// Selects the boolean mask of kept segment indices for `reduce`, returning an error when
+/// seed-based extraction is requested (`--nodes`, `--bin-id`, or `--scope aroundnodes`) and
+/// zero seed nodes resolve in the graph.
+pub fn select_subgraph_checked(
+    graph: &GfaGraph,
+    cfg: &ReduceConfig,
+    bins: Option<&std::collections::HashMap<usize, String>>,
+) -> Result<(Vec<bool>, usize), String> {
+    if !cfg.scope.is_empty() && cfg.scope != "all" && cfg.scope != "aroundnodes" {
+        return Err(format!(
+            "invalid --scope '{}' (expected 'aroundnodes' or 'all')",
+            cfg.scope
+        ));
+    }
+
+    let mut missing_names = Vec::new();
+    for name in &cfg.seed_names {
+        if graph.resolve_name(name).is_empty() {
+            missing_names.push(name.as_str());
+        }
+    }
+
+    let (kept, seed_count) = select_subgraph(graph, cfg, bins);
+    let requested_seeds =
+        cfg.scope == "aroundnodes" || !cfg.seed_names.is_empty() || cfg.bin_id.is_some();
+
+    if requested_seeds && seed_count == 0 {
+        let mut details = Vec::new();
+        if !cfg.seed_names.is_empty() {
+            details.push(format!("unresolved --nodes: {}", cfg.seed_names.join(",")));
+        }
+        if let Some(ref bid) = cfg.bin_id {
+            details.push(format!("no segments matched --bin-id '{}'", bid));
+        }
+        if details.is_empty() {
+            details.push("--scope aroundnodes requires at least one matching seed".to_string());
+        }
+        return Err(format!("reduce matched 0 seed nodes ({})", details.join("; ")));
+    }
+
+    if !missing_names.is_empty() {
+        eprintln!(
+            "bandage-rs reduce: warning: {} requested seed name(s) not found in graph: {}",
+            missing_names.len(),
+            missing_names.join(",")
+        );
+    }
+
+    Ok((kept, seed_count))
+}
+
 /// Selects the boolean mask of kept segment indices for `reduce`.
 pub fn select_subgraph(
     graph: &GfaGraph,
@@ -57,7 +108,8 @@ pub fn select_subgraph(
     }
     seeds.sort_unstable();
 
-    let use_around = cfg.scope == "aroundnodes" || !seeds.is_empty();
+    let requested_seeds = !cfg.seed_names.is_empty() || cfg.bin_id.is_some();
+    let use_around = cfg.scope == "aroundnodes" || requested_seeds;
     let mut kept = vec![false; n];
 
     if use_around {

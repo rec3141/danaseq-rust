@@ -720,3 +720,231 @@ fn test_p_path_bam_projection_and_walk_parsing() {
     assert_eq!(reps[0].min_link_spanning, 3);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_shared_repeat_two_circles_long_reads_equal_and_unequal_depth() {
+    // Two distinct circular replicons sharing a 2 kb direct repeat:
+    // circle 1 = arm1 (12 kb) + rep (2 kb) = 14 kb
+    // circle 2 = arm2 (10 kb) + rep (2 kb) = 12 kb
+    let dir = temp_test_dir("shared_repeat_lr");
+    let arm1_core = make_pseudo_dna(12_000, 1101);
+    let rep_core = make_pseudo_dna(2_000, 1102);
+    let arm2_core = make_pseudo_dna(10_000, 1103);
+
+    let mut truth1 = arm1_core.clone();
+    truth1.extend_from_slice(&rep_core);
+    let mut truth2 = arm2_core.clone();
+    truth2.extend_from_slice(&rep_core);
+
+    let l1 = arm1_core.len();
+    let lr = rep_core.len();
+    let l2 = arm2_core.len();
+
+    for (tag, dp1, dp2, bg1, bg2) in [("equal", 25.0, 25.0, 10, 10), ("unequal", 25.0, 70.0, 10, 28)]
+    {
+        let gfa_path = dir.join(format!("shared_{tag}.gfa"));
+        let mut gf = File::create(&gfa_path).unwrap();
+        writeln!(gf, "H\tVN:Z:1.0").unwrap();
+        writeln!(
+            gf,
+            "S\tarm1\t{}\tLN:i:{l1}\tdp:f:{dp1:.1}",
+            String::from_utf8(arm1_core.clone()).unwrap()
+        )
+        .unwrap();
+        writeln!(
+            gf,
+            "S\trep\t{}\tLN:i:{lr}\tdp:f:{:.1}",
+            String::from_utf8(rep_core.clone()).unwrap(),
+            dp1 + dp2
+        )
+        .unwrap();
+        writeln!(
+            gf,
+            "S\tarm2\t{}\tLN:i:{l2}\tdp:f:{dp2:.1}",
+            String::from_utf8(arm2_core.clone()).unwrap()
+        )
+        .unwrap();
+        writeln!(gf, "L\tarm1\t+\trep\t+\t0M").unwrap();
+        writeln!(gf, "L\trep\t+\tarm1\t+\t0M").unwrap();
+        writeln!(gf, "L\tarm2\t+\trep\t+\t0M").unwrap();
+        writeln!(gf, "L\trep\t+\tarm2\t+\t0M").unwrap();
+
+        let paf_path = dir.join(format!("shared_{tag}.paf"));
+        let mut pf = File::create(&paf_path).unwrap();
+        // Self-bridging long reads: arm1+ -> rep+ -> arm1+ and arm2+ -> rep+ -> arm2+ (plus reverse strand).
+        for i in 0..5 {
+            writeln!(
+                pf,
+                "self1_fwd_{i}\t5000\t0\t1500\t+\tarm1\t{l1}\t{}\t{l1}\t1500\t1500\t60\ttp:A:P",
+                l1 - 1500
+            )
+            .unwrap();
+            writeln!(
+                pf,
+                "self1_fwd_{i}\t5000\t1500\t3500\t+\trep\t{lr}\t0\t{lr}\t{lr}\t{lr}\t0\ttp:A:P"
+            )
+            .unwrap();
+            writeln!(
+                pf,
+                "self1_fwd_{i}\t5000\t3500\t5000\t+\tarm1\t{l1}\t0\t1500\t1500\t1500\t60\ttp:A:P"
+            )
+            .unwrap();
+
+            writeln!(
+                pf,
+                "self2_rev_{i}\t5000\t0\t1500\t-\tarm2\t{l2}\t0\t1500\t1500\t1500\t60\ttp:A:P"
+            )
+            .unwrap();
+            writeln!(
+                pf,
+                "self2_rev_{i}\t5000\t1500\t3500\t-\trep\t{lr}\t0\t{lr}\t{lr}\t{lr}\t0\ttp:A:P"
+            )
+            .unwrap();
+            writeln!(
+                pf,
+                "self2_rev_{i}\t5000\t3500\t5000\t-\tarm2\t{l2}\t{}\t{l2}\t1500\t1500\t60\ttp:A:P",
+                l2 - 1500
+            )
+            .unwrap();
+        }
+        // Background coverage reads matching arm depths and combined repeat depth.
+        for i in 0..bg1 {
+            writeln!(pf, "bg1_{i}\t{l1}\t0\t{l1}\t+\tarm1\t{l1}\t0\t{l1}\t{l1}\t{l1}\t60\ttp:A:P")
+                .unwrap();
+            writeln!(pf, "bgr1_{i}\t{lr}\t0\t{lr}\t+\trep\t{lr}\t0\t{lr}\t{lr}\t{lr}\t0\ttp:A:P")
+                .unwrap();
+        }
+        for i in 0..bg2 {
+            writeln!(pf, "bg2_{i}\t{l2}\t0\t{l2}\t+\tarm2\t{l2}\t0\t{l2}\t{l2}\t{l2}\t60\ttp:A:P")
+                .unwrap();
+            writeln!(pf, "bgr2_{i}\t{lr}\t0\t{lr}\t+\trep\t{lr}\t0\t{lr}\t{lr}\t{lr}\t0\ttp:A:P")
+                .unwrap();
+        }
+
+        let graph = GfaGraph::from_file(&gfa_path).unwrap();
+        let ev = collect_paf_evidence(&paf_path, &graph, &VerifyConfig::default()).unwrap();
+        let (reps, summary) = close_graph(&graph, &ev, &vec![None; 3], &CloseConfig::default());
+
+        assert_eq!(reps.len(), 2, "tag={tag} expected two circles");
+        assert_eq!(summary.n_closed_verified, 2, "tag={tag}");
+        for r in &reps {
+            assert_eq!(r.status, ClosureStatus::ClosedVerified, "tag={tag}");
+            assert_eq!(r.kind, ClosureKind::SharedRepeatCircle, "tag={tag}");
+            assert_eq!(r.evidence, "repeat_bridge_read", "tag={tag}");
+            assert_eq!(r.min_bridge_spanning, Some(5), "tag={tag}");
+        }
+        let has_t1 = reps
+            .iter()
+            .any(|r| r.length_bp == 14_000 && is_circular_match(&r.sequence, &truth1));
+        let has_t2 = reps
+            .iter()
+            .any(|r| r.length_bp == 12_000 && is_circular_match(&r.sequence, &truth2));
+        assert!(has_t1 && has_t2, "tag={tag} missing expected truth circles");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_shared_repeat_pe_self_bridge_and_interior_fr_exclusion() {
+    // Two circles sharing a short 250 bp repeat bridged by paired-end FR reads.
+    let dir = temp_test_dir("shared_repeat_pe");
+    let arm1 = make_pseudo_dna(5_000, 1201);
+    let rep = make_pseudo_dna(250, 1202);
+    let arm2 = make_pseudo_dna(4_000, 1203);
+
+    let gfa_path = dir.join("pe_shared.gfa");
+    let mut gf = File::create(&gfa_path).unwrap();
+    writeln!(gf, "H\tVN:Z:1.0").unwrap();
+    writeln!(gf, "S\tarm1\t{}\tdp:f:30.0", String::from_utf8(arm1).unwrap()).unwrap();
+    writeln!(gf, "S\trep\t{}\tdp:f:60.0", String::from_utf8(rep).unwrap()).unwrap();
+    writeln!(gf, "S\tarm2\t{}\tdp:f:30.0", String::from_utf8(arm2).unwrap()).unwrap();
+    writeln!(gf, "L\tarm1\t+\trep\t+\t0M").unwrap();
+    writeln!(gf, "L\trep\t+\tarm1\t+\t0M").unwrap();
+    writeln!(gf, "L\tarm2\t+\trep\t+\t0M").unwrap();
+    writeln!(gf, "L\trep\t+\tarm2\t+\t0M").unwrap();
+
+    let sam_path = dir.join("pe_shared.sam");
+    let mut sf = File::create(&sam_path).unwrap();
+    writeln!(sf, "@HD\tVN:1.6").unwrap();
+    writeln!(sf, "@SQ\tSN:arm1\tLN:5000").unwrap();
+    writeln!(sf, "@SQ\tSN:rep\tLN:250").unwrap();
+    writeln!(sf, "@SQ\tSN:arm2\tLN:4000").unwrap();
+    let seq150 = "A".repeat(150);
+    let qual150 = "I".repeat(150);
+    for i in 0..4 {
+        // Outward-facing FR pair across arm1+ -> rep+ -> arm1+ (span = 100 + 250 + 100 + 300 = 750).
+        writeln!(sf, "p1_{i}\t99\tarm1\t4751\t60\t150M\tarm1\t101\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "p1_{i}\t147\tarm1\t101\t60\t150M\tarm1\t4751\t0\t{seq150}\t{qual150}").unwrap();
+        // Direct link mates across arm1 -> rep and rep -> arm1.
+        writeln!(sf, "l1a_{i}\t99\tarm1\t4801\t60\t150M\trep\t51\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l1a_{i}\t147\trep\t51\t60\t150M\tarm1\t4801\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l1b_{i}\t99\trep\t51\t60\t150M\tarm1\t51\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l1b_{i}\t147\tarm1\t51\t60\t150M\trep\t51\t0\t{seq150}\t{qual150}").unwrap();
+
+        // Outward-facing FR pair across arm2+ -> rep+ -> arm2+.
+        writeln!(sf, "p2_{i}\t99\tarm2\t3751\t60\t150M\tarm2\t101\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "p2_{i}\t147\tarm2\t101\t60\t150M\tarm2\t3751\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l2a_{i}\t99\tarm2\t3801\t60\t150M\trep\t51\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l2a_{i}\t147\trep\t51\t60\t150M\tarm2\t3801\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l2b_{i}\t99\trep\t51\t60\t150M\tarm2\t51\t0\t{seq150}\t{qual150}").unwrap();
+        writeln!(sf, "l2b_{i}\t147\tarm2\t51\t60\t150M\trep\t51\t0\t{seq150}\t{qual150}").unwrap();
+    }
+    // Add uniform interior coverage on arm1 and arm2 so alignment depth matches ~2:1 repeat ratio.
+    let seq1000 = "A".repeat(1000);
+    let qual1000 = "I".repeat(1000);
+    for i in 0..4 {
+        for pos in [1, 1001, 2001, 3001, 4001] {
+            writeln!(sf, "bg1_{i}_{pos}\t0\tarm1\t{pos}\t60\t1000M\t*\t0\t0\t{seq1000}\t{qual1000}").unwrap();
+        }
+        for pos in [1, 1001, 2001, 3001] {
+            writeln!(sf, "bg2_{i}_{pos}\t0\tarm2\t{pos}\t60\t1000M\t*\t0\t0\t{seq1000}\t{qual1000}").unwrap();
+        }
+    }
+
+    let graph = GfaGraph::from_file(&gfa_path).unwrap();
+    let ev = collect_sam_evidence(&sam_path, &graph, &VerifyConfig::default()).unwrap();
+    let (reps, summary) = close_graph(&graph, &ev, &vec![None; 3], &CloseConfig::default());
+
+    assert_eq!(reps.len(), 2);
+    assert_eq!(summary.n_closed_verified, 2);
+    assert!(reps.iter().all(|r| r.kind == ClosureKind::SharedRepeatCircle));
+    assert!(reps.iter().all(|r| r.min_bridge_spanning == Some(4)));
+
+    // Verify normal inward-facing FR pairs inside a short arm do not create a false PE self-bridge.
+    let short_gfa = format!(
+        "H\tVN:Z:1.0\nS\ts_arm\t{}\tdp:f:30.0\nS\ts_rep\t{}\tdp:f:60.0\nL\ts_arm\t+\ts_rep\t+\t0M\nL\ts_rep\t+\ts_arm\t+\t0M\n",
+        String::from_utf8(make_pseudo_dna(500, 1204)).unwrap(),
+        String::from_utf8(make_pseudo_dna(200, 1205)).unwrap(),
+    );
+    let short_sam = dir.join("interior.sam");
+    let mut isf = File::create(&short_sam).unwrap();
+    writeln!(isf, "@HD\tVN:1.6").unwrap();
+    writeln!(isf, "@SQ\tSN:s_arm\tLN:500").unwrap();
+    writeln!(isf, "@SQ\tSN:s_rep\tLN:200").unwrap();
+    writeln!(isf, "in_0\t99\ts_arm\t51\t60\t150M\ts_arm\t251\t350\t{seq150}\t{qual150}").unwrap();
+    writeln!(isf, "in_0\t147\ts_arm\t251\t60\t150M\ts_arm\t51\t-350\t{seq150}\t{qual150}").unwrap();
+    let sg = GfaGraph::from_reader(short_gfa.as_bytes()).unwrap();
+    let sev = collect_sam_evidence(&short_sam, &sg, &VerifyConfig::default()).unwrap();
+    assert!(sev.repeat_bridges.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gfa_sequence_length_takes_precedence_over_mismatched_ln_tag() {
+    let seq = make_pseudo_dna(4_000, 1301);
+    let gfa_txt = format!(
+        "H\tVN:Z:1.0\nS\tq\t{}\tLN:i:5000\nL\tq\t+\tq\t+\t0M\tRC:i:5\n",
+        String::from_utf8(seq.clone()).unwrap()
+    );
+    let graph = GfaGraph::from_reader(gfa_txt.as_bytes()).unwrap();
+    assert_eq!(graph.segments[0].len, 4_000);
+
+    let ev = AlignmentEvidence::empty(graph.segments.len());
+    let (reps, _) = close_graph(&graph, &ev, &vec![None; 1], &CloseConfig::default());
+    assert_eq!(reps.len(), 1);
+    assert_eq!(reps[0].length_bp, 4_000);
+    assert_eq!(reps[0].sequence.len(), 4_000);
+    assert_eq!(reps[0].sequence, seq);
+}

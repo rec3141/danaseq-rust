@@ -285,9 +285,9 @@ pub struct WindowPileup {
     /// Per-gap `(p, p+1)` raw spanning read count.
     pub gap_depth: Vec<u32>,
     /// Short `1..=28 bp` ACGT insertion events `(local_gap, packed_key, weight)`.
-    pub short_ins: Vec<(u16, u64, u32)>,
+    pub short_ins: Vec<(u32, u64, u32)>,
     /// Long (`> 28 bp` or containing `N`) insertion events `(local_gap, seq, weight)`.
-    pub long_ins: Vec<(u16, Vec<u8>, u32)>,
+    pub long_ins: Vec<(u32, Vec<u8>, u32)>,
 }
 
 /// Aggregated editing metrics for a single polished window.
@@ -358,7 +358,8 @@ impl WindowPileup {
 
     #[inline]
     pub fn add_ins(&mut self, global_gap_after: usize, seq: &[u8], weight: u32) {
-        let idx = (global_gap_after - self.core_start) as u16;
+        let idx = u32::try_from(global_gap_after - self.core_start)
+            .expect("window local gap index exceeds u32::MAX");
         if let Some(key) = pack_short_ins(seq) {
             self.short_ins.push((idx, key, weight));
         } else {

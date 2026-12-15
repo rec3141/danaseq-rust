@@ -817,7 +817,7 @@ fn banded_sw(query: &[u8], target: &[u8], center_offset: isize, band: isize) -> 
     let mut best_j = 0usize;
 
     for i in 1..=qlen {
-        let qb = query[i - 1];
+        let qb = query[i - 1].to_ascii_uppercase();
         let j_center = (i as isize) + center_offset;
         let j_min = j_center - band;
         let row_off = (i - 1) * width;
@@ -829,7 +829,7 @@ fn banded_sw(query: &[u8], target: &[u8], center_offset: isize, band: isize) -> 
                 continue;
             }
             let j = j_signed as usize;
-            let tb = target[j - 1];
+            let tb = target[j - 1].to_ascii_uppercase();
             let sub = if qb == tb && qb != b'N' {
                 MATCH
             } else {
@@ -893,7 +893,9 @@ fn banded_sw(query: &[u8], target: &[u8], center_offset: isize, band: isize) -> 
         let dir = trace[(i - 1) * width + (k_signed as usize)];
         match dir {
             1 => {
-                if query[i - 1] == target[j - 1] && query[i - 1] != b'N' {
+                let qb = query[i - 1].to_ascii_uppercase();
+                let tb = target[j - 1].to_ascii_uppercase();
+                if qb == tb && qb != b'N' {
                     matches += 1;
                 } else {
                     mismatches += 1;

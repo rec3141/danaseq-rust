@@ -762,7 +762,9 @@ mod tests {
         assert_eq!(polished[1].seq, untouched);
         assert!(stats.poa_windows_triggered >= 1);
         assert_eq!(stats.reads_accepted, 20);
-        assert_eq!(stats.reads_filtered, 4);
+        // Only target-contig filtered alignments (low MAPQ, secondary, supplementary) are counted;
+        // unmapped records without a target contig are excluded consistently across all input paths.
+        assert_eq!(stats.reads_filtered, 3);
         let json = stats.to_json();
         assert!(json.contains("\"poa_windows_triggered\":"));
         assert!(json.contains("\"throughput_mbp_per_s\":"));

@@ -746,25 +746,7 @@ pub fn polish_assembly(
 ) -> io::Result<(Vec<Contig>, PolishStats)> {
     let t0 = Instant::now();
 
-    let mut polished: Vec<Contig> = drafts.to_vec();
-    let mut contig_stats: Vec<ContigStats> = drafts
-        .iter()
-        .map(|c| {
-            let nw = if c.seq.is_empty() {
-                0
-            } else {
-                (c.seq.len() + cfg.window - 1) / cfg.window
-            };
-            ContigStats {
-                name: c.name.clone(),
-                draft_len: c.seq.len() as u64,
-                polished_len: c.seq.len() as u64,
-                low_cov_bases: c.seq.len() as u64,
-                total_windows: nw as u64,
-                ..Default::default()
-            }
-        })
-        .collect();
+    let (mut polished, mut contig_stats) = init_polish_state(drafts, cfg.window);
 
     let mut reads_accepted = 0u64;
     let mut reads_filtered = 0u64;
@@ -775,55 +757,79 @@ pub fn polish_assembly(
             let header = reader.header.clone();
             let (target_mask, ref_to_draft, target_refs) = build_target_map(&header, drafts);
 
-            // Use BAI seeking when coordinate-sorted and the earliest target contig is not at ref 0.
-            let use_bai = header.coordinate_sorted
-                && !target_refs.is_empty()
-                && target_refs[0] > 0
-                && BaiIndex::load_for_bam(path).is_some();
+            if !target_refs.is_empty() {
+                // Use BAI seeking when coordinate-sorted and the earliest target contig is not at ref 0.
+                let use_bai = header.coordinate_sorted
+                    && target_refs[0] > 0
+                    && BaiIndex::load_for_bam(path).is_some();
 
-            if use_bai {
-                let bai = BaiIndex::load_for_bam(path).unwrap();
-                drop(reader);
-                run_bai_indexed_bam(
-                    path,
-                    &header,
-                    &bai,
-                    &target_refs,
-                    &target_mask,
-                    &ref_to_draft,
-                    drafts,
-                    cfg,
-                    &mut polished,
-                    &mut contig_stats,
-                    &mut reads_accepted,
-                    &mut reads_filtered,
-                )?;
-            } else if header.coordinate_sorted {
-                let max_target_ref = target_refs.last().copied();
-                run_sorted_stream(
-                    |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
-                    max_target_ref,
-                    &target_mask,
-                    &ref_to_draft,
-                    drafts,
-                    cfg,
-                    &mut polished,
-                    &mut contig_stats,
-                    &mut reads_accepted,
-                    &mut reads_filtered,
-                )?;
-            } else {
-                run_unsorted_stream(
-                    |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
-                    &target_mask,
-                    &ref_to_draft,
-                    drafts,
-                    cfg,
-                    &mut polished,
-                    &mut contig_stats,
-                    &mut reads_accepted,
-                    &mut reads_filtered,
-                )?;
+                let outcome = if use_bai {
+                    let bai = BaiIndex::load_for_bam(path).unwrap();
+                    drop(reader);
+                    run_bai_indexed_bam(
+                        path,
+                        &header,
+                        &bai,
+                        &target_refs,
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?
+                } else if header.coordinate_sorted {
+                    run_sorted_stream(
+                        |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?
+                } else {
+                    run_unsorted_stream(
+                        |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?;
+                    StreamOutcome::Completed
+                };
+
+                if let StreamOutcome::OutOfOrder(detail) = outcome {
+                    eprintln!(
+                        "[lr-polish-rs] warning: BAM header declares SO:coordinate but records are out of order ({}); falling back to unsorted streaming",
+                        detail
+                    );
+                    let (reset_pol, reset_st) = init_polish_state(drafts, cfg.window);
+                    polished = reset_pol;
+                    contig_stats = reset_st;
+                    reads_accepted = 0;
+                    reads_filtered = 0;
+                    let mut fallback_reader = BamReader::open(path, cfg.threads)?;
+                    run_unsorted_stream(
+                        |min_mapq, mask, rec| fallback_reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?;
+                }
             }
         }
         AlignInput::Sam(path) => {
@@ -831,32 +837,57 @@ pub fn polish_assembly(
             let header = reader.header.clone();
             let (target_mask, ref_to_draft, target_refs) = build_target_map(&header, drafts);
 
-            if header.coordinate_sorted {
-                let max_target_ref = target_refs.last().copied();
-                run_sorted_stream(
-                    |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
-                    max_target_ref,
-                    &target_mask,
-                    &ref_to_draft,
-                    drafts,
-                    cfg,
-                    &mut polished,
-                    &mut contig_stats,
-                    &mut reads_accepted,
-                    &mut reads_filtered,
-                )?;
-            } else {
-                run_unsorted_stream(
-                    |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
-                    &target_mask,
-                    &ref_to_draft,
-                    drafts,
-                    cfg,
-                    &mut polished,
-                    &mut contig_stats,
-                    &mut reads_accepted,
-                    &mut reads_filtered,
-                )?;
+            if !target_refs.is_empty() {
+                let outcome = if header.coordinate_sorted {
+                    run_sorted_stream(
+                        |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?
+                } else {
+                    run_unsorted_stream(
+                        |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?;
+                    StreamOutcome::Completed
+                };
+
+                if let StreamOutcome::OutOfOrder(detail) = outcome {
+                    eprintln!(
+                        "[lr-polish-rs] warning: SAM header declares SO:coordinate but records are out of order ({}); falling back to unsorted streaming",
+                        detail
+                    );
+                    let (reset_pol, reset_st) = init_polish_state(drafts, cfg.window);
+                    polished = reset_pol;
+                    contig_stats = reset_st;
+                    reads_accepted = 0;
+                    reads_filtered = 0;
+                    let mut fallback_reader = SamReader::open(path)?;
+                    run_unsorted_stream(
+                        |min_mapq, mask, rec| fallback_reader.read_next(min_mapq, mask, rec),
+                        &target_mask,
+                        &ref_to_draft,
+                        drafts,
+                        cfg,
+                        &mut polished,
+                        &mut contig_stats,
+                        &mut reads_accepted,
+                        &mut reads_filtered,
+                    )?;
+                }
             }
         }
     }
@@ -896,6 +927,34 @@ pub fn polish_assembly(
     Ok((polished, stats))
 }
 
+enum StreamOutcome {
+    Completed,
+    OutOfOrder(String),
+}
+
+fn init_polish_state(drafts: &[Contig], window: usize) -> (Vec<Contig>, Vec<ContigStats>) {
+    let polished = drafts.to_vec();
+    let contig_stats = drafts
+        .iter()
+        .map(|c| {
+            let nw = if c.seq.is_empty() {
+                0
+            } else {
+                (c.seq.len() + window - 1) / window
+            };
+            ContigStats {
+                name: c.name.clone(),
+                draft_len: c.seq.len() as u64,
+                polished_len: c.seq.len() as u64,
+                low_cov_bases: c.seq.len() as u64,
+                total_windows: nw as u64,
+                ..Default::default()
+            }
+        })
+        .collect();
+    (polished, contig_stats)
+}
+
 fn build_target_map(
     header: &AlignHeader,
     drafts: &[Contig],
@@ -932,7 +991,7 @@ fn run_bai_indexed_bam(
     contig_stats: &mut [ContigStats],
     reads_accepted: &mut u64,
     reads_filtered: &mut u64,
-) -> io::Result<()> {
+) -> io::Result<StreamOutcome> {
     const FLUSH_BATCH: usize = 64;
     let mut rec = AlignRecord::default();
     let mut norm_ops = Vec::with_capacity(512);
@@ -953,14 +1012,27 @@ fn run_bai_indexed_bam(
         );
 
         let mut reader = BamReader::open_at_voffset(path, header.clone(), voff)?;
+        let mut last_pos: Option<usize> = None;
         loop {
             match reader.read_next(cfg.min_mapq, target_mask, &mut rec)? {
                 ReadRecordStatus::Eof => break,
-                ReadRecordStatus::Filtered { ref_id: r_id } => {
+                ReadRecordStatus::Filtered { ref_id: r_id, pos } => {
                     if r_id < 0 || (r_id as usize) > ref_id {
                         break;
                     }
                     if r_id as usize == ref_id {
+                        if pos >= 0 {
+                            let p = pos as usize;
+                            if let Some(prev_p) = last_pos {
+                                if p < prev_p {
+                                    return Ok(StreamOutcome::OutOfOrder(format!(
+                                        "ref {} pos {} < {}",
+                                        ref_id, p, prev_p
+                                    )));
+                                }
+                            }
+                            last_pos = Some(p);
+                        }
                         *reads_filtered += 1;
                     }
                 }
@@ -971,6 +1043,15 @@ fn run_bai_indexed_bam(
                     if rec.ref_id > ref_id {
                         break;
                     }
+                    if let Some(prev_p) = last_pos {
+                        if rec.pos < prev_p {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "ref {} pos {} < {}",
+                                ref_id, rec.pos, prev_p
+                            )));
+                        }
+                    }
+                    last_pos = Some(rec.pos);
                     *reads_accepted += 1;
                     let ready_end = rec.pos.saturating_sub(cfg.overlap) / cfg.window;
                     if ready_end >= acc.next_flush_win + FLUSH_BATCH {
@@ -987,13 +1068,12 @@ fn run_bai_indexed_bam(
         contig_stats[d_idx] = st;
     }
 
-    Ok(())
+    Ok(StreamOutcome::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_sorted_stream<F>(
     mut next_fn: F,
-    max_target_ref: Option<usize>,
     target_mask: &[bool],
     ref_to_draft: &[Option<usize>],
     drafts: &[Contig],
@@ -1002,7 +1082,7 @@ fn run_sorted_stream<F>(
     contig_stats: &mut [ContigStats],
     reads_accepted: &mut u64,
     reads_filtered: &mut u64,
-) -> io::Result<()>
+) -> io::Result<StreamOutcome>
 where
     F: FnMut(u8, &[bool], &mut AlignRecord) -> io::Result<ReadRecordStatus>,
 {
@@ -1010,29 +1090,68 @@ where
     let mut rec = AlignRecord::default();
     let mut norm_ops = Vec::with_capacity(512);
     let mut cur_acc: Option<(usize, ContigAccumulator)> = None;
-    let mut seen_mapped = false;
+    let mut last_coord: Option<(usize, usize)> = None;
+    let mut seen_unmapped_no_coord = false;
 
     loop {
         match next_fn(cfg.min_mapq, target_mask, &mut rec)? {
             ReadRecordStatus::Eof => break,
-            ReadRecordStatus::Filtered { ref_id } => {
-                *reads_filtered += 1;
+            ReadRecordStatus::Filtered { ref_id, pos } => {
                 if ref_id >= 0 {
-                    seen_mapped = true;
-                    if let Some(max_ref) = max_target_ref {
-                        if (ref_id as usize) > max_ref {
-                            break;
+                    let r = ref_id as usize;
+                    if r < target_mask.len() && target_mask[r] {
+                        *reads_filtered += 1;
+                    }
+                    if seen_unmapped_no_coord {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "mapped ref {} after unmapped record",
+                            r
+                        )));
+                    }
+                    if let Some((prev_r, prev_p)) = last_coord {
+                        if r < prev_r {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "ref {} after ref {}",
+                                r, prev_r
+                            )));
+                        }
+                        if r == prev_r && pos >= 0 && (pos as usize) < prev_p {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "ref {} pos {} < {}",
+                                r, pos, prev_p
+                            )));
                         }
                     }
-                } else if seen_mapped {
-                    // Unmapped trailing records in a coordinate-sorted BAM come after all mapped refs.
-                    break;
+                    let next_p = if pos >= 0 {
+                        pos as usize
+                    } else {
+                        last_coord
+                            .filter(|&(prev_r, _)| prev_r == r)
+                            .map_or(0, |(_, prev_p)| prev_p)
+                    };
+                    last_coord = Some((r, next_p));
+                } else {
+                    seen_unmapped_no_coord = true;
                 }
             }
             ReadRecordStatus::Record => {
-                seen_mapped = true;
-                *reads_accepted += 1;
                 let ref_id = rec.ref_id;
+                if seen_unmapped_no_coord {
+                    return Ok(StreamOutcome::OutOfOrder(format!(
+                        "mapped ref {} after unmapped record",
+                        ref_id
+                    )));
+                }
+                if let Some((prev_r, prev_p)) = last_coord {
+                    if ref_id < prev_r || (ref_id == prev_r && rec.pos < prev_p) {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "ref {} pos {} after ref {} pos {}",
+                            ref_id, rec.pos, prev_r, prev_p
+                        )));
+                    }
+                }
+                last_coord = Some((ref_id, rec.pos));
+                *reads_accepted += 1;
 
                 let switch = match &cur_acc {
                     Some((cur_ref, _)) => *cur_ref != ref_id,
@@ -1078,7 +1197,7 @@ where
         contig_stats[d_idx] = st;
     }
 
-    Ok(())
+    Ok(StreamOutcome::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,8 +1222,11 @@ where
     loop {
         match next_fn(cfg.min_mapq, target_mask, &mut rec)? {
             ReadRecordStatus::Eof => break,
-            ReadRecordStatus::Filtered { .. } => {
-                *reads_filtered += 1;
+            ReadRecordStatus::Filtered { ref_id, .. } => {
+                if ref_id >= 0 && (ref_id as usize) < target_mask.len() && target_mask[ref_id as usize]
+                {
+                    *reads_filtered += 1;
+                }
             }
             ReadRecordStatus::Record => {
                 *reads_accepted += 1;

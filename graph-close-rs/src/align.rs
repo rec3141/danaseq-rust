@@ -561,8 +561,13 @@ impl<'a> EvidenceCollector<'a> {
                     }
                 }
 
-                // Check 2-hop repeat bridges (h1 -> rep -> h2) when repeat alignment is absent or multimapped.
-                if h1.seg.id != h2.seg.id && f1 >= req1 && f2 >= req2 {
+                // Check 2-hop repeat bridges (h1 -> rep -> h2), including self-bridges on a
+                // shared-repeat circle (`arm -> rep -> arm`). When both hits lie on the same
+                // oriented segment, require `h1` to wrap from the 3' end back to `h2` at the 5'
+                // start so linear interior splits on short arms are excluded.
+                let wrap_geom_ok = h1.seg != h2.seg
+                    || (h1.start_dist >= h2.start_dist && h1.end_dist <= h2.end_dist);
+                if wrap_geom_ok && f1 >= req1 && f2 >= req2 {
                     let q_gap = h2.q_start as isize - h1.q_end as isize;
                     if q_gap >= -500 {
                         for e1 in self.graph.out_edges(h1.seg) {
@@ -627,8 +632,9 @@ impl<'a> EvidenceCollector<'a> {
                             seen_pe_links.insert(canonical_link_key(u, v));
                         }
                     }
-                    // Check PE repeat bridge across a short repeat segment.
-                    if u.id != v.id {
+                    // Check PE repeat bridge across a short repeat segment, including self-bridges
+                    // (`u -> rep -> u`) when the mate pair is outward-facing along `u`.
+                    if u != v || lead.start_dist > follow.end_dist {
                         for e1 in self.graph.out_edges(u) {
                             let rep = e1.to;
                             if rep.id == u.id || rep.id == v.id {

@@ -1,6 +1,6 @@
 //! Headless Bandage-style standalone inline SVG assembly-graph renderer (zero Qt/X11).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -653,14 +653,21 @@ fn layout_component(
     let n_particles = pos.len();
     let mut rng = Rng(0x517cc1b727220a95u64 ^ ((comp_rank as u64).wrapping_mul(0x9e3779b97f4a7c15)));
 
-    if comp_summary.topology == "multi_circular" {
+    // Use ring placement only when the entire simple cycle is retained (not truncated by --max-nodes).
+    let cycle_order = if comp_summary.topology == "multi_circular"
+        && nodes.len() == comp_summary.node_indices.len()
+    {
+        order_simple_cycle(graph, nodes, &node_to_range)
+    } else {
+        None
+    };
+
+    if let Some(ordered) = cycle_order {
         let total_arc: f64 = nodes
             .iter()
             .map(|&u| node_draw_len(graph.segments[u].len) + 16.0)
             .sum();
         let rad = (total_arc / (2.0 * PI)).max(28.0);
-        // Walk the simple cycle in order so ribbons lie smoothly around the ring.
-        let ordered = order_simple_cycle(graph, nodes);
         let mut angle = 0.0f64;
         for (u, orient) in ordered {
             let (s, e) = node_to_range[&u];
@@ -676,33 +683,43 @@ fn layout_component(
             angle += (dl + 16.0) / rad;
         }
     } else {
-        // BFS tree seeding so connected nodes start near each other.
+        // BFS tree seeding over every connected fragment of `nodes` so truncated components
+        // place all kept nodes cleanly without collapsing unvisited fragments onto the origin.
         let mut placed: HashMap<usize, (f64, f64)> = HashMap::new();
         let mut q = VecDeque::new();
-        let root = nodes[0];
-        placed.insert(root, (0.0, 0.0));
-        q.push_back(root);
         let mut ring_idx = 0usize;
-        while let Some(u) = q.pop_front() {
-            let (ux, uy) = placed[&u];
-            if let Some(nbrs) = node_adj_local.get(&u) {
-                for &v in nbrs {
-                    if !placed.contains_key(&v) {
-                        ring_idx += 1;
-                        let ang = (ring_idx as f64) * 2.399963229728653; // golden angle
-                        let dist = 42.0 + 18.0 * (ring_idx as f64).sqrt();
-                        placed.insert(v, (ux + dist * ang.cos(), uy + dist * ang.sin()));
-                        q.push_back(v);
+        let mut frag_idx = 0usize;
+        for &seed in nodes {
+            if placed.contains_key(&seed) {
+                continue;
+            }
+            let origin = if frag_idx == 0 {
+                (0.0, 0.0)
+            } else {
+                let ang = (frag_idx as f64) * 2.399963229728653;
+                let dist = 90.0 + 36.0 * (frag_idx as f64).sqrt();
+                (dist * ang.cos(), dist * ang.sin())
+            };
+            frag_idx += 1;
+            placed.insert(seed, origin);
+            q.push_back(seed);
+            while let Some(u) = q.pop_front() {
+                let (ux, uy) = placed[&u];
+                if let Some(nbrs) = node_adj_local.get(&u) {
+                    for &v in nbrs {
+                        if !placed.contains_key(&v) {
+                            ring_idx += 1;
+                            let ang = (ring_idx as f64) * 2.399963229728653; // golden angle
+                            let dist = 42.0 + 18.0 * (ring_idx as f64).sqrt();
+                            placed.insert(v, (ux + dist * ang.cos(), uy + dist * ang.sin()));
+                            q.push_back(v);
+                        }
                     }
                 }
             }
         }
         for &u in nodes {
-            let (cx, cy) = placed.get(&u).copied().unwrap_or_else(|| {
-                let a = rng.next_f64() * 2.0 * PI;
-                let r = 60.0 + 120.0 * rng.next_f64();
-                (r * a.cos(), r * a.sin())
-            });
+            let (cx, cy) = placed[&u];
             let (s, e) = node_to_range[&u];
             let k = e - s + 1;
             let dl = node_draw_len(graph.segments[u].len);
@@ -856,22 +873,37 @@ fn layout_component(
     }
 }
 
-/// Orders nodes along a simple multi-node oriented cycle for clean circular initialization.
-fn order_simple_cycle(graph: &GfaGraph, nodes: &[usize]) -> Vec<(usize, bool)> {
+/// Orders nodes along a simple multi-node oriented cycle when every walked node is present
+/// in `node_to_range` and the closed walk visits all `nodes.len()` distinct segments.
+fn order_simple_cycle(
+    graph: &GfaGraph,
+    nodes: &[usize],
+    node_to_range: &HashMap<usize, (usize, usize)>,
+) -> Option<Vec<(usize, bool)>> {
+    if nodes.is_empty() {
+        return None;
+    }
     let mut out = Vec::with_capacity(nodes.len());
-    let start = nodes[0];
-    let mut cur = start;
+    let mut visited = HashSet::with_capacity(nodes.len());
+    let mut cur = nodes[0];
     let mut cur_o = true;
     for _ in 0..nodes.len() {
+        if !node_to_range.contains_key(&cur) || !visited.insert(cur) {
+            return None;
+        }
         out.push((cur, cur_o));
         let outs = &graph.out_adj[crate::gfa::orient_idx(cur, cur_o)];
         if outs.is_empty() {
-            break;
+            return None;
         }
         cur = outs[0].to;
         cur_o = outs[0].to_orient;
     }
-    out
+    if out.len() == nodes.len() && cur == nodes[0] && cur_o {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Packs component rectangles into a compact 2D canvas targeting `target_aspect = w / h`.

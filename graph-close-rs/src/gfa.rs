@@ -333,17 +333,25 @@ impl GfaGraph {
                             }
                         }
                         let slen = s.len();
-                        (s, ln_tag.unwrap_or(slen))
+                        if let Some(ln) = ln_tag {
+                            if ln != slen {
+                                eprintln!(
+                                    "[graph-close-rs] warning: segment '{}' LN:i:{} disagrees with sequence length {}; using sequence length",
+                                    name, ln, slen
+                                );
+                            }
+                        }
+                        (s, slen)
                     };
 
                     let gc_frac = compute_gc_frac(&seq);
                     if let Some(&existing_id) = seg_by_name.get(&name) {
                         let seg = &mut segments[existing_id];
                         if !seq.is_empty() {
+                            seg.len = seq.len();
                             seg.seq = seq;
                             seg.gc_frac = gc_frac;
-                        }
-                        if len > 0 {
+                        } else if seg.seq.is_empty() && len > 0 {
                             seg.len = len;
                         }
                         if dp_tag.is_some() {
