@@ -174,6 +174,17 @@ fn hmm_matches(hit: &HmmHit, pat_lc: &str) -> bool {
 
 impl GeneMatcher {
     pub fn eval(&self, gene: &Gene, slot_idx: usize) -> Option<SlotMatch> {
+        // Apply product/symbol exclusions across all evidence tiers (HMM, PFAM, gene symbol, product).
+        if !self.exclude_products.is_empty()
+            && self.exclude_products.iter().any(|ex| {
+                (!gene.product_lc.is_empty() && matches_compound_pattern(&gene.product_lc, ex))
+                    || (!gene.gene_symbol_lc.is_empty()
+                        && matches_compound_pattern(&gene.gene_symbol_lc, ex))
+            })
+        {
+            return None;
+        }
+
         // 1. HMMER profile hit (highest priority).
         if !gene.hmms.is_empty() && (!self.hmms.is_empty() || !self.pfams.is_empty()) {
             let mut best: Option<&HmmHit> = None;
@@ -247,15 +258,8 @@ impl GeneMatcher {
             }
         }
 
-        // 4. Curated product keyword/compound-phrase match with exclusion filters.
+        // 4. Curated product keyword/compound-phrase match.
         if !gene.product_lc.is_empty() && !self.products.is_empty() {
-            if self
-                .exclude_products
-                .iter()
-                .any(|ex| matches_compound_pattern(&gene.product_lc, ex))
-            {
-                return None;
-            }
             for pat in &self.products {
                 if matches_compound_pattern(&gene.product_lc, pat) {
                     return Some(SlotMatch {
@@ -506,7 +510,7 @@ pub fn builtin_defense_rules() -> Vec<SystemRule> {
         ]),
         def_rule("RM", "RM_Type_II", 2, 2, 4, vec![
             slot("RM_Type_II__REase", Mandatory, &["PF02945", "PF09491", "PF09556", "PF09562", "PF09588", "PF13588"], &["rm_type_ii__rease", "type_ii_rease"], &["ecor", "bamhi", "hindiii", "sau3ai", "dpnii"], &["type ii restriction endonuclease", "type-2 restriction enzyme", "site-specific restriction endonuclease", "restriction endonuclease"], &["type i ", "type iii", "type iv", "mrr", "mcr", "hsdr", "methyltransferase", "regulator"]),
-            slot("RM_Type_II__MTase", Mandatory, &["PF00145", "PF01555", "PF02086", "PF13659"], &["rm_type_ii__mtase", "type_ii_mtase"], &["dcm", "dam"], &["site-specific dna-methyltransferase", "modification methylase", "adenine-specific dna-methyltransferase", "cytosine-specific dna-methyltransferase", "dna (cytosine-5-)-methyltransferase", "n-6 dna methylase", "type ii+methyltransferase", "restriction-modification+methyltransferase"], &["type i ", "type iii", "trna", "rrna", "ribosomal", "protein", "o-methyltransferase", "glutamine", "isoaspartate", "ubiquinone", "uroporphyrinogen"]),
+            slot("RM_Type_II__MTase", Mandatory, &["PF00145", "PF01555", "PF02086", "PF13659"], &["rm_type_ii__mtase", "type_ii_mtase"], &["dcm", "dam"], &["site-specific dna-methyltransferase", "modification methylase", "adenine-specific dna-methyltransferase", "cytosine-specific dna-methyltransferase", "dna (cytosine-5-)-methyltransferase", "n-6 dna methylase", "type ii+methyltransferase", "restriction-modification+methyltransferase"], &["type i ", "type iii", "trna", "rrna", "ribosomal", "protein methyltransferase", "o-methyltransferase", "glutamine", "isoaspartate", "ubiquinone", "uroporphyrinogen"]),
         ]),
         def_rule("RM", "RM_Type_III", 2, 2, 3, vec![
             slot("RM_Type_III__REase", Mandatory, &["PF04851"], &["rm_type_iii__rease", "res"], &["res"], &["type iii restriction+res", "type iii restriction endonuclease", "type iii restriction-modification+res"], &["type i ", "type ii", "type iv"]),

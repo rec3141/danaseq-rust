@@ -168,11 +168,21 @@ pub fn evaluate_checkv_contig(
     let kmer_freq = calc_kmer_freq(&contig.seq);
 
     // Call ORFs (with recoded phage detection) or reuse --faa coordinates.
+    let mut missing_faa_coords = false;
     let (cds_list, genetic_code): (Vec<AnnotatedCds>, u8) = if let Some(prots) = faa_proteins {
+        missing_faa_coords = prots.iter().any(|p| p.start == 0 || p.end == 0);
         let mut out = Vec::with_capacity(prots.len());
         for (idx, p) in prots.iter().enumerate() {
-            let s = if p.start > 0 { p.start } else { idx * 600 + 1 };
-            let e = if p.end > 0 { p.end } else { (s + p.seq.len() * 3).min(n) };
+            let s = if p.start > 0 {
+                p.start
+            } else {
+                (idx * 600 + 1).min(n.max(1))
+            };
+            let e = if p.end > 0 {
+                p.end
+            } else {
+                s.saturating_add(p.seq.len() * 3).min(n).max(s)
+            };
             out.push(score_cds_against_checkv(
                 &p.seq,
                 s,
@@ -206,9 +216,12 @@ pub fn evaluate_checkv_contig(
     let viral_genes = cds_list.iter().filter(|c| c.cat == GeneCat::Viral).count();
     let host_genes = cds_list.iter().filter(|c| c.cat == GeneCat::Host).count();
 
-    // Provirus host-flank boundary trimming when both viral and host HMM genes occur.
-    let (provirus, provirus_start, provirus_end, core_lo, core_hi) =
-        trim_provirus_boundaries(&cds_list, n, viral_genes, host_genes, is_closed);
+    // Provirus host-flank boundary trimming requires real genomic coordinates.
+    let (provirus, provirus_start, provirus_end, core_lo, core_hi) = if missing_faa_coords {
+        (false, 1, n, 0, cds_list.len().saturating_sub(1))
+    } else {
+        trim_provirus_boundaries(&cds_list, n, viral_genes, host_genes, is_closed)
+    };
 
     let proviral_length = if provirus {
         provirus_end.saturating_sub(provirus_start) + 1
@@ -236,6 +249,9 @@ pub fn evaluate_checkv_contig(
         estimate_hmm_completeness(core_slice, proviral_length);
 
     let mut warnings_vec: Vec<&str> = Vec::new();
+    if missing_faa_coords {
+        warnings_vec.push("missing --faa protein coordinates; provirus boundary trimming skipped");
+    }
     if kmer_freq > 1.5 {
         warnings_vec.push("high kmer_freq may indicate large duplication");
     }
@@ -247,8 +263,8 @@ pub fn evaluate_checkv_contig(
     }
 
     // Assign completeness and CheckV / MIUViG quality tier.
-    // Closed viral genomes (DTR/ITR/circular) qualify as Complete when viral genes outnumber host
-    // genes (accommodating scattered AMGs in jumbo phages) and k-mer frequency indicates no duplication.
+    // Closed viral genomes (DTR/ITR/circular) are graded against estimated completeness so short
+    // repeat-flanked fragments are not inflated to Complete (100%, high-confidence).
     let closed_viral_ok = is_closed
         && !provirus
         && viral_genes >= 1
@@ -257,13 +273,42 @@ pub fn evaluate_checkv_contig(
             || (viral_genes >= 15 && viral_genes > host_genes))
         && kmer_freq <= 1.5;
 
+    let topo_label = match raw_topo {
+        Topology::Dtr => "DTR",
+        Topology::Itr => "ITR",
+        Topology::NoTerminalRepeats => "Circular",
+    };
+
     let (completeness, completeness_method, checkv_quality) = if closed_viral_ok {
-        let method = match raw_topo {
-            Topology::Dtr => "DTR (high-confidence)",
-            Topology::Itr => "ITR (high-confidence)",
-            Topology::NoTerminalRepeats => "Circular (high-confidence)",
-        };
-        (Some(100.0), method.to_string(), CheckvQuality::Complete)
+        match hmm_comp {
+            Some(comp) if comp >= 80.0 => (
+                Some(100.0),
+                format!("{} (high-confidence)", topo_label),
+                CheckvQuality::Complete,
+            ),
+            Some(comp) if comp >= 50.0 => (
+                Some(100.0),
+                format!("{} (medium-confidence)", topo_label),
+                CheckvQuality::Complete,
+            ),
+            Some(comp) => {
+                warnings_vec.push(
+                    "low-confidence terminal repeat: contig much shorter than expected genome length",
+                );
+                (Some(comp), hmm_method, CheckvQuality::LowQuality)
+            }
+            None if n >= 2000 && viral_genes >= 2 => (
+                Some(100.0),
+                format!("{} (medium-confidence)", topo_label),
+                CheckvQuality::Complete,
+            ),
+            None => {
+                warnings_vec.push(
+                    "low-confidence terminal repeat: insufficient viral completeness evidence",
+                );
+                (None, "NA".to_string(), CheckvQuality::NotDetermined)
+            }
+        }
     } else if viral_genes == 0 && host_genes > 0 {
         (None, "NA".to_string(), CheckvQuality::NotDetermined)
     } else if let Some(comp) = hmm_comp {
@@ -275,9 +320,6 @@ pub fn evaluate_checkv_contig(
             CheckvQuality::LowQuality
         };
         (Some(comp), hmm_method, q)
-    } else if is_closed && !provirus && host_genes == 0 && kmer_freq <= 1.5 {
-        // Closed genome without matched viral length HMMs: still report Not-determined unless viral_genes >= 1.
-        (None, "NA".to_string(), CheckvQuality::NotDetermined)
     } else {
         (None, "NA".to_string(), CheckvQuality::NotDetermined)
     };
@@ -501,7 +543,21 @@ pub fn run_checkv(cfg: &CheckvConfig) -> Result<(), String> {
     );
 
     let faa_map = match &cfg.faa {
-        Some(p) => Some(load_proteins_faa(p)?),
+        Some(p) => {
+            let map = load_proteins_faa(p)?;
+            let missing_cnt: usize = map
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|r| r.start == 0 || r.end == 0)
+                .count();
+            if missing_cnt > 0 {
+                eprintln!(
+                    "[mge-scan-rs checkv] warning: {} protein(s) in --faa lack coordinate headers; provirus boundary trimming disabled for affected contigs",
+                    missing_cnt
+                );
+            }
+            Some(map)
+        }
         None => None,
     };
     let circular_ids = match &cfg.circular_ids {

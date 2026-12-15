@@ -71,7 +71,7 @@ fn print_classify_help() {
 
 OPTIONS:
     -i, --input <PATH>               Assembly FASTA (plain or .gz)
-    -o, --output <PATH>              Output geNomad-compatible classification TSV
+    -o, --output <PATH>              Output classification TSV (mge-scan-rs geNomad-style summary)
         --marker-db <PATH>           Compiled .mgedb file or genomad_db directory
         --mini-db                    Use minimal marker set when loading raw genomad_db directory
         --seq-only                   Force v0.1 sequence-only scoring (ignores --marker-db)
@@ -1841,5 +1841,120 @@ mod tests {
         assert_eq!(fs::read_to_string(&cv1).unwrap(), fs::read_to_string(&cv2).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_long_terminal_repeats_above_500bp_and_topology_labels() {
+        use crate::features::{detect_terminal_repeats, Topology};
+        use crate::fasta::comp_base;
+
+        for &rep_len in &[300usize, 480, 600, 800, 1500] {
+            let rep = gen_dna(rep_len, 0.50, 9000 + rep_len as u64);
+            let mut body = gen_dna(15_000, 0.48, 12_000 + rep_len as u64);
+            // Ensure body ends do not accidentally extend the synthetic ITR by 1+ bp.
+            let last_idx = body.len() - 1;
+            if comp_base(body[0]) == body[last_idx] {
+                body[last_idx] = if body[last_idx] == b'A' { b'C' } else { b'A' };
+            }
+            let mut dtr_seq = Vec::with_capacity(body.len() + 2 * rep_len);
+            dtr_seq.extend_from_slice(&rep);
+            dtr_seq.extend_from_slice(&body);
+            dtr_seq.extend_from_slice(&rep);
+            let (topo, detected_len) = detect_terminal_repeats(&dtr_seq);
+            assert_eq!(topo, Topology::Dtr, "expected DTR for {}-bp repeat", rep_len);
+            assert_eq!(detected_len, rep_len);
+
+            let rc_rep: Vec<u8> = rep.iter().rev().map(|&b| comp_base(b)).collect();
+            let mut itr_seq = Vec::with_capacity(body.len() + 2 * rep_len);
+            itr_seq.extend_from_slice(&rep);
+            itr_seq.extend_from_slice(&body);
+            itr_seq.extend_from_slice(&rc_rep);
+            let (itr_topo, itr_len) = detect_terminal_repeats(&itr_seq);
+            assert_eq!(itr_topo, Topology::Itr, "expected ITR for {}-bp repeat", rep_len);
+            assert_eq!(itr_len, rep_len);
+        }
+
+        let lin = gen_dna(5000, 0.50, 77777);
+        let (lin_topo, lin_len) = detect_terminal_repeats(&lin);
+        assert_eq!(lin_topo, Topology::NoTerminalRepeats);
+        assert_eq!(lin_len, 0);
+        assert_eq!(lin_topo.as_str(), "No terminal repeats");
+    }
+
+    #[test]
+    fn test_checkv_dtr_confidence_grading_and_missing_faa_coords_warning() {
+        use crate::checkv::{evaluate_checkv_contig, CheckvQuality};
+        use crate::fasta::{Contig, ProteinRecord};
+        use crate::marker_db::{DbKind, MarkerDb, SearchWorkspace, SpecClass, FLAG_CHECKV_VIRAL};
+
+        let p1 = gen_protein(140, 801);
+        let db_with_len = MarkerDb::build_synthetic(
+            DbKind::CheckV,
+            &[("VOG100", "Capsid", &p1, 0.0, 0.0, 1.0, FLAG_CHECKV_VIRAL, SpecClass::Vv, 25.0, 40_000.0)],
+        )
+        .unwrap();
+
+        let dtr = gen_dna(700, 0.50, 802);
+        let mut short_dtr = Vec::new();
+        short_dtr.extend_from_slice(&dtr);
+        short_dtr.extend_from_slice(&aa_to_orf_dna(&p1));
+        short_dtr.extend_from_slice(&gen_coding_orf(200, 0.50, 803));
+        short_dtr.extend_from_slice(&dtr);
+
+        // ~2.4 kb DTR fragment of a 40 kb expected genome (~6% completeness) must NOT be called Complete.
+        let mut ws = SearchWorkspace::new(db_with_len.len());
+        let res_frag = evaluate_checkv_contig(
+            &Contig { id: "short_dtr_frag".into(), seq: short_dtr.clone() },
+            &db_with_len,
+            None,
+            false,
+            20.0,
+            1e-3,
+            &mut ws,
+        );
+        assert_eq!(res_frag.topology, "DTR");
+        assert_eq!(res_frag.repeat_len, 700);
+        assert_eq!(res_frag.checkv_quality, CheckvQuality::LowQuality);
+        assert!(res_frag.completeness.unwrap() < 20.0);
+        assert!(res_frag.warnings.contains("low-confidence terminal repeat"));
+
+        // Single viral gene with no expected-length model must also NOT be called Complete.
+        let db_no_len = MarkerDb::build_synthetic(
+            DbKind::CheckV,
+            &[("VOG101", "Capsid", &p1, 0.0, 0.0, 1.0, FLAG_CHECKV_VIRAL, SpecClass::Vv, 25.0, 0.0)],
+        )
+        .unwrap();
+        let mut ws2 = SearchWorkspace::new(db_no_len.len());
+        let res_nolen = evaluate_checkv_contig(
+            &Contig { id: "short_dtr_nolen".into(), seq: short_dtr.clone() },
+            &db_no_len,
+            None,
+            false,
+            20.0,
+            1e-3,
+            &mut ws2,
+        );
+        assert_eq!(res_nolen.checkv_quality, CheckvQuality::NotDetermined);
+        assert!(res_nolen.completeness.is_none());
+        assert!(res_nolen.warnings.contains("low-confidence terminal repeat"));
+
+        // Missing --faa coordinates must record a warning and skip provirus trimming.
+        let prots = vec![ProteinRecord {
+            start: 0,
+            end: 0,
+            strand: 1,
+            seq: p1,
+        }];
+        let res_faa = evaluate_checkv_contig(
+            &Contig { id: "short_dtr_frag".into(), seq: short_dtr },
+            &db_with_len,
+            Some(&prots),
+            false,
+            20.0,
+            1e-3,
+            &mut ws,
+        );
+        assert!(res_faa.warnings.contains("missing --faa protein coordinates"));
+        assert!(!res_faa.provirus);
     }
 }

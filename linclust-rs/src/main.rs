@@ -25,7 +25,7 @@ fn print_usage() {
             "  --seq-type <auto|prot|nucl> Sequence alphabet [default: auto]\n",
             "  --min-seq-id <FLOAT>        Minimum exact alignment identity (0.0-1.0) [default: 0.90]\n",
             "  -c, --cov <FLOAT>           Minimum aligned coverage fraction (0.0-1.0) [default: 0.80]\n",
-            "  --cov-mode <0|1|2>          0: bidirectional, 1: target(rep), 2: query(shorter) [default: 0]\n",
+            "  --cov-mode <0|1|2>          0: bidirectional, 1: target (member/fragment), 2: query (rep) [default: 0]\n",
             "  --kmer-per-seq <INT>        Lowest-hash k-mers extracted per sequence [default: 20]\n",
             "  --kmer-per-seq-scale <FLT>  Length-proportional extra k-mers per residue [default: auto]\n",
             "  --cluster-mode <MODE>       greedy | set-cover | connected [default: greedy]\n",
@@ -268,8 +268,11 @@ fn run_cli(subcmd: &str, args: &[String]) {
 
     match subcmd {
         "cluster" => {
-            let in_str = inputs[0].to_string_lossy().to_string();
-            write_cluster_outputs(&out_target, &in_str, &db, &cfg, &result, &stats, wall_s)
+            let in_strs: Vec<String> = inputs
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            write_cluster_outputs(&out_target, &in_strs, &db, &cfg, &result, &stats, wall_s)
                 .unwrap_or_else(|e| die(&format!("failed to write cluster outputs: {}", e)));
             eprintln!(
                 "[linclust-rs] {} seqs ({}) -> {} clusters ({:.2}x compression, {:.1}% reduction) in {:.3}s",

@@ -38,6 +38,7 @@ pub struct CazyConfig {
     pub ident_min: f64,
     pub coverage_min: f64,
     pub max_evalue: f64,
+    pub diamond_evalue: f64,
     pub min_tools: usize,
     pub threads: usize,
 }
@@ -59,6 +60,7 @@ impl Default for CazyConfig {
             ident_min: 0.35,
             coverage_min: 0.35,
             max_evalue: 1e-15,
+            diamond_evalue: 1e-102,
             min_tools: 1,
             threads: 2,
         }
@@ -220,10 +222,10 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
         None => Vec::new(),
     };
 
-    // Track 1: HMMER (external domtblout + PFAM->CAZy mapping from Bakta/GFF3).
+    // Track 1: HMMER (external domtblout only).
     let mut hmmer_by_gene: HashMap<String, BTreeSet<String>> = HashMap::new();
     if let Some(ref p) = cfg.hmmer_domtblout {
-        for hit in load_hmmer_domtblout(p, cfg.max_evalue, 0.35)? {
+        for hit in load_hmmer_domtblout(p, cfg.max_evalue, cfg.coverage_min)? {
             for fam in extract_cazy_families(&hit.target_name) {
                 hmmer_by_gene
                     .entry(hit.query_id.clone())
@@ -233,11 +235,12 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
         }
     }
 
-    // Track 2: dbCAN_sub (external domtblout + Bakta/GFF3/FASTA product & EC classifier).
+    // Track 2: dbCAN_sub (external domtblout, or single combined annotation-derived fallback).
     let mut sub_by_gene: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut ec_by_gene: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let has_external_sub = cfg.dbcan_sub_domtblout.is_some();
     if let Some(ref p) = cfg.dbcan_sub_domtblout {
-        for hit in load_hmmer_domtblout(p, cfg.max_evalue, 0.35)? {
+        for hit in load_hmmer_domtblout(p, cfg.max_evalue, cfg.coverage_min)? {
             for fam in extract_cazy_families(&hit.target_name) {
                 sub_by_gene
                     .entry(hit.query_id.clone())
@@ -250,7 +253,7 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
     // Track 3: DIAMOND (sequence alignment against --cazy-db and/or precomputed --diamond TSV).
     let mut diamond_by_gene: HashMap<String, BTreeSet<String>> = HashMap::new();
     if let Some(ref p) = cfg.diamond_tsv {
-        load_diamond_cazy(p, cfg.max_evalue, cfg.ident_min * 100.0, &mut diamond_by_gene)?;
+        load_diamond_cazy(p, cfg.diamond_evalue, cfg.ident_min * 100.0, &mut diamond_by_gene)?;
     }
     if let Some(ref db_path) = cfg.cazy_db {
         if !queries.is_empty() {
@@ -261,7 +264,9 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
         }
     }
 
-    // Populate PFAM->CAZy (HMMER track) and product/EC->CAZy (dbCAN_sub track) from metadata + FASTA headers.
+    // Annotation-derived evidence (Pfam, EC, and product text from Bakta/GFF3/FASTA headers)
+    // is merged into a single evidence track (dbCAN_sub fallback when --dbcan-sub is absent)
+    // so one annotation record never counts as two independent tools.
     let pfam_table = builtin_pfam_to_cazy();
     let mut all_gene_ids: BTreeSet<String> = BTreeSet::new();
     let mut gene_desc_map: HashMap<String, String> = HashMap::new();
@@ -290,10 +295,12 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
         if let Some(m) = meta {
             for pf in &m.pfams {
                 if let Some(&(fam, ec)) = pfam_table.get(pf.as_str()) {
-                    hmmer_by_gene
-                        .entry(gid.clone())
-                        .or_default()
-                        .insert(fam.to_string());
+                    if !has_external_sub {
+                        sub_by_gene
+                            .entry(gid.clone())
+                            .or_default()
+                            .insert(fam.to_string());
+                    }
                     if !ec.is_empty() {
                         ec_by_gene
                             .entry(gid.clone())
@@ -304,11 +311,13 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
             }
             for ec in &m.ecs {
                 ec_by_gene.entry(gid.clone()).or_default().insert(ec.clone());
-                if let Some(fam) = ec_to_cazy_family(ec) {
-                    sub_by_gene
-                        .entry(gid.clone())
-                        .or_default()
-                        .insert(fam.to_string());
+                if !has_external_sub {
+                    if let Some(fam) = ec_to_cazy_family(ec) {
+                        sub_by_gene
+                            .entry(gid.clone())
+                            .or_default()
+                            .insert(fam.to_string());
+                    }
                 }
             }
         }
@@ -321,8 +330,10 @@ pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySumma
 
         if !prod_text.is_empty() {
             let (prod_fams, prod_ecs) = classify_product_cazy(prod_text);
-            for fam in prod_fams {
-                sub_by_gene.entry(gid.clone()).or_default().insert(fam);
+            if !has_external_sub {
+                for fam in prod_fams {
+                    sub_by_gene.entry(gid.clone()).or_default().insert(fam);
+                }
             }
             for ec in prod_ecs {
                 ec_by_gene.entry(gid.clone()).or_default().insert(ec);
@@ -480,7 +491,7 @@ fn align_cazy_db(
     let chunk_size = (queries.len() + n_threads - 1) / n_threads;
     let ident_min_pct = cfg.ident_min * 100.0;
     let cov_min_pct = cfg.coverage_min * 100.0;
-    let max_ev = cfg.max_evalue;
+    let max_ev = cfg.diamond_evalue;
 
     let parts: Vec<Vec<(String, Vec<String>)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_threads);

@@ -14,9 +14,10 @@ pub fn write_defense_outputs(outdir: &Path, systems: &[DetectedSystem]) -> io::R
     let mut sys_w = open_writer(outdir.join("defense_systems.tsv"))?;
     writeln!(
         sys_w,
-        "sys_id\ttype\tsubtype\tactivity\tsys_beg\tsys_end\tcontig\tgenes_count\tname_of_profiles_in_sys"
+        "sys_id\ttype\tsubtype\tactivity\tsys_beg\tsys_end\tprotein_in_syst\tgenes_count\tname_of_profiles_in_sys"
     )?;
     for s in systems {
+        let proteins: Vec<&str> = s.hits.iter().map(|h| h.gene_id.as_str()).collect();
         writeln!(
             sys_w,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -26,7 +27,7 @@ pub fn write_defense_outputs(outdir: &Path, systems: &[DetectedSystem]) -> io::R
             s.activity,
             s.sys_beg,
             s.sys_end,
-            s.contig,
+            proteins.join(","),
             s.genes_count,
             s.profiles.join(",")
         )?;

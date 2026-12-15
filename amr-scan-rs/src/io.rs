@@ -309,33 +309,99 @@ pub fn load_bins_tsv(path: &Path) -> io::Result<HashMap<String, String>> {
     Ok(map)
 }
 
-/// Parses a HMMER3 `--domtblout` file (plain or `.gz`), filtering by E-value and HMM coverage.
+/// Parses a HMMER3 `--domtblout` file (plain or `.gz`), supporting both `hmmscan`
+/// (target=HMM, query=sequence) and `hmmsearch` (target=sequence, query=HMM) layouts.
 pub fn load_hmmer_domtblout(
     path: &Path,
     max_evalue: f64,
     min_cov: f64,
 ) -> io::Result<Vec<HmmerHit>> {
     let mut reader = open_maybe_gz(path)?;
-    let mut hits = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut detected_hmmsearch: Option<bool> = None;
     let mut line = String::new();
 
     while reader.read_line(&mut line)? > 0 {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             line.clear();
             continue;
         }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 19 {
+        if trimmed.starts_with('#') {
+            if let Some(rest) = trimmed.strip_prefix("# Program:") {
+                let prog = rest.trim().to_ascii_lowercase();
+                if prog.starts_with("hmmsearch") {
+                    detected_hmmsearch = Some(true);
+                } else if prog.starts_with("hmmscan") {
+                    detected_hmmsearch = Some(false);
+                }
+            }
             line.clear();
+            continue;
+        }
+        data_lines.push(trimmed.to_string());
+        line.clear();
+    }
+
+    // When no `# Program:` footer is present, infer hmmsearch vs hmmscan from coordinates and profile names.
+    let is_hmmsearch = detected_hmmsearch.unwrap_or_else(|| {
+        let mut search_votes = 0i32;
+        let mut scan_votes = 0i32;
+        for row in &data_lines {
+            let cols: Vec<&str> = row.split_whitespace().collect();
+            if cols.len() < 19 {
+                continue;
+            }
+            let tlen = cols[2].parse::<u32>().unwrap_or(0);
+            let qlen = cols[5].parse::<u32>().unwrap_or(0);
+            let hmm_to = cols[16].parse::<u32>().unwrap_or(0);
+            let ali_to = cols[18].parse::<u32>().unwrap_or(0);
+            if tlen > 0 && qlen > 0 {
+                if hmm_to > tlen && hmm_to <= qlen {
+                    search_votes += 4;
+                } else if hmm_to > qlen && hmm_to <= tlen {
+                    scan_votes += 4;
+                }
+                if ali_to > qlen && ali_to <= tlen {
+                    search_votes += 4;
+                } else if ali_to > tlen && ali_to <= qlen {
+                    scan_votes += 4;
+                }
+            }
+            let c0_hmm = looks_like_hmm_profile(cols[0], cols[1]);
+            let c3_hmm = looks_like_hmm_profile(cols[3], cols[4]);
+            if c3_hmm && !c0_hmm {
+                search_votes += 2;
+            } else if c0_hmm && !c3_hmm {
+                scan_votes += 2;
+            }
+        }
+        search_votes > scan_votes
+    });
+
+    let mut hits = Vec::new();
+    for row in &data_lines {
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        if cols.len() < 19 {
             continue;
         }
         // Standard HMMER3 domtblout columns:
-        // 0: target_name (HMM), 2: tlen, 3: query_name (gene), 12: i-Evalue (or 11 c-Evalue, 6 full E-value),
-        // 13: dom score, 15: hmm_from, 16: hmm_to, 17: ali_from, 18: ali_to
-        let target_name = cols[0].trim_end_matches(".hmm").to_string();
-        let hmm_len = cols[2].parse::<u32>().unwrap_or(1).max(1);
-        let query_id = cols[3].to_string();
+        // hmmscan:   0=HMM, 2=hmm_len, 3=sequence, 5=seq_len
+        // hmmsearch: 0=sequence, 2=seq_len, 3=HMM, 5=hmm_len
+        // Both: 6=full E-value, 12=i-Evalue, 13=dom score, 15=hmm_from, 16=hmm_to, 17=ali_from, 18=ali_to
+        let (target_name, hmm_len, query_id) = if is_hmmsearch {
+            (
+                cols[3].trim_end_matches(".hmm").to_string(),
+                cols[5].parse::<u32>().unwrap_or(1).max(1),
+                cols[0].to_string(),
+            )
+        } else {
+            (
+                cols[0].trim_end_matches(".hmm").to_string(),
+                cols[2].parse::<u32>().unwrap_or(1).max(1),
+                cols[3].to_string(),
+            )
+        };
         let evalue = cols[12]
             .parse::<f64>()
             .or_else(|_| cols[6].parse::<f64>())
@@ -363,9 +429,18 @@ pub fn load_hmmer_domtblout(
                 coverage,
             });
         }
-        line.clear();
     }
     Ok(hits)
+}
+
+fn looks_like_hmm_profile(name: &str, acc: &str) -> bool {
+    if name.ends_with(".hmm") {
+        return true;
+    }
+    if acc.starts_with("PF") || acc.starts_with("TIGR") || acc.starts_with("NF") {
+        return true;
+    }
+    !crate::cazy::extract_cazy_families(name).is_empty()
 }
 
 /// Parses dbCAN `fam-substrate-mapping.tsv` into `family -> set of high-level substrates`.

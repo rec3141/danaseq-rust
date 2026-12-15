@@ -125,7 +125,7 @@ fn write_fasta_record<W: Write>(w: &mut W, header: &str, seq: &[u8]) -> io::Resu
 /// Writes `<prefix>_cluster.tsv`, `<prefix>_rep.fa`, and `<prefix>_summary.json`.
 pub fn write_cluster_outputs(
     out_prefix: &str,
-    input_path: &str,
+    input_paths: &[String],
     db: &SeqDb,
     cfg: &LinclustConfig,
     out: &ClusterOutput,
@@ -169,10 +169,17 @@ pub fn write_cluster_outputs(
 
     // 3. `<prefix>_summary.json`.
     let rss_mb = peak_rss_mb();
+    let first_input = input_paths.first().map(|s| s.as_str()).unwrap_or("");
+    let inputs_json = input_paths
+        .iter()
+        .map(|s| json_escape(s))
+        .collect::<Vec<_>>()
+        .join(", ");
     let json = format!(
         concat!(
             "{{\n",
             "  \"input\": {},\n",
+            "  \"inputs\": [{}],\n",
             "  \"seq_type\": {},\n",
             "  \"min_seq_id\": {:.4},\n",
             "  \"min_cov\": {:.4},\n",
@@ -182,6 +189,7 @@ pub fn write_cluster_outputs(
             "  \"cascaded\": {},\n",
             "  \"threads\": {},\n",
             "  \"input_seqs\": {},\n",
+            "  \"dropped_empty_seqs\": {},\n",
             "  \"total_residues\": {},\n",
             "  \"num_clusters\": {},\n",
             "  \"compression_ratio\": {:.4},\n",
@@ -201,7 +209,8 @@ pub fn write_cluster_outputs(
             "  \"peak_rss_mb\": {:.2}\n",
             "}}\n"
         ),
-        json_escape(input_path),
+        json_escape(first_input),
+        inputs_json,
         json_escape(db.seq_type.as_str()),
         cfg.min_seq_id,
         cfg.min_cov,
@@ -211,6 +220,7 @@ pub fn write_cluster_outputs(
         cfg.cascaded,
         cfg.threads,
         stats.input_seqs,
+        db.dropped_empty,
         db.total_residues(),
         stats.num_clusters,
         stats.compression_ratio,

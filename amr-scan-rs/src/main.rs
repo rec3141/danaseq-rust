@@ -143,8 +143,11 @@ fn cmd_amr(args: &[String]) -> Result<(), String> {
             "--core-only" => cfg.include_plus = false,
             "--no-builtin" => cfg.include_builtin = false,
             "--seq-only" => cfg.seq_only = true,
-            // Ignore optional AMRFinderPlus organism/translation_table flags for CLI compatibility.
-            "-O" | "--organism" | "--translation_table" | "--annotation_format" | "--name" => {
+            "-O" | "--organism" => {
+                i += 1;
+                cfg.organism = Some(need_arg(args, i, "--organism")?.to_string());
+            }
+            "--translation_table" | "--annotation_format" | "--name" => {
                 i += 1;
             }
             flag => return Err(format!("unrecognized flag '{}'", flag)),
@@ -262,6 +265,12 @@ fn cmd_cazy(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --evalue float".to_string())?;
             }
+            "--diamond-evalue" => {
+                i += 1;
+                cfg.diamond_evalue = need_arg(args, i, "--diamond-evalue")?
+                    .parse()
+                    .map_err(|_| "invalid --diamond-evalue float".to_string())?;
+            }
             "--min-tools" => {
                 i += 1;
                 cfg.min_tools = need_arg(args, i, "--min-tools")?
@@ -332,7 +341,8 @@ fn print_amr_help() {
   -d, --db <amr.faa[.gz]>        Optional external AMR FASTA (NCBI AMRProt / CARD / generic)\n\
       --mutations <tsv[.gz]>     Optional point-mutation rules TSV\n\
       --bins <tsv>               Optional contig-to-MAG mapping TSV\n\
-  -o, --output <tsv>             Output 20-col AMRFinderPlus TSV (default: stdout)\n\
+  -O, --organism <NAME>          Enable organism-specific point-mutation screening (e.g. Escherichia)
+  -o, --output <tsv>             Output 22-col AMRFinderPlus 4.x TSV (default: stdout)\n\
       --mag-summary <tsv>        Optional per-MAG AMR rollup TSV\n\
       --ident_min <f64>          Min identity fraction [default: 0.90]\n\
       --coverage_min <f64>       Min reference coverage fraction [default: 0.50]\n\
@@ -358,6 +368,8 @@ fn print_cazy_help() {
       --bins <tsv>               Optional contig-to-MAG mapping TSV\n\
   -o, --output <txt>             Output 6-col dbCAN overview.txt (default: stdout)\n\
       --mag-summary <tsv>        Optional per-MAG CAZyme & substrate rollup TSV\n\
+      --evalue <f64>             Max HMMER/dbCAN-sub E-value [default: 1e-15]
+      --diamond-evalue <f64>     Max DIAMOND/cazy-db E-value [default: 1e-102]
       --min-tools <N>            Minimum agreeing evidence tracks [default: 1]\n\
   -t, --threads <N>              Worker threads [default: 2]"
     );

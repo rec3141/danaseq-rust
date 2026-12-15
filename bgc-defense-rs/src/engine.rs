@@ -517,36 +517,81 @@ fn merge_bgc_regions(
         })
         .collect();
 
-    // Separate linear and wrapped regions for clean interval merging.
+    // Merge overlapping linear and origin-wrapping intervals on linear or circular contigs.
+    fn regions_overlap(a: &RawRegion, b: &RawRegion) -> bool {
+        match (a.is_wrapped, b.is_wrapped) {
+            (false, false) => a.start <= b.end && b.start <= a.end,
+            (true, true) => true,
+            (true, false) => b.end >= a.start || b.start <= a.end,
+            (false, true) => a.end >= b.start || a.start <= b.end,
+        }
+    }
+
+    fn merge_raw_region(dst: &mut RawRegion, src: RawRegion, contig_len: u64) {
+        match (dst.is_wrapped, src.is_wrapped) {
+            (false, false) => {
+                dst.start = dst.start.min(src.start);
+                dst.end = dst.end.max(src.end);
+            }
+            (true, true) => {
+                dst.start = dst.start.min(src.start);
+                dst.end = dst.end.max(src.end);
+            }
+            (true, false) => {
+                if src.end >= dst.start {
+                    dst.start = dst.start.min(src.start);
+                }
+                if src.start <= dst.end {
+                    dst.end = dst.end.max(src.end);
+                }
+            }
+            (false, true) => {
+                let mut ws = src.start;
+                let mut we = src.end;
+                if dst.end >= ws {
+                    ws = ws.min(dst.start);
+                }
+                if dst.start <= we {
+                    we = we.max(dst.end);
+                }
+                dst.is_wrapped = true;
+                dst.start = ws;
+                dst.end = we;
+            }
+        }
+        if dst.is_wrapped && dst.start <= dst.end.saturating_add(1) {
+            dst.is_wrapped = false;
+            dst.start = 1;
+            dst.end = contig_len.max(dst.end);
+        }
+        dst.products.extend(src.products);
+        dst.core_genes.extend(src.core_genes);
+        dst.profiles.extend(src.profiles);
+        dst.score += src.score;
+        dst.hits.extend(src.hits);
+    }
+
     raw.sort_by(|a, b| a.is_wrapped.cmp(&b.is_wrapped).then(a.start.cmp(&b.start)).then(a.end.cmp(&b.end)));
 
     let mut merged: Vec<RawRegion> = Vec::new();
     for r in raw {
-        if let Some(last) = merged.last_mut() {
-            let overlaps = if !last.is_wrapped && !r.is_wrapped {
-                r.start <= last.end
-            } else if last.is_wrapped && r.is_wrapped {
-                true
-            } else {
-                false
-            };
-            if overlaps {
-                if !last.is_wrapped {
-                    last.end = last.end.max(r.end);
+        if let Some(pos) = merged.iter().position(|m| regions_overlap(m, &r)) {
+            merge_raw_region(&mut merged[pos], r, contig.length);
+            // Collapse any remaining regions that now overlap the expanded interval.
+            let mut idx = pos + 1;
+            while idx < merged.len() {
+                if regions_overlap(&merged[pos], &merged[idx]) {
+                    let other = merged.remove(idx);
+                    merge_raw_region(&mut merged[pos], other, contig.length);
                 } else {
-                    last.start = last.start.min(r.start);
-                    last.end = last.end.max(r.end);
+                    idx += 1;
                 }
-                last.products.extend(r.products);
-                last.core_genes.extend(r.core_genes);
-                last.profiles.extend(r.profiles);
-                last.score += r.score;
-                last.hits.extend(r.hits);
-                continue;
             }
+        } else {
+            merged.push(r);
         }
-        merged.push(r);
     }
+    merged.sort_by(|a, b| a.is_wrapped.cmp(&b.is_wrapped).then(a.start.cmp(&b.start)).then(a.end.cmp(&b.end)));
 
     merged
         .into_iter()

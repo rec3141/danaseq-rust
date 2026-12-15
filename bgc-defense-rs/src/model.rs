@@ -419,6 +419,7 @@ pub fn load_hmmer_tblout<P: AsRef<Path>>(
     dataset: &mut GenomeDataset,
     max_evalue: f64,
     min_score: f64,
+    min_profile_cov: f64,
 ) -> io::Result<usize> {
     let mut reader = open_reader(path)?;
     let mut line = String::with_capacity(512);
@@ -445,7 +446,7 @@ pub fn load_hmmer_tblout<P: AsRef<Path>>(
             && toks[12].parse::<f64>().is_ok()
             && toks[13].parse::<f64>().is_ok();
 
-        let (t_name, t_acc, q_name, q_acc, evalue, score, seq_len, prof_cov, seq_cov, beg, end) =
+        let (t_name, t_acc, q_name, q_acc, evalue, score, tlen, qlen, hmm_span, ali_span, beg, end) =
             if is_domtblout {
                 let tlen = toks[2].parse::<u32>().unwrap_or(0);
                 let qlen = toks[5].parse::<u32>().unwrap_or(0);
@@ -455,40 +456,50 @@ pub fn load_hmmer_tblout<P: AsRef<Path>>(
                 let hmm_to = toks[16].parse::<u32>().unwrap_or(0);
                 let ali_from = toks[17].parse::<u32>().unwrap_or(0);
                 let ali_to = toks[18].parse::<u32>().unwrap_or(0);
-                let pcov = if qlen > 0 && hmm_to >= hmm_from {
-                    (hmm_to - hmm_from + 1) as f64 / qlen as f64
+                let hmm_span = if hmm_to >= hmm_from && hmm_from > 0 {
+                    hmm_to - hmm_from + 1
                 } else {
-                    0.0
+                    0
                 };
-                let scov = if tlen > 0 && ali_to >= ali_from {
-                    (ali_to - ali_from + 1) as f64 / tlen as f64
+                let ali_span = if ali_to >= ali_from && ali_from > 0 {
+                    ali_to - ali_from + 1
                 } else {
-                    0.0
+                    0
                 };
                 (
-                    toks[0], toks[1], toks[3], toks[4], i_eval, dom_score, tlen, pcov, scov,
-                    ali_from, ali_to,
+                    toks[0], toks[1], toks[3], toks[4], i_eval, dom_score, tlen, qlen, hmm_span,
+                    ali_span, ali_from, ali_to,
                 )
             } else {
                 let eval = toks[4].parse::<f64>().unwrap_or(1.0);
                 let sc = toks[5].parse::<f64>().unwrap_or(0.0);
-                (toks[0], toks[1], toks[2], toks[3], eval, sc, 0u32, 0.0, 0.0, 0u32, 0u32)
+                (toks[0], toks[1], toks[2], toks[3], eval, sc, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
             };
 
         if evalue > max_evalue || score < min_score {
             continue;
         }
 
-        // Determine orientation: hmmsearch has target=gene, query=profile; hmmscan has target=profile, query=gene.
+        // Determine orientation:
+        // hmmsearch: target=gene (tlen=seq_len), query=profile (qlen=hmm_len)
+        // hmmscan:   target=profile (tlen=hmm_len), query=gene (qlen=seq_len)
+        // In both formats, hmm_from..hmm_to is the profile span and ali_from..ali_to is the sequence span.
         let resolved = if let Some(&loc) = dataset.gene_index.get(t_name) {
-            Some((loc, q_name, q_acc, seq_len, prof_cov, seq_cov, beg, end))
+            let pcov = if qlen > 0 { hmm_span as f64 / qlen as f64 } else { 0.0 };
+            let scov = if tlen > 0 { ali_span as f64 / tlen as f64 } else { 0.0 };
+            Some((loc, q_name, q_acc, pcov, scov, beg, end))
         } else if let Some(&loc) = dataset.gene_index.get(q_name) {
-            Some((loc, t_name, t_acc, seq_len, seq_cov, prof_cov, beg, end))
+            let pcov = if tlen > 0 { hmm_span as f64 / tlen as f64 } else { 0.0 };
+            let scov = if qlen > 0 { ali_span as f64 / qlen as f64 } else { 0.0 };
+            Some((loc, t_name, t_acc, pcov, scov, beg, end))
         } else {
             None
         };
 
-        if let Some(((c_idx, g_idx), prof_name, prof_acc, _slen, pcov, scov, b_m, e_m)) = resolved {
+        if let Some(((c_idx, g_idx), prof_name, prof_acc, pcov, scov, b_m, e_m)) = resolved {
+            if is_domtblout && pcov < min_profile_cov {
+                continue;
+            }
             let g = &mut dataset.contigs[c_idx].genes[g_idx];
             if let Some(pf) = normalize_pfam(prof_acc).or_else(|| normalize_pfam(prof_name)) {
                 g.add_pfam(&pf);

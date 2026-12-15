@@ -453,4 +453,57 @@ mod tests {
         let wa = score_acceptor(&weak_a, 23).unwrap();
         assert!(sa > wa + 3.0, "strong acceptor {} should clearly exceed weak {}", sa, wa);
     }
+
+    #[test]
+    fn test_redundant_reference_db_300_copies_preserves_recall() {
+        let codons = sample_80_codons();
+        let (contig, true_prot, _) = build_synthetic_gene(&codons, &[78, 162], &[80, 90], false);
+        let alts = b"ARNDCQEGHILKMFPSTWYV";
+
+        // Build a 300-copy redundant family (3% substitutions per copy, exceeding MAX_KEY_OCC).
+        let mut records = Vec::with_capacity(300);
+        for copy in 0..300usize {
+            let mut seq = true_prot.clone();
+            let p1 = (copy * 7 + 3) % seq.len();
+            let p2 = (copy * 11 + 29) % seq.len();
+            seq[p1] = alts[(copy + 5) % alts.len()];
+            seq[p2] = alts[(copy + 13) % alts.len()];
+            records.push(FastaRecord {
+                id: format!("fam_copy_{:03}", copy),
+                seq,
+            });
+        }
+
+        let idx = ProteinIndex::from_records(&records);
+        let cfg = PredictConfig::default();
+        let genes = predict_contig_homology("ctg_redundant", 0, &contig, &idx, &cfg);
+        assert_eq!(genes.len(), 1, "gene must still be predicted with 300 redundant DB homologs");
+        assert_eq!(genes[0].exons.len(), 3);
+        assert_eq!(genes[0].protein_seq, true_prot);
+    }
+
+    #[test]
+    fn test_equal_scoring_duplicate_targets_deterministic() {
+        let codons = sample_80_codons();
+        let (contig, true_prot, _) = build_synthetic_gene(&codons, &[120], &[75], false);
+        let cfg = PredictConfig::default();
+
+        // Identical references under distinct IDs: lowest input index (ref0_A) must always win.
+        let records = vec![
+            FastaRecord { id: "ref0_A".to_string(), seq: true_prot.clone() },
+            FastaRecord { id: "ref0_B".to_string(), seq: true_prot.clone() },
+            FastaRecord { id: "ref0_C".to_string(), seq: true_prot.clone() },
+        ];
+        let idx = ProteinIndex::from_records(&records);
+
+        for run_idx in 0..12 {
+            let genes = predict_contig_homology("ctg_dup", 0, &contig, &idx, &cfg);
+            assert_eq!(genes.len(), 1);
+            assert_eq!(
+                genes[0].target_id, "ref0_A",
+                "run {} picked non-deterministic target {}",
+                run_idx, genes[0].target_id
+            );
+        }
+    }
 }

@@ -402,8 +402,19 @@ impl SeedTable {
                     while j < slice.len() && posting_key(slice[j]) == k {
                         j += 1;
                     }
-                    if j - i <= MAX_POSTINGS_PER_KEY {
+                    let len = j - i;
+                    if len <= MAX_POSTINGS_PER_KEY {
                         postings.extend_from_slice(&slice[i..j]);
+                    } else {
+                        // Deterministically stride-subsample high-occupancy keys instead of dropping the key.
+                        let stride = (len + MAX_POSTINGS_PER_KEY - 1) / MAX_POSTINGS_PER_KEY;
+                        let mut idx = i;
+                        let mut kept = 0usize;
+                        while idx < j && kept < MAX_POSTINGS_PER_KEY {
+                            postings.push(slice[idx]);
+                            idx += stride;
+                            kept += 1;
+                        }
                     }
                     i = j;
                 }

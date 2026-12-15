@@ -10,13 +10,15 @@ use crate::fasta::SeqType;
 const NEG_INF: i32 = i32::MIN / 4;
 
 /// Alignment coverage mode matching MMseqs2 `-c --cov-mode`.
+/// In MMseqs2 clustering, the longer representative (`seq_t`) is the query and the
+/// shorter cluster member (`seq_q`) is the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CovMode {
     /// Bidirectional: `aln_t / len_t >= c && aln_q / len_q >= c`.
     Bidirectional = 0,
-    /// Target (longer representative) coverage: `aln_t / len_t >= c`.
+    /// Target (MMseqs2 cluster member / shorter fragment `seq_q`) coverage: `aln_q / len_q >= c`.
     Target = 1,
-    /// Query (shorter member / fragment) coverage: `aln_q / len_q >= c`.
+    /// Query (MMseqs2 cluster representative `seq_t`) coverage: `aln_t / len_t >= c`.
     Query = 2,
 }
 
@@ -44,8 +46,8 @@ impl CovMode {
         const EPS: f64 = 1e-12;
         match self {
             CovMode::Bidirectional => cov_t + EPS >= min_cov && cov_q + EPS >= min_cov,
-            CovMode::Target => cov_t + EPS >= min_cov,
-            CovMode::Query => cov_q + EPS >= min_cov,
+            CovMode::Target => cov_q + EPS >= min_cov,
+            CovMode::Query => cov_t + EPS >= min_cov,
         }
     }
 }
@@ -106,14 +108,14 @@ pub fn length_ratio_possible(
         return false;
     }
     match cov_mode {
-        CovMode::Bidirectional | CovMode::Target => {
+        CovMode::Bidirectional | CovMode::Query => {
             // Since n_ident <= len_q and n_ident / aln_len >= min_seq_id,
             // aln_t <= aln_len <= len_q / min_seq_id. Requiring aln_t / len_t >= min_cov
             // forces len_q >= len_t * min_cov * min_seq_id.
             let min_ratio = min_cov * min_seq_id.max(0.01);
             (len_q as f64) + 1.0 >= (len_t as f64) * min_ratio - 1e-9
         }
-        CovMode::Query => true,
+        CovMode::Target => true,
     }
 }
 
@@ -188,8 +190,8 @@ pub fn verify_pair(
 
     // Banded local Gotoh verification with exact traceback.
     let need_q = match cov_mode {
-        CovMode::Bidirectional | CovMode::Query => (q_len as f64 * min_cov).floor() as usize,
-        CovMode::Target => 0,
+        CovMode::Bidirectional | CovMode::Target => (q_len as f64 * min_cov).floor() as usize,
+        CovMode::Query => 0,
     };
     let res = banded_gotoh_local(ws, seq_t, seq_q, diag, seq_type, min_seq_id, need_q)?;
     const EPS: f64 = 1e-12;
@@ -680,7 +682,7 @@ fn find_seed_diagonal(seq_t: &[u8], seq_q: &[u8], seq_type: SeqType) -> Option<(
             }
             diag_counts
                 .into_iter()
-                .max_by_key(|&(_, cnt)| cnt)
+                .max_by(|(da, ca), (db, cb)| ca.cmp(cb).then_with(|| db.cmp(da)))
                 .map(|(d, _)| (false, d))
         }
         SeqType::Nucleotide => {
@@ -745,7 +747,11 @@ fn find_seed_diagonal(seq_t: &[u8], seq_q: &[u8], seq_type: SeqType) -> Option<(
             }
             diag_counts
                 .into_iter()
-                .max_by_key(|&(_, cnt)| cnt)
+                .max_by(|((ra, da), ca), ((rb, db), cb)| {
+                    ca.cmp(cb)
+                        .then_with(|| rb.cmp(ra))
+                        .then_with(|| db.cmp(da))
+                })
                 .map(|(k_diag, _)| k_diag)
         }
     }

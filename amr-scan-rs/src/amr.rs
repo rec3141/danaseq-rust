@@ -17,8 +17,8 @@ use crate::io::{
 };
 use crate::zlib::open_maybe_gz;
 
-/// Exact 20-column AMRFinderPlus TSV header.
-pub const AMR_TSV_HEADER: &str = "Protein identifier\tContig id\tStart\tStop\tStrand\tGene symbol\tSequence name\tScope\tElement type\tElement subtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference sequence\t% Identity to reference sequence\tAlignment length\tAccession of closest sequence\tName of closest sequence";
+/// Exact 22-column AMRFinderPlus 4.x TSV header.
+pub const AMR_TSV_HEADER: &str = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
 
 /// Configuration for the `amr` subcommand.
 #[derive(Clone, Debug)]
@@ -29,6 +29,7 @@ pub struct AmrConfig {
     pub bakta_tsv: Option<PathBuf>,
     pub db_fasta: Option<PathBuf>,
     pub mutations_tsv: Option<PathBuf>,
+    pub organism: Option<String>,
     pub bins_tsv: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub mag_summary: Option<PathBuf>,
@@ -50,6 +51,7 @@ impl Default for AmrConfig {
             bakta_tsv: None,
             db_fasta: None,
             mutations_tsv: None,
+            organism: None,
             bins_tsv: None,
             output: None,
             mag_summary: None,
@@ -62,6 +64,48 @@ impl Default for AmrConfig {
             threads: 2,
         }
     }
+}
+
+/// Normalizes an organism or taxgroup name for case-insensitive comparison.
+fn normalize_organism(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string()
+}
+
+/// Returns true when `--organism` selects the built-in Escherichia/E. coli point-mutation catalog.
+fn organism_matches_ecoli(requested: &str) -> bool {
+    let norm = normalize_organism(requested);
+    matches!(
+        norm.as_str(),
+        "escherichia" | "escherichia_coli" | "e_coli" | "ecoli" | "shigella" | "escherichia_shigella" | "all"
+    )
+}
+
+/// Returns true when a requested `--organism` matches an NCBI `AMRProt-mutation.tsv` taxgroup.
+fn organism_matches_taxgroup(requested: &str, taxgroup: &str) -> bool {
+    let req = normalize_organism(requested);
+    if req == "all" {
+        return true;
+    }
+    let tg = normalize_organism(taxgroup);
+    if req.is_empty() || tg.is_empty() {
+        return false;
+    }
+    if req == tg || req.starts_with(&format!("{}_", tg)) || tg.starts_with(&format!("{}_", req)) {
+        return true;
+    }
+    // Map common E. coli aliases to NCBI's Escherichia taxgroup.
+    if matches!(req.as_str(), "e_coli" | "ecoli" | "escherichia_shigella" | "shigella")
+        && (tg == "escherichia" || tg == "escherichia_coli")
+    {
+        return true;
+    }
+    false
 }
 
 /// Internal reference protein record in the AMR search database.
@@ -80,7 +124,7 @@ pub struct AmrRefRecord {
     pub sequence: Vec<u8>,
 }
 
-/// One row of AMRFinderPlus 20-column output.
+/// One row of AMRFinderPlus 4.x 22-column output.
 #[derive(Clone, Debug)]
 pub struct AmrHit {
     pub protein_id: String,
@@ -103,12 +147,14 @@ pub struct AmrHit {
     pub aln_len: usize,
     pub closest_acc: String,
     pub closest_name: String,
+    pub hmm_acc: String,
+    pub hmm_desc: String,
 }
 
 impl AmrHit {
     pub fn to_tsv_line(&self) -> String {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}",
             self.protein_id,
             self.contig_id,
             self.start,
@@ -129,6 +175,8 @@ impl AmrHit {
             self.aln_len,
             self.closest_acc,
             self.closest_name,
+            self.hmm_acc,
+            self.hmm_desc,
         )
     }
 }
@@ -173,32 +221,38 @@ pub fn build_amr_database(
                 sequence: r.sequence.as_bytes().to_vec(),
             });
         }
-        for p in BUILTIN_POINT_REFS {
-            seen_acc.insert(p.accession.to_string());
-            refs.push(AmrRefRecord {
-                accession: p.accession.to_string(),
-                gene_symbol: p.gene_symbol.to_string(),
-                seq_name: p.seq_name.to_string(),
-                scope: "core".to_string(),
-                element_type: "AMR".to_string(),
-                element_subtype: "POINT".to_string(),
-                class: "POINT".to_string(),
-                subclass: "POINT".to_string(),
-                is_allele: false,
-                is_point_ref: true,
-                sequence: p.sequence.as_bytes().to_vec(),
-            });
-        }
-        for rule in builtin_point_rules() {
-            rules_by_acc
-                .entry(rule.ref_accession.clone())
-                .or_default()
-                .push(rule);
+        let enable_builtin_points = cfg
+            .organism
+            .as_deref()
+            .map_or(false, organism_matches_ecoli);
+        if enable_builtin_points {
+            for p in BUILTIN_POINT_REFS {
+                seen_acc.insert(p.accession.to_string());
+                refs.push(AmrRefRecord {
+                    accession: p.accession.to_string(),
+                    gene_symbol: p.gene_symbol.to_string(),
+                    seq_name: p.seq_name.to_string(),
+                    scope: "core".to_string(),
+                    element_type: "AMR".to_string(),
+                    element_subtype: "POINT".to_string(),
+                    class: "POINT".to_string(),
+                    subclass: "POINT".to_string(),
+                    is_allele: false,
+                    is_point_ref: true,
+                    sequence: p.sequence.as_bytes().to_vec(),
+                });
+            }
+            for rule in builtin_point_rules() {
+                rules_by_acc
+                    .entry(rule.ref_accession.clone())
+                    .or_default()
+                    .push(rule);
+            }
         }
     }
 
     if let Some(ref mut_path) = cfg.mutations_tsv {
-        let extra_rules = load_mutations_tsv(mut_path)?;
+        let extra_rules = load_mutations_tsv(mut_path, cfg.organism.as_deref())?;
         for rule in extra_rules {
             rules_by_acc
                 .entry(rule.ref_accession.clone())
@@ -216,14 +270,14 @@ pub fn build_amr_database(
             .and_then(|p| load_card_aro_index(&p).ok())
             .unwrap_or_default();
 
-        // Auto-load sibling NCBI AMRProt-mutation.tsv if mutations_tsv was not explicitly supplied.
-        if cfg.mutations_tsv.is_none() {
+        // Auto-load sibling NCBI AMRProt-mutation.tsv only when --organism is specified.
+        if cfg.mutations_tsv.is_none() && cfg.organism.is_some() {
             if let Some(sib) = db_path
                 .parent()
                 .map(|p| p.join("AMRProt-mutation.tsv"))
                 .filter(|p| p.exists())
             {
-                if let Ok(extra_rules) = load_mutations_tsv(&sib) {
+                if let Ok(extra_rules) = load_mutations_tsv(&sib, cfg.organism.as_deref()) {
                     for rule in extra_rules {
                         rules_by_acc
                             .entry(rule.ref_accession.clone())
@@ -311,9 +365,15 @@ pub fn run_amr(cfg: &AmrConfig) -> io::Result<(Vec<AmrHit>, AmrSummary)> {
     }
 
     if let Some(ref nuc_path) = cfg.nucleotide_fasta {
-        let contigs = read_fasta(nuc_path, false)?;
-        let dna_hits = scan_23s_mutations(&contigs);
-        all_hits.extend(dna_hits);
+        if cfg
+            .organism
+            .as_deref()
+            .map_or(false, organism_matches_ecoli)
+        {
+            let contigs = read_fasta(nuc_path, false)?;
+            let dna_hits = scan_23s_mutations(&contigs);
+            all_hits.extend(dna_hits);
+        }
     }
 
     // Deterministic output ordering.
@@ -461,12 +521,14 @@ fn scan_proteins_parallel(
                             && aln.aln_len == r.sequence.len();
                         let method = if is_exact {
                             if r.is_allele {
-                                "ALLELEX"
+                                "ALLELEP"
                             } else {
-                                "EXACTX"
+                                "EXACTP"
                             }
+                        } else if aln.ref_cov >= 90.0 {
+                            "BLASTP"
                         } else {
-                            "BLASTX"
+                            "PARTIALP"
                         };
                         local_hits.push(AmrHit {
                             protein_id: qrec.id.clone(),
@@ -489,6 +551,8 @@ fn scan_proteins_parallel(
                             aln_len: aln.aln_len,
                             closest_acc: r.accession.clone(),
                             closest_name: r.seq_name.clone(),
+                            hmm_acc: "NA".to_string(),
+                            hmm_desc: "NA".to_string(),
                         });
                     }
 
@@ -595,7 +659,7 @@ fn check_point_mutations(
                 element_subtype: "POINT".to_string(),
                 class: rule.class.clone(),
                 subclass: rule.subclass.clone(),
-                method: "POINTX".to_string(),
+                method: "POINTP".to_string(),
                 target_len: q_enc.len(),
                 ref_len: r.sequence.len(),
                 ref_cov_pct: aln.ref_cov,
@@ -603,6 +667,8 @@ fn check_point_mutations(
                 aln_len: aln.aln_len,
                 closest_acc: r.accession.clone(),
                 closest_name: r.seq_name.clone(),
+                hmm_acc: "NA".to_string(),
+                hmm_desc: "NA".to_string(),
             });
         }
     }
@@ -615,7 +681,7 @@ pub fn scan_23s_mutations(contigs: &[FastaRecord]) -> Vec<AmrHit> {
     let wlen = win.len();
     let pos2058 = RRNA_23S_POS2058_OFFSET;
     let pos2059 = pos2058 + 1;
-    // Right conserved anchor (8 nt immediately after 2059: offsets 32..40, `GACCCCGT`).
+    // Right conserved anchor (8 nt immediately after 2059: offsets 32..40, `AGACCCCG`).
     let anchor_off = pos2059 + 1;
     let anchor_u64 = u64::from_ne_bytes(win[anchor_off..anchor_off + 8].try_into().unwrap());
     let rc_win = revcomp(win);
@@ -698,7 +764,7 @@ fn eval_23s_window(contig_id: &str, window: &[u8], start0: usize, strand: char, 
             element_subtype: "POINT".to_string(),
             class: "MACROLIDE".to_string(),
             subclass: "AZITHROMYCIN/ERYTHROMYCIN".to_string(),
-            method: "POINTX".to_string(),
+            method: "POINTN".to_string(),
             target_len: ref_win.len(),
             ref_len: ref_win.len(),
             ref_cov_pct: 100.0,
@@ -706,6 +772,8 @@ fn eval_23s_window(contig_id: &str, window: &[u8], start0: usize, strand: char, 
             aln_len: ref_win.len(),
             closest_acc: RRNA_23S_ACCESSION.to_string(),
             closest_name: "23S ribosomal RNA domain V".to_string(),
+            hmm_acc: "NA".to_string(),
+            hmm_desc: "NA".to_string(),
         });
     }
 }
@@ -832,8 +900,10 @@ fn classify_annotated_amr(
         ref_cov_pct: 100.0,
         pident_pct: 0.0,
         aln_len: target_len,
-        closest_acc: acc.to_string(),
-        closest_name: meta.product.clone(),
+        closest_acc: "NA".to_string(),
+        closest_name: "NA".to_string(),
+        hmm_acc: acc.to_string(),
+        hmm_desc: meta.product.clone(),
     })
 }
 
@@ -978,7 +1048,7 @@ fn infer_amr_class_from_text(text: &str) -> String {
 }
 
 /// Parses NCBI `AMRProt-mutation.tsv` or a simple custom mutation TSV.
-fn load_mutations_tsv(path: &Path) -> io::Result<Vec<PointMutationRule>> {
+fn load_mutations_tsv(path: &Path, organism: Option<&str>) -> io::Result<Vec<PointMutationRule>> {
     let mut reader = open_maybe_gz(path)?;
     let mut out = Vec::new();
     let mut line = String::new();
@@ -993,6 +1063,12 @@ fn load_mutations_tsv(path: &Path) -> io::Result<Vec<PointMutationRule>> {
         // NCBI AMRProt-mutation.tsv: 8 columns
         // 0: taxgroup, 1: accession, 2: pos, 3: std_sym (e.g. gyrA_S83L), 4: reported_sym, 5: class, 6: subclass, 7: name
         if cols.len() >= 8 {
+            if let Some(org) = organism {
+                if !organism_matches_taxgroup(org, cols[0]) {
+                    line.clear();
+                    continue;
+                }
+            }
             if let Ok(pos) = cols[2].trim().parse::<usize>() {
                 let sym = cols[3].trim();
                 if let Some((gene, wt, mut_aa)) = parse_substitution_symbol(sym) {
@@ -1128,7 +1204,7 @@ fn write_amr_mag_summary(
         let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
         let mut genes: BTreeMap<&str, usize> = BTreeMap::new();
         for h in hits {
-            if h.method == "POINTX" {
+            if h.method.starts_with("POINT") {
                 point += 1;
             } else if h.scope == "core" {
                 core += 1;

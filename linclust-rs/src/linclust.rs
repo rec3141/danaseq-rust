@@ -709,12 +709,15 @@ fn verify_candidates_parallel(
         all.append(&mut v);
     }
 
-    // Deduplicate (center, member) when both strands matched and keep deterministic ordering.
+    // Deduplicate (center, member) when both strands matched with deterministic tie-breaking.
     all.sort_unstable_by(|a, b| {
         a.center
             .cmp(&b.center)
             .then_with(|| a.member.cmp(&b.member))
             .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.seq_id.total_cmp(&a.seq_id))
+            .then_with(|| a.strand.cmp(&b.strand))
+            .then_with(|| a.diag.cmp(&b.diag))
     });
     all.dedup_by(|a, b| a.center == b.center && a.member == b.member);
     all

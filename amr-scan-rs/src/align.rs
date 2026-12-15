@@ -52,7 +52,8 @@ const SEED_SPANS: [usize; 4] = [13, 14, 14, 14];
 const BUCKET_BITS: u32 = 19;
 const NUM_BUCKETS: usize = 1 << BUCKET_BITS;
 const BUCKET_MASK: u64 = (NUM_BUCKETS as u64) - 1;
-const MAX_POSTINGS_PER_SEED_KEY: usize = 128;
+const MAX_FULL_POSTINGS: usize = 512;
+const SUBSAMPLE_POSTINGS: usize = 256;
 
 /// Bijective 64-bit SplitMix finalizer for uniform bucket hashing of 34-bit base-10 keys.
 #[inline(always)]
@@ -65,50 +66,58 @@ fn mix64(mut x: u64) -> u64 {
     x
 }
 
-/// Compact posting entry in a single spaced-seed CSR index.
+/// Deterministic 64-bit FNV-1a sequence hash for O(1) exact-allele lookup.
+#[inline]
+fn hash_seq(seq: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in seq {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix64(h ^ (seq.len() as u64))
+}
+
+/// Compact posting entry in a single spaced-seed CSR index (16 bytes).
 #[derive(Clone, Copy, Debug)]
 struct Posting {
     key: u64,
-    /// Upper 18 bits: target sequence index (up to 262,143); lower 14 bits: 0-based residue pos (up to 16,383).
-    seq_pos: u32,
+    seq_id: u32,
+    pos: u32,
 }
 
 impl Posting {
     #[inline(always)]
     fn new(key: u64, seq_id: u32, pos: u32) -> Self {
-        Self {
-            key,
-            seq_pos: (seq_id << 14) | (pos & 0x3fff),
-        }
+        Self { key, seq_id, pos }
     }
 
     #[inline(always)]
     fn seq_id(self) -> usize {
-        (self.seq_pos >> 14) as usize
+        self.seq_id as usize
     }
 
     #[inline(always)]
     fn pos(self) -> usize {
-        (self.seq_pos & 0x3fff) as usize
+        self.pos as usize
     }
 }
 
 /// CSR bucketed inverted index for one spaced-seed shape.
 struct SeedTable {
-    offsets: Vec<u32>,
+    offsets: Vec<usize>,
     postings: Vec<Posting>,
 }
 
 impl SeedTable {
     fn build(targets_m11: &[Vec<u8>], pattern: &[usize; 10], span: usize) -> Self {
-        let mut counts = vec![0u32; NUM_BUCKETS];
+        let mut counts = vec![0usize; NUM_BUCKETS];
 
         // Pass 1: count bucket occupancy.
         for seq in targets_m11 {
             if seq.len() < span {
                 continue;
             }
-            let max_pos = seq.len().min(16383) - span + 1;
+            let max_pos = seq.len() - span + 1;
             for pos in 0..max_pos {
                 if let Some(key) = extract_seed_m11(seq, pos, pattern) {
                     let b = (mix64(key) & BUCKET_MASK) as usize;
@@ -117,39 +126,46 @@ impl SeedTable {
             }
         }
 
-        let mut offsets = vec![0u32; NUM_BUCKETS + 1];
-        let mut total = 0u32;
+        let mut offsets = vec![0usize; NUM_BUCKETS + 1];
+        let mut total = 0usize;
         for b in 0..NUM_BUCKETS {
             offsets[b] = total;
             total += counts[b];
         }
         offsets[NUM_BUCKETS] = total;
 
-        let mut postings = vec![Posting { key: 0, seq_pos: 0 }; total as usize];
+        let mut postings = vec![
+            Posting {
+                key: 0,
+                seq_id: 0,
+                pos: 0,
+            };
+            total
+        ];
         let mut cursor = offsets[..NUM_BUCKETS].to_vec();
 
         // Pass 2: scatter postings into buckets.
         for (seq_id, seq) in targets_m11.iter().enumerate() {
-            if seq.len() < span || seq_id >= (1 << 18) {
+            if seq.len() < span {
                 continue;
             }
-            let max_pos = seq.len().min(16383) - span + 1;
+            let max_pos = seq.len() - span + 1;
             for pos in 0..max_pos {
                 if let Some(key) = extract_seed_m11(seq, pos, pattern) {
                     let b = (mix64(key) & BUCKET_MASK) as usize;
-                    let idx = cursor[b] as usize;
+                    let idx = cursor[b];
                     postings[idx] = Posting::new(key, seq_id as u32, pos as u32);
                     cursor[b] += 1;
                 }
             }
         }
 
-        // Sort each bucket by key for binary-search lookup.
+        // Sort each bucket by (key, seq_id, pos) for binary-search lookup and deterministic subsampling.
         for b in 0..NUM_BUCKETS {
-            let lo = offsets[b] as usize;
-            let hi = offsets[b + 1] as usize;
+            let lo = offsets[b];
+            let hi = offsets[b + 1];
             if hi - lo > 1 {
-                postings[lo..hi].sort_unstable_by_key(|p| p.key);
+                postings[lo..hi].sort_unstable_by_key(|p| (p.key, p.seq_id, p.pos));
             }
         }
 
@@ -159,8 +175,8 @@ impl SeedTable {
     #[inline(always)]
     fn lookup(&self, key: u64) -> &[Posting] {
         let b = (mix64(key) & BUCKET_MASK) as usize;
-        let lo = self.offsets[b] as usize;
-        let hi = self.offsets[b + 1] as usize;
+        let lo = self.offsets[b];
+        let hi = self.offsets[b + 1];
         if lo == hi {
             return &[];
         }
@@ -181,9 +197,6 @@ impl SeedTable {
         while end < slice.len() && slice[end].key == key {
             end += 1;
         }
-        if end - start > MAX_POSTINGS_PER_SEED_KEY {
-            return &[];
-        }
         &slice[start..end]
     }
 }
@@ -201,11 +214,12 @@ fn extract_seed_m11(m11: &[u8], pos: usize, pattern: &[usize; 10]) -> Option<u64
     Some(key)
 }
 
-/// Multi-seed Murphy-11 reference protein index.
+/// Multi-seed Murphy-11 reference protein index with exact-sequence fast path.
 pub struct ProteinIndex {
     pub encoded_targets: Vec<Vec<u8>>,
     pub total_residues: usize,
     tables: Vec<SeedTable>,
+    exact_map: HashMap<u64, Vec<usize>>,
 }
 
 impl ProteinIndex {
@@ -219,6 +233,10 @@ impl ProteinIndex {
             .map(|s| s.iter().map(|&idx| murphy11_from_encoded(idx)).collect())
             .collect();
         let total_residues: usize = encoded_targets.iter().map(|s| s.len()).sum();
+        let mut exact_map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(encoded_targets.len());
+        for (tid, enc) in encoded_targets.iter().enumerate() {
+            exact_map.entry(hash_seq(enc)).or_default().push(tid);
+        }
         let tables: Vec<SeedTable> = SEED_PATTERNS
             .iter()
             .zip(SEED_SPANS.iter())
@@ -228,6 +246,7 @@ impl ProteinIndex {
             encoded_targets,
             total_residues,
             tables,
+            exact_map,
         }
     }
 
@@ -244,6 +263,19 @@ impl ProteinIndex {
         ws.q_m11
             .extend(query.iter().map(|&idx| murphy11_from_encoded(idx)));
         let qlen = query.len();
+
+        // Exact-match fast path guarantees recall for dense allele families at any database size.
+        if let Some(tids) = self.exact_map.get(&hash_seq(query)) {
+            for &tid in tids {
+                if self.encoded_targets[tid].as_slice() == query {
+                    let score: i32 = query
+                        .iter()
+                        .map(|&aa| blosum62_score(aa, aa))
+                        .sum();
+                    ws.best_by_target.insert(tid, (0, score, u32::MAX));
+                }
+            }
+        }
 
         for s_idx in 0..SEED_PATTERNS.len() {
             let span = SEED_SPANS[s_idx];
@@ -262,7 +294,17 @@ impl ProteinIndex {
                 if postings.is_empty() {
                     continue;
                 }
-                for &p in postings {
+                let (stride, offset) = if postings.len() <= MAX_FULL_POSTINGS {
+                    (1usize, 0usize)
+                } else {
+                    let st = (postings.len() + SUBSAMPLE_POSTINGS - 1) / SUBSAMPLE_POSTINGS;
+                    let off = (qpos.wrapping_mul(131).wrapping_add(s_idx * 37)) % st;
+                    (st, off)
+                };
+                let mut pi = offset;
+                while pi < postings.len() {
+                    let p = postings[pi];
+                    pi += stride;
                     let tid = p.seq_id();
                     let tpos = p.pos();
                     let diag = tpos as i32 - qpos as i32;
@@ -280,7 +322,7 @@ impl ProteinIndex {
                             entry.1 = score;
                         }
                     }
-                    entry.2 += 1;
+                    entry.2 = entry.2.saturating_add(1);
                 }
             }
         }

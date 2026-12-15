@@ -17,49 +17,57 @@ impl Topology {
         match self {
             Topology::Dtr => "DTR",
             Topology::Itr => "ITR",
-            Topology::NoTerminalRepeats => "Linear",
+            Topology::NoTerminalRepeats => "No terminal repeats",
         }
     }
 }
 
-/// Detects exact terminal direct repeats (DTR) or inverted terminal repeats (ITR) in `20..=500 bp`.
+/// Detects exact terminal direct repeats (DTR) or inverted terminal repeats (ITR)
+/// of length `>= 20 bp` up to `seq.len() / 2`.
 pub fn detect_terminal_repeats(seq: &[u8]) -> (Topology, usize) {
     let n = seq.len();
     if n < 200 {
         return (Topology::NoTerminalRepeats, 0);
     }
-    let max_k = 500usize.min(n / 2);
+    let min_k = 20usize;
+    let max_k = n / 2;
 
-    // Exact DTR: prefix[0..k] == suffix[n-k..n]
-    for k in (20..=max_k).rev() {
-        if seq[..k] == seq[n - k..] && is_complex_repeat(&seq[..k]) {
-            return (Topology::Dtr, k);
+    // Exact DTR: prefix[0..k] == suffix[n-k..n], scanning largest k (lowest start `pos = n - k`) first.
+    let anchor = &seq[..min_k];
+    let tail = &seq[n - min_k..];
+    let mut full_checks = 0usize;
+    for pos in (n - max_k)..=(n - min_k) {
+        let k = n - pos;
+        if seq[pos] == anchor[0]
+            && seq[k - 1] == tail[min_k - 1]
+            && &seq[pos..pos + min_k] == anchor
+            && &seq[k - min_k..k] == tail
+        {
+            full_checks += 1;
+            if seq[..k] == seq[pos..] && is_complex_repeat(&seq[..k]) {
+                return (Topology::Dtr, k);
+            }
+            if full_checks >= 64 {
+                break;
+            }
         }
     }
 
-    // Exact ITR: prefix[0..k] == revcomp(suffix[n-k..n])
-    for k in (20..=max_k).rev() {
-        if is_revcomp_match(&seq[..k], &seq[n - k..]) && is_complex_repeat(&seq[..k]) {
-            return (Topology::Itr, k);
+    // Exact ITR: prefix[0..k] == revcomp(suffix[n-k..n]).
+    // Because revcomp matches inward from both ends, the longest exact ITR is the maximal matching prefix.
+    let mut itr_k = 0usize;
+    while itr_k < max_k {
+        let ba = seq[itr_k];
+        if base_to_idx(ba) == 4 || comp_base(ba) != seq[n - 1 - itr_k] {
+            break;
         }
+        itr_k += 1;
+    }
+    if itr_k >= min_k && is_complex_repeat(&seq[..itr_k]) {
+        return (Topology::Itr, itr_k);
     }
 
     (Topology::NoTerminalRepeats, 0)
-}
-
-#[inline]
-fn is_revcomp_match(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    for i in 0..len {
-        let ba = a[i];
-        if base_to_idx(ba) == 4 || comp_base(ba) != b[len - 1 - i] {
-            return false;
-        }
-    }
-    true
 }
 
 /// Rejects homopolymers, N-runs, and low-complexity dinucleotide tandem repeats.

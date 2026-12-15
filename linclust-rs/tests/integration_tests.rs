@@ -192,7 +192,7 @@ fn test_mutated_protein_95pct_threshold_boundary() {
 }
 
 #[test]
-fn test_cov_mode_0_vs_2_partial_fragment() {
+fn test_cov_mode_mmseqs_fragment_semantics() {
     let dir = temp_dir("cov_modes");
     let mut rng = Rng(303);
     let full = rng.gen_prot(300);
@@ -213,7 +213,7 @@ fn test_cov_mode_0_vs_2_partial_fragment() {
     let stats0 = summarize_clusters(&db, &run_linclust(&db, &cfg0));
     assert_eq!(stats0.num_clusters, 2);
 
-    // cov-mode 1 (target/rep coverage, c=0.80): 150/300 = 0.50 < 0.80 => 2 clusters.
+    // cov-mode 1 (MMseqs2 target/member coverage, c=0.80): 150/150 = 1.00 >= 0.80 => 1 cluster.
     let cfg1 = LinclustConfig {
         min_seq_id: 0.90,
         min_cov: 0.80,
@@ -221,9 +221,10 @@ fn test_cov_mode_0_vs_2_partial_fragment() {
         ..LinclustConfig::default()
     };
     let stats1 = summarize_clusters(&db, &run_linclust(&db, &cfg1));
-    assert_eq!(stats1.num_clusters, 2);
+    assert_eq!(stats1.num_clusters, 1);
+    assert_eq!(stats1.largest_cluster_rep, "full");
 
-    // cov-mode 2 (query/shorter coverage, c=0.80): 150/150 = 1.00 >= 0.80 => 1 cluster!
+    // cov-mode 2 (MMseqs2 query/representative coverage, c=0.80): 150/300 = 0.50 < 0.80 => 2 clusters.
     let cfg2 = LinclustConfig {
         min_seq_id: 0.90,
         min_cov: 0.80,
@@ -231,8 +232,7 @@ fn test_cov_mode_0_vs_2_partial_fragment() {
         ..LinclustConfig::default()
     };
     let stats2 = summarize_clusters(&db, &run_linclust(&db, &cfg2));
-    assert_eq!(stats2.num_clusters, 1);
-    assert_eq!(stats2.largest_cluster_rep, "full");
+    assert_eq!(stats2.num_clusters, 2);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -579,5 +579,88 @@ fn test_cluster_modes_greedy_vs_connected_chain() {
     };
     let stats_gr = summarize_clusters(&db, &run_linclust(&db, &cfg_gr));
     assert_eq!(stats_gr.num_clusters, 2, "greedy mode must not violate id(A,C) < 0.88");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_deterministic_tie_breaks_empty_drops_and_multi_input_summary() {
+    use linclust_rs::io::write_cluster_outputs;
+
+    let dir = temp_dir("det_tie_and_summary");
+    let mut rng = Rng(1212);
+    // Palindromic DNA sequence scores identically on forward and reverse strands.
+    let half = rng.gen_dna(150);
+    let pal = format!("{}{}", half, revcomp_str(&half));
+    let mut pal_mut = pal.clone();
+    // Symmetric single-base tweak at both ends keeps forward and reverse strand scores equal.
+    let b0 = if pal_mut.as_bytes()[0] == b'A' { 'C' } else { 'A' };
+    let b_last = match b0 {
+        'A' => 'T',
+        'C' => 'G',
+        'G' => 'C',
+        _ => 'A',
+    };
+    pal_mut.replace_range(0..1, &b0.to_string());
+    let plen = pal_mut.len();
+    pal_mut.replace_range(plen - 1..plen, &b_last.to_string());
+
+    let fa1 = dir.join("part1.ffn");
+    let fa2 = dir.join("part2.ffn");
+    write_fasta(&fa1, &[("pal1", &pal), ("empty1", "")]);
+    write_fasta(&fa2, &[("pal2", &pal_mut)]);
+
+    let db = SeqDb::from_fasta_files(&[fa1.as_path(), fa2.as_path()], SeqTypeMode::Nucleotide).unwrap();
+    assert_eq!(db.len(), 2);
+    assert_eq!(db.dropped_empty, 1);
+
+    // Repeat verify_pair_no_diag on identical-count diagonals to confirm deterministic output.
+    let mut ws = GotohWorkspace::new();
+    let first = verify_pair_no_diag(&mut ws, db.enc_seq(0), db.enc_seq(1), SeqType::Nucleotide, 0.90, 0.80, CovMode::Bidirectional)
+        .expect("palindromic pair must verify");
+    for _ in 0..8 {
+        let again = verify_pair_no_diag(&mut ws, db.enc_seq(0), db.enc_seq(1), SeqType::Nucleotide, 0.90, 0.80, CovMode::Bidirectional)
+            .expect("palindromic pair must verify");
+        assert_eq!(first.score, again.score);
+        assert_eq!(first.n_ident, again.n_ident);
+    }
+
+    let cfg = LinclustConfig {
+        min_seq_id: 0.90,
+        min_cov: 0.80,
+        cov_mode: CovMode::Bidirectional,
+        threads: 2,
+        ..LinclustConfig::default()
+    };
+    let out = run_linclust(&db, &cfg);
+    let stats = summarize_clusters(&db, &out);
+    assert_eq!(stats.num_clusters, 1);
+
+    let out_prefix = dir.join("multi_out");
+    let in_strs = vec![
+        fa1.to_string_lossy().to_string(),
+        fa2.to_string_lossy().to_string(),
+    ];
+    write_cluster_outputs(
+        out_prefix.to_str().unwrap(),
+        &in_strs,
+        &db,
+        &cfg,
+        &out,
+        &stats,
+        0.01,
+    )
+    .unwrap();
+    let json = fs::read_to_string(format!("{}_summary.json", out_prefix.display())).unwrap();
+    assert!(json.contains("\"inputs\": ["), "summary.json must list all inputs: {}", json);
+    assert!(json.contains("part1.ffn") && json.contains("part2.ffn"));
+    assert!(json.contains("\"dropped_empty_seqs\": 1"));
+
+    // Verify stop-only protein records are also counted in dropped_empty.
+    let prot_fa = dir.join("stop_only.faa");
+    write_fasta(&prot_fa, &[("real_p", "MKTAYIAKQRQISFVKSHFSRQ"), ("stop_p", "***")]);
+    let pdb = SeqDb::from_fasta_files(&[prot_fa.as_path()], SeqTypeMode::Protein).unwrap();
+    assert_eq!(pdb.len(), 1);
+    assert_eq!(pdb.dropped_empty, 1);
+
     let _ = fs::remove_dir_all(&dir);
 }

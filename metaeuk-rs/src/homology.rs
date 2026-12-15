@@ -23,7 +23,7 @@ use crate::splice::{
 const BUCKET_BITS: u32 = 21;
 const NUM_BUCKETS: usize = 1 << BUCKET_BITS;
 const BUCKET_MASK: u32 = (NUM_BUCKETS as u32) - 1;
-const MAX_KEY_OCC: usize = 128;
+const MAX_KEY_OCC: usize = 256;
 
 /// Prefix-bucketed CSR table for a single Murphy-11 spaced seed shape.
 /// Each entry packs `(key_hi: 7 bits) << 42 | (target_id: 26 bits) << 16 | (target_pos: 16 bits)`.
@@ -91,15 +91,27 @@ impl SeedTable {
             if slice.len() <= MAX_KEY_OCC {
                 compacted_entries.extend_from_slice(slice);
             } else {
-                // Group by 7-bit key_hi (0..128) and drop keys that exceed MAX_KEY_OCC
+                // Group by 7-bit key_hi (0..128) and deterministically stride-subsample keys
+                // exceeding MAX_KEY_OCC so redundant protein families remain indexed.
                 let mut hi_counts = [0usize; 128];
                 for &v in slice.iter() {
                     hi_counts[((v >> 42) & 0x7F) as usize] += 1;
                 }
+                let mut hi_seen = [0usize; 128];
+                let mut hi_kept = [0usize; 128];
                 for &v in slice.iter() {
                     let hi = ((v >> 42) & 0x7F) as usize;
-                    if hi_counts[hi] <= MAX_KEY_OCC {
+                    let cnt = hi_counts[hi];
+                    if cnt <= MAX_KEY_OCC {
                         compacted_entries.push(v);
+                    } else {
+                        let stride = (cnt + MAX_KEY_OCC - 1) / MAX_KEY_OCC;
+                        let idx = hi_seen[hi];
+                        hi_seen[hi] = idx + 1;
+                        if idx % stride == 0 && hi_kept[hi] < MAX_KEY_OCC {
+                            compacted_entries.push(v);
+                            hi_kept[hi] += 1;
+                        }
                     }
                 }
             }
@@ -1264,6 +1276,8 @@ pub fn resolve_overlaps(mut genes: Vec<PredictedGene>) -> Vec<PredictedGene> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.cds_len().cmp(&a.cds_len()))
             .then_with(|| a.gene_start().cmp(&b.gene_start()))
+            .then_with(|| a.strand.cmp(&b.strand))
+            .then_with(|| a.target_id.cmp(&b.target_id))
     });
 
     let mut kept: Vec<PredictedGene> = Vec::new();
@@ -1335,7 +1349,7 @@ pub fn predict_contig_homology(
             .map(|(&tid, hsps)| (tid, hsps.iter().map(|h| h.score).sum::<i32>()))
             .filter(|&(_, sc)| sc >= 45)
             .collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // Track already-claimed high-scoring loci on this strand (start, end, raw_score)
         // to avoid redundant splice refinement and banded alignment on lower-scoring paralogs.

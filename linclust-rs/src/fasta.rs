@@ -46,6 +46,8 @@ pub struct SeqDb {
     pub enc_data: Vec<u8>,
     /// Byte offsets into `raw_data` and `enc_data` (length `n_seqs + 1`).
     pub offsets: Vec<usize>,
+    /// Number of empty or stop-only FASTA records skipped while loading.
+    pub dropped_empty: usize,
 }
 
 struct RawRecord {
@@ -91,6 +93,7 @@ impl SeqDb {
     pub fn from_fasta_files(paths: &[&Path], mode: SeqTypeMode) -> io::Result<Self> {
         let mut records: Vec<RawRecord> = Vec::new();
         let mut staging_raw: Vec<u8> = Vec::new();
+        let mut dropped_empty: usize = 0;
 
         for (sample_idx, path) in paths.iter().enumerate() {
             let reader = open_maybe_gzip(path)?;
@@ -126,6 +129,8 @@ impl SeqDb {
                                 raw_start: cur_start,
                                 raw_len,
                             });
+                        } else {
+                            dropped_empty += 1;
                         }
                     }
                     let hdr = String::from_utf8_lossy(&line[1..]).trim().to_string();
@@ -158,6 +163,8 @@ impl SeqDb {
                         raw_start: cur_start,
                         raw_len,
                     });
+                } else {
+                    dropped_empty += 1;
                 }
             }
         }
@@ -175,7 +182,15 @@ impl SeqDb {
                     rec.raw_len -= 1;
                 }
             }
+            let before = records.len();
             records.retain(|r| r.raw_len > 0);
+            dropped_empty += before - records.len();
+        }
+        if dropped_empty > 0 {
+            eprintln!(
+                "[linclust-rs] warning: skipped {} empty or stop-only sequence record(s)",
+                dropped_empty
+            );
         }
 
         // Sort deterministically: descending length, then ascending ID, sample, and input order.
@@ -226,6 +241,7 @@ impl SeqDb {
             raw_data,
             enc_data,
             offsets,
+            dropped_empty,
         })
     }
 }

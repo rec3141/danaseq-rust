@@ -40,6 +40,7 @@ struct CliConfig {
     threads: usize,
     max_evalue: f64,
     min_score: f64,
+    min_profile_cov: f64,
     list_rules: bool,
 }
 
@@ -62,6 +63,7 @@ impl Default for CliConfig {
             threads: 1,
             max_evalue: 1e-5,
             min_score: 0.0,
+            min_profile_cov: 0.5,
             list_rules: false,
         }
     }
@@ -89,6 +91,7 @@ fn print_help() {
            --extra-rules <path>     Additional custom rule TSV merged with --rules\n\
            --max-evalue <float>     Max HMMER/PFAM E-value [default: 1e-5]\n\
            --min-score <float>      Min HMMER bitscore [default: 0.0]\n\
+           --min-profile-cov <flt>  Min HMMER domtblout profile coverage [default: 0.5]\n\
            --threads <int>          Worker threads [default: 1]\n\
            --outdir <dir>           Output directory [default: bgc_defense_out]\n\
            --list-rules             Print loaded rule catalog and exit\n\
@@ -204,6 +207,14 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                     .parse::<f64>()
                     .map_err(|_| "invalid --min-score value")?;
             }
+            "--min-profile-cov" | "--coverage-profile" => {
+                i += 1;
+                cfg.min_profile_cov = args
+                    .get(i)
+                    .ok_or("--min-profile-cov requires a float")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --min-profile-cov value")?;
+            }
             other => return Err(format!("unknown argument: {}", other)),
         }
         i += 1;
@@ -278,7 +289,13 @@ fn run(cfg: CliConfig) -> Result<(), String> {
 
     let mut hmm_hits = 0usize;
     for hmm in &cfg.hmms {
-        hmm_hits += load_hmmer_tblout(hmm, &mut dataset, cfg.max_evalue, cfg.min_score)
+        hmm_hits += load_hmmer_tblout(
+            hmm,
+            &mut dataset,
+            cfg.max_evalue,
+            cfg.min_score,
+            cfg.min_profile_cov,
+        )
             .map_err(|e| format!("failed to load HMMER '{}': {}", hmm.display(), e))?;
     }
     let mut pfam_hits = 0usize;
@@ -740,7 +757,11 @@ mod tests {
         run(cfg).expect("end-to-end run must succeed");
 
         let def_tsv = std::fs::read_to_string(outdir.join("defense_systems.tsv")).unwrap();
+        assert!(def_tsv.starts_with(
+            "sys_id\ttype\tsubtype\tactivity\tsys_beg\tsys_end\tprotein_in_syst\tgenes_count\tname_of_profiles_in_sys\n"
+        ));
         assert!(def_tsv.contains("Gabija"));
+        assert!(def_tsv.contains("\tG1,G2\t2\t"));
         let bgc_tsv = std::fs::read_to_string(outdir.join("bgc_regions.tsv")).unwrap();
         assert!(bgc_tsv.contains("ectoine"));
         let gbk = std::fs::read_to_string(outdir.join("bgc_regions.gbk")).unwrap();
@@ -854,7 +875,7 @@ mod tests {
         let mut ds = GenomeDataset::default();
         load_gff3(&gff_path, &mut ds).unwrap();
         ds.finalize(false, &FxHashSet::default());
-        let n_hmm = load_hmmer_tblout(&dom_path, &mut ds, 1e-5, 20.0).unwrap();
+        let n_hmm = load_hmmer_tblout(&dom_path, &mut ds, 1e-5, 20.0, 0.5).unwrap();
         let n_pf = load_pfam_tsv(&pfam_path, &mut ds, 1e-5).unwrap();
         assert_eq!(n_hmm, 2);
         assert_eq!(n_pf, 1);
@@ -865,5 +886,98 @@ mod tests {
         assert_eq!(res.defense_systems[0].subtype, "Thoeris");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_fab_operon_with_pfam_dbxrefs_excluded_from_t1pks() {
+        let rules = builtin_rules();
+        let fab_genes = vec![
+            make_gene(0, "ecoli", "fabH", 100, 1050, "fabH", "3-oxoacyl-[acyl-carrier-protein] synthase 3", &["PF08545", "PF08541"]),
+            make_gene(1, "ecoli", "fabD", 1100, 2030, "fabD", "Malonyl CoA-acyl carrier protein transacylase", &["PF00698"]),
+            make_gene(2, "ecoli", "fabG", 2050, 2790, "fabG", "3-oxoacyl-[acyl-carrier-protein] reductase", &["PF00106"]),
+            make_gene(3, "ecoli", "acpP", 2850, 3090, "acpP", "Acyl carrier protein", &["PF00550"]),
+            make_gene(4, "ecoli", "fabF", 3150, 4400, "fabF", "3-oxoacyl-[acyl-carrier-protein] synthase 2", &["PF00109", "PF02801"]),
+        ];
+        let ds_fab = dataset_from_genes("ecoli", 10_000, false, fab_genes);
+        let res_fab = scan_dataset(&ds_fab, &rules, false, false, true, 1);
+        assert_eq!(res_fab.bgc_regions.len(), 0, "E. coli fab operon with Pfam xrefs must not be called T1PKS, got {:?}", res_fab.bgc_regions);
+
+        // Positive control: genuine T1PKS genes with PF00109 + PF00698 still match T1PKS.
+        let pks_genes = vec![
+            make_gene(0, "strep", "pksA", 100, 3500, "pksA", "Type I polyketide synthase", &["PF00109", "PF02801"]),
+            make_gene(1, "strep", "pksB", 3600, 6200, "pksB", "Polyketide synthase acyltransferase", &["PF00698"]),
+        ];
+        let ds_pks = dataset_from_genes("strep", 15_000, false, pks_genes);
+        let res_pks = scan_dataset(&ds_pks, &rules, false, false, true, 1);
+        assert_eq!(res_pks.bgc_regions.len(), 1);
+        assert_eq!(res_pks.bgc_regions[0].products, vec!["T1PKS"]);
+    }
+
+    #[test]
+    fn test_hmmscan_indel_coverage_and_profile_cov_filter() {
+        let tmp = std::env::temp_dir().join(format!("bgc_def_hmmscan_cov_{}", process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let gff_path = tmp.join("g.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ##sequence-region c1 1 10000\n\
+             c1\tProdigal\tCDS\t100\t1200\t.\t+\t0\tID=G_PASS;product=hypothetical protein\n\
+             c1\tProdigal\tCDS\t1300\t2400\t.\t+\t0\tID=G_LOWCOV;product=hypothetical protein\n",
+        )
+        .unwrap();
+
+        // hmmscan layout: col0=profile (tlen=200), col3=gene (qlen=400).
+        // Indel case on G_PASS: hmm_from=1..120 (span 120 -> profile_cov = 0.60), ali_from=1..200 (span 200 -> seq_cov = 0.50).
+        // Low profile cov on G_LOWCOV: hmm_from=1..60 (span 60 -> profile_cov = 0.30 < 0.50 -> filtered out).
+        let dom_path = tmp.join("scan.domtblout");
+        std::fs::write(
+            &dom_path,
+            "# target accession tlen query accession qlen E-value score bias # of c-Evalue i-Evalue score bias hmm_from hmm_to ali_from ali_to env_from env_to acc desc\n\
+             Thoeris__ThsB PF01582.20 200 G_PASS - 400 1e-30 110.0 0.0 1 1 1e-30 1e-30 109.5 0.0 1 120 1 200 1 200 0.95 ThsB\n\
+             Thoeris__ThsA PF02146.18 200 G_LOWCOV - 400 1e-20 80.0 0.0 1 1 1e-20 1e-20 79.5 0.0 1 60 1 150 1 150 0.90 ThsA\n",
+        )
+        .unwrap();
+
+        let mut ds = GenomeDataset::default();
+        load_gff3(&gff_path, &mut ds).unwrap();
+        ds.finalize(false, &FxHashSet::default());
+        let n_hmm = load_hmmer_tblout(&dom_path, &mut ds, 1e-5, 0.0, 0.5).unwrap();
+        assert_eq!(n_hmm, 1, "low-coverage domain (<0.5 profile_cov) must be filtered out");
+
+        let g_pass = &ds.contigs[0].genes[0];
+        assert_eq!(g_pass.hmms.len(), 1);
+        assert!((g_pass.hmms[0].profile_cov - 0.60).abs() < 1e-6, "hmmscan profile_cov must use hmm_span/tlen");
+        assert!((g_pass.hmms[0].seq_cov - 0.50).abs() < 1e-6, "hmmscan seq_cov must use ali_span/qlen");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_circular_wrapped_and_linear_bgc_regions_merge() {
+        let rules = builtin_rules();
+        // Circular 100 kb contig:
+        // - NRPS spans the origin (Condensation at 98,500..99,800; AMP-binding at 200..1,600) -> wrapped region
+        // - Terpene sits linearly at 1,800..3,000 (within flanking overlap of the wrapped region's head)
+        let genes = vec![
+            make_gene(0, "circ1", "G_AMP", 200, 1600, "", "AMP-binding enzyme", &["PF00501"]),
+            make_gene(1, "circ1", "G_TERP", 1800, 3000, "crtB", "Phytoene synthase", &["PF00494"]),
+            make_gene(2, "circ1", "G_FILL1", 40_000, 41_000, "", "hypothetical protein", &[]),
+            make_gene(3, "circ1", "G_FILL2", 60_000, 61_000, "", "hypothetical protein", &[]),
+            make_gene(4, "circ1", "G_COND", 98_500, 99_800, "", "Condensation domain protein", &["PF00668"]),
+        ];
+        let ds = dataset_from_genes("circ1", 100_000, true, genes);
+        let res = scan_dataset(&ds, &rules, false, false, true, 1);
+        assert_eq!(
+            res.bgc_regions.len(),
+            1,
+            "overlapping wrapped NRPS and linear terpene must merge into 1 hybrid region, got {:?}",
+            res.bgc_regions
+        );
+        assert!(res.bgc_regions[0].is_hybrid);
+        assert!(res.bgc_regions[0].products.contains(&"NRPS".to_string()));
+        assert!(res.bgc_regions[0].products.contains(&"terpene".to_string()));
     }
 }
