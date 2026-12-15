@@ -79,6 +79,7 @@ mod tests {
     use crate::kegg_expr::{ComplexMode, KeggExpr, KoSet};
     use crate::minpath::{solve_minpath_for_kos, PathwayDef};
     use std::fs;
+    use std::io::Write;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -503,7 +504,7 @@ mod tests {
                   MAG_2\tK90502\n",
             )
             .unwrap();
-            w.flush().unwrap();
+            w.finish().unwrap();
         }
 
         fs::write(
@@ -515,6 +516,7 @@ mod tests {
 
         let cfg = modules::ModulesArgs {
             input: ko_gz.to_string_lossy().into_owned(),
+            input_format: modules::PairInputMode::MagKo,
             output: mod_out.to_string_lossy().into_owned(),
             long_out: None,
             decoder_out: Some(dec_out.to_string_lossy().into_owned()),
@@ -609,6 +611,7 @@ mod tests {
 
         let cfg = modules::ModulesArgs {
             input: dec_in.to_string_lossy().into_owned(),
+            input_format: modules::PairInputMode::Decoder,
             output: mod_out.to_string_lossy().into_owned(),
             long_out: None,
             decoder_out: Some(dec_out.to_string_lossy().into_owned()),
@@ -714,5 +717,140 @@ mod tests {
         let (rows_full, opt_full) = minpath::solve_minpath_for_kos_checked(&kos, &pws, 10_000);
         assert!(opt_full, "sufficient node budget must prove optimality");
         assert_eq!(rows_full.iter().filter(|r| r.minpath).count(), 2);
+    }
+
+    #[test]
+    fn test_headerless_pair_modes_preserve_direct_ids_and_group_decoder_duplicates() {
+        let dir = temp_dir("pair_modes");
+        let pairs = dir.join("pairs.tsv");
+        fs::write(&pairs, "MAG_1\tK90001\nMAG_2\tK90002\n").unwrap();
+
+        let direct = modules::load_mag_ko_sets_with_mode(
+            &pairs.to_string_lossy(),
+            modules::PairInputMode::MagKo,
+        )
+        .unwrap();
+        assert_eq!(direct.len(), 2, "direct mode preserves MAG_1 and MAG_2");
+        assert!(direct["MAG_1"].contains("K90001"));
+        assert!(!direct["MAG_1"].contains("K90002"));
+        assert!(direct["MAG_2"].contains("K90002"));
+        assert!(!direct["MAG_2"].contains("K90001"));
+
+        let multi = dir.join("multi.tsv");
+        fs::write(
+            &multi,
+            "Z_g1\tK90001\nZ_g1\tK90002\nZ_g2\tK90003\nZ_g2\tK90004\n",
+        )
+        .unwrap();
+        let decoder = modules::load_mag_ko_sets_with_mode(
+            &multi.to_string_lossy(),
+            modules::PairInputMode::Decoder,
+        )
+        .unwrap();
+        assert_eq!(decoder.len(), 1, "decoder mode groups repeated Z_g1/Z_g2 under Z");
+        for k in ["K90001", "K90002", "K90003", "K90004"] {
+            assert!(decoder["Z"].contains(k), "missing {k}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_per_mag_dir_respects_kofam_markers_and_ignores_gene_id_column() {
+        let dir = temp_dir("per_mag_schemas");
+        let detail_dir = dir.join("detaildir");
+        fs::create_dir_all(&detail_dir).unwrap();
+        fs::write(
+            detail_dir.join("X.tsv"),
+            "#\tgene name\tKO\tthrshld\tscore\tE-value\t\"KO definition\"\n\
+             #\t---------\t------\t-------\t------\t---------\t-------------\n\
+             \trowB\tK90001\t100.00\t50.0\t0.1\t\"unmarked\"\n\
+             *\trowC\tK90002\t100.00\t200.0\t1e-50\t\"starred\"\n",
+        )
+        .unwrap();
+
+        let loaded_detail = modules::load_mag_ko_sets(&detail_dir.to_string_lossy()).unwrap();
+        assert!(loaded_detail["X"].contains("K90002"));
+        assert!(
+            !loaded_detail["X"].contains("K90001"),
+            "unmarked KofamScan detail-tsv rows must be excluded"
+        );
+
+        let mapper_dir = dir.join("mapperdir");
+        fs::create_dir_all(&mapper_dir).unwrap();
+        fs::write(mapper_dir.join("MAG_1.tsv"), "K90111\tK90001\n").unwrap();
+        let loaded_mapper = modules::load_mag_ko_sets(&mapper_dir.to_string_lossy()).unwrap();
+        assert!(loaded_mapper["MAG_1"].contains("K90001"));
+        assert!(
+            !loaded_mapper["MAG_1"].contains("K90111"),
+            "left-hand gene ID column must not be counted as a KO"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_composite_module_chain_longer_than_16_converges() {
+        let mut mods = Vec::new();
+        for i in 1..=16 {
+            mods.push(modules::CompiledModule {
+                id: format!("M900{:02}", i),
+                name: format!("Step {i}"),
+                category: "Chain".to_string(),
+                expr: KeggExpr::parse(&format!("M900{:02}", i + 1)).unwrap(),
+            });
+        }
+        mods.push(modules::CompiledModule {
+            id: "M90017".to_string(),
+            name: "Leaf".to_string(),
+            category: "Chain".to_string(),
+            expr: KeggExpr::parse("K90001").unwrap(),
+        });
+
+        let kos = ko_set(&["K90001"]);
+        let evals = modules::evaluate_modules_with_composites(&mods, &kos, ComplexMode::Strict);
+        assert_eq!(evals.len(), 17);
+        for (idx, ev) in evals.iter().enumerate() {
+            assert!(
+                (ev.completeness - 1.0).abs() < 1e-9,
+                "module M900{:02} completeness should be 1.0, got {}",
+                idx + 1,
+                ev.completeness
+            );
+        }
+    }
+
+    #[test]
+    fn test_gzip_writer_finish_propagates_dev_full_error() {
+        let dev_full = std::path::Path::new("/dev/full");
+        if !dev_full.exists() {
+            return;
+        }
+        let mut gz = io::GzWriter::create(dev_full).unwrap();
+        gz.write_all(b"example").unwrap();
+        let err = gz.finish();
+        assert!(err.is_err(), "GzWriter::finish must surface /dev/full ENOSPC");
+
+        let dir = temp_dir("dev_full_modules");
+        let pairs = dir.join("pairs.tsv");
+        let defs = dir.join("defs.tsv");
+        let full_gz = dir.join("full.gz");
+        fs::write(&pairs, "MAG_1\tK90001\n").unwrap();
+        fs::write(&defs, "M90001\tK90001\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dev_full, &full_gz).unwrap();
+
+        let cfg = modules::ModulesArgs {
+            input: pairs.to_string_lossy().into_owned(),
+            output: full_gz.to_string_lossy().into_owned(),
+            definitions: Some(defs.to_string_lossy().into_owned()),
+            threads: 1,
+            ..Default::default()
+        };
+        assert!(
+            modules::run_modules(&cfg).is_err(),
+            "run_modules must fail when gzip sink is /dev/full"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

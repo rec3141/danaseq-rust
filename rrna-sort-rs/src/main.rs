@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use fastx::collect_fasta_paths;
+use fastx::{collect_fasta_paths, validate_no_io_collisions};
 use filter::{run_filter, FilterConfig};
 use index::{IndexBuildConfig, RrnaIndex};
 use scan::{run_scan, ScanConfig, ScanKingdom};
@@ -157,6 +157,9 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no FASTA files found in --ref path(s)".to_string());
     }
+    let ref_slices: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+    validate_no_io_collisions(&ref_slices, &[("--out", out_path.as_path())])
+        .map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();
     let idx = RrnaIndex::build(&paths, &cfg).map_err(|e| e.to_string())?;
@@ -268,6 +271,39 @@ fn cmd_filter(args: &[String]) -> Result<(), String> {
     }
 
     let idx_path = index_path.ok_or_else(|| "filter requires --index <INDEX.rrnaidx>".to_string())?;
+    let mut filter_outputs: Vec<(&str, &std::path::Path)> = Vec::new();
+    if let Some(ref p) = cfg.out_rrna {
+        filter_outputs.push(("--out-rrna", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_rrna_1 {
+        filter_outputs.push(("--out-rrna-1", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_rrna_2 {
+        filter_outputs.push(("--out-rrna-2", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other {
+        filter_outputs.push(("--out-other", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other_1 {
+        filter_outputs.push(("--out-other-1", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other_2 {
+        filter_outputs.push(("--out-other-2", p.as_path()));
+    }
+    if let Some(ref p) = cfg.hits_out {
+        filter_outputs.push(("--hits-out", p.as_path()));
+    }
+    if let Some(ref p) = cfg.stats_json {
+        filter_outputs.push(("--stats", p.as_path()));
+    }
+    if let Some(ref p) = cfg.counts_tsv {
+        filter_outputs.push(("--counts-tsv", p.as_path()));
+    }
+    if let Some(ref p) = cfg.tax_out {
+        filter_outputs.push(("--tax-out", p.as_path()));
+    }
+    validate_no_io_collisions(&[idx_path.as_path()], &filter_outputs)
+        .map_err(|e| e.to_string())?;
     let t_load = Instant::now();
     let idx = RrnaIndex::load(&idx_path).map_err(|e| e.to_string())?;
     let load_s = t_load.elapsed().as_secs_f64();

@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::fastx::{collect_fasta_paths, FastxReader};
+use crate::fastx::{collect_fasta_paths, validate_no_io_collisions, FastxReader};
 use crate::index::{unpack_posting, RrnaIndex};
 use crate::kmer::{for_each_contiguous_kmer, revcomp, BASE_TO_2BIT};
 use crate::motifs::{
@@ -1107,6 +1107,31 @@ pub fn run_scan(cfg: &ScanConfig) -> io::Result<ScanReport> {
             "no FASTA files provided to scan",
         ));
     }
+
+    let mut inputs_check: Vec<&Path> = fasta_paths.iter().map(|p| p.as_path()).collect();
+    if let Some(ref idx_p) = cfg.index_path {
+        inputs_check.push(idx_p.as_path());
+    }
+    let mut outputs_check: Vec<(&str, &Path)> = Vec::new();
+    if let Some(ref p) = cfg.outseq {
+        outputs_check.push(("--outseq", p.as_path()));
+    }
+    if let Some(ref p) = cfg.gff_out {
+        outputs_check.push(("--gff", p.as_path()));
+    }
+    if let Some(ref p) = cfg.summary_out {
+        outputs_check.push(("--summary", p.as_path()));
+    }
+    if let Some(ref p) = cfg.summary_json_out {
+        outputs_check.push(("--summary-json", p.as_path()));
+    }
+    if let Some(ref p) = cfg.genes_tsv {
+        outputs_check.push(("--genes-tsv", p.as_path()));
+    }
+    if let Some(ref p) = cfg.contigs_tsv {
+        outputs_check.push(("--contigs-tsv", p.as_path()));
+    }
+    validate_no_io_collisions(&inputs_check, &outputs_check)?;
 
     let index = match &cfg.index_path {
         Some(p) => Some(RrnaIndex::load(p)?),

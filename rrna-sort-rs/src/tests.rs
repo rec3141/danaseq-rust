@@ -803,3 +803,81 @@ fn test_filter_taxonomy_deterministic_with_tied_genera() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_scan_and_filter_reject_aliased_input_without_truncating() {
+    let dir = temp_dir("io_alias_guard");
+    let copy_fa = dir.join("copy.fa");
+    let summary_tsv = dir.join("ss.tsv");
+    let original = ">seq1\nACGTACGTACGTACGTACGT\n";
+    fs::write(&copy_fa, original).unwrap();
+
+    // Direct self-aliasing in scan (--outseq == input) must fail and preserve input.
+    let scan_err = run_scan(&ScanConfig {
+        inputs: vec![copy_fa.to_string_lossy().into_owned()],
+        outseq: Some(copy_fa.clone()),
+        summary_out: Some(summary_tsv.clone()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        scan_err.to_string().contains("aliases input"),
+        "unexpected scan error: {scan_err}"
+    );
+    assert_eq!(fs::read_to_string(&copy_fa).unwrap(), original);
+    assert!(!summary_tsv.exists());
+
+    // Hard link and symlink aliasing in filter must also fail and preserve input.
+    let hard_alias = dir.join("hard_copy.fa");
+    fs::hard_link(&copy_fa, &hard_alias).unwrap();
+    #[cfg(unix)]
+    let sym_alias = {
+        let p = dir.join("sym_copy.fa");
+        std::os::unix::fs::symlink(&copy_fa, &p).unwrap();
+        p
+    };
+
+    let ref_fa = dir.join("ref.fa");
+    fs::write(&ref_fa, ">r1 Bacteria\nACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+    let idx = RrnaIndex::build(&[ref_fa], &IndexBuildConfig::default()).unwrap();
+
+    for out_alias in [&copy_fa, &hard_alias] {
+        let filt_err = run_filter(
+            &idx,
+            &FilterConfig {
+                single: Some(copy_fa.clone()),
+                out_other: Some(out_alias.clone()),
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            filt_err.to_string().contains("aliases input"),
+            "unexpected filter error: {filt_err}"
+        );
+        assert_eq!(fs::read_to_string(&copy_fa).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    {
+        let sym_err = run_filter(
+            &idx,
+            &FilterConfig {
+                single: Some(copy_fa.clone()),
+                out_other: Some(sym_alias),
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            sym_err.to_string().contains("aliases input"),
+            "unexpected symlink filter error: {sym_err}"
+        );
+        assert_eq!(fs::read_to_string(&copy_fa).unwrap(), original);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

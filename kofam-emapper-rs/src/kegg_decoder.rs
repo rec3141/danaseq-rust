@@ -322,7 +322,11 @@ fn collect_genome_kos(
             )
         })?;
         let br = BufReader::with_capacity(256 * 1024, reader);
-        let mut header: Vec<String> = Vec::new();
+        let mut header_parsed = false;
+        let mut idx_bin: Option<usize> = None;
+        let mut idx_contig: Option<usize> = None;
+        let mut idx_gene: Option<usize> = None;
+        let mut idx_ko: Option<usize> = None;
         let mut tmp = Vec::new();
 
         for line_res in br.lines() {
@@ -332,16 +336,49 @@ fn collect_genome_kos(
                 continue;
             }
             let cols: Vec<&str> = trimmed.split('\t').collect();
-            if header.is_empty() {
-                header = cols.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+            if !header_parsed {
+                header_parsed = true;
+                let header: Vec<String> = cols
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect();
+                idx_bin = header.iter().position(|h| {
+                    h == "bin_id" || h == "mag_id" || h == "genome_id" || h == "mag" || h == "bin"
+                });
+                idx_contig = header
+                    .iter()
+                    .position(|h| h == "contig_id" || h == "contig" || h == "sequence_id");
+                idx_gene = header.iter().position(|h| {
+                    h == "protein_id"
+                        || h == "gene_id"
+                        || h == "gene"
+                        || h == "gene name"
+                        || h == "locus_tag"
+                        || h == "query"
+                });
+                idx_ko = header.iter().position(|h| {
+                    h == "ko" || h == "ko_ids" || h == "ko_id" || h == "kegg_ko"
+                });
+                if idx_ko.is_none() {
+                    return Err(format!(
+                        "--community-annotations '{}' header is missing a recognized KO column (expected KO, ko_ids, ko_id, or KEGG_ko)",
+                        comm_path.display()
+                    ));
+                }
+                if bins_map.is_some() && idx_contig.is_none() {
+                    return Err(format!(
+                        "--community-annotations '{}' header is missing a contig column required with --bins",
+                        comm_path.display()
+                    ));
+                }
+                if bins_map.is_none() && idx_bin.is_none() && !cfg.include_community {
+                    return Err(format!(
+                        "--community-annotations '{}' header is missing a bin/MAG column (expected bin_id, mag_id, genome_id, mag, or bin)",
+                        comm_path.display()
+                    ));
+                }
                 continue;
             }
-            let idx_bin = header.iter().position(|h| h == "bin_id" || h == "mag" || h == "bin");
-            let idx_contig = header.iter().position(|h| h == "contig_id" || h == "contig");
-            let idx_gene = header
-                .iter()
-                .position(|h| h == "protein_id" || h == "gene_id" || h == "gene");
-            let idx_ko = header.iter().position(|h| h == "ko" || h == "kegg_ko");
 
             let Some(k_i) = idx_ko else { continue };
             let Some(&ko_raw) = cols.get(k_i) else { continue };
@@ -405,6 +442,7 @@ fn collect_genome_kos(
             let br = BufReader::new(reader);
             let mut idx_ko: Option<usize> = None;
             let mut idx_gene: Option<usize> = None;
+            let mut is_kofam_detail_tsv = false;
             let mut header_checked = false;
             let mut had_non_empty = false;
             let mut mag_ko_count = 0usize;
@@ -422,13 +460,37 @@ fn collect_genome_kos(
                         .split('\t')
                         .map(|s| s.trim().to_ascii_lowercase())
                         .collect();
+                    if trimmed.starts_with('#') && hdr_cols.len() == 1 {
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.contains("gene name")
+                            && lower.contains("thrshld")
+                            && lower.contains("score")
+                            && lower.contains("e-value")
+                        {
+                            return Err(format!(
+                                "unsupported space-aligned KofamScan 'detail' format in '{}'; use 'detail-tsv' or 'mapper' format",
+                                p.display()
+                            ));
+                        }
+                    }
+                    is_kofam_detail_tsv = trimmed.starts_with('#')
+                        && hdr_cols.len() >= 5
+                        && hdr_cols.iter().any(|h| h == "ko")
+                        && hdr_cols.iter().any(|h| h == "thrshld")
+                        && hdr_cols.iter().any(|h| h == "score")
+                        && hdr_cols.iter().any(|h| h == "e-value");
                     idx_ko = hdr_cols
                         .iter()
                         .position(|h| h == "ko" || h == "kegg_ko" || h == "ko_id" || h == "ko_ids");
                     idx_gene = hdr_cols.iter().position(|h| {
-                        h == "query" || h == "protein_id" || h == "gene_id" || h == "gene"
+                        h == "query"
+                            || h == "protein_id"
+                            || h == "gene_id"
+                            || h == "gene"
+                            || h == "gene name"
+                            || h == "locus_tag"
                     });
-                    if idx_ko.is_some() || trimmed.starts_with('#') {
+                    if is_kofam_detail_tsv || idx_ko.is_some() || trimmed.starts_with('#') {
                         continue;
                     }
                 }
@@ -437,22 +499,55 @@ fn collect_genome_kos(
                 }
                 let cols: Vec<&str> = trimmed.split('\t').collect();
                 tmp.clear();
-                let gene_id = if let Some(ki) = idx_ko {
+                let gene_id = if is_kofam_detail_tsv {
+                    if cols.len() < 3 || cols[0].trim() != "*" {
+                        continue;
+                    }
+                    extract_kos(cols[2], &mut tmp);
+                    let g = cols[1].trim();
+                    if g.is_empty() {
+                        "gene"
+                    } else {
+                        g
+                    }
+                } else if let Some(ki) = idx_ko {
                     let Some(&ko_raw) = cols.get(ki) else { continue };
                     extract_kos(ko_raw, &mut tmp);
-                    idx_gene
+                    let g = idx_gene
                         .and_then(|i| cols.get(i).copied())
                         .unwrap_or("gene")
-                        .trim()
-                } else {
-                    // Headerless TSV (`gene\tKO...`) or plain 1-column KO list.
-                    for c in &cols {
-                        extract_kos(c, &mut tmp);
-                    }
-                    if cols.len() >= 2 {
-                        cols[0].trim()
-                    } else {
+                        .trim();
+                    if g.is_empty() {
                         "gene"
+                    } else {
+                        g
+                    }
+                } else if cols.len() == 1 {
+                    extract_kos(cols[0], &mut tmp);
+                    "gene"
+                } else {
+                    let c0 = cols[0].trim();
+                    if cols.len() >= 6 && (c0 == "*" || c0.is_empty()) {
+                        if c0 != "*" {
+                            continue;
+                        }
+                        extract_kos(cols[2], &mut tmp);
+                        let g = cols[1].trim();
+                        if g.is_empty() {
+                            "gene"
+                        } else {
+                            g
+                        }
+                    } else {
+                        // Headerless multi-column TSV (`gene\tKO[\tKO2...]`): column 0 is the gene ID.
+                        for c in &cols[1..] {
+                            extract_kos(c, &mut tmp);
+                        }
+                        if c0.is_empty() {
+                            "gene"
+                        } else {
+                            c0
+                        }
                     }
                 };
                 for ko in tmp.drain(..) {
@@ -1049,6 +1144,35 @@ pub fn execute_kegg_decoder(cfg: &DecoderConfig) -> Result<DecoderStats, String>
     let (genome_kos, raw_entries) = collect_genome_kos(cfg)?;
 
     if let Some(ref dec_in_path) = cfg.write_decoder_input {
+        let mut sanitized_origins: BTreeMap<String, String> = BTreeMap::new();
+        for genome in genome_kos.keys() {
+            let safe_genome = genome.replace('_', "-");
+            if let Some(prev) = sanitized_origins.insert(safe_genome.clone(), genome.clone()) {
+                if prev != *genome {
+                    return Err(format!(
+                        "cannot write --write-decoder-input '{}': distinct genome IDs '{}' and '{}' collide as '{}' after '_' -> '-' sanitization",
+                        dec_in_path.display(),
+                        prev,
+                        genome,
+                        safe_genome
+                    ));
+                }
+            }
+        }
+        for (genome, _, _) in &raw_entries {
+            let safe_genome = genome.replace('_', "-");
+            if let Some(prev) = sanitized_origins.get(&safe_genome) {
+                if prev != genome {
+                    return Err(format!(
+                        "cannot write --write-decoder-input '{}': distinct genome IDs '{}' and '{}' collide as '{}' after '_' -> '-' sanitization",
+                        dec_in_path.display(),
+                        prev,
+                        genome,
+                        safe_genome
+                    ));
+                }
+            }
+        }
         let mut w = BufWriter::new(
             File::create(dec_in_path)
                 .map_err(|e| format!("failed creating '{}': {}", dec_in_path.display(), e))?,

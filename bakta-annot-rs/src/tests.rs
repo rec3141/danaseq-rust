@@ -677,3 +677,39 @@ fn test_type_ii_trna_ser_and_permuted_tmrna_and_degenerate_crispr_trailer() {
     assert_eq!(arrays.len(), 1);
     assert_eq!(arrays[0].num_repeats, 5, "degenerate trailer repeat should be included");
 }
+
+#[test]
+fn test_read_fasta_rejects_duplicate_and_empty_contig_ids() {
+    let dup_fa = ">repeat\nA\n>repeat description\nAC\n";
+    let err = read_fasta(Cursor::new(dup_fa.as_bytes())).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("duplicate contig identifier"),
+        "unexpected error: {err}"
+    );
+
+    let empty_fa = ">   \nACGT\n";
+    let err_empty = read_fasta(Cursor::new(empty_fa.as_bytes())).unwrap_err();
+    assert_eq!(err_empty.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err_empty.to_string().contains("empty contig identifier"),
+        "unexpected error: {err_empty}"
+    );
+}
+
+#[test]
+fn test_write_gbff_handles_multibyte_utf8_contig_id_without_panicking() {
+    let utf8_id_16 = "123456789012345é";
+    let utf8_id_64 = format!("{}é", "a".repeat(63));
+    let fasta = format!(">{utf8_id_16}\nACGT\n>{utf8_id_64}\nTGCA\n");
+    let contigs = read_fasta(Cursor::new(fasta.as_bytes())).unwrap();
+    let mut cfg = AnnotateConfig::default();
+    cfg.threads = 1;
+    let res = annotate_contigs(&contigs, &cfg, None, None);
+
+    let mut gbff = Vec::new();
+    crate::output::write_gbff(&mut gbff, &contigs, &res.features).unwrap();
+    let text = String::from_utf8(gbff).unwrap();
+    assert!(text.contains("LOCUS       123456789012345 "));
+    assert!(text.contains(&format!("ACCESSION   {}", "a".repeat(63))));
+}

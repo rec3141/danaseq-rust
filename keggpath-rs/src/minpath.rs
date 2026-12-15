@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::io::{open_reader, open_writer, trim_line_end};
 use crate::kegg_expr::KoSet;
-use crate::modules::load_mag_ko_sets;
+use crate::modules::{load_mag_ko_sets_with_mode, parse_pair_input_mode, PairInputMode};
 
 /// Environment variable checked when `--pathway-map` is not passed.
 pub const ENV_KEGG_PATHWAYS_PATH: &str = "KEGG_PATHWAYS_PATH";
@@ -17,6 +17,7 @@ pub const ENV_KEGG_PATHWAYS_PATH: &str = "KEGG_PATHWAYS_PATH";
 #[derive(Debug, Clone)]
 pub struct MinPathArgs {
     pub input: String,
+    pub input_format: PairInputMode,
     pub output: String,
     pub details: Option<String>,
     pub pathway_map: Option<String>,
@@ -28,6 +29,7 @@ impl Default for MinPathArgs {
     fn default() -> Self {
         Self {
             input: String::new(),
+            input_format: PairInputMode::MagKo,
             output: "minpath_pathways.tsv".to_string(),
             details: None,
             pathway_map: None,
@@ -64,6 +66,14 @@ pub fn parse_minpath_args(args: &[String]) -> Result<MinPathArgs, String> {
             "--input" | "-i" => {
                 i += 1;
                 cfg.input = require_arg(args, i, "--input")?;
+            }
+            "--input-format" => {
+                i += 1;
+                let s = require_arg(args, i, "--input-format")?;
+                cfg.input_format = parse_pair_input_mode(&s)?;
+            }
+            "--decoder-input" => {
+                cfg.input_format = PairInputMode::Decoder;
             }
             "--output" | "-o" => {
                 i += 1;
@@ -118,6 +128,8 @@ pub fn print_minpath_help() {
          \n\
          Options:\n\
            --input <PATH>          Directory of per-MAG TSVs, community TSV, or mag\\tKO TSV\n\
+           --input-format <MODE>   Headerless 2-column mode: mag-ko (default) or decoder (<mag>_<protein>)\n\
+           --decoder-input         Shorthand for --input-format decoder\n\
            --output <FILE>         Output summary TSV (default: minpath_pathways.tsv)\n\
            --details <DIR>         Optional directory for per-MAG MinPath report files\n\
            --pathway-map <FILE>    User-supplied TSV (pathway_id\\tko_id[\\tpathway_name];\n\
@@ -284,7 +296,8 @@ pub fn solve_minpath_for_kos_checked(
     (results, !truncated)
 }
 
-/// Solves MinPath for a single KO set, discarding the optimality flag for callers that only need rows.
+/// Solves MinPath for a single KO set, discarding the optimality flag for test callers.
+#[cfg(test)]
 pub fn solve_minpath_for_kos(
     kos: &KoSet,
     pathways: &[PathwayDef],
@@ -814,7 +827,7 @@ fn greedy_cover(nf: usize, pw_fams: &[Vec<usize>], comp: &[f64]) -> (Vec<usize>,
 
 /// Runs the `minpath` subcommand across all MAGs.
 pub fn run_minpath(cfg: &MinPathArgs) -> Result<(usize, usize, usize), String> {
-    let mag_kos = load_mag_ko_sets(&cfg.input)?;
+    let mag_kos = load_mag_ko_sets_with_mode(&cfg.input, cfg.input_format)?;
     let pathways = load_pathway_graph(cfg.pathway_map.as_deref())?;
     eprintln!(
         "[INFO] Running MinPath on {} MAGs against {} KEGG pathways",
@@ -912,7 +925,7 @@ pub fn run_minpath(cfg: &MinPathArgs) -> Result<(usize, usize, usize), String> {
             .map_err(|e| format!("Write error: {e}"))?;
         }
     }
-    out.flush().map_err(|e| format!("Flush error: {e}"))?;
+    out.finish().map_err(|e| format!("Finalize error: {e}"))?;
 
     eprintln!(
         "[INFO] MinPath complete: {} parsimonious / {} naive pathway calls across {} MAGs",

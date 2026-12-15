@@ -1,5 +1,6 @@
 //! Fast FASTA reader, 2-bit nucleotide encoding, and assembly summary statistics.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read};
 
 /// Encoded nucleotide values: A=0, C=1, G=2, T=3, N/ambiguous=4.
@@ -120,6 +121,7 @@ pub fn read_fasta<R: Read>(reader: R) -> io::Result<Vec<Contig>> {
     let mut cur_seq: Vec<u8> = Vec::new();
     let mut cur_gc: usize = 0;
     let mut cur_acgt: usize = 0;
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
     loop {
         line.clear();
@@ -151,6 +153,18 @@ pub fn read_fasta<R: Read>(reader: R) -> io::Result<Vec<Contig>> {
             let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
             let id = parts.next().unwrap_or("").to_string();
             let desc = parts.next().unwrap_or("").trim().to_string();
+            if id.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("empty contig identifier at FASTA record {}", contigs.len() + 1),
+                ));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate contig identifier '{}' in FASTA input", id),
+                ));
+            }
             cur_id = Some(id);
             cur_desc = desc;
         } else if cur_id.is_some() {

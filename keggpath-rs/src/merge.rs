@@ -424,7 +424,7 @@ pub fn run_merge(cfg: &MergeArgs) -> Result<usize, String> {
         }
     }
 
-    out.flush().map_err(|e| format!("Flush error: {e}"))?;
+    out.finish().map_err(|e| format!("Finalize error: {e}"))?;
     eprintln!("[INFO] Wrote {total} merged annotations to {}", cfg.output);
     Ok(total)
 }

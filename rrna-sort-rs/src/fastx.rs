@@ -245,3 +245,82 @@ fn is_fasta_filename(p: &Path) -> bool {
         || s.ends_with(".fasta.gz")
         || s.ends_with(".fna.gz")
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathIdentity {
+    #[cfg(unix)]
+    FileInode(u64, u64),
+    Canonical(std::path::PathBuf),
+}
+
+fn resolve_path_identity(p: &Path) -> Option<PathIdentity> {
+    if let Ok(meta) = std::fs::metadata(p) {
+        if !meta.file_type().is_file() {
+            // Non-regular targets (e.g. /dev/null) do not alias regular files.
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return Some(PathIdentity::FileInode(meta.dev(), meta.ino()));
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return Some(PathIdentity::Canonical(canon));
+    }
+    // Resolve existing parent directory plus final file name for outputs not yet created.
+    let file_name = p.file_name()?;
+    let parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
+    let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Some(PathIdentity::Canonical(canon_parent.join(file_name)))
+}
+
+/// Rejects any output path that aliases an input file (by path, symlink, or hard link)
+/// or collides with another planned regular output path.
+pub fn validate_no_io_collisions(
+    inputs: &[&Path],
+    outputs: &[(&str, &Path)],
+) -> io::Result<()> {
+    let mut input_ids: Vec<(&Path, PathIdentity)> = Vec::with_capacity(inputs.len());
+    for &inp in inputs {
+        if let Some(id) = resolve_path_identity(inp) {
+            input_ids.push((inp, id));
+        }
+    }
+
+    let mut seen_outputs: Vec<(&str, &Path, PathIdentity)> = Vec::with_capacity(outputs.len());
+    for &(label, out) in outputs {
+        let Some(out_id) = resolve_path_identity(out) else {
+            continue;
+        };
+        for (inp, inp_id) in &input_ids {
+            if &out_id == inp_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output {label} ('{}') aliases input file '{}' (refusing to overwrite input)",
+                        out.display(),
+                        inp.display()
+                    ),
+                ));
+            }
+        }
+        for (prev_label, prev_out, prev_id) in &seen_outputs {
+            if &out_id == prev_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output {label} ('{}') collides with output {prev_label} ('{}')",
+                        out.display(),
+                        prev_out.display()
+                    ),
+                ));
+            }
+        }
+        seen_outputs.push((label, out, out_id));
+    }
+    Ok(())
+}

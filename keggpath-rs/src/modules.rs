@@ -10,9 +10,20 @@ use crate::io::{for_each_ko, open_reader, open_writer, trim_line_end};
 use crate::kegg_db::DECODER_FUNCTIONS;
 use crate::kegg_expr::{ComplexMode, KeggExpr, KoSet, ModuleEval};
 
+/// Controls how headerless 2-column `<id>\t<KO>` inputs map left-column IDs to MAGs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairInputMode {
+    /// Preserve the left-column identifier verbatim as the MAG ID (default).
+    #[default]
+    MagKo,
+    /// Interpret the left column as KEGG-Decoder `<mag>_<protein>` and group by `<mag>`.
+    Decoder,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModulesArgs {
     pub input: String,
+    pub input_format: PairInputMode,
     pub output: String,
     pub long_out: Option<String>,
     pub decoder_out: Option<String>,
@@ -26,6 +37,7 @@ impl Default for ModulesArgs {
     fn default() -> Self {
         Self {
             input: String::new(),
+            input_format: PairInputMode::MagKo,
             output: "kegg_modules.tsv".to_string(),
             long_out: None,
             decoder_out: None,
@@ -53,6 +65,14 @@ pub fn parse_modules_args(args: &[String]) -> Result<ModulesArgs, String> {
             "--input" | "-i" => {
                 i += 1;
                 cfg.input = require_arg(args, i, "--input")?;
+            }
+            "--input-format" => {
+                i += 1;
+                let s = require_arg(args, i, "--input-format")?;
+                cfg.input_format = parse_pair_input_mode(&s)?;
+            }
+            "--decoder-input" => {
+                cfg.input_format = PairInputMode::Decoder;
             }
             "--output" | "-o" => {
                 i += 1;
@@ -119,6 +139,8 @@ pub fn print_modules_help() {
          \n\
          Options:\n\
            --input <PATH>             Directory of per-MAG TSVs, community TSV, or bin_id\\tKO TSV\n\
+           --input-format <MODE>      Headerless 2-column mode: mag-ko (default) or decoder (<mag>_<protein>)\n\
+           --decoder-input            Shorthand for --input-format decoder\n\
            --output <FILE>            Output KEGG module completeness matrix (default: kegg_modules.tsv)\n\
            --long-out <FILE>          Optional long-form table (mag, module, steps_present, total_steps, completeness)\n\
            --decoder-out <FILE>       Optional KEGG-Decoder matrix TSV (e.g. kegg_decoder_matrix.tsv)\n\
@@ -138,9 +160,28 @@ fn require_arg(args: &[String], idx: usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("Missing value for {flag}"))
 }
 
+pub fn parse_pair_input_mode(s: &str) -> Result<PairInputMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "mag-ko" | "mag_ko" | "direct" => Ok(PairInputMode::MagKo),
+        "decoder" | "kegg-decoder" | "kegg_decoder" => Ok(PairInputMode::Decoder),
+        other => Err(format!(
+            "Unknown --input-format '{other}' (expected 'mag-ko' or 'decoder')"
+        )),
+    }
+}
+
 /// Loads per-MAG KO sets from a directory of per-MAG TSVs, a community TSV with `bin_id`,
-/// or a two-column `mag_id\tKO` file.
+/// or a two-column `<mag_id>\t<KO>` file (preserving direct IDs by default).
+#[cfg(test)]
 pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, String> {
+    load_mag_ko_sets_with_mode(input_path, PairInputMode::MagKo)
+}
+
+/// Loads per-MAG KO sets using an explicit headerless 2-column interpretation mode.
+pub fn load_mag_ko_sets_with_mode(
+    input_path: &str,
+    pair_mode: PairInputMode,
+) -> Result<BTreeMap<String, KoSet>, String> {
     let p = Path::new(input_path);
     let mut mag_kos: BTreeMap<String, KoSet> = BTreeMap::new();
 
@@ -236,24 +277,30 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
                 }
             }
         } else {
-            // Headerless 2-column format: `<mag_id>\t<KO>` or KEGG-Decoder `<mag>_<protein>\t<KO>`.
-            let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
-            let mut push_pair = |l: &str| {
+            // Headerless 2-column format: direct `<mag_id>\t<KO>` (default) or explicit
+            // KEGG-Decoder `<mag>_<protein>\t<KO>` when `PairInputMode::Decoder` is selected.
+            let mut process_pair = |l: &str| {
                 if l.is_empty() || l.starts_with('#') {
                     return;
                 }
                 if let Some((left, right)) = l.split_once('\t') {
                     let id = left.trim();
                     if !id.is_empty() {
-                        let mut kos_row = Vec::new();
-                        for_each_ko(right, |k| kos_row.push(k.to_owned()));
-                        if !kos_row.is_empty() {
-                            pairs.push((id.to_owned(), kos_row));
+                        let mag = match pair_mode {
+                            PairInputMode::MagKo => id,
+                            PairInputMode::Decoder => {
+                                id.split_once('_').map(|(p, _)| p).unwrap_or(id)
+                            }
+                        };
+                        if !mag.is_empty() {
+                            for_each_ko(right, |k| {
+                                mag_kos.entry(mag.to_owned()).or_default().insert(k);
+                            });
                         }
                     }
                 }
             };
-            push_pair(&first_line);
+            process_pair(&first_line);
             loop {
                 line.clear();
                 let n = reader
@@ -263,20 +310,7 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
                     break;
                 }
                 trim_line_end(&mut line);
-                push_pair(&line);
-            }
-
-            let use_decoder_prefix = detect_mag_protein_ids(&pairs);
-            for (left, kos_row) in pairs {
-                let mag = if use_decoder_prefix {
-                    left.split_once('_').map(|(p, _)| p).unwrap_or(left.as_str())
-                } else {
-                    left.as_str()
-                };
-                let entry = mag_kos.entry(mag.to_owned()).or_default();
-                for k in kos_row {
-                    entry.insert(&k);
-                }
+                process_pair(&line);
             }
         }
     }
@@ -284,53 +318,29 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
     Ok(mag_kos)
 }
 
-/// Returns true when headerless 2-column left IDs follow KEGG-Decoder `<mag>_<protein>`
-/// syntax rather than direct `<mag_id>` keys.
-fn detect_mag_protein_ids(pairs: &[(String, Vec<String>)]) -> bool {
-    if pairs.is_empty() {
+/// Returns true when a `#`-prefixed TSV header matches KofamScan `detail-tsv` layout.
+fn is_kofam_detail_tsv_header(first_line: &str, cols: &[&str]) -> bool {
+    if !first_line.starts_with('#') || cols.len() < 5 {
         return false;
     }
-    if !pairs.iter().all(|(id, _)| id.contains('_')) {
-        return false;
-    }
-    let mut left_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut prefix_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut has_multi_underscore = false;
-    let mut has_protein_suffix = false;
-
-    for (id, _) in pairs {
-        *left_counts.entry(id.as_str()).or_insert(0) += 1;
-        if let Some((pref, rest)) = id.split_once('_') {
-            prefix_set.insert(pref);
-            if rest.contains('_') {
-                has_multi_underscore = true;
-            }
-            if looks_like_protein_suffix(rest) {
-                has_protein_suffix = true;
-            }
-        }
-    }
-
-    let unique_lefts = left_counts.len();
-    let max_count = left_counts.values().copied().max().unwrap_or(0);
-    // Repeated identical left-hand IDs (e.g. `MAG_1` across many KO rows) indicate `<mag_id>\tKO`.
-    if max_count >= 2 && unique_lefts * 2 <= pairs.len() {
-        return false;
-    }
-    prefix_set.len() < unique_lefts || has_multi_underscore || has_protein_suffix
+    let norm: Vec<String> = cols.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+    let has_kofam_metrics = norm.iter().any(|c| c == "thrshld")
+        && norm.iter().any(|c| c == "score")
+        && norm.iter().any(|c| c == "e-value");
+    let has_ko = norm.iter().any(|c| c == "ko");
+    has_kofam_metrics && has_ko
 }
 
-fn looks_like_protein_suffix(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    for pref in ["gene", "prot", "cds", "orf", "peg", "g", "p"] {
-        if let Some(tail) = lower.strip_prefix(pref) {
-            let tail = tail.trim_start_matches(['_', '-', '.']);
-            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-                return true;
-            }
-        }
+/// Returns true when a `#`-prefixed single-column header matches space-aligned KofamScan `detail`.
+fn is_kofam_space_detail_header(first_line: &str, cols: &[&str]) -> bool {
+    if !first_line.starts_with('#') || cols.len() != 1 {
+        return false;
     }
-    false
+    let lower = first_line.to_ascii_lowercase();
+    lower.contains("gene name")
+        && lower.contains("thrshld")
+        && lower.contains("score")
+        && lower.contains("e-value")
 }
 
 fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
@@ -353,6 +363,14 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
 
     let header_cand = first_line.strip_prefix('#').unwrap_or(&first_line);
     let cols: Vec<&str> = header_cand.split('\t').collect();
+    if is_kofam_space_detail_header(&first_line, &cols) {
+        return Err(format!(
+            "Unsupported space-aligned KofamScan 'detail' format in {}; use 'detail-tsv' or 'mapper' format",
+            path.display()
+        ));
+    }
+
+    let is_kofam_detail_tsv = is_kofam_detail_tsv_header(&first_line, &cols);
     let idx_ko = cols.iter().position(|&c| {
         let t = c.trim();
         t.eq_ignore_ascii_case("KO")
@@ -365,7 +383,25 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
     let mut kos = KoSet::new();
     let mut line = String::with_capacity(256);
 
-    if let Some(ik) = idx_ko {
+    if is_kofam_detail_tsv {
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Read error in {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            trim_line_end(&mut line);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let row: Vec<&str> = line.split('\t').collect();
+            if row.len() >= 3 && row[0].trim() == "*" {
+                for_each_ko(row[2], |k| kos.insert(k));
+            }
+        }
+    } else if let Some(ik) = idx_ko {
         loop {
             line.clear();
             let n = reader
@@ -385,10 +421,29 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
             }
         }
     } else {
-        // Fallback: scan plain KO list or headerless multi-column TSV (e.g. `gene_id\tK01647`).
-        if !first_line.starts_with('#') {
-            for_each_ko(&first_line, |k| kos.insert(k));
-        }
+        // Headerless per-MAG input: 1-column KO list, headerless KofamScan detail-tsv, or
+        // `gene_id\tKO[\tKO2...]` where column 0 is always the gene identifier.
+        let mut parse_headerless = |l: &str| {
+            if l.is_empty() || l.starts_with('#') {
+                return;
+            }
+            let row: Vec<&str> = l.split('\t').collect();
+            if row.len() == 1 {
+                for_each_ko(row[0], |k| kos.insert(k));
+            } else {
+                let c0 = row[0].trim();
+                if row.len() >= 6 && (c0 == "*" || c0.is_empty()) {
+                    if c0 == "*" {
+                        for_each_ko(row[2], |k| kos.insert(k));
+                    }
+                } else {
+                    for c in &row[1..] {
+                        for_each_ko(c, |k| kos.insert(k));
+                    }
+                }
+            }
+        };
+        parse_headerless(&first_line);
         loop {
             line.clear();
             let n = reader
@@ -398,10 +453,7 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
                 break;
             }
             trim_line_end(&mut line);
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            for_each_ko(&line, |k| kos.insert(k));
+            parse_headerless(&line);
         }
     }
 
@@ -736,7 +788,7 @@ fn parse_kegg_flat_modules(lines: &[String]) -> Result<Vec<CompiledModule>, Stri
 
 /// Evaluates all modules (and optional KEGG-Decoder panel) across all MAGs.
 pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
-    let mag_kos = load_mag_ko_sets(&cfg.input)?;
+    let mag_kos = load_mag_ko_sets_with_mode(&cfg.input, cfg.input_format)?;
     let modules = load_module_definitions(cfg.definitions.as_deref(), cfg.compat_danaseq)?;
     eprintln!(
         "[INFO] Loaded {} MAGs and {} KEGG module definitions",
@@ -771,7 +823,7 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
             }
             writeln!(out).map_err(|e| format!("Write error: {e}"))?;
         }
-        out.flush().map_err(|e| format!("Flush error: {e}"))?;
+        out.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     // Optional long-form table with step counts and completion status.
@@ -808,7 +860,7 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
                 .map_err(|e| format!("Write error: {e}"))?;
             }
         }
-        out.flush().map_err(|e| format!("Flush error: {e}"))?;
+        out.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     // Optional KEGG-Decoder biogeochemical function matrix.
@@ -843,7 +895,7 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
             }
             writeln!(out).map_err(|e| format!("Write error: {e}"))?;
         }
-        out.flush().map_err(|e| format!("Flush error: {e}"))?;
+        out.finish().map_err(|e| format!("Finalize error: {e}"))?;
         eprintln!(
             "[INFO] Wrote KEGG-Decoder matrix ({n_mags} MAGs x {} functions) to {dec_path}",
             decoder_compiled.len()
@@ -858,8 +910,7 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
 }
 
 /// Evaluates all modules against `kos`, iteratively inserting any completed module ID
-/// (e.g. `M00161`) into the evaluation set so composite modules defined in terms of other
-/// modules evaluate accurately without infinite recursion on cycles.
+/// (e.g. `M00161`) into the evaluation set until a pass completes with no new insertions.
 pub fn evaluate_modules_with_composites(
     modules: &[CompiledModule],
     kos: &KoSet,
@@ -867,9 +918,10 @@ pub fn evaluate_modules_with_composites(
 ) -> Vec<ModuleEval> {
     let mut eval_kos = kos.clone();
     let mut evals: Vec<ModuleEval> = Vec::with_capacity(modules.len());
-    let max_passes = modules.len().clamp(1, 16);
 
-    for _pass in 0..max_passes {
+    // Monotone set growth inserts at most `modules.len()` distinct module IDs, so
+    // `modules.len() + 1` passes always reach a fixed point even on deep reverse-ordered chains.
+    for _pass in 0..=modules.len() {
         evals.clear();
         let mut added_any = false;
         for m in modules {

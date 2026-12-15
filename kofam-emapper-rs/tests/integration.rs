@@ -955,3 +955,174 @@ fn test_kofam_external_hmmsearch_dir_hal_and_hmm_parity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_kofam_significant_only_agrees_with_default_mapper_on_duplicate_pair() {
+    let dir = tmp_dir("kofam_sig_only_parity");
+    let ko_list = dir.join("ko_list");
+    let tblout = dir.join("hits.tbl");
+    let out_default = dir.join("default.tsv");
+    let out_sig_only = dir.join("sig_only.tsv");
+
+    fs::write(
+        &ko_list,
+        "knum\tthreshold\tscore_type\tprofile_type\tF-measure\tnseq\tnseq_used\talen\tmlen\teff_nseq\tre_pos\tdefinition\n\
+         K90001\t1.00\tfull\tall\t0.99\t10\t10\t100\t100\t2.0\t0.5\tsynthetic test KO\n",
+    )
+    .unwrap();
+    // Same (rowA, K90001) pair with one high-score failing E-value and one passing row.
+    fs::write(
+        &tblout,
+        "rowA - K90001 - 1.0 20.0 0.0 1.0 20.0 0.0 1.0 1 0 0 1 1 1 1 desc\n\
+         rowA - K90001 - 0.01 5.0 0.0 0.01 5.0 0.0 1.0 1 0 0 1 1 1 1 desc\n",
+    )
+    .unwrap();
+
+    let stats_default = execute_kofam(&KofamConfig {
+        ko_list: ko_list.clone(),
+        tblout: Some(tblout.clone()),
+        output: Some(out_default.clone()),
+        format: KofamFormat::Mapper,
+        max_evalue: Some(0.1),
+        significant_only: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let stats_sig_only = execute_kofam(&KofamConfig {
+        ko_list,
+        tblout: Some(tblout),
+        output: Some(out_sig_only.clone()),
+        format: KofamFormat::Mapper,
+        max_evalue: Some(0.1),
+        significant_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(stats_default.significant_hits, 1);
+    assert_eq!(stats_sig_only.significant_hits, 1);
+    assert_eq!(
+        fs::read_to_string(&out_default).unwrap(),
+        "rowA\tK90001\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&out_sig_only).unwrap(),
+        "rowA\tK90001\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kegg_decoder_per_mag_dir_respects_kofam_markers_and_headerless_gene_col() {
+    let dir = tmp_dir("decoder_per_mag_schemas");
+    let detail_dir = dir.join("detaildir");
+    fs::create_dir_all(&detail_dir).unwrap();
+    fs::write(
+        detail_dir.join("X.tsv"),
+        "#\tgene name\tKO\tthrshld\tscore\tE-value\t\"KO definition\"\n\
+         #\t---------\t------\t-------\t------\t---------\t-------------\n\
+         \trowB\tK90001\t100.00\t50.0\t0.1\t\"unmarked\"\n\
+         *\trowC\tK90002\t100.00\t200.0\t1e-50\t\"starred\"\n",
+    )
+    .unwrap();
+
+    let via_dir = dir.join("via_dir.tsv");
+    let mat_out = dir.join("mat.tsv");
+    let stats = execute_kegg_decoder(&DecoderConfig {
+        per_mag_dir: Some(detail_dir),
+        output: Some(mat_out),
+        write_decoder_input: Some(via_dir.clone()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(stats.total_ko_assignments, 1);
+    let exported = fs::read_to_string(&via_dir).unwrap();
+    assert_eq!(exported, "X_rowC\tK90002\n");
+
+    let mapper_dir = dir.join("mapperdir");
+    fs::create_dir_all(&mapper_dir).unwrap();
+    fs::write(mapper_dir.join("MAG_1.tsv"), "K90111\tK90001\n").unwrap();
+    let mapper_export = dir.join("mapper_export.tsv");
+    let mapper_stats = execute_kegg_decoder(&DecoderConfig {
+        per_mag_dir: Some(mapper_dir),
+        output: Some(dir.join("mat2.tsv")),
+        write_decoder_input: Some(mapper_export.clone()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(mapper_stats.total_ko_assignments, 1);
+    assert_eq!(
+        fs::read_to_string(&mapper_export).unwrap(),
+        "MAG-1_K90111\tK90001\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kegg_decoder_community_annotations_supports_ko_ids_and_rejects_missing_ko_col() {
+    let dir = tmp_dir("decoder_comm_ko_ids");
+    let direct = dir.join("direct.tsv");
+    fs::write(
+        &direct,
+        "gene_id\tcontig_id\tko_ids\tcog\tpfam\tcazy\tec\tproduct\tsource\tbin_id\n\
+         g1\tctg1\tK00376\t\t\t\t\tnosZ\tkofamscan\tZ\n",
+    )
+    .unwrap();
+
+    let out = dir.join("matrix.tsv");
+    let stats = execute_kegg_decoder(&DecoderConfig {
+        community_annotations: Some(direct),
+        output: Some(out.clone()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(stats.n_genomes, 1);
+    assert_eq!(stats.total_ko_assignments, 1);
+    let mat = fs::read_to_string(&out).unwrap();
+    assert!(mat.lines().any(|l| l.starts_with("Z\t")));
+
+    let bad = dir.join("bad.tsv");
+    fs::write(&bad, "gene_id\tbin_id\tother_col\ng1\tZ\tK00376\n").unwrap();
+    let err = execute_kegg_decoder(&DecoderConfig {
+        community_annotations: Some(bad),
+        output: Some(dir.join("bad_out.tsv")),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("KO column"), "unexpected error: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kegg_decoder_write_decoder_input_rejects_sanitization_collisions() {
+    let dir = tmp_dir("decoder_sanitize_collision");
+    let pmd = dir.join("m");
+    fs::create_dir_all(&pmd).unwrap();
+    fs::write(pmd.join("MAG_1.tsv"), "g1\tK90001\n").unwrap();
+    fs::write(pmd.join("MAG-1.tsv"), "g2\tK90002\n").unwrap();
+
+    let dec_out = dir.join("sanitized.tsv");
+    let err = execute_kegg_decoder(&DecoderConfig {
+        per_mag_dir: Some(pmd),
+        output: Some(dir.join("mat.tsv")),
+        write_decoder_input: Some(dec_out.clone()),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("collide"), "unexpected error: {err}");
+    assert!(
+        !dec_out.exists(),
+        "colliding --write-decoder-input must fail before creating output file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

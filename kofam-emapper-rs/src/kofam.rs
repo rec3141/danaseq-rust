@@ -406,7 +406,9 @@ pub fn gate_hits(
     max_evalue: Option<f64>,
     significant_only: bool,
 ) -> Vec<KofamHit> {
-    // Deduplicate identical (gene, ko) pairs by keeping the strongest score.
+    // Deduplicate identical (gene, ko) pairs, preferring passing hits over failing hits
+    // and breaking ties by higher score then lower E-value so `--significant-only` is a
+    // strict subset of the unfiltered result.
     let mut best_pair: HashMap<(&str, &str), KofamHit> = HashMap::with_capacity(raw_hits.len());
 
     for raw in raw_hits {
@@ -429,10 +431,6 @@ pub fn gate_hits(
                 _ => false,
             };
 
-        if significant_only && !significant {
-            continue;
-        }
-
         let candidate = KofamHit {
             significant,
             gene: raw.gene.clone(),
@@ -447,7 +445,11 @@ pub fn gate_hits(
         let key = (raw.gene.as_str(), raw.ko.as_str());
         match best_pair.get_mut(&key) {
             Some(cur) => {
-                if candidate.score > cur.score {
+                let better = (candidate.significant && !cur.significant)
+                    || (candidate.significant == cur.significant
+                        && (candidate.score > cur.score
+                            || (candidate.score == cur.score && candidate.evalue < cur.evalue)));
+                if better {
                     *cur = candidate;
                 }
             }
@@ -458,7 +460,10 @@ pub fn gate_hits(
     }
 
     // Sort hits per gene by raw bitscore descending (matching KofamScan's `sort_by(&:score).reverse`).
-    let mut out: Vec<KofamHit> = best_pair.into_values().collect();
+    let mut out: Vec<KofamHit> = best_pair
+        .into_values()
+        .filter(|h| !significant_only || h.significant)
+        .collect();
     out.sort_by(|a, b| {
         a.gene
             .cmp(&b.gene)

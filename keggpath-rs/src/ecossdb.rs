@@ -389,7 +389,7 @@ pub fn run_ecossdb(cfg: &EcossdbArgs) -> Result<EcossdbStats, String> {
             )
             .map_err(|e| format!("Write error: {e}"))?;
         }
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     // 2. Write es_mapping_stats.tsv
@@ -421,7 +421,7 @@ pub fn run_ecossdb(cfg: &EcossdbArgs) -> Result<EcossdbStats, String> {
             let name = ontology.get(code).map(|s| s.as_str()).unwrap_or("");
             writeln!(w, "{code}\t{name}\t{cnt}").map_err(|e| format!("Write error: {e}"))?;
         }
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     // 3. Write es_per_contig.tsv
@@ -720,7 +720,7 @@ fn write_per_contig(
             .map_err(|e| format!("Write error: {e}"))?;
         }
     }
-    w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     Ok(())
 }
 
@@ -803,7 +803,7 @@ fn write_per_mag(
             .map_err(|e| format!("Write error: {e}"))?;
         }
     }
-    w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     Ok(n_mags)
 }
 
@@ -921,9 +921,9 @@ fn write_scores(
             }
         }
     }
-    sw.flush().map_err(|e| format!("Flush error: {e}"))?;
-    if let Some(ref mut w) = cw {
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    sw.finish().map_err(|e| format!("Finalize error: {e}"))?;
+    if let Some(w) = cw {
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
     Ok(())
 }
@@ -986,7 +986,7 @@ fn write_community_scores(
         )
         .map_err(|e| format!("Write error: {e}"))?;
     }
-    w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     Ok(())
 }
 

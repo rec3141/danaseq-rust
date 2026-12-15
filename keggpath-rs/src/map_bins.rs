@@ -448,8 +448,8 @@ pub fn run_map_bins(cfg: &MapBinsArgs) -> Result<MapBinsStats, String> {
         }
     }
 
-    if let Some(ref mut w) = community_writer {
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    if let Some(w) = community_writer {
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
     if let Some(ref mut w) = community_mag_writer {
         w.flush().map_err(|e| format!("Flush error: {e}"))?;
@@ -556,7 +556,7 @@ pub fn run_map_bins(cfg: &MapBinsArgs) -> Result<MapBinsStats, String> {
             )
             .map_err(|e| format!("Write error: {e}"))?;
         }
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     if let Some(ref cazy_path) = cfg.cazy_matrix {
@@ -582,7 +582,7 @@ pub fn run_map_bins(cfg: &MapBinsArgs) -> Result<MapBinsStats, String> {
             }
             writeln!(w).map_err(|e| format!("Write error: {e}"))?;
         }
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     if let Some(ref ko_path) = cfg.ko_table {
@@ -595,7 +595,7 @@ pub fn run_map_bins(cfg: &MapBinsArgs) -> Result<MapBinsStats, String> {
                     .map_err(|e| format!("Write error: {e}"))?;
             }
         }
-        w.flush().map_err(|e| format!("Flush error: {e}"))?;
+        w.finish().map_err(|e| format!("Finalize error: {e}"))?;
     }
 
     let stats = MapBinsStats {

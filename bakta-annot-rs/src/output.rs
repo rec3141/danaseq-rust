@@ -7,7 +7,7 @@
 //! - `<prefix>.fna`  (Contig nucleotide sequences)
 //! - `<prefix>.txt`  (Bakta-style run summary)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
 use crate::annotate::{AnnotatedFeature, FeatureKind};
@@ -128,6 +128,21 @@ pub fn write_gff3<W: Write>(
     features: &[AnnotatedFeature],
     include_fasta: bool,
 ) -> io::Result<()> {
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(contigs.len());
+    for c in contigs {
+        if c.id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot write GFF3 for contig with empty identifier",
+            ));
+        }
+        if !seen_ids.insert(c.id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot write GFF3 with duplicate contig identifier '{}'", c.id),
+            ));
+        }
+    }
     writeln!(w, "##gff-version 3")?;
     writeln!(
         w,
@@ -321,6 +336,18 @@ pub fn write_fna<W: Write>(w: &mut W, contigs: &[Contig]) -> io::Result<()> {
     Ok(())
 }
 
+/// Truncates `s` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Write a valid GenBank flat file (`<prefix>.gbff`) with 80-column wrapped
 /// `LOCUS`, `FEATURES`, qualifiers, and 60-bp `ORIGIN` sequence blocks.
 pub fn write_gbff<W: Write>(
@@ -334,17 +361,9 @@ pub fn write_gbff<W: Write>(
     }
 
     for c in contigs {
-        // GenBank LOCUS name field fits cleanly within columns 13..28 (truncate display if >16 chars).
-        let locus_name = if c.id.len() > 16 {
-            &c.id[..16]
-        } else {
-            &c.id
-        };
-        let acc_name = if c.id.len() > 64 {
-            &c.id[..64]
-        } else {
-            &c.id
-        };
+        // GenBank LOCUS name field fits cleanly within columns 13..28 (truncate at UTF-8 boundary).
+        let locus_name = truncate_utf8_prefix(&c.id, 16);
+        let acc_name = truncate_utf8_prefix(&c.id, 64);
         writeln!(
             w,
             "LOCUS       {:<16} {:>11} bp    DNA     linear   BCT 01-JAN-2026",

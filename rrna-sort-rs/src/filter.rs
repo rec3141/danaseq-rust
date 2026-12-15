@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::fastx::{FastxReader, FastxRecord};
+use crate::fastx::{validate_no_io_collisions, FastxReader, FastxRecord};
 use crate::gzip::AutoWriter;
 use crate::index::{unpack_posting, RrnaIndex, SeedSlot};
 use crate::kmer::{
@@ -658,6 +658,52 @@ fn estimate_identity_from_coverage(
 pub fn run_filter(index: &RrnaIndex, cfg: &FilterConfig) -> io::Result<FilterStats> {
     let t0 = Instant::now();
     let paired_mode = cfg.interleaved.is_some() || (cfg.r1.is_some() && cfg.r2.is_some());
+
+    let mut inputs_check: Vec<&std::path::Path> = Vec::new();
+    if let Some(ref p) = cfg.interleaved {
+        inputs_check.push(p.as_path());
+    }
+    if let Some(ref p) = cfg.r1 {
+        inputs_check.push(p.as_path());
+    }
+    if let Some(ref p) = cfg.r2 {
+        inputs_check.push(p.as_path());
+    }
+    if let Some(ref p) = cfg.single {
+        inputs_check.push(p.as_path());
+    }
+    let mut outputs_check: Vec<(&str, &std::path::Path)> = Vec::new();
+    if let Some(ref p) = cfg.out_rrna {
+        outputs_check.push(("--out-rrna", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_rrna_1 {
+        outputs_check.push(("--out-rrna-1", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_rrna_2 {
+        outputs_check.push(("--out-rrna-2", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other {
+        outputs_check.push(("--out-other", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other_1 {
+        outputs_check.push(("--out-other-1", p.as_path()));
+    }
+    if let Some(ref p) = cfg.out_other_2 {
+        outputs_check.push(("--out-other-2", p.as_path()));
+    }
+    if let Some(ref p) = cfg.hits_out {
+        outputs_check.push(("--hits-out", p.as_path()));
+    }
+    if let Some(ref p) = cfg.stats_json {
+        outputs_check.push(("--stats", p.as_path()));
+    }
+    if let Some(ref p) = cfg.counts_tsv {
+        outputs_check.push(("--counts-tsv", p.as_path()));
+    }
+    if let Some(ref p) = cfg.tax_out {
+        outputs_check.push(("--tax-out", p.as_path()));
+    }
+    validate_no_io_collisions(&inputs_check, &outputs_check)?;
 
     let mut out_rrna_inter = match &cfg.out_rrna {
         Some(p) => Some(AutoWriter::create(p, cfg.gzip_level)?),

@@ -188,6 +188,28 @@ impl GzWriter {
         }
         Ok(Self { handle })
     }
+
+    /// Closes the gzip stream and propagates any flush, trailer, or close error.
+    pub fn finish(mut self) -> io::Result<()> {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            let rc = unsafe { gzclose(h) };
+            if rc != 0 {
+                if rc == -1 {
+                    let os_err = io::Error::last_os_error();
+                    if os_err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(os_err);
+                    }
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("gzclose failed with status {rc}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Write for GzWriter {
@@ -198,7 +220,19 @@ impl Write for GzWriter {
         let max_len = buf.len().min(i32::MAX as usize) as c_uint;
         let n = unsafe { gzwrite(self.handle, buf.as_ptr() as *const c_void, max_len) };
         if n <= 0 {
-            Err(io::Error::new(io::ErrorKind::Other, "gzwrite failed"))
+            let mut errnum: c_int = 0;
+            let msg = unsafe {
+                let ptr = gzerror(self.handle, &mut errnum);
+                if ptr.is_null() {
+                    "gzwrite failed".to_string()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("zlib write error ({errnum}): {msg}"),
+            ))
         } else {
             Ok(n as usize)
         }
@@ -216,6 +250,45 @@ impl Drop for GzWriter {
                 gzclose(self.handle);
             }
             self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Buffered output writer supporting stdout, plain files, and gzip files with checked finalization.
+pub enum OutputWriter {
+    Stdout(BufWriter<io::Stdout>),
+    Plain(BufWriter<File>),
+    Gzip(BufWriter<GzWriter>),
+}
+
+impl OutputWriter {
+    /// Flushes buffered data and finalizes the underlying stream, propagating close errors.
+    pub fn finish(self) -> io::Result<()> {
+        match self {
+            OutputWriter::Stdout(mut w) => w.flush(),
+            OutputWriter::Plain(mut w) => w.flush(),
+            OutputWriter::Gzip(w) => {
+                let gz = w.into_inner().map_err(|e| e.into_error())?;
+                gz.finish()
+            }
+        }
+    }
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            OutputWriter::Stdout(w) => w.write(buf),
+            OutputWriter::Plain(w) => w.write(buf),
+            OutputWriter::Gzip(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            OutputWriter::Stdout(w) => w.flush(),
+            OutputWriter::Plain(w) => w.flush(),
+            OutputWriter::Gzip(w) => w.flush(),
         }
     }
 }
@@ -251,10 +324,13 @@ pub fn open_reader<P: AsRef<Path>>(path: P) -> Result<Box<dyn BufRead>, String> 
 }
 
 /// Opens a buffered writer to stdout (`-`), a `.gz` file, or a plain file.
-pub fn open_writer(path: &str) -> Result<Box<dyn Write>, String> {
+pub fn open_writer(path: &str) -> Result<OutputWriter, String> {
     if path == "-" {
         let stdout = io::stdout();
-        return Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, stdout)));
+        return Ok(OutputWriter::Stdout(BufWriter::with_capacity(
+            IO_BUF_SIZE,
+            stdout,
+        )));
     }
     let p = Path::new(path);
     if let Some(parent) = p.parent() {
@@ -267,11 +343,11 @@ pub fn open_writer(path: &str) -> Result<Box<dyn Write>, String> {
     if path.ends_with(".gz") {
         let w = GzWriter::create(p)
             .map_err(|e| format!("Failed to create gzip {}: {e}", p.display()))?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, w)))
+        Ok(OutputWriter::Gzip(BufWriter::with_capacity(IO_BUF_SIZE, w)))
     } else {
         let f = File::create(p)
             .map_err(|e| format!("Failed to create {}: {e}", p.display()))?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f)))
+        Ok(OutputWriter::Plain(BufWriter::with_capacity(IO_BUF_SIZE, f)))
     }
 }
 
