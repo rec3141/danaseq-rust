@@ -8,17 +8,52 @@ use std::path::Path;
 
 use crate::mdbg::{FxHashMap, Pass2Result, UnitigLink};
 use crate::minimizer::ReadMin;
-use crate::seq::{decode_lmer, revcomp, SeqReader, BASE_TO_2BIT};
+use crate::seq::{revcomp, SeqReader, BASE_TO_2BIT};
 
 const MAX_OBS_PER_EDGE: usize = 15;
 const MAX_CONSENSUS_LEN: usize = 3500;
+const CTX_RADIUS: usize = 3;
 
-/// Raw base-space observation of a canonical minimizer-pair edge `(o_a, o_b)`.
+/// Per-unitig-edge slot with local flanking minimizer context in canonical edge orientation.
+#[derive(Clone, Debug)]
+struct EdgeSlot {
+    is_rev: bool,
+    left_ctx: [u32; CTX_RADIUS],
+    left_len: u8,
+    right_ctx: [u32; CTX_RADIUS],
+    right_len: u8,
+}
+
+impl EdgeSlot {
+    #[inline]
+    fn has_ctx(&self) -> bool {
+        self.left_len > 0 || self.right_len > 0
+    }
+
+    #[inline]
+    fn score_read(&self, r_left: &[u32], r_right: &[u32]) -> u8 {
+        let mut hits = 0u8;
+        for &m in &self.left_ctx[..self.left_len as usize] {
+            if r_left.contains(&m) {
+                hits += 1;
+            }
+        }
+        for &m in &self.right_ctx[..self.right_len as usize] {
+            if r_right.contains(&m) {
+                hits += 1;
+            }
+        }
+        hits
+    }
+}
+
+/// Raw base-space observation of a unitig edge slot with its context match score.
 #[derive(Clone, Debug)]
 struct EdgeObs {
     seq: Vec<u8>,
     left_len: usize,
     right_len: usize,
+    ctx_score: u8,
 }
 
 /// Consensus base-space sequence for a canonical minimizer-pair edge.
@@ -71,43 +106,88 @@ pub fn run_pass3<P: AsRef<Path>, Q: AsRef<Path>>(
     input_path: P,
     out_dir: Q,
     read_mins: &[Vec<ReadMin>],
-    solid_codes: &[u64],
+    _solid_codes: &[u64],
     pass2: &Pass2Result,
     min_l: usize,
     min_contig: usize,
     threads: usize,
 ) -> io::Result<Pass3Result> {
-    // 1. Collect all distinct canonical minimizer pairs needed by final unitigs.
-    let mut edge_to_idx: FxHashMap<(u32, u32), usize> = Default::default();
-    let mut edge_keys: Vec<(u32, u32)> = Vec::new();
+    // 1. Register one context-bearing slot per unitig edge so unrelated genomes sharing a
+    //    minimizer pair never pool observations into the same edge consensus.
+    let mut slots: Vec<EdgeSlot> = Vec::new();
+    let mut pair_to_slots: FxHashMap<(u32, u32), Vec<usize>> = Default::default();
+    // Half-open range of slot indices in `slots` for each unitig in `pass2.unitigs`.
+    let mut unitig_slot_ranges: Vec<(usize, usize)> = Vec::with_capacity(pass2.unitigs.len());
 
     for u in &pass2.unitigs {
-        for w in u.seq.windows(2) {
-            let (key, _) = canon_edge(w[0], w[1]);
-            edge_to_idx.entry(key).or_insert_with(|| {
-                let id = edge_keys.len();
-                edge_keys.push(key);
-                id
-            });
+        let m = u.seq.len();
+        let start = slots.len();
+        if m >= 2 {
+            let n_edges = if u.is_circular { m } else { m - 1 };
+            for idx in 0..n_edges {
+                let a = u.seq[idx];
+                let b = u.seq[(idx + 1) % m];
+                let (key, is_rev) = canon_edge(a, b);
+
+                let mut u_left = [0u32; CTX_RADIUS];
+                let mut u_left_len = 0u8;
+                let mut u_right = [0u32; CTX_RADIUS];
+                let mut u_right_len = 0u8;
+
+                for off in 1..=CTX_RADIUS {
+                    if idx >= off {
+                        u_left[u_left_len as usize] = u.seq[idx - off];
+                        u_left_len += 1;
+                    } else if u.is_circular && m > off + 1 {
+                        u_left[u_left_len as usize] = u.seq[(idx + m - off) % m];
+                        u_left_len += 1;
+                    }
+                    if idx + 1 + off < m {
+                        u_right[u_right_len as usize] = u.seq[idx + 1 + off];
+                        u_right_len += 1;
+                    } else if u.is_circular && m > off + 1 {
+                        u_right[u_right_len as usize] = u.seq[(idx + 1 + off) % m];
+                        u_right_len += 1;
+                    }
+                }
+
+                let (left_ctx, left_len, right_ctx, right_len) = if !is_rev {
+                    (u_left, u_left_len, u_right, u_right_len)
+                } else {
+                    let mut lc = [0u32; CTX_RADIUS];
+                    for k in 0..u_right_len as usize {
+                        lc[k] = u_right[k] ^ 1;
+                    }
+                    let mut rc = [0u32; CTX_RADIUS];
+                    for k in 0..u_left_len as usize {
+                        rc[k] = u_left[k] ^ 1;
+                    }
+                    (lc, u_right_len, rc, u_left_len)
+                };
+
+                let sid = slots.len();
+                slots.push(EdgeSlot {
+                    is_rev,
+                    left_ctx,
+                    left_len,
+                    right_ctx,
+                    right_len,
+                });
+                pair_to_slots.entry(key).or_default().push(sid);
+            }
         }
-        if u.is_circular && u.seq.len() >= 2 {
-            let (key, _) = canon_edge(*u.seq.last().unwrap(), u.seq[0]);
-            edge_to_idx.entry(key).or_insert_with(|| {
-                let id = edge_keys.len();
-                edge_keys.push(key);
-                id
-            });
-        }
+        unitig_slot_ranges.push((start, slots.len()));
     }
 
-    let needed_edges = edge_keys.len();
+    let needed_edges = slots.len();
     let mut obs: Vec<Vec<EdgeObs>> = (0..needed_edges).map(|_| Vec::new()).collect();
 
-    // 2. Re-stream input reads once to collect raw base-space spans for needed edges.
+    // 2. Re-stream input reads once to collect context-matched base-space spans per edge slot.
     if needed_edges > 0 {
         let mut reader = SeqReader::open(input_path)?;
         let mut seq_buf: Vec<u8> = Vec::with_capacity(16384);
         let mut read_idx = 0usize;
+        let mut cand_scores: Vec<(usize, u8)> = Vec::new();
         while reader.next_seq(&mut seq_buf)? {
             if read_idx >= read_mins.len() {
                 break;
@@ -115,77 +195,224 @@ pub fn run_pass3<P: AsRef<Path>, Q: AsRef<Path>>(
             let mins = &read_mins[read_idx];
             read_idx += 1;
 
-            for w in mins.windows(2) {
-                let a = w[0];
-                let b = w[1];
+            for i in 0..mins.len().saturating_sub(1) {
+                let a = mins[i];
+                let b = mins[i + 1];
                 if a.synthetic || b.synthetic {
                     continue;
                 }
                 if a.pos >= b.pos || a.end >= b.end || (b.end as usize) > seq_buf.len() {
                     continue;
                 }
-                let (key, is_rev) = canon_edge(a.oriented, b.oriented);
-                if let Some(&eidx) = edge_to_idx.get(&key) {
-                    let bucket = &mut obs[eidx];
-                    if bucket.len() < MAX_OBS_PER_EDGE {
-                        let raw = &seq_buf[a.pos as usize..b.end as usize];
-                        let left_len = (a.end - a.pos) as usize;
-                        let right_len = (b.end - b.pos) as usize;
-                        if is_rev {
-                            bucket.push(EdgeObs {
+                let (key, read_rev) = canon_edge(a.oriented, b.oriented);
+                let Some(slot_ids) = pair_to_slots.get(&key) else {
+                    continue;
+                };
+
+                // Gather read's flanking minimizers in canonical `key` orientation.
+                let mut raw_left = [0u32; CTX_RADIUS];
+                let mut raw_left_len = 0usize;
+                for off in 1..=CTX_RADIUS {
+                    if i >= off {
+                        raw_left[raw_left_len] = mins[i - off].oriented;
+                        raw_left_len += 1;
+                    }
+                }
+                let mut raw_right = [0u32; CTX_RADIUS];
+                let mut raw_right_len = 0usize;
+                for off in 1..=CTX_RADIUS {
+                    if i + 1 + off < mins.len() {
+                        raw_right[raw_right_len] = mins[i + 1 + off].oriented;
+                        raw_right_len += 1;
+                    }
+                }
+
+                let mut r_left = [0u32; CTX_RADIUS];
+                let mut r_right = [0u32; CTX_RADIUS];
+                let (r_left_len, r_right_len) = if !read_rev {
+                    r_left[..raw_left_len].copy_from_slice(&raw_left[..raw_left_len]);
+                    r_right[..raw_right_len].copy_from_slice(&raw_right[..raw_right_len]);
+                    (raw_left_len, raw_right_len)
+                } else {
+                    for k in 0..raw_right_len {
+                        r_left[k] = raw_right[k] ^ 1;
+                    }
+                    for k in 0..raw_left_len {
+                        r_right[k] = raw_left[k] ^ 1;
+                    }
+                    (raw_right_len, raw_left_len)
+                };
+                let read_has_ctx = r_left_len > 0 || r_right_len > 0;
+
+                cand_scores.clear();
+                let mut best_score = 0u8;
+                for &sid in slot_ids {
+                    let sc = slots[sid].score_read(&r_left[..r_left_len], &r_right[..r_right_len]);
+                    if sc > best_score {
+                        best_score = sc;
+                    }
+                    cand_scores.push((sid, sc));
+                }
+
+                let raw = &seq_buf[a.pos as usize..b.end as usize];
+                let left_len = (a.end - a.pos) as usize;
+                let right_len = (b.end - b.pos) as usize;
+                let mut oriented_obs: Option<EdgeObs> = None;
+
+                for &(sid, sc) in &cand_scores {
+                    let slot = &slots[sid];
+                    let accept = if slot.has_ctx() && read_has_ctx {
+                        sc >= 1 && sc == best_score
+                    } else {
+                        best_score == 0
+                    };
+                    if !accept {
+                        continue;
+                    }
+
+                    let bucket = &mut obs[sid];
+                    let replace_pos = if bucket.len() < MAX_OBS_PER_EDGE {
+                        None
+                    } else {
+                        // Replace a lower-context observation if this read has strictly stronger context.
+                        bucket
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, o)| o.ctx_score)
+                            .and_then(|(pos, o)| if sc > o.ctx_score { Some(pos) } else { None })
+                    };
+                    if bucket.len() >= MAX_OBS_PER_EDGE && replace_pos.is_none() {
+                        continue;
+                    }
+
+                    let template = oriented_obs.get_or_insert_with(|| {
+                        if read_rev {
+                            EdgeObs {
                                 seq: revcomp(raw),
                                 left_len: right_len,
                                 right_len: left_len,
-                            });
+                                ctx_score: sc,
+                            }
                         } else {
-                            bucket.push(EdgeObs {
+                            EdgeObs {
                                 seq: raw.to_vec(),
                                 left_len,
                                 right_len,
-                            });
+                                ctx_score: sc,
+                            }
                         }
+                    });
+                    let mut entry = template.clone();
+                    entry.ctx_score = sc;
+                    if let Some(pos) = replace_pos {
+                        bucket[pos] = entry;
+                    } else {
+                        bucket.push(entry);
                     }
                 }
             }
         }
     }
 
-    // 3. Compute base-space consensus for every needed edge in parallel.
+    // 3. Compute base-space consensus for every observed edge slot in parallel.
     let fallback_edges = obs.iter().filter(|v| v.is_empty()).count();
-    let consensuses = compute_all_consensuses(&obs, &edge_keys, solid_codes, min_l, threads);
+    if fallback_edges > 0 {
+        eprintln!(
+            "[lr-asm-rs] warning: {} unitig edge(s) lacked context-matched base-space read observations; breaking affected contig(s) at unobserved edge(s)",
+            fallback_edges
+        );
+    }
+    let consensuses = compute_all_consensuses(&obs, min_l, threads);
 
-    // 4. Stitch every final unitig into a base-space contig and filter by `min_contig`.
+    // 4. Stitch every final unitig into base-space contig(s), breaking at any unobserved edge.
     let mut raw_contigs: Vec<AssembledContig> = Vec::new();
+    let mut intact_unitig: Vec<bool> = vec![false; pass2.unitigs.len()];
     for (uid, u) in pass2.unitigs.iter().enumerate() {
-        if u.seq.len() < 2 {
+        let (s_start, s_end) = unitig_slot_ranges[uid];
+        if s_start == s_end {
             continue;
         }
-        let seq = stitch_unitig(&u.seq, u.is_circular, &edge_to_idx, &consensuses);
-        if seq.len() >= min_contig {
-            raw_contigs.push(AssembledContig {
-                name: String::new(),
-                orig_unitig_id: uid,
-                seq,
-                cov: u.cov,
-                is_circular: u.is_circular,
-                num_edges: u.num_edges,
-            });
+        let u_slots = &slots[s_start..s_end];
+        let u_cons = &consensuses[s_start..s_end];
+        let all_observed = u_cons.iter().all(|c| !c.seq.is_empty());
+        if all_observed {
+            intact_unitig[uid] = true;
+            let seq = stitch_edge_run(u_slots, u_cons, u.is_circular);
+            if seq.len() >= min_contig {
+                raw_contigs.push(AssembledContig {
+                    name: String::new(),
+                    orig_unitig_id: uid,
+                    seq,
+                    cov: u.cov,
+                    is_circular: u.is_circular,
+                    num_edges: u.num_edges,
+                });
+            }
+        } else {
+            // Break the unitig at every unobserved edge into linear contiguous observed segments.
+            let n_edges = u_slots.len();
+            let ordered_indices: Vec<usize> = if u.is_circular {
+                let break_at = u_cons.iter().position(|c| c.seq.is_empty()).unwrap();
+                (1..n_edges).map(|step| (break_at + step) % n_edges).collect()
+            } else {
+                (0..n_edges).collect()
+            };
+            let mut run_slots: Vec<EdgeSlot> = Vec::new();
+            let mut run_cons: Vec<EdgeConsensus> = Vec::new();
+            for eidx in ordered_indices {
+                if u_cons[eidx].seq.is_empty() {
+                    if !run_slots.is_empty() {
+                        let seq = stitch_edge_run(&run_slots, &run_cons, false);
+                        if seq.len() >= min_contig {
+                            raw_contigs.push(AssembledContig {
+                                name: String::new(),
+                                orig_unitig_id: uid,
+                                seq,
+                                cov: u.cov,
+                                is_circular: false,
+                                num_edges: run_slots.len(),
+                            });
+                        }
+                        run_slots.clear();
+                        run_cons.clear();
+                    }
+                } else {
+                    run_slots.push(u_slots[eidx].clone());
+                    run_cons.push(u_cons[eidx].clone());
+                }
+            }
+            if !run_slots.is_empty() {
+                let seq = stitch_edge_run(&run_slots, &run_cons, false);
+                if seq.len() >= min_contig {
+                    raw_contigs.push(AssembledContig {
+                        name: String::new(),
+                        orig_unitig_id: uid,
+                        seq,
+                        cov: u.cov,
+                        is_circular: false,
+                        num_edges: run_slots.len(),
+                    });
+                }
+            }
         }
     }
 
-    // Sort longest first, circular first on ties, then coverage descending.
+    // Sort longest first, circular first on ties, coverage descending, then sequence lexicographically.
     raw_contigs.sort_unstable_by(|a, b| {
         b.seq
             .len()
             .cmp(&a.seq.len())
             .then_with(|| b.is_circular.cmp(&a.is_circular))
             .then_with(|| b.cov.total_cmp(&a.cov))
+            .then_with(|| a.seq.cmp(&b.seq))
     });
 
     let mut orig_to_emitted: FxHashMap<usize, usize> = Default::default();
     for (idx, c) in raw_contigs.iter_mut().enumerate() {
         c.name = format!("ctg{}", idx + 1);
-        orig_to_emitted.insert(c.orig_unitig_id, idx);
+        if intact_unitig[c.orig_unitig_id] {
+            orig_to_emitted.insert(c.orig_unitig_id, idx);
+        }
     }
 
     // 5. Write `contigs.fasta` and `assembly_graph.gfa` (GFA v1.0).
@@ -197,8 +424,8 @@ pub fn run_pass3<P: AsRef<Path>, Q: AsRef<Path>>(
         &raw_contigs,
         &orig_to_emitted,
         &pass2.links,
-        &pass2.unitigs,
-        &edge_to_idx,
+        &unitig_slot_ranges,
+        &slots,
         &consensuses,
     )?;
 
@@ -237,8 +464,6 @@ fn compute_n50(contigs: &[AssembledContig], total_bp: usize) -> usize {
 
 fn compute_all_consensuses(
     obs: &[Vec<EdgeObs>],
-    edge_keys: &[(u32, u32)],
-    solid_codes: &[u64],
     min_l: usize,
     threads: usize,
 ) -> Vec<EdgeConsensus> {
@@ -247,7 +472,7 @@ fn compute_all_consensuses(
 
     if threads <= 1 || n < 64 {
         return (0..n)
-            .map(|i| compute_edge_consensus(&obs[i], edge_keys[i], solid_codes, min_l))
+            .map(|i| compute_edge_consensus(&obs[i], min_l))
             .collect();
     }
 
@@ -260,7 +485,7 @@ fn compute_all_consensuses(
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(end - start);
                 for i in start..end {
-                    local.push(compute_edge_consensus(&obs[i], edge_keys[i], solid_codes, min_l));
+                    local.push(compute_edge_consensus(&obs[i], min_l));
                 }
                 local
             }));
@@ -277,32 +502,12 @@ fn compute_all_consensuses(
     out
 }
 
-fn decode_oriented(oriented: u32, solid_codes: &[u64], min_l: usize) -> Vec<u8> {
-    let id = (oriented >> 1) as usize;
-    let is_rc = (oriented & 1) == 1;
-    let code = solid_codes.get(id).copied().unwrap_or(0);
-    let seq = decode_lmer(code, min_l);
-    if is_rc {
-        revcomp(&seq)
-    } else {
-        seq
-    }
-}
-
-fn compute_edge_consensus(
-    obs: &[EdgeObs],
-    key: (u32, u32),
-    solid_codes: &[u64],
-    min_l: usize,
-) -> EdgeConsensus {
+fn compute_edge_consensus(obs: &[EdgeObs], min_l: usize) -> EdgeConsensus {
     if obs.is_empty() {
-        let mut seq = decode_oriented(key.0, solid_codes, min_l);
-        let right = decode_oriented(key.1, solid_codes, min_l);
-        seq.extend_from_slice(&right);
         return EdgeConsensus {
-            seq,
-            left_len: min_l,
-            right_len: min_l,
+            seq: Vec::new(),
+            left_len: 0,
+            right_len: 0,
         };
     }
     if obs.len() == 1 {
@@ -694,22 +899,18 @@ fn banded_nw_accumulate(
     }
 }
 
-/// Stitches a minimizer-space unitig into its base-space DNA sequence.
-fn stitch_unitig(
-    mins: &[u32],
+/// Stitches a contiguous run of observed edge slots into its base-space DNA sequence.
+fn stitch_edge_run(
+    u_slots: &[EdgeSlot],
+    u_cons: &[EdgeConsensus],
     is_circular: bool,
-    edge_to_idx: &FxHashMap<(u32, u32), usize>,
-    consensuses: &[EdgeConsensus],
 ) -> Vec<u8> {
-    let n_edges = if is_circular { mins.len() } else { mins.len() - 1 };
+    let n_edges = u_slots.len();
     let mut out: Vec<u8> = Vec::with_capacity(n_edges * 280);
 
     for idx in 0..n_edges {
-        let a = mins[idx];
-        let b = mins[(idx + 1) % mins.len()];
-        let (key, is_rev) = canon_edge(a, b);
-        let eidx = edge_to_idx[&key];
-        let ec = &consensuses[eidx];
+        let is_rev = u_slots[idx].is_rev;
+        let ec = &u_cons[idx];
 
         let (oriented_seq, right_len) = if is_rev {
             (revcomp(&ec.seq), ec.left_len)
@@ -752,8 +953,8 @@ fn write_assembly_gfa(
     contigs: &[AssembledContig],
     orig_to_emitted: &FxHashMap<usize, usize>,
     links: &[UnitigLink],
-    unitigs: &[crate::mdbg::FinalUnitig],
-    edge_to_idx: &FxHashMap<(u32, u32), usize>,
+    unitig_slot_ranges: &[(usize, usize)],
+    slots: &[EdgeSlot],
     consensuses: &[EdgeConsensus],
 ) -> io::Result<usize> {
     let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
@@ -779,6 +980,7 @@ fn write_assembly_gfa(
         let d1 = if l.from_fwd { '+' } else { '-' };
         let d2 = if l.to_fwd { '+' } else { '-' };
 
+        let (s_start, s_end) = unitig_slot_ranges[l.from_id];
         let ovl_bp = if l.overlap_mins == 0 {
             0
         } else {
@@ -788,9 +990,8 @@ fn write_assembly_gfa(
                 c2,
                 l.to_fwd,
                 l.overlap_mins,
-                &unitigs[l.from_id].seq,
-                edge_to_idx,
-                consensuses,
+                &slots[s_start..s_end],
+                &consensuses[s_start..s_end],
             )
         };
 
@@ -809,27 +1010,31 @@ fn verify_junction_overlap(
     c2: &AssembledContig,
     to_fwd: bool,
     overlap_mins: usize,
-    from_mins: &[u32],
-    edge_to_idx: &FxHashMap<(u32, u32), usize>,
-    consensuses: &[EdgeConsensus],
+    from_slots: &[EdgeSlot],
+    from_cons: &[EdgeConsensus],
 ) -> usize {
-    if overlap_mins < 2 || from_mins.len() < overlap_mins {
+    let ovl_edges = overlap_mins.saturating_sub(1);
+    if ovl_edges == 0 || from_slots.len() < ovl_edges {
         return 0;
     }
     // Expected base-space span of the shared `(k'-1)`-min-mer junction.
-    let shared_slice: Vec<u32> = if from_fwd {
-        from_mins[from_mins.len() - overlap_mins..].to_vec()
-    } else {
-        from_mins[..overlap_mins].iter().rev().map(|&o| o ^ 1).collect()
-    };
     let mut expected_bp = 0usize;
-    for (idx, w) in shared_slice.windows(2).enumerate() {
-        let (key, is_rev) = canon_edge(w[0], w[1]);
-        if let Some(&eidx) = edge_to_idx.get(&key) {
-            let ec = &consensuses[eidx];
-            let rlen = if is_rev { ec.left_len } else { ec.right_len };
+    if from_fwd {
+        let start = from_slots.len() - ovl_edges;
+        for (i, idx) in (start..from_slots.len()).enumerate() {
+            let ec = &from_cons[idx];
+            let rlen = if from_slots[idx].is_rev { ec.left_len } else { ec.right_len };
             expected_bp += ec.seq.len().saturating_sub(rlen);
-            if idx + 2 == shared_slice.len() {
+            if i + 1 == ovl_edges {
+                expected_bp += rlen;
+            }
+        }
+    } else {
+        for (i, idx) in (0..ovl_edges).rev().enumerate() {
+            let ec = &from_cons[idx];
+            let rlen = if from_slots[idx].is_rev { ec.right_len } else { ec.left_len };
+            expected_bp += ec.seq.len().saturating_sub(rlen);
+            if i + 1 == ovl_edges {
                 expected_bp += rlen;
             }
         }

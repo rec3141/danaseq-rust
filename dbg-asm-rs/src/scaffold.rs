@@ -661,7 +661,7 @@ fn scaffold_dead_ends(
                 seq.extend_from_slice(&nxt_seq[ov..]);
                 exact_ov_merged += 1;
             } else {
-                let n_len = (gap_est.round() as isize).max(10) as usize;
+                let n_len = (gap_est.round() as isize).max(1) as usize;
                 seq.resize(seq.len() + n_len, b'N');
                 seq.extend_from_slice(&nxt_seq);
                 n_gaps_inserted += 1;

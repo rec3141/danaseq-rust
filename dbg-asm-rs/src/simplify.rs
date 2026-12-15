@@ -47,7 +47,43 @@ pub fn simplify_graph(mut graph: UnitigGraph) -> (UnitigGraph, SimplifyStats) {
         }
     }
 
+    let isolated = prune_isolated_error_unitigs(&mut graph);
+    if isolated > 0 {
+        stats.tips_clipped += isolated;
+        graph = graph.recompact();
+    }
+
     (graph, stats)
+}
+
+/// Remove isolated short low-coverage error fragments (`len < 2*k`, `cov <= 2.5`, degree 0)
+/// when the graph contains real longer or higher-coverage unitigs.
+fn prune_isolated_error_unitigs(graph: &mut UnitigGraph) -> usize {
+    let max_err_len = 2 * graph.k;
+    let has_substantial = graph.unitigs.iter().any(|u| {
+        u.alive && (u.len() >= max_err_len || u.mean_coverage(graph.k) > 2.5)
+    });
+    if !has_substantial {
+        return 0;
+    }
+
+    let mut removed = 0usize;
+    for id in 0..graph.unitigs.len() {
+        if !graph.is_alive(id) {
+            continue;
+        }
+        let out_p = graph.out_deg(Oriented::plus(id));
+        let out_m = graph.out_deg(Oriented::minus(id));
+        if out_p == 0 && out_m == 0 {
+            let len = graph.unitigs[id].len();
+            let cov = graph.unitigs[id].mean_coverage(graph.k);
+            if len < max_err_len && cov <= 2.5 {
+                graph.delete_unitig(id);
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Remove short dead-end tips (`len < 2*k`) with lower coverage than an alternative branch.

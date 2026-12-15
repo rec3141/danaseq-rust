@@ -659,3 +659,95 @@ fn test_chimeric_link_pruning() {
     );
     assert_eq!(res.assembly_stats.n_contigs, 2, "both true genomes must stay intact and separate");
 }
+
+#[test]
+fn test_circular_fasta_trimmed_with_flag_isolated_errors_pruned_and_small_gap() {
+    let mut rng = Rng::new(1111);
+    let circ_genome = rng.gen_dna(2500);
+    let mut reads = simulate_pe_circular(&circ_genome, 120, 250, 10, 2);
+
+    // Inject isolated 2x short error fragments (< 2*k) that have no graph links to the genome.
+    for _ in 0..5 {
+        let err = rng.gen_dna(90);
+        reads.push_read(&err);
+        reads.push_read(&err);
+    }
+
+    let cfg = AssembleConfig {
+        k_list: vec![21, 55],
+        min_count: 2,
+        min_contig: 100,
+        threads: 2,
+        enable_scaffold: false,
+        ..AssembleConfig::default()
+    };
+    let res = assemble(&reads, &cfg).unwrap();
+
+    // Isolated short 2x error unitigs must be pruned from the final GFA graph.
+    assert_eq!(res.graph.alive_count(), 1, "isolated low-coverage error fragments must be removed");
+    assert!(res.graph.is_circular_unitig(0));
+
+    // FASTA output must trim the redundant (k-1)-mer wrap overlap and include circular=yes.
+    let fa_path = std::env::temp_dir().join(format!("dbg_asm_circ_trim_{}.fa", std::process::id()));
+    let fa_stats = res.graph.write_fasta(&fa_path, 100).unwrap();
+    let fa_txt = fs::read_to_string(&fa_path).unwrap();
+    let _ = fs::remove_file(&fa_path);
+
+    let mut lines = fa_txt.lines();
+    let hdr = lines.next().unwrap();
+    assert!(hdr.contains("circular=yes"), "expected circular=yes in header, got: {hdr}");
+    assert!(
+        hdr.contains(&format!("length={}", circ_genome.len())),
+        "expected exact untangled length={} in header, got: {hdr}",
+        circ_genome.len()
+    );
+    let seq: Vec<u8> = lines.flat_map(|l| l.as_bytes().iter().copied()).collect();
+    assert_eq!(seq.len(), circ_genome.len(), "FASTA must not duplicate the (k-1)-mer overlap");
+    assert_eq!(fa_stats.total_bp, circ_genome.len());
+
+    // Determinism across thread counts (1 vs 4).
+    let cfg_t1 = AssembleConfig { threads: 1, ..cfg.clone() };
+    let cfg_t4 = AssembleConfig { threads: 4, ..cfg };
+    let r1 = assemble(&reads, &cfg_t1).unwrap();
+    let r4 = assemble(&reads, &cfg_t4).unwrap();
+    assert_eq!(r1.graph.unitigs.len(), r4.graph.unitigs.len());
+    assert_eq!(r1.graph.unitigs[0].seq, r4.graph.unitigs[0].seq);
+
+    // Small 2-bp zero-coverage gap must not be inflated to 10 Ns during scaffolding.
+    let gap_genome = rng.gen_dna(3000);
+    let mut gap_reads = ReadStore::new();
+    let gap_start = 1500;
+    let gap_end = 1502;
+    let read_len = 120;
+    let insert_len = 400;
+    for _ in 0..3 {
+        let mut pos = 0usize;
+        while pos + insert_len <= gap_genome.len() {
+            let r1_end = pos + read_len;
+            let r2_start = pos + insert_len - read_len;
+            let r2_end = pos + insert_len;
+            let r1_hits = pos < gap_end && r1_end > gap_start;
+            let r2_hits = r2_start < gap_end && r2_end > gap_start;
+            if !r1_hits && !r2_hits {
+                gap_reads.push_pair(&gap_genome[pos..r1_end], &revcomp_dna(&gap_genome[r2_start..r2_end]));
+            }
+            pos += 2;
+        }
+    }
+    let cfg_gap = AssembleConfig {
+        k_list: vec![21, 55],
+        min_count: 2,
+        min_contig: 100,
+        threads: 2,
+        enable_scaffold: true,
+        min_pe_links: 3,
+        ..AssembleConfig::default()
+    };
+    let res_small_gap = assemble(&gap_reads, &cfg_gap).unwrap();
+    assert_eq!(res_small_gap.assembly_stats.n_contigs, 1);
+    assert!(
+        res_small_gap.assembly_stats.n_bases >= 1 && res_small_gap.assembly_stats.n_bases < 10,
+        "2-bp gap must not be inflated to >=10 Ns (got {} Ns)",
+        res_small_gap.assembly_stats.n_bases
+    );
+}

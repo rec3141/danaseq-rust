@@ -239,6 +239,15 @@ pub fn compute_alignment_weights(
                         summary.alignments_discarded += 1;
                     }
                 }
+            } else if r1_buf.len() == 1
+                && r2_buf.len() == 1
+                && r1_buf[0].contig_idx != r2_buf[0].contig_idx
+            {
+                // Both mates map uniquely to different contigs (e.g., spanning a contig break):
+                // retain both unique alignments to preserve depth near contig ends.
+                weights[r1_buf[0].aln_idx as usize] = WEIGHT_SCALE as u16;
+                weights[r2_buf[0].aln_idx as usize] = WEIGHT_SCALE as u16;
+                summary.alignments_kept += 2;
             } else {
                 // Both mates mapped, zero concordant pairs -> discard all discordant placements.
                 summary.alignments_discarded += (r1_buf.len() + r2_buf.len()) as u64;

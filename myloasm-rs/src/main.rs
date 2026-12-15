@@ -19,7 +19,7 @@ fn print_usage() {
          \t-o, --out <dir>          Output directory (writes assembly_primary.fa & assembly_graph.gfa)\n\
          \t    --min-overlap <int>  Minimum overlap length in bp [default: 2000]\n\
          \t    --min-id <float>     Minimum overlap base identity [default: 0.97]\n\
-         \t    --contain-id <float> Minimum identity for containment removal [default: 0.995]\n\
+         \t    --contain-id <float> Minimum identity for containment removal [default: 0.97]\n\
          \t    --snp-filter         Enable informative-SNP strain-phasing overlap filter\n\
          \t    --no-snp-filter      Disable informative-SNP overlap filter\n\
          \t    --min-contig <int>   Minimum output contig length in bp [default: 5000]\n\
@@ -154,6 +154,7 @@ fn main() {
     let mut out_dir: Option<PathBuf> = None;
     let mut stats_path: Option<PathBuf> = None;
     let mut cfg = AssemblyConfig::default();
+    let mut contain_id_explicit = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -210,6 +211,7 @@ fn main() {
                         eprintln!("error: invalid --contain-id");
                         process::exit(2);
                     });
+                contain_id_explicit = true;
             }
             "--snp-filter" => {
                 cfg.snp_filter = true;
@@ -285,6 +287,10 @@ fn main() {
         eprintln!("error: missing required -o <out_dir>");
         process::exit(2);
     });
+
+    if !contain_id_explicit {
+        cfg.contain_id = cfg.min_id;
+    }
 
     match run_pipeline(&input_path, &out_dir, &cfg) {
         Ok(report) => {

@@ -1,7 +1,7 @@
 //! Bidirected OLC string graph, exact Myers (2005) transitive edge reduction,
 //! tip clipping, strain-aware bubble popping, and maximal unitig extraction.
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use crate::overlap::{ContainedAttachment, Overlap, OverlapKind};
 
@@ -489,7 +489,7 @@ impl StringGraph {
                 // Trace simple linear branches starting from each outgoing edge of `s_id`
                 // until they converge at a common vertex `t_id`.
                 let outs: Vec<Edge> = self.out_edges[s].clone();
-                let mut paths_by_sink: HashMap<u32, Vec<BubbleBranch>> = HashMap::new();
+                let mut paths_by_sink: BTreeMap<u32, Vec<BubbleBranch>> = BTreeMap::new();
 
                 for e in &outs {
                     let mut nodes = Vec::new();
@@ -581,6 +581,7 @@ impl StringGraph {
                                     .unwrap_or(std::cmp::Ordering::Equal)
                             })
                             .then_with(|| b.dist.cmp(&a.dist))
+                            .then_with(|| a.edges.cmp(&b.edges))
                     });
 
                     let best = &branches[0];
@@ -704,6 +705,7 @@ impl StringGraph {
         if drop_edges.is_empty() {
             return None;
         }
+        drop_edges.sort_unstable();
         let mut removed_any = false;
         for (a, b) in drop_edges {
             if self.remove_edge_pair(a, b) {

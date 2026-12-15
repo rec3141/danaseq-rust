@@ -1,6 +1,6 @@
 //! Unitig sequence layout from non-overlapping read overhangs and lightweight pileup polishing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::thread;
 
 use crate::align::PileupBuffer;
@@ -210,11 +210,14 @@ fn layout_and_polish_one(
         if total_d >= 3 {
             if let Some(ins_list) = ins_by_pos.get(&p) {
                 if ins_list.len() * 2 > total_d as usize {
-                    let mut freq: HashMap<&[u8], usize> = HashMap::new();
+                    let mut freq: BTreeMap<&[u8], usize> = BTreeMap::new();
                     for seq in ins_list {
                         *freq.entry(seq.as_slice()).or_insert(0) += 1;
                     }
-                    if let Some((&best_ins, _)) = freq.iter().max_by_key(|&(_, cnt)| *cnt) {
+                    if let Some((&best_ins, _)) = freq
+                        .iter()
+                        .max_by(|(s1, c1), (s2, c2)| c1.cmp(c2).then_with(|| s2.cmp(s1)))
+                    {
                         polished.extend_from_slice(best_ins);
                     }
                 }

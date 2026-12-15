@@ -43,7 +43,7 @@ impl Default for AssemblyConfig {
             drop_top_frac: 0.0002,
             min_overlap: 2000,
             min_id: 0.97,
-            contain_id: 0.995,
+            contain_id: 0.97,
             snp_filter: false,
             min_contig: 5000,
             threads: 2,
@@ -145,6 +145,8 @@ pub fn assemble_reads(
                     .partial_cmp(&polished[a].depth)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| polished[a].seq.cmp(&polished[b].seq))
+            .then_with(|| a.cmp(&b))
     });
 
     let mut old_to_new: Vec<Option<usize>> = vec![None; polished.len()];
@@ -727,5 +729,138 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(n_links, 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_default_config_hifi_08pct_error_containment_and_plasmid() {
+        let mut rng = Rng::new(20260501);
+        let chrom = random_dna(&mut rng, 60_000);
+        let plasmid = random_dna(&mut rng, 20_000);
+        let mut reads = simulate_circular_hifi_reads(&mut rng, &chrom, "chr", 25, 9_000, 0.008);
+        reads.extend(simulate_circular_hifi_reads(
+            &mut rng, &plasmid, "p1", 30, 8_000, 0.008,
+        ));
+        reads.sort_by(|a, b| b.seq.len().cmp(&a.seq.len()));
+
+        // Use default AssemblyConfig (snp_filter=false, default contain_id=0.97).
+        let cfg = AssemblyConfig::default();
+        assert!((cfg.contain_id - 0.97).abs() < 1e-6);
+        let (contigs, _links, report) = assemble_reads(&reads, reads.len(), &cfg);
+
+        assert!(
+            report.overlap_stats.contained_reads > 50,
+            "expected containment to absorb redundant reads at 0.8% HiFi error, got contained={}",
+            report.overlap_stats.contained_reads
+        );
+        assert_eq!(
+            contigs.len(),
+            2,
+            "expected 2 circular contigs (chromosome + 20 kb plasmid), got {} (report: {:?})",
+            contigs.len(),
+            report
+        );
+        assert!(
+            contigs[0].circular && contigs[1].circular,
+            "both chromosome and plasmid must be circular"
+        );
+        let (c_chr, c_pl) = if contigs[0].seq.len() > contigs[1].seq.len() {
+            (&contigs[0], &contigs[1])
+        } else {
+            (&contigs[1], &contigs[0])
+        };
+        assert!(
+            c_chr.seq.len().abs_diff(60_000) <= 150,
+            "expected ~60 kb chromosome, got {}",
+            c_chr.seq.len()
+        );
+        assert!(
+            c_pl.seq.len().abs_diff(20_000) <= 150,
+            "expected ~20 kb plasmid, got {}",
+            c_pl.seq.len()
+        );
+        assert!(
+            circular_identity(&c_chr.seq, &chrom) >= 0.999,
+            "chromosome consensus identity must be >= 0.999"
+        );
+        assert!(
+            circular_identity(&c_pl.seq, &plasmid) >= 0.999,
+            "plasmid consensus identity must be >= 0.999"
+        );
+    }
+
+    #[test]
+    fn test_determinism_across_threads_and_insertion_ties() {
+        let mut rng = Rng::new(424242);
+        let genome = random_dna(&mut rng, 30_000);
+        let mut reads = simulate_circular_hifi_reads(&mut rng, &genome, "det", 20, 8_000, 0.008);
+        reads.sort_by(|a, b| b.seq.len().cmp(&a.seq.len()));
+
+        let cfg1 = AssemblyConfig {
+            threads: 1,
+            ..Default::default()
+        };
+        let cfg4 = AssemblyConfig {
+            threads: 4,
+            ..Default::default()
+        };
+        let (c1, l1, _) = assemble_reads(&reads, reads.len(), &cfg1);
+        let (c4_a, l4_a, _) = assemble_reads(&reads, reads.len(), &cfg4);
+        let (c4_b, l4_b, _) = assemble_reads(&reads, reads.len(), &cfg4);
+
+        assert_eq!(c1.len(), c4_a.len());
+        assert_eq!(c1.len(), c4_b.len());
+        for i in 0..c1.len() {
+            assert_eq!(c1[i].id, c4_a[i].id);
+            assert_eq!(c1[i].seq, c4_a[i].seq);
+            assert_eq!(c1[i].seq, c4_b[i].seq);
+        }
+        assert_eq!(l1.len(), l4_a.len());
+        assert_eq!(l1.len(), l4_b.len());
+
+        // Direct pileup insertion tie test: 2 reads insert "A" and 2 reads insert "T" at the same site.
+        let mut base_seq = random_dna(&mut rng, 4_000);
+        base_seq[1998..2002].copy_from_slice(b"CGCG");
+        let mut r_ins_a = Vec::with_capacity(base_seq.len() + 1);
+        r_ins_a.extend_from_slice(&base_seq[..2000]);
+        r_ins_a.push(b'A');
+        r_ins_a.extend_from_slice(&base_seq[2000..]);
+
+        let mut r_ins_t = Vec::with_capacity(base_seq.len() + 1);
+        r_ins_t.extend_from_slice(&base_seq[..2000]);
+        r_ins_t.push(b'T');
+        r_ins_t.extend_from_slice(&base_seq[2000..]);
+
+        let tie_reads = vec![
+            ReadRecord { name: "bb".into(), seq: base_seq.clone() },
+            ReadRecord { name: "a1".into(), seq: r_ins_a.clone() },
+            ReadRecord { name: "a2".into(), seq: r_ins_a.clone() },
+            ReadRecord { name: "t1".into(), seq: r_ins_t.clone() },
+            ReadRecord { name: "t2".into(), seq: r_ins_t.clone() },
+        ];
+        let mut attachments = Vec::new();
+        for cid in 1u32..5u32 {
+            attachments.push(crate::overlap::ContainedAttachment {
+                contained_id: cid,
+                container_id: 0,
+                offset_in_container: 0,
+                rev: false,
+                identity: 0.999,
+            });
+        }
+        let read_lens: Vec<u32> = tie_reads.iter().map(|r| r.seq.len() as u32).collect();
+        let graph = StringGraph::build(read_lens, &[], &attachments);
+        let utg = crate::graph::Unitig {
+            vertices: vec![0],
+            edges: Vec::new(),
+            circular: false,
+            approx_len: base_seq.len(),
+        };
+        let first = layout_and_polish_unitigs(&[utg.clone()], &tie_reads, &graph, 1);
+        // Lexicographically smallest tied insertion ("A" < "T") must win deterministically.
+        assert_eq!(first[0].seq, r_ins_a);
+        for _ in 0..8 {
+            let again = layout_and_polish_unitigs(&[utg.clone()], &tie_reads, &graph, 2);
+            assert_eq!(again[0].seq, first[0].seq);
+        }
     }
 }

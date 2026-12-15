@@ -131,6 +131,49 @@ fn count_kmers_into(seq: &[u8], k: usize, weight: u32, counts: &mut HashMap<u64,
     }
 }
 
+/// Checks whether `start_kmer` can reach any k-mer in `targets` via a positive-length
+/// walk (`dist >= 1`) in `counts` (`>= min_kmer_depth`), detecting tandem-repeat cycles and
+/// ambiguous repeat-flanked 0-step shortcuts.
+fn has_positive_walk(
+    start_kmer: u64,
+    targets: &HashSet<u64>,
+    counts: &HashMap<u64, u32>,
+    k: usize,
+    min_kmer_depth: u32,
+    max_steps: usize,
+    max_expansions: usize,
+) -> bool {
+    let mask: u64 = if k >= 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(u64, usize)> = std::collections::VecDeque::new();
+    queue.push_back((start_kmer, 0));
+    let mut expansions = 0usize;
+
+    while let Some((cur, dist)) = queue.pop_front() {
+        if dist >= max_steps {
+            continue;
+        }
+        expansions += 1;
+        if expansions > max_expansions {
+            break;
+        }
+        let shifted = (cur << 2) & mask;
+        for b2 in 0u64..4u64 {
+            let next = shifted | b2;
+            if counts.get(&next).copied().unwrap_or(0) < min_kmer_depth {
+                continue;
+            }
+            if targets.contains(&next) {
+                return true;
+            }
+            if visited.insert(next) {
+                queue.push_back((next, dist + 1));
+            }
+        }
+    }
+    false
+}
+
 /// Attempts a local `k`-mer widest-path de Bruijn walk from `left_flank` into `right_flank`.
 ///
 /// Returns `Some((trim_left, trim_right_after_k, walked_seq, bottleneck_cov))` where the closed
@@ -147,10 +190,18 @@ fn close_flank_pair(
     if left_flank.len() < k || right_flank.len() < k {
         return None;
     }
-    let mut counts: HashMap<u64, u32> = HashMap::with_capacity(4096);
+    let mut read_counts: HashMap<u64, u32> = HashMap::with_capacity(4096);
     for r in reads {
-        count_kmers_into(r, k, 1, &mut counts);
+        count_kmers_into(r, k, 1, &mut read_counts);
     }
+
+    // Count flank k-mers separately so repeated flank anchors (e.g., tandem repeats) are rejected.
+    let mut lf_counts: HashMap<u64, u32> = HashMap::new();
+    let mut rf_counts: HashMap<u64, u32> = HashMap::new();
+    count_kmers_into(left_flank, k, 1, &mut lf_counts);
+    count_kmers_into(right_flank, k, 1, &mut rf_counts);
+
+    let mut counts = read_counts.clone();
     // Seed immediate flank k-mers so boundary anchors are guaranteed present.
     let lf_tail = &left_flank[left_flank.len().saturating_sub(150)..];
     let rf_head = &right_flank[..right_flank.len().min(150)];
@@ -163,7 +214,9 @@ fn close_flank_pair(
         if left_flank.len() >= dl + k {
             let s = left_flank.len() - dl - k;
             if let Some(km) = encode_kmer(&left_flank[s..s + k]) {
-                left_anchors.push((km, dl));
+                if lf_counts.get(&km).copied().unwrap_or(0) == 1 {
+                    left_anchors.push((km, dl));
+                }
             }
         }
     }
@@ -171,7 +224,9 @@ fn close_flank_pair(
     for dr in 0..=anchor_slack {
         if dr + k <= right_flank.len() {
             if let Some(km) = encode_kmer(&right_flank[dr..dr + k]) {
-                right_anchors.entry(km).or_insert(dr);
+                if rf_counts.get(&km).copied().unwrap_or(0) == 1 {
+                    right_anchors.entry(km).or_insert(dr);
+                }
             }
         }
     }
@@ -179,14 +234,29 @@ fn close_flank_pair(
         return None;
     }
 
+    let right_anchor_set: HashSet<u64> = right_anchors.keys().copied().collect();
     let mask: u64 = if k >= 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
     let max_steps = max_gap_len + k + anchor_slack;
     let max_expansions = 100_000usize;
 
-    // Try closest left anchor first (`dl = 0`), falling back slightly inside the flank if noisy.
+    // Try closest unique left anchor first (`dl = 0`), falling back slightly inside the flank if noisy.
     for &(start_kmer, dl) in &left_anchors {
-        // Check direct 0-step overlap first.
+        // Reject direct 0-step overlap if the shared anchor participates in a repeat cycle or has
+        // a supported positive-length path to the right flank (e.g., direct repeat around a gap).
         if let Some(&dr) = right_anchors.get(&start_kmer) {
+            let mut cycle_or_spacer_targets = right_anchor_set.clone();
+            cycle_or_spacer_targets.insert(start_kmer);
+            if has_positive_walk(
+                start_kmer,
+                &cycle_or_spacer_targets,
+                &read_counts,
+                k,
+                min_kmer_depth,
+                max_steps,
+                10_000,
+            ) {
+                return None;
+            }
             let cov = *counts.get(&start_kmer).unwrap_or(&min_kmer_depth);
             return Some((dl, dr, Vec::new(), cov));
         }
@@ -249,13 +319,28 @@ fn close_flank_pair(
 
         if let Some((target, dr, bot_cov)) = found {
             let mut walk: Vec<u8> = Vec::new();
+            let mut path_kmers: HashSet<u64> = HashSet::new();
             let mut cur = target;
+            path_kmers.insert(cur);
             while cur != start_kmer {
                 let &(prev, base) = parent.get(&cur)?;
                 walk.push(base);
                 cur = prev;
+                path_kmers.insert(cur);
             }
             walk.reverse();
+            // Reject walks traversing a local tandem-repeat cycle whose copy count is ambiguous.
+            if has_positive_walk(
+                target,
+                &path_kmers,
+                &read_counts,
+                k,
+                min_kmer_depth,
+                max_steps,
+                5_000,
+            ) {
+                return None;
+            }
             return Some((dl, dr, walk, bot_cov));
         }
     }
@@ -272,7 +357,13 @@ pub fn close_gaps<P: AsRef<Path>>(
     cfg: &GapCloseConfig,
 ) -> io::Result<(Vec<Contig>, Vec<GapRecord>, GapCloseStats)> {
     let t0 = Instant::now();
-    let k = cfg.k.clamp(15, 31);
+    if !(15..=31).contains(&cfg.k) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("k-mer size must be in 15..=31, got {}", cfg.k),
+        ));
+    }
+    let k = cfg.k;
     let format = detect_format(&align_path, explicit_format)?;
     let contig_map = contig_index_map(draft_contigs);
     let bp_in: usize = draft_contigs.iter().map(|c| c.seq.len()).sum();
@@ -291,15 +382,18 @@ pub fn close_gaps<P: AsRef<Path>>(
     // Map `(qname_hash, want_read2)` -> Vec<(gap_id, need_rc)>
     let mut mate_interest: HashMap<(u64, bool), Vec<(usize, bool)>> = HashMap::new();
 
-    // Optional GFA dead-end tracking.
+    // Optional GFA dead-end tracking covering all four orientation pairs and mate rescue.
     let gfa_opt = match gfa_path {
         Some(p) => Some(GfaGraph::read(p)?),
         None => None,
     };
-    // For GFA dead-end scaffolding: track forward reads in 3' flanks and reverse reads in 5' flanks.
-    let mut right_end_reads: HashMap<u64, (usize, bool)> = HashMap::new(); // qhash -> (cid, is_r2)
-    let mut left_end_reads: HashMap<u64, (usize, bool)> = HashMap::new();
-    let mut end_flank_seqs: HashMap<(usize, bool), Vec<Vec<u8>>> = HashMap::new(); // (cid, is_right) -> seqs
+    // Outward-pointing reads at dead ends: qhash -> Vec<(cid, is_right, is_r2)>.
+    let mut end_outward_reads: HashMap<u64, Vec<(usize, bool, bool)>> = HashMap::new();
+    // Sequences in contig forward orientation anchored at dead-end `(cid, is_right)`.
+    let mut end_flank_seqs: HashMap<(usize, bool), Vec<Vec<u8>>> = HashMap::new();
+    let mut end_seen_reads: HashMap<(usize, bool), HashSet<(u64, bool)>> = HashMap::new();
+    // Map `(qname_hash, want_read2)` -> Vec<((cid, is_right), need_rc)> for dead-end mate rescue.
+    let mut end_mate_interest: HashMap<(u64, bool), Vec<((usize, bool), bool)>> = HashMap::new();
 
     let gfa_right_dead: Vec<bool> = match &gfa_opt {
         Some(g) => draft_contigs
@@ -359,22 +453,48 @@ pub fn close_gaps<P: AsRef<Path>>(
             if gfa_opt.is_some() {
                 let clen = draft_contigs[cid].seq.len();
                 if gfa_right_dead[cid] && ref_end >= clen.saturating_sub(cfg.flank) {
-                    end_flank_seqs.entry((cid, true)).or_default().push(aln.seq.clone());
+                    if end_seen_reads
+                        .entry((cid, true))
+                        .or_default()
+                        .insert((aln.qname_hash, is_r2))
+                    {
+                        end_flank_seqs.entry((cid, true)).or_default().push(aln.seq.clone());
+                    }
                     if aln.is_paired() && !aln.is_reverse() {
-                        right_end_reads.insert(aln.qname_hash, (cid, is_r2));
+                        end_outward_reads
+                            .entry(aln.qname_hash)
+                            .or_default()
+                            .push((cid, true, is_r2));
+                        end_mate_interest
+                            .entry((aln.qname_hash, !is_r2))
+                            .or_default()
+                            .push(((cid, true), true));
                     }
                 }
                 if gfa_left_dead[cid] && pos <= cfg.flank {
-                    end_flank_seqs.entry((cid, false)).or_default().push(aln.seq.clone());
+                    if end_seen_reads
+                        .entry((cid, false))
+                        .or_default()
+                        .insert((aln.qname_hash, is_r2))
+                    {
+                        end_flank_seqs.entry((cid, false)).or_default().push(aln.seq.clone());
+                    }
                     if aln.is_paired() && aln.is_reverse() {
-                        left_end_reads.insert(aln.qname_hash, (cid, is_r2));
+                        end_outward_reads
+                            .entry(aln.qname_hash)
+                            .or_default()
+                            .push((cid, false, is_r2));
+                        end_mate_interest
+                            .entry((aln.qname_hash, !is_r2))
+                            .or_default()
+                            .push(((cid, false), false));
                     }
                 }
             }
         })?;
 
-        // Pass 2: Pull unmapped or displaced mates anchored by Pass 1 reads.
-        if !mate_interest.is_empty() {
+        // Pass 2: Pull unmapped or displaced mates anchored by Pass 1 reads (for N-gaps and GFA dead ends).
+        if !mate_interest.is_empty() || !end_mate_interest.is_empty() {
             for_each_alignment_raw(
                 &align_path,
                 format,
@@ -387,29 +507,44 @@ pub fn close_gaps<P: AsRef<Path>>(
                         return;
                     }
                     let key = (aln.qname_hash, aln.is_read2());
-                    let Some(targets) = mate_interest.get(&key) else {
-                        return;
-                    };
-                    for &(gid, need_rc) in targets {
-                        if gap_seen_reads[gid].insert(key) {
-                            let oriented = if aln.is_unmapped() {
-                                if need_rc {
+                    if let Some(targets) = mate_interest.get(&key) {
+                        for &(gid, need_rc) in targets {
+                            if gap_seen_reads[gid].insert(key) {
+                                let flip = if aln.is_unmapped() {
+                                    need_rc
+                                } else if aln.contig_idx == Some(n_gaps[gid].contig_idx) {
+                                    false
+                                } else {
+                                    // Convert mapped SEQ back to raw read orientation via `is_reverse`,
+                                    // then orient into the target contig's forward frame via `need_rc`.
+                                    aln.is_reverse() ^ need_rc
+                                };
+                                let oriented = if flip {
                                     reverse_complement(&aln.seq)
                                 } else {
                                     aln.seq.clone()
-                                }
-                            } else {
-                                // Mapped read in SAM/BAM is already in reference forward orientation
-                                // if mapped on the same contig; if mapped elsewhere, orient via need_rc.
-                                if aln.contig_idx == Some(n_gaps[gid].contig_idx) {
-                                    aln.seq.clone()
-                                } else if need_rc {
+                                };
+                                gap_reads[gid].push(oriented);
+                            }
+                        }
+                    }
+                    if let Some(end_targets) = end_mate_interest.get(&key) {
+                        for &(end_key, need_rc) in end_targets {
+                            if end_seen_reads.entry(end_key).or_default().insert(key) {
+                                let flip = if aln.is_unmapped() {
+                                    need_rc
+                                } else if aln.contig_idx == Some(end_key.0) {
+                                    false
+                                } else {
+                                    aln.is_reverse() ^ need_rc
+                                };
+                                let oriented = if flip {
                                     reverse_complement(&aln.seq)
                                 } else {
                                     aln.seq.clone()
-                                }
-                            };
-                            gap_reads[gid].push(oriented);
+                                };
+                                end_flank_seqs.entry(end_key).or_default().push(oriented);
+                            }
                         }
                     }
                 },
@@ -529,65 +664,109 @@ pub fn close_gaps<P: AsRef<Path>>(
         closed_contigs[cid].seq = out_seq;
     }
 
-    // Optional GFA dead-end scaffolding for pairs linked by >= 3 mate pairs.
+    // Optional GFA dead-end scaffolding for all four orientation pairs linked by >= 3 mate pairs.
     let mut gfa_joins_attempted = 0usize;
     let mut gfa_joins_closed = 0usize;
     if gfa_opt.is_some() {
-        let mut pair_links: HashMap<(usize, usize), usize> = HashMap::new();
-        for (qhash, &(cid_a, r2_a)) in &right_end_reads {
-            if let Some(&(cid_b, r2_b)) = left_end_reads.get(qhash) {
-                if cid_a != cid_b && r2_a != r2_b {
-                    *pair_links.entry((cid_a, cid_b)).or_insert(0) += 1;
+        // Canonical undirected dead-end pair `((cid_a, is_right_a), (cid_b, is_right_b))` -> support.
+        let mut pair_links: HashMap<((usize, bool), (usize, bool)), usize> = HashMap::new();
+        for hits in end_outward_reads.values() {
+            if hits.len() < 2 {
+                continue;
+            }
+            let mut counted_this_pair: HashSet<((usize, bool), (usize, bool))> = HashSet::new();
+            for i in 0..hits.len() {
+                for j in (i + 1)..hits.len() {
+                    let (cid_a, is_right_a, r2_a) = hits[i];
+                    let (cid_b, is_right_b, r2_b) = hits[j];
+                    if cid_a == cid_b || r2_a == r2_b {
+                        continue;
+                    }
+                    let e1 = (cid_a, is_right_a);
+                    let e2 = (cid_b, is_right_b);
+                    let canon = if e1 <= e2 { (e1, e2) } else { (e2, e1) };
+                    if counted_this_pair.insert(canon) {
+                        *pair_links.entry(canon).or_insert(0) += 1;
+                    }
                 }
             }
         }
-        let mut candidates: Vec<((usize, usize), usize)> = pair_links
+        let mut candidates: Vec<(((usize, bool), (usize, bool)), usize)> = pair_links
             .into_iter()
             .filter(|&(_, cnt)| cnt >= 3)
             .collect();
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut used_right: HashSet<usize> = HashSet::new();
-        let mut used_left: HashSet<usize> = HashSet::new();
+        let mut used_ends: HashSet<(usize, bool)> = HashSet::new();
         let mut merged_into: HashSet<usize> = HashSet::new();
 
-        for ((cid_a, cid_b), support) in candidates {
-            if used_right.contains(&cid_a)
-                || used_left.contains(&cid_b)
+        for ((mut e_a, mut e_b), support) in candidates {
+            // Prefer keeping `(Right, Left)` as `(A+, B+)` without reverse-complementing either contig.
+            if !e_a.1 && e_b.1 {
+                std::mem::swap(&mut e_a, &mut e_b);
+            }
+            let (cid_a, is_right_a) = e_a;
+            let (cid_b, is_right_b) = e_b;
+            if used_ends.contains(&e_a)
+                || used_ends.contains(&e_b)
                 || merged_into.contains(&cid_a)
                 || merged_into.contains(&cid_b)
             {
                 continue;
             }
+            // If `cid_a` will be reverse-complemented, ensure its opposite end has not been joined already.
+            let a_rc = !is_right_a;
+            let b_rc = is_right_b;
+            if a_rc && used_ends.contains(&(cid_a, !is_right_a)) {
+                continue;
+            }
+
             gfa_joins_attempted += 1;
             let mut reads = Vec::new();
-            if let Some(v) = end_flank_seqs.get(&(cid_a, true)) {
-                reads.extend(v.iter().cloned());
+            if let Some(v) = end_flank_seqs.get(&e_a) {
+                for r in v {
+                    reads.push(if a_rc { reverse_complement(r) } else { r.clone() });
+                }
             }
-            if let Some(v) = end_flank_seqs.get(&(cid_b, false)) {
-                reads.extend(v.iter().cloned());
+            if let Some(v) = end_flank_seqs.get(&e_b) {
+                for r in v {
+                    reads.push(if b_rc { reverse_complement(r) } else { r.clone() });
+                }
             }
-            let seq_a = &closed_contigs[cid_a].seq;
-            let seq_b = &closed_contigs[cid_b].seq;
-            let lf = &seq_a[seq_a.len().saturating_sub(cfg.flank)..];
-            let rf = &seq_b[..seq_b.len().min(cfg.flank)];
+
+            let seq_a_oriented = if a_rc {
+                reverse_complement(&closed_contigs[cid_a].seq)
+            } else {
+                closed_contigs[cid_a].seq.clone()
+            };
+            let seq_b_oriented = if b_rc {
+                reverse_complement(&closed_contigs[cid_b].seq)
+            } else {
+                closed_contigs[cid_b].seq.clone()
+            };
+            let lf = &seq_a_oriented[seq_a_oriented.len().saturating_sub(cfg.flank)..];
+            let rf = &seq_b_oriented[..seq_b_oriented.len().min(cfg.flank)];
 
             if let Some((dl, dr, walk, bot_cov)) =
                 close_flank_pair(lf, rf, &reads, k, cfg.max_gap_len, cfg.min_kmer_depth)
             {
-                let cut_a = seq_a.len().saturating_sub(dl);
-                let resume_b = (dr + k).min(seq_b.len());
-                let mut joined = Vec::with_capacity(cut_a + walk.len() + (seq_b.len() - resume_b));
-                joined.extend_from_slice(&seq_a[..cut_a]);
+                let cut_a = seq_a_oriented.len().saturating_sub(dl);
+                let resume_b = (dr + k).min(seq_b_oriented.len());
+                let mut joined =
+                    Vec::with_capacity(cut_a + walk.len() + (seq_b_oriented.len() - resume_b));
+                joined.extend_from_slice(&seq_a_oriented[..cut_a]);
                 joined.extend_from_slice(&walk);
-                joined.extend_from_slice(&seq_b[resume_b..]);
-                let orig_len_a = seq_a.len();
+                joined.extend_from_slice(&seq_b_oriented[resume_b..]);
+                let orig_len_a = seq_a_oriented.len();
                 let name_a = closed_contigs[cid_a].name.clone();
                 let name_b = closed_contigs[cid_b].name.clone();
                 closed_contigs[cid_a].seq = joined;
                 closed_contigs[cid_a].desc = format!("joined_with={}", name_b);
-                used_right.insert(cid_a);
-                used_left.insert(cid_b);
+                used_ends.insert(e_a);
+                used_ends.insert(e_b);
+                if a_rc {
+                    used_ends.insert((cid_a, !is_right_a));
+                }
                 merged_into.insert(cid_b);
                 gfa_joins_closed += 1;
                 records.push(GapRecord {

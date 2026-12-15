@@ -70,7 +70,7 @@ impl Default for OverlapParams {
         Self {
             min_overlap: 2000,
             min_id: 0.97,
-            contain_id: 0.995,
+            contain_id: 0.97,
             snp_filter: false,
             min_snp_allele_depth: 3,
             max_snp_conflicts: 1,

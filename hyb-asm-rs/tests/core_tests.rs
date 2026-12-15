@@ -1466,3 +1466,712 @@ fn test_multi_base_indels_and_left_normalization() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_polish_50_50_repeat_snp_and_exact_tie_preserved() {
+    let dir = temp_dir("tie_max_ref_frac");
+    let mut rng = Rng::new(5050);
+    let mut draft = rand_dna(&mut rng, 200);
+    draft[75] = b'T';
+    let contigs = vec![Contig {
+        name: "ctg_tie".to_string(),
+        desc: String::new(),
+        seq: draft.clone(),
+    }];
+
+    // 5 reads supporting draft 'T' and 5 reads supporting 'A' (lower index than 'T').
+    let cigar = vec![(150u32 << 4) | (CIGAR_M as u32)];
+    let qual = vec![38u8; 150];
+    let mut alns = Vec::new();
+    for i in 0..10 {
+        let mut s = draft[0..150].to_vec();
+        if i < 5 {
+            s[75] = b'A';
+        }
+        let qname = format!("tie_{i}");
+        alns.push(Alignment {
+            qname: qname.clone(),
+            qname_hash: hash_qname(qname.as_bytes()),
+            flag: 0,
+            contig_idx: Some(0),
+            pos: 0,
+            ref_end: 150,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: s,
+            qual: qual.clone(),
+        });
+    }
+    let sam_path = dir.join("tie.sam");
+    write_sam(&sam_path, &contigs, &alns);
+
+    // 1) Default PolishConfig uses max_ref_frac=0.2 (Polypolish fraction_invalid) -> 0 edits.
+    let cfg_def = PolishConfig {
+        insert_filter: false,
+        quiet: true,
+        ..Default::default()
+    };
+    assert!((cfg_def.max_ref_frac - 0.2).abs() < 1e-9);
+    let (pol_def, edits_def, _) = polish_contigs(&contigs, &sam_path, None, &cfg_def).unwrap();
+    assert_eq!(pol_def[0].seq, draft);
+    assert!(edits_def.is_empty());
+
+    // 2) Even with max_ref_frac=1.0, an exact 50/50 tie must NOT overwrite the draft base.
+    let cfg_relaxed = PolishConfig {
+        insert_filter: false,
+        max_ref_frac: 1.0,
+        quiet: true,
+        ..Default::default()
+    };
+    let (pol_rel, edits_rel, _) = polish_contigs(&contigs, &sam_path, None, &cfg_relaxed).unwrap();
+    assert_eq!(pol_rel[0].seq, draft);
+    assert!(edits_rel.is_empty());
+
+    // 3) With 7 alt vs 3 ref (ref_frac=0.30 > 0.20): default max_ref_frac=0.2 leaves draft intact.
+    for i in 5..7 {
+        alns[i].seq[75] = b'A';
+    }
+    let sam_7v3 = dir.join("s7v3.sam");
+    write_sam(&sam_7v3, &contigs, &alns);
+    let (pol_73, edits_73, _) = polish_contigs(&contigs, &sam_7v3, None, &cfg_def).unwrap();
+    assert_eq!(pol_73[0].seq, draft);
+    assert!(edits_73.is_empty());
+
+    // 4) With 9 alt vs 1 ref (ref_frac=0.10 <= 0.20): default edits T -> A cleanly.
+    for i in 7..9 {
+        alns[i].seq[75] = b'A';
+    }
+    let sam_9v1 = dir.join("s9v1.sam");
+    write_sam(&sam_9v1, &contigs, &alns);
+    let (pol_91, edits_91, _) = polish_contigs(&contigs, &sam_9v1, None, &cfg_def).unwrap();
+    assert_eq!(edits_91.len(), 1);
+    assert_eq!(pol_91[0].seq[75], b'A');
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_concatenated_single_end_sam_ambiguous_secondary_not_corrupted() {
+    let dir = temp_dir("concat_se_sec");
+    let mut rng = Rng::new(6060);
+    let draft = rand_dna(&mut rng, 800);
+    let contigs = vec![Contig {
+        name: "ctg_se".to_string(),
+        desc: String::new(),
+        seq: draft.clone(),
+    }];
+
+    // Simulate R1 and R2 aligned separately (`bwa mem -a`, flags 0 and 256, no 0x40/0x80) and concatenated:
+    // - R1 primary at [0..150) (seq A)
+    // - R2 primary at [400..550) (seq X)
+    // - R2 secondary at [200..350) with SEQ '*' (empty)
+    // Without ambiguity detection, R2 secondary receives R1's sequence and overwrites [200..350)!
+    let cigar = vec![(150u32 << 4) | (CIGAR_M as u32)];
+    let qual = vec![38u8; 150];
+    let mut alns = Vec::new();
+    for i in 0..18 {
+        let qname = format!("pair_{i}");
+        let qh = hash_qname(qname.as_bytes());
+        // R1 primary (flag 0)
+        alns.push(Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: 0,
+            contig_idx: Some(0),
+            pos: 0,
+            ref_end: 150,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: draft[0..150].to_vec(),
+            qual: qual.clone(),
+        });
+        // R2 primary (flag 0 — same qname, no 0x80 flag!)
+        alns.push(Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: 0,
+            contig_idx: Some(0),
+            pos: 400,
+            ref_end: 550,
+            mapq: 60,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: draft[400..550].to_vec(),
+            qual: qual.clone(),
+        });
+        // R2 secondary at 200 with empty SEQ '*'
+        alns.push(Alignment {
+            qname,
+            qname_hash: qh,
+            flag: FLAG_SECONDARY,
+            contig_idx: Some(0),
+            pos: 200,
+            ref_end: 350,
+            mapq: 0,
+            cigar: cigar.clone(),
+            mate_contig_idx: None,
+            mate_pos: 0,
+            tlen: 0,
+            seq: Vec::new(),
+            qual: Vec::new(),
+        });
+    }
+
+    let sam_path = dir.join("se_merged.sam");
+    write_sam(&sam_path, &contigs, &alns);
+    alns.sort_by_key(|a| a.pos);
+    let bam_path = dir.join("se_merged.bam");
+    write_bam(&bam_path, &contigs, &alns).unwrap();
+
+    let cfg = PolishConfig {
+        insert_filter: false,
+        quiet: true,
+        ..Default::default()
+    };
+    let (pol_sam, edits_sam, _) = polish_contigs(&contigs, &sam_path, None, &cfg).unwrap();
+    assert_eq!(pol_sam[0].seq, draft, "ambiguous unflagged R1/R2 secondary must not corrupt draft (SAM)");
+    assert!(edits_sam.is_empty());
+
+    let (pol_bam, edits_bam, _) = polish_contigs(&contigs, &bam_path, None, &cfg).unwrap();
+    assert_eq!(pol_bam[0].seq, draft, "ambiguous unflagged R1/R2 secondary must not corrupt draft (BAM)");
+    assert!(edits_bam.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_polish_trailing_insertion_and_intercontig_unique_pairs() {
+    let dir = temp_dir("trail_and_interctg");
+    let mut rng = Rng::new(9091);
+    let c0_truth = rand_dna(&mut rng, 500);
+    let c1_truth = rand_dna(&mut rng, 500);
+
+    // Draft c0 is missing its final 4 bases (trailing insertion) and has a SNP near its 3' end (pos 450).
+    let mut c0_draft = c0_truth[..496].to_vec();
+    let trail_ins = &c0_truth[496..500];
+    c0_draft[450] = if c0_truth[450] == b'A' { b'C' } else { b'A' };
+
+    let contigs = vec![
+        Contig { name: "c0".into(), desc: String::new(), seq: c0_draft.clone() },
+        Contig { name: "c1".into(), desc: String::new(), seq: c1_truth.clone() },
+    ];
+
+    let read_len = 100usize;
+    let cigar_m = vec![(read_len as u32) << 4 | (CIGAR_M as u32)];
+    let qual = vec![38u8; read_len];
+    let mut alns = Vec::new();
+    let mut pid = 0usize;
+
+    // 1) Concordant intra-contig pairs to establish empirical insert distribution (~300 bp).
+    for _ in 0..80 {
+        let start = rng.next_usize(180);
+        let ins = 290 + rng.next_usize(20);
+        let r2_s = start + ins - read_len;
+        let qname = format!("conc_{pid}");
+        pid += 1;
+        let qh = hash_qname(qname.as_bytes());
+        alns.push(Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: FLAG_PAIRED | FLAG_PROPER_PAIR | FLAG_MATE_REVERSE | FLAG_READ1,
+            contig_idx: Some(0),
+            pos: start as u32,
+            ref_end: (start + read_len) as u32,
+            mapq: 60,
+            cigar: cigar_m.clone(),
+            mate_contig_idx: Some(0),
+            mate_pos: r2_s as u32,
+            tlen: ins as i32,
+            seq: c0_truth[start..start + read_len].to_vec(),
+            qual: qual.clone(),
+        });
+        alns.push(Alignment {
+            qname,
+            qname_hash: qh,
+            flag: FLAG_PAIRED | FLAG_PROPER_PAIR | FLAG_REVERSE | FLAG_READ2,
+            contig_idx: Some(0),
+            pos: r2_s as u32,
+            ref_end: (r2_s + read_len) as u32,
+            mapq: 60,
+            cigar: cigar_m.clone(),
+            mate_contig_idx: Some(0),
+            mate_pos: start as u32,
+            tlen: -(ins as i32),
+            seq: c0_truth[r2_s..r2_s + read_len].to_vec(),
+            qual: qual.clone(),
+        });
+    }
+
+    // 2) 10 uniquely mapped inter-contig pairs spanning c0's 3' end (pos 396..496 + 4I) and c1's 5' end (0..100).
+    let cigar_trail = vec![
+        (100u32 << 4) | (CIGAR_M as u32),
+        (4u32 << 4) | (CIGAR_I as u32),
+    ];
+    let mut seq_r1 = c0_truth[396..496].to_vec();
+    seq_r1.extend_from_slice(trail_ins);
+    for _ in 0..10 {
+        let qname = format!("inter_{pid}");
+        pid += 1;
+        let qh = hash_qname(qname.as_bytes());
+        alns.push(Alignment {
+            qname: qname.clone(),
+            qname_hash: qh,
+            flag: FLAG_PAIRED | FLAG_MATE_REVERSE | FLAG_READ1,
+            contig_idx: Some(0),
+            pos: 396,
+            ref_end: 496,
+            mapq: 60,
+            cigar: cigar_trail.clone(),
+            mate_contig_idx: Some(1),
+            mate_pos: 0,
+            tlen: 0,
+            seq: seq_r1.clone(),
+            qual: vec![38u8; seq_r1.len()],
+        });
+        alns.push(Alignment {
+            qname,
+            qname_hash: qh,
+            flag: FLAG_PAIRED | FLAG_REVERSE | FLAG_READ2,
+            contig_idx: Some(1),
+            pos: 0,
+            ref_end: 100,
+            mapq: 60,
+            cigar: cigar_m.clone(),
+            mate_contig_idx: Some(0),
+            mate_pos: 396,
+            tlen: 0,
+            seq: c1_truth[0..100].to_vec(),
+            qual: qual.clone(),
+        });
+    }
+
+    // Test both unsorted batched and coordinate-sorted streaming paths.
+    let sam_unsorted = dir.join("unsorted.sam");
+    write_sam(&sam_unsorted, &contigs, &alns);
+    alns.sort_by_key(|a| (a.contig_idx.unwrap_or(usize::MAX), a.pos));
+    let sam_sorted = dir.join("sorted.sam");
+    write_sam(&sam_sorted, &contigs, &alns);
+
+    let cfg = PolishConfig {
+        insert_filter: true,
+        quiet: true,
+        ..Default::default()
+    };
+    let (pol_s, edits_s, st_s) = polish_contigs(&contigs, &sam_sorted, None, &cfg).unwrap();
+    let (pol_u, edits_u, st_u) = polish_contigs(&contigs, &sam_unsorted, None, &cfg).unwrap();
+    assert!(st_s.streamed_sorted);
+    assert!(!st_u.streamed_sorted);
+    assert_eq!(pol_s[0].seq, c0_truth, "sorted streaming must apply both end SNP and trailing 4 bp insertion");
+    assert_eq!(pol_u[0].seq, c0_truth, "unsorted batched must apply both end SNP and trailing 4 bp insertion");
+    assert_eq!(edits_s.len(), 2);
+    assert_eq!(edits_u.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gapclose_tandem_repeat_not_collapsed() {
+    let dir = temp_dir("tandem_gap");
+    let mut rng = Rng::new(7070);
+
+    // 4 kb genome with a 60 bp unit repeated 12 times in the middle; replace units 4..9 (360 bp) with Ns.
+    let unit = rand_dna(&mut rng, 60);
+    let left_uniq = rand_dna(&mut rng, 1_500);
+    let right_uniq = rand_dna(&mut rng, 1_500);
+    let mut truth = Vec::new();
+    truth.extend_from_slice(&left_uniq);
+    let rep_start = truth.len();
+    for _ in 0..12 {
+        truth.extend_from_slice(&unit);
+    }
+    truth.extend_from_slice(&right_uniq);
+
+    let gap_start = rep_start + 3 * 60;
+    let gap_end = rep_start + 9 * 60;
+    let mut draft = truth.clone();
+    for b in &mut draft[gap_start..gap_end] {
+        *b = b'N';
+    }
+
+    let contigs = vec![Contig {
+        name: "chr_tandem".into(),
+        desc: String::new(),
+        seq: draft.clone(),
+    }];
+
+    // Simulate 30x 2x150 PE reads from truth.
+    let read_len = 150usize;
+    let cigar = vec![(read_len as u32) << 4 | (CIGAR_M as u32)];
+    let qual = vec![38u8; read_len];
+    let mut alns = Vec::new();
+    let num_pairs = (truth.len() * 30) / (2 * read_len);
+    for pid in 0..num_pairs {
+        let ins = 330 + rng.next_usize(41);
+        let s1 = rng.next_usize(truth.len() - ins);
+        let e1 = s1 + read_len;
+        let e2 = s1 + ins;
+        let s2 = e2 - read_len;
+        let map_pos = |s: usize, e: usize| -> Option<u32> {
+            if e <= gap_start || s >= gap_end { Some(s as u32) } else { None }
+        };
+        let p1 = map_pos(s1, e1);
+        let p2 = map_pos(s2, e2);
+        if p1.is_none() && p2.is_none() {
+            continue;
+        }
+        let qname = format!("tr_{pid}");
+        let qh = hash_qname(qname.as_bytes());
+        let r1 = truth[s1..e1].to_vec();
+        let r2 = truth[s2..e2].to_vec();
+        if let Some(d1) = p1 {
+            alns.push(Alignment {
+                qname: qname.clone(),
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_READ1 | if p2.is_none() { FLAG_MATE_UNMAPPED } else { FLAG_MATE_REVERSE },
+                contig_idx: Some(0),
+                pos: d1,
+                ref_end: d1 + read_len as u32,
+                mapq: 60,
+                cigar: cigar.clone(),
+                mate_contig_idx: Some(0),
+                mate_pos: p2.unwrap_or(d1),
+                tlen: 0,
+                seq: r1,
+                qual: qual.clone(),
+            });
+        } else {
+            alns.push(Alignment {
+                qname: qname.clone(),
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_UNMAPPED | FLAG_READ1,
+                contig_idx: Some(0),
+                pos: p2.unwrap(),
+                ref_end: p2.unwrap(),
+                mapq: 0,
+                cigar: Vec::new(),
+                mate_contig_idx: Some(0),
+                mate_pos: p2.unwrap(),
+                tlen: 0,
+                seq: r1,
+                qual: qual.clone(),
+            });
+        }
+        if let Some(d2) = p2 {
+            alns.push(Alignment {
+                qname,
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_REVERSE | FLAG_READ2 | if p1.is_none() { FLAG_MATE_UNMAPPED } else { 0 },
+                contig_idx: Some(0),
+                pos: d2,
+                ref_end: d2 + read_len as u32,
+                mapq: 60,
+                cigar: cigar.clone(),
+                mate_contig_idx: Some(0),
+                mate_pos: p1.unwrap_or(d2),
+                tlen: 0,
+                seq: r2,
+                qual: qual.clone(),
+            });
+        } else {
+            alns.push(Alignment {
+                qname,
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_UNMAPPED | FLAG_READ2,
+                contig_idx: Some(0),
+                pos: p1.unwrap(),
+                ref_end: p1.unwrap(),
+                mapq: 0,
+                cigar: Vec::new(),
+                mate_contig_idx: Some(0),
+                mate_pos: p1.unwrap(),
+                tlen: 0,
+                seq: reverse_complement(&r2),
+                qual: qual.clone(),
+            });
+        }
+    }
+    let sam_path = dir.join("tandem.sam");
+    write_sam(&sam_path, &contigs, &alns);
+
+    let cfg = GapCloseConfig {
+        quiet: true,
+        ..Default::default()
+    };
+    let (closed, recs, stats) = close_gaps(&contigs, &sam_path, None, None, &cfg).unwrap();
+    assert_eq!(stats.n_gaps_found, 1);
+    assert_eq!(
+        stats.n_gaps_closed, 0,
+        "tandem-repeat gap with non-unique anchors must be left open instead of collapsed"
+    );
+    assert!(!recs[0].closed);
+    assert_eq!(closed[0].seq.len(), draft.len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gapclose_gfa_dead_end_reverse_orientation_and_mate_rescue() {
+    let dir = temp_dir("gfa_rc_rescue");
+    let mut rng = Rng::new(8080);
+
+    // 5 kb truth split into segA [0..2350) and segB [2600..5000) with a 250 bp missing gap.
+    // All reads overlapping [2350..2600) are UNMAPPED mates paired with mapped flank reads.
+    // Store segB reverse-complemented to exercise BOTH mate rescue AND A+ -> B- orientation!
+    let truth = rand_dna(&mut rng, 5_000);
+    let seg_a = truth[..2_350].to_vec();
+    let seg_b_rc = reverse_complement(&truth[2_600..]);
+    let contigs = vec![
+        Contig { name: "segA".into(), desc: String::new(), seq: seg_a.clone() },
+        Contig { name: "segB".into(), desc: String::new(), seq: seg_b_rc.clone() },
+    ];
+    let gfa_path = dir.join("split_rc.gfa");
+    std::fs::write(
+        &gfa_path,
+        format!(
+            "H\tVN:Z:1.0\nS\tsegA\t{}\nS\tsegB\t{}\n",
+            String::from_utf8_lossy(&seg_a),
+            String::from_utf8_lossy(&seg_b_rc)
+        ),
+    )
+    .unwrap();
+
+    let read_len = 150usize;
+    let cigar = vec![(read_len as u32) << 4 | (CIGAR_M as u32)];
+    let qual = vec![38u8; read_len];
+    let mut alns = Vec::new();
+    let num_pairs = (truth.len() * 55) / (2 * read_len);
+
+    // Map interval [s..e) on truth onto (contig_idx, pos, is_rev_on_contig).
+    let map_truth = |s: usize, e: usize, truth_rev: bool| -> Option<(usize, u32, bool)> {
+        if e <= 2_350 {
+            Some((0, s as u32, truth_rev))
+        } else if s >= 2_600 {
+            // Position on segB (RC of truth[2600..5000]): truth[s..e) maps to [5000-e .. 5000-s) with flipped strand.
+            Some((1, (5_000 - e) as u32, !truth_rev))
+        } else {
+            None
+        }
+    };
+
+    for pid in 0..num_pairs {
+        let ins = 400 + rng.next_usize(220);
+        let s1 = rng.next_usize(truth.len() - ins);
+        let e1 = s1 + read_len;
+        let e2 = s1 + ins;
+        let s2 = e2 - read_len;
+        let m1 = map_truth(s1, e1, false);
+        let m2 = map_truth(s2, e2, true);
+        if m1.is_none() && m2.is_none() {
+            continue;
+        }
+        let qname = format!("gr_{pid}");
+        let qh = hash_qname(qname.as_bytes());
+        let r1_raw = truth[s1..e1].to_vec();
+        let r2_raw = reverse_complement(&truth[s2..e2]);
+
+        match m1 {
+            Some((cid, pos, is_rev)) => {
+                let seq = if is_rev { reverse_complement(&r1_raw) } else { r1_raw.clone() };
+                let flag = FLAG_PAIRED
+                    | FLAG_READ1
+                    | if is_rev { FLAG_REVERSE } else { 0 }
+                    | if m2.is_none() { FLAG_MATE_UNMAPPED } else { 0 };
+                alns.push(Alignment {
+                    qname: qname.clone(),
+                    qname_hash: qh,
+                    flag,
+                    contig_idx: Some(cid),
+                    pos,
+                    ref_end: pos + read_len as u32,
+                    mapq: 60,
+                    cigar: cigar.clone(),
+                    mate_contig_idx: None,
+                    mate_pos: 0,
+                    tlen: 0,
+                    seq,
+                    qual: qual.clone(),
+                });
+            }
+            None => {
+                let (mcid, mpos, _) = m2.unwrap();
+                alns.push(Alignment {
+                    qname: qname.clone(),
+                    qname_hash: qh,
+                    flag: FLAG_PAIRED | FLAG_UNMAPPED | FLAG_READ1,
+                    contig_idx: Some(mcid),
+                    pos: mpos,
+                    ref_end: mpos,
+                    mapq: 0,
+                    cigar: Vec::new(),
+                    mate_contig_idx: Some(mcid),
+                    mate_pos: mpos,
+                    tlen: 0,
+                    seq: r1_raw,
+                    qual: qual.clone(),
+                });
+            }
+        }
+        match m2 {
+            Some((cid, pos, is_rev)) => {
+                let seq = if is_rev { reverse_complement(&r2_raw) } else { r2_raw.clone() };
+                let flag = FLAG_PAIRED
+                    | FLAG_READ2
+                    | if is_rev { FLAG_REVERSE } else { 0 }
+                    | if m1.is_none() { FLAG_MATE_UNMAPPED } else { 0 };
+                alns.push(Alignment {
+                    qname,
+                    qname_hash: qh,
+                    flag,
+                    contig_idx: Some(cid),
+                    pos,
+                    ref_end: pos + read_len as u32,
+                    mapq: 60,
+                    cigar: cigar.clone(),
+                    mate_contig_idx: None,
+                    mate_pos: 0,
+                    tlen: 0,
+                    seq,
+                    qual: qual.clone(),
+                });
+            }
+            None => {
+                let (mcid, mpos, _) = m1.unwrap();
+                alns.push(Alignment {
+                    qname,
+                    qname_hash: qh,
+                    flag: FLAG_PAIRED | FLAG_UNMAPPED | FLAG_READ2,
+                    contig_idx: Some(mcid),
+                    pos: mpos,
+                    ref_end: mpos,
+                    mapq: 0,
+                    cigar: Vec::new(),
+                    mate_contig_idx: Some(mcid),
+                    mate_pos: mpos,
+                    tlen: 0,
+                    seq: r2_raw,
+                    qual: qual.clone(),
+                });
+            }
+        }
+    }
+
+    let sam_path = dir.join("split_rc.sam");
+    write_sam(&sam_path, &contigs, &alns);
+    let cfg = GapCloseConfig {
+        flank: 600,
+        quiet: true,
+        ..Default::default()
+    };
+    let (closed, _, stats) =
+        close_gaps(&contigs, &sam_path, None, Some(&gfa_path), &cfg).unwrap();
+    assert_eq!(stats.gfa_joins_attempted, 1);
+    assert_eq!(stats.gfa_joins_closed, 1);
+    assert_eq!(closed.len(), 1);
+    assert!(
+        closed[0].seq == truth || closed[0].seq == reverse_complement(&truth),
+        "A+ -> B- dead-end join with unmapped mate rescue must reconstruct exact 250 bp gap"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_gapclose_other_contig_reverse_mate_orientation_and_invalid_k() {
+    let dir = temp_dir("other_ctg_mate");
+    let mut rng = Rng::new(9292);
+
+    // 3 kb truth with 120 bp replaced by 100 Ns; gap-filling mates are mapped in REVERSE on decoy ctg1.
+    let truth = rand_dna(&mut rng, 3_000);
+    let mut draft = Vec::new();
+    draft.extend_from_slice(&truth[..1_500]);
+    draft.extend_from_slice(&vec![b'N'; 100]);
+    draft.extend_from_slice(&truth[1_620..]);
+
+    let decoy = reverse_complement(&truth[1_400..1_750]);
+    let contigs = vec![
+        Contig { name: "ctg0".into(), desc: String::new(), seq: draft },
+        Contig { name: "decoy".into(), desc: String::new(), seq: decoy },
+    ];
+
+    let read_len = 150usize;
+    let cigar = vec![(read_len as u32) << 4 | (CIGAR_M as u32)];
+    let qual = vec![38u8; read_len];
+    let mut alns = Vec::new();
+    let num_pairs = (3_000 * 40) / (2 * read_len);
+    for pid in 0..num_pairs {
+        let ins = 320 + rng.next_usize(60);
+        let s1 = rng.next_usize(3_000 - ins);
+        let e1 = s1 + read_len;
+        let e2 = s1 + ins;
+        let s2 = e2 - read_len;
+        let qname = format!("om_{pid}");
+        let qh = hash_qname(qname.as_bytes());
+        // R1 mapped forward in ctg0 left flank, R2 overlaps gap -> mapped REVERSE on decoy ctg1!
+        if e1 <= 1_500 && s2 < 1_620 && e2 > 1_500 {
+            let r1_seq = truth[s1..e1].to_vec();
+            let r2_fwd_on_ctg0 = truth[s2..e2].to_vec();
+            // On decoy = RC(truth[1400..1750]), r2_raw = RC(truth[s2..e2]) maps FORWARD,
+            // OR if decoy is RC and mate maps REVERSE (FLAG_REVERSE), SAM SEQ = truth[s2..e2] = RC(r2_raw).
+            alns.push(Alignment {
+                qname: qname.clone(),
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_READ1,
+                contig_idx: Some(0),
+                pos: s1 as u32,
+                ref_end: e1 as u32,
+                mapq: 60,
+                cigar: cigar.clone(),
+                mate_contig_idx: Some(1),
+                mate_pos: 0,
+                tlen: 0,
+                seq: r1_seq,
+                qual: qual.clone(),
+            });
+            alns.push(Alignment {
+                qname,
+                qname_hash: qh,
+                flag: FLAG_PAIRED | FLAG_REVERSE | FLAG_READ2,
+                contig_idx: Some(1),
+                pos: 0,
+                ref_end: read_len as u32,
+                mapq: 60,
+                cigar: cigar.clone(),
+                mate_contig_idx: Some(0),
+                mate_pos: s1 as u32,
+                tlen: 0,
+                // SAM SEQ for a reverse-mapped read is RC(raw FASTQ) = truth[s2..e2] (already ctg0 forward!).
+                seq: r2_fwd_on_ctg0,
+                qual: qual.clone(),
+            });
+        }
+    }
+
+    let sam_path = dir.join("other_ctg.sam");
+    write_sam(&sam_path, &contigs, &alns);
+
+    // Invalid k must return an InvalidInput error instead of silently clamping.
+    let bad_cfg = GapCloseConfig {
+        k: 11,
+        quiet: true,
+        ..Default::default()
+    };
+    assert!(close_gaps(&contigs, &sam_path, None, None, &bad_cfg).is_err());
+
+    let cfg = GapCloseConfig {
+        quiet: true,
+        ..Default::default()
+    };
+    let (closed, _, stats) = close_gaps(&contigs, &sam_path, None, None, &cfg).unwrap();
+    assert_eq!(stats.n_gaps_closed, 1);
+    assert_eq!(closed[0].seq, truth);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

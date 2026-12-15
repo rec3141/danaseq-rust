@@ -543,6 +543,10 @@ fn scan_bam_metadata_fast<P: AsRef<Path>>(
 }
 
 /// Builds primary read sequence cache only for `(qname_hash, is_read2)` keys in `needed`.
+/// Collects primary read sequences for all `(qname_hash, is_read2)` keys present in `needed`.
+///
+/// Keys with multiple distinct primary sequences (e.g., concatenated single-end R1 and R2 SAMs
+/// lacking 0x40/0x80 mate flags) are excluded so secondary alignments never receive the wrong mate.
 pub fn collect_primary_seq_cache<P: AsRef<Path>>(
     path: P,
     format: AlignFormat,
@@ -552,6 +556,7 @@ pub fn collect_primary_seq_cache<P: AsRef<Path>>(
 ) -> io::Result<HashMap<(u64, bool), (bool, Vec<u8>, Vec<u8>)>> {
     let mut cache: HashMap<(u64, bool), (bool, Vec<u8>, Vec<u8>)> =
         HashMap::with_capacity(needed.len());
+    let mut ambiguous: HashSet<(u64, bool)> = HashSet::new();
     if needed.is_empty() {
         return Ok(cache);
     }
@@ -563,10 +568,29 @@ pub fn collect_primary_seq_cache<P: AsRef<Path>>(
             return;
         }
         let key = (aln.qname_hash, aln.is_read2());
-        if needed.contains(&key) && !cache.contains_key(&key) {
+        if !needed.contains(&key) || ambiguous.contains(&key) {
+            return;
+        }
+        if let Some((prev_rev, prev_seq, _)) = cache.get(&key) {
+            let same = if *prev_rev == aln.is_reverse() {
+                prev_seq.as_slice() == aln.seq.as_slice()
+            } else {
+                reverse_complement(prev_seq).as_slice() == aln.seq.as_slice()
+            };
+            if !same {
+                cache.remove(&key);
+                ambiguous.insert(key);
+            }
+        } else {
             cache.insert(key, (aln.is_reverse(), aln.seq.clone(), aln.qual.clone()));
         }
     })?;
+    if !ambiguous.is_empty() {
+        eprintln!(
+            "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary sequences (set 0x40/0x80 mate flags when merging R1/R2)",
+            ambiguous.len()
+        );
+    }
     Ok(cache)
 }
 
@@ -578,6 +602,7 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
 ) -> io::Result<HashMap<(u64, bool), (bool, Vec<u8>, Vec<u8>)>> {
     let mut cache: HashMap<(u64, bool), (bool, Vec<u8>, Vec<u8>)> =
         HashMap::with_capacity(needed.len());
+    let mut ambiguous: HashSet<(u64, bool)> = HashSet::new();
     let mut reader = BgzfReader::open(path, threads)?;
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
@@ -595,14 +620,17 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
 
     let mut rec_buf: Vec<u8> = Vec::with_capacity(4096);
     loop {
-        if cache.len() == needed.len() {
-            return Ok(cache);
-        }
         let mut sz_buf = [0u8; 4];
         let mut got = 0usize;
         while got < 4 {
             let n = reader.read(&mut sz_buf[got..])?;
             if n == 0 {
+                if !ambiguous.is_empty() {
+                    eprintln!(
+                        "[hyb-asm-rs] warning: skipped secondary SEQ resolution for {} ambiguous read key(s) with multiple distinct primary sequences (set 0x40/0x80 mate flags when merging R1/R2)",
+                        ambiguous.len()
+                    );
+                }
                 return Ok(cache);
             }
             got += n;
@@ -633,7 +661,7 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
             off + l_read_name
         };
         let key = (hash_qname(&rec_buf[off..qname_end]), (flag & FLAG_READ2) != 0);
-        if !needed.contains(&key) || cache.contains_key(&key) {
+        if !needed.contains(&key) || ambiguous.contains(&key) {
             continue;
         }
 
@@ -649,13 +677,26 @@ fn collect_primary_seq_cache_bam<P: AsRef<Path>>(
             let nibble = if (i & 1) == 0 { byte >> 4 } else { byte & 0x0F };
             seq.push(BAM_BASE_DECODE[nibble as usize]);
         }
+        let is_rev = (flag & FLAG_REVERSE) != 0;
+        if let Some((prev_rev, prev_seq, _)) = cache.get(&key) {
+            let same = if *prev_rev == is_rev {
+                prev_seq.as_slice() == seq.as_slice()
+            } else {
+                reverse_complement(prev_seq).as_slice() == seq.as_slice()
+            };
+            if !same {
+                cache.remove(&key);
+                ambiguous.insert(key);
+            }
+            continue;
+        }
         let qual_slice = &rec_buf[seq_off + seq_bytes..seq_off + seq_bytes + l_seq];
         let qual = if qual_slice.first().copied() != Some(255) {
             qual_slice.to_vec()
         } else {
             Vec::new()
         };
-        cache.insert(key, ((flag & FLAG_REVERSE) != 0, seq, qual));
+        cache.insert(key, (is_rev, seq, qual));
     }
 }
 

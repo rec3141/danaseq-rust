@@ -40,7 +40,7 @@ impl Default for PolishConfig {
         Self {
             min_depth: 5.0,
             min_frac: 0.5,
-            max_ref_frac: 1.0,
+            max_ref_frac: 0.2,
             max_indel: 50,
             min_base_qual: 10,
             insert_filter: true,
@@ -539,10 +539,11 @@ impl<'a> ConsensusBuilder<'a> {
             if col.span_w >= self.min_depth_w {
                 if let Some((best_seq, best_w)) = bucket.best() {
                     let total_ins_w: u32 = bucket.alleles.iter().map(|(_, w)| *w).sum();
-                    let no_ins_frac =
-                        col.span_w.saturating_sub(total_ins_w) as f64 / col.span_w as f64;
+                    let no_ins_w = col.span_w.saturating_sub(total_ins_w);
+                    let no_ins_frac = no_ins_w as f64 / col.span_w as f64;
                     let frac = best_w as f64 / col.span_w as f64;
-                    if frac >= self.min_frac && no_ins_frac <= self.max_ref_frac {
+                    if best_w > no_ins_w && frac >= self.min_frac && no_ins_frac <= self.max_ref_frac
+                    {
                         self.flush_pending_del(pos);
                         let anchor = if pos > 0 {
                             self.ref_seq[pos - 1]
@@ -591,7 +592,11 @@ impl<'a> ConsensusBuilder<'a> {
         let ref_w = base_to_2bit(ref_base).map(|b2| col.counts[b2 as usize]).unwrap_or(0);
         let ref_frac = ref_w as f64 / depth_w as f64;
 
-        if best_state == 4 && frac >= self.min_frac && ref_frac <= self.max_ref_frac {
+        if best_state == 4
+            && best_w > ref_w
+            && frac >= self.min_frac
+            && ref_frac <= self.max_ref_frac
+        {
             if self.pending_del_start.is_none() {
                 self.pending_del_start = Some(pos);
             }
@@ -601,7 +606,11 @@ impl<'a> ConsensusBuilder<'a> {
             self.flush_pending_del(pos);
             if best_state < 4 {
                 let alt_base = bit2_to_base(best_state as u8);
-                if alt_base != ref_base && frac >= self.min_frac && ref_frac <= self.max_ref_frac {
+                if alt_base != ref_base
+                    && best_w > ref_w
+                    && frac >= self.min_frac
+                    && ref_frac <= self.max_ref_frac
+                {
                     self.out_seq.push(alt_base);
                     self.edits.push(PolishEdit {
                         contig_idx: self.contig_idx,
@@ -630,8 +639,12 @@ impl<'a> ConsensusBuilder<'a> {
         if let Some((bucket, span_w)) = trailing_ins {
             if span_w >= self.min_depth_w {
                 if let Some((best_seq, best_w)) = bucket.best() {
+                    let total_ins_w: u32 = bucket.alleles.iter().map(|(_, w)| *w).sum();
+                    let no_ins_w = span_w.saturating_sub(total_ins_w);
+                    let no_ins_frac = no_ins_w as f64 / span_w as f64;
                     let frac = best_w as f64 / span_w as f64;
-                    if frac >= self.min_frac {
+                    if best_w > no_ins_w && frac >= self.min_frac && no_ins_frac <= self.max_ref_frac
+                    {
                         let anchor = self.ref_seq.last().copied().unwrap_or(b'N');
                         self.out_seq.extend_from_slice(best_seq);
                         self.edits.push(PolishEdit {
@@ -828,6 +841,7 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
     struct ActiveContig<'a> {
         cid: usize,
         flushed_until: usize,
+        trail_span_w: u32,
         builder: ConsensusBuilder<'a>,
     }
 
@@ -873,7 +887,8 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
                 let len = prev.builder.ref_seq.len();
                 flush_up_to(&mut prev, len, &mut ring, &mut ins_map);
                 let trail_ins = ins_map.remove(&len);
-                let (seq, edits, cov) = prev.builder.finish(trail_ins.as_ref().map(|b| (b, 0)));
+                let (seq, edits, cov) =
+                    prev.builder.finish(trail_ins.as_ref().map(|b| (b, prev.trail_span_w)));
                 polished[prev.cid].seq = seq;
                 all_edits.extend(edits);
                 total_covered += cov;
@@ -882,6 +897,7 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
             active = Some(ActiveContig {
                 cid,
                 flushed_until: 0,
+                trail_span_w: 0,
                 builder: ConsensusBuilder::new(cid, &draft_contigs[cid].seq, cfg),
             });
         }
@@ -926,6 +942,9 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
                         c.counts[b2 as usize] = c.counts[b2 as usize].saturating_add(w);
                     }
                 }
+                if n > 0 && rend == ref_seq.len() {
+                    act.trail_span_w = act.trail_span_w.saturating_add(w);
+                }
                 return;
             }
         }
@@ -957,6 +976,9 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
                 let c = &mut ring[j & RING_MASK];
                 c.span_w = c.span_w.saturating_add(w);
             }
+            if norm.eff_end == ref_seq.len() {
+                act.trail_span_w = act.trail_span_w.saturating_add(w);
+            }
         }
         for (jpos, iseq) in &norm.ins {
             if *jpos >= act.flushed_until && *jpos <= ref_seq.len() {
@@ -969,7 +991,8 @@ fn polish_streaming_sorted<P: AsRef<Path>>(
         let len = prev.builder.ref_seq.len();
         flush_up_to(&mut prev, len, &mut ring, &mut ins_map);
         let trail_ins = ins_map.remove(&len);
-        let (seq, edits, cov) = prev.builder.finish(trail_ins.as_ref().map(|b| (b, 0)));
+        let (seq, edits, cov) =
+            prev.builder.finish(trail_ins.as_ref().map(|b| (b, prev.trail_span_w)));
         polished[prev.cid].seq = seq;
         all_edits.extend(edits);
         total_covered += cov;
@@ -1014,6 +1037,7 @@ fn polish_unsorted_batched<P: AsRef<Path>>(
             .collect();
         let mut ins_maps: Vec<HashMap<usize, InsBucket>> =
             (batch_start..batch_end).map(|_| HashMap::new()).collect();
+        let mut trail_span_ws: Vec<u32> = vec![0u32; batch_end - batch_start];
         let mut norm = NormAln {
             bases: Vec::with_capacity(256),
             dels: Vec::with_capacity(32),
@@ -1064,6 +1088,9 @@ fn polish_unsorted_batched<P: AsRef<Path>>(
                 for j in j_start..j_end {
                     cvec[j].span_w = cvec[j].span_w.saturating_add(w);
                 }
+                if norm.eff_end == ref_seq.len() {
+                    trail_span_ws[local_i] = trail_span_ws[local_i].saturating_add(w);
+                }
             }
             let imap = &mut ins_maps[local_i];
             for (jpos, iseq) in &norm.ins {
@@ -1082,7 +1109,8 @@ fn polish_unsorted_batched<P: AsRef<Path>>(
             for pos in 0..ref_seq.len() {
                 builder.process_pos(pos, &cvec[pos], imap.get(&pos));
             }
-            let (seq, edits, cov) = builder.finish(imap.get(&ref_seq.len()).map(|b| (b, 0)));
+            let (seq, edits, cov) =
+                builder.finish(imap.get(&ref_seq.len()).map(|b| (b, trail_span_ws[local_i])));
             polished[cid].seq = seq;
             all_edits.extend(edits);
             total_covered += cov;

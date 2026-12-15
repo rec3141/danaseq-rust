@@ -454,34 +454,74 @@ impl UnitigGraph {
         Ok((seg_count, link_count))
     }
 
+    /// Returns `true` when `id` is an isolated circular self-loop with exact `(k-1)` overlap.
+    pub fn is_circular_unitig(&self, id: usize) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        let u = &self.unitigs[id];
+        let ov = self.k.saturating_sub(1);
+        if ov == 0 || u.seq.len() <= ov {
+            return false;
+        }
+        let p = Oriented::plus(id);
+        let m = Oriented::minus(id);
+        let out_p = self.out_edges(p);
+        let out_m = self.out_edges(m);
+        out_p.len() == 1
+            && out_p[0] == p
+            && out_m.len() == 1
+            && out_m[0] == m
+            && u.seq[..ov] == u.seq[u.seq.len() - ov..]
+    }
+
+    /// Returns the FASTA-emitted sequence slice for `id` (trimming the redundant `(k-1)`-mer
+    /// wrap overlap on circular self-loop unitigs) along with its circular flag.
+    #[inline]
+    pub fn fasta_seq_and_circular(&self, id: usize) -> (&[u8], bool) {
+        let u = &self.unitigs[id];
+        if self.is_circular_unitig(id) {
+            (&u.seq[..u.seq.len() - (self.k - 1)], true)
+        } else {
+            (&u.seq, false)
+        }
+    }
+
     /// Write contigs with length `>= min_contig` in FASTA format (sorted by descending length).
+    /// Circular unitigs have their redundant trailing `(k-1)`-mer overlap trimmed and are marked
+    /// `circular=yes` in the FASTA header.
     pub fn write_fasta<P: AsRef<Path>>(
         &self,
         path: P,
         min_contig: usize,
     ) -> io::Result<AssemblyStats> {
         let mut indices: Vec<usize> = (0..self.unitigs.len())
-            .filter(|&i| self.unitigs[i].alive && self.unitigs[i].seq.len() >= min_contig)
+            .filter(|&i| self.unitigs[i].alive && self.fasta_seq_and_circular(i).0.len() >= min_contig)
             .collect();
         indices.sort_by(|&a, &b| {
-            Reverse(self.unitigs[a].seq.len())
-                .cmp(&Reverse(self.unitigs[b].seq.len()))
-                .then_with(|| self.unitigs[a].seq.cmp(&self.unitigs[b].seq))
+            let sa = self.fasta_seq_and_circular(a).0;
+            let sb = self.fasta_seq_and_circular(b).0;
+            Reverse(sa.len())
+                .cmp(&Reverse(sb.len()))
+                .then_with(|| sa.cmp(sb))
         });
 
         let f = File::create(path)?;
         let mut w = BufWriter::with_capacity(256 * 1024, f);
         for (rank, &id) in indices.iter().enumerate() {
             let u = &self.unitigs[id];
+            let (seq, is_circ) = self.fasta_seq_and_circular(id);
             let cov = u.mean_coverage(self.k);
+            let circ_str = if is_circ { "yes" } else { "no" };
             writeln!(
                 w,
-                ">ctg{:06} length={} cov={:.2}",
+                ">ctg{:06} length={} cov={:.2} circular={}",
                 rank + 1,
-                u.seq.len(),
-                cov
+                seq.len(),
+                cov,
+                circ_str
             )?;
-            for chunk in u.seq.chunks(80) {
+            for chunk in seq.chunks(80) {
                 w.write_all(chunk)?;
                 w.write_all(b"\n")?;
             }
@@ -492,11 +532,10 @@ impl UnitigGraph {
     }
 
     pub fn compute_stats(&self, min_contig: usize) -> AssemblyStats {
-        let mut lens: Vec<usize> = self
-            .unitigs
-            .iter()
-            .filter(|u| u.alive && u.seq.len() >= min_contig)
-            .map(|u| u.seq.len())
+        let mut lens: Vec<usize> = (0..self.unitigs.len())
+            .filter(|&i| self.unitigs[i].alive)
+            .map(|i| self.fasta_seq_and_circular(i).0.len())
+            .filter(|&l| l >= min_contig)
             .collect();
         lens.sort_unstable_by(|a, b| b.cmp(a));
 
@@ -518,9 +557,13 @@ impl UnitigGraph {
         let mut gc = 0usize;
         let mut acgt = 0usize;
         let mut n_bases = 0usize;
-        for u in &self.unitigs {
-            if u.alive && u.seq.len() >= min_contig {
-                for &b in &u.seq {
+        for i in 0..self.unitigs.len() {
+            if !self.unitigs[i].alive {
+                continue;
+            }
+            let seq = self.fasta_seq_and_circular(i).0;
+            if seq.len() >= min_contig {
+                for &b in seq {
                     match b {
                         b'G' | b'C' | b'g' | b'c' => {
                             gc += 1;

@@ -42,7 +42,7 @@ OPTIONS:
   -o, --output <FILE>       Output polished FASTA path
   --min-depth <FLOAT>       Minimum effective pileup depth to apply edits (default: 5)
   --min-frac <FLOAT>        Minimum allele fraction to apply edits (default: 0.5)
-  --max-ref-frac <FLOAT>    Maximum draft-allele fraction allowed for edits (optional guard, default: 1.0)
+  --max-ref-frac <FLOAT>    Maximum draft-allele fraction allowed for edits (Polypolish fraction_invalid, default: 0.2)
   --max-indel <INT>         Maximum indel size in bp (default: 50)
   --min-base-qual <INT>     Minimum Phred base quality for SNPs when QUAL present (default: 10)
   --insert-filter           Enable Polypolish empirical [p0.1, p99.9] insert-size filter (default: on)
@@ -171,7 +171,14 @@ fn run_polish(args: &[String]) {
             }
             "-t" | "--threads" => {
                 let v = next_val(args, &mut i, "--threads");
-                cfg.threads = v.parse::<usize>().unwrap_or(2).max(1);
+                cfg.threads = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&t| t >= 1)
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --threads '{v}' (must be >= 1)");
+                        process::exit(2);
+                    });
             }
             "--changes" => changes = Some(PathBuf::from(next_val(args, &mut i, "--changes"))),
             "--stats" => stats_out = Some(PathBuf::from(next_val(args, &mut i, "--stats"))),
@@ -285,27 +292,54 @@ fn run_gapclose(args: &[String]) {
             "-o" | "--output" => output = Some(PathBuf::from(next_val(args, &mut i, "-o"))),
             "--min-gap" => {
                 let v = next_val(args, &mut i, "--min-gap");
-                cfg.min_gap = v.parse().unwrap_or(10);
+                cfg.min_gap = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --min-gap '{v}'");
+                    process::exit(2);
+                });
             }
             "-k" | "--kmer" => {
                 let v = next_val(args, &mut i, "-k");
-                cfg.k = v.parse().unwrap_or(25);
+                let parsed: usize = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid -k/--kmer '{v}'");
+                    process::exit(2);
+                });
+                if !(15..=31).contains(&parsed) {
+                    eprintln!("error: -k/--kmer must be in 15..=31, got {parsed}");
+                    process::exit(2);
+                }
+                cfg.k = parsed;
             }
             "--flank" => {
                 let v = next_val(args, &mut i, "--flank");
-                cfg.flank = v.parse().unwrap_or(500);
+                cfg.flank = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --flank '{v}'");
+                    process::exit(2);
+                });
             }
             "--max-gap-len" => {
                 let v = next_val(args, &mut i, "--max-gap-len");
-                cfg.max_gap_len = v.parse().unwrap_or(2000);
+                cfg.max_gap_len = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --max-gap-len '{v}'");
+                    process::exit(2);
+                });
             }
             "--min-kmer-depth" => {
                 let v = next_val(args, &mut i, "--min-kmer-depth");
-                cfg.min_kmer_depth = v.parse().unwrap_or(2);
+                cfg.min_kmer_depth = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --min-kmer-depth '{v}'");
+                    process::exit(2);
+                });
             }
             "-t" | "--threads" => {
                 let v = next_val(args, &mut i, "--threads");
-                cfg.threads = v.parse::<usize>().unwrap_or(2).max(1);
+                cfg.threads = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&t| t >= 1)
+                    .unwrap_or_else(|| {
+                        eprintln!("error: invalid --threads '{v}' (must be >= 1)");
+                        process::exit(2);
+                    });
             }
             "--changes" => changes = Some(PathBuf::from(next_val(args, &mut i, "--changes"))),
             "--stats" => stats_out = Some(PathBuf::from(next_val(args, &mut i, "--stats"))),

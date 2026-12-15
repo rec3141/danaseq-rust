@@ -508,3 +508,250 @@ fn test_valid_gfa_v1_format_and_overlaps() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_shared_minimizer_pair_across_genomes_no_foreign_chimerism() {
+    use lr_asm_rs::mdbg::{FinalUnitig, Pass2Result};
+    use lr_asm_rs::minimizer::ReadMin;
+    use lr_asm_rs::reconstruct::run_pass3;
+
+    // Two distinct genomes share the exact minimizer pair (o_a=2, o_b=4) with completely
+    // different base spans between them:
+    // - Genome A (unitig 0): minimizers [0, 2, 4, 6], only 2 reads
+    // - Genome B (unitig 1): minimizers [8, 2, 4, 10], 20 reads (10x higher depth)
+    // Context-aware slot attribution must keep Genome A's span pure even though Genome B
+    // dominates global counts for (2, 4).
+    let mut rng = Rng::new(7171);
+    let m_len = 13usize;
+    let m_a = b"ACGTACGTACGTA";
+    let m_b = b"TGCATGCATGCAT";
+    let m_l1 = b"GCTAGCTAGCTAG";
+    let m_r1 = b"CGATCGATCGATC";
+    let m_l2 = b"ATAGCATAGCATG";
+    let m_r2 = b"CTAGACTAGACTA";
+
+    let mut span_a = Vec::new();
+    span_a.extend_from_slice(m_a);
+    span_a.extend_from_slice(&vec![b'A'; 180]); // distinctive Genome A interior
+    span_a.extend_from_slice(b"GCTACG");
+    span_a.extend_from_slice(m_b);
+
+    let mut span_b = Vec::new();
+    span_b.extend_from_slice(m_a);
+    span_b.extend_from_slice(&vec![b'C'; 240]); // distinctive Genome B interior
+    span_b.extend_from_slice(b"TAGCTA");
+    span_b.extend_from_slice(m_b);
+
+    let pad_a_l = random_dna(120, &mut rng);
+    let pad_a_r = random_dna(120, &mut rng);
+    let pad_b_l = random_dna(120, &mut rng);
+    let pad_b_r = random_dna(120, &mut rng);
+
+    let mut seq_a = Vec::new();
+    seq_a.extend_from_slice(m_l1);
+    let a_pos_0 = 0u32;
+    seq_a.extend_from_slice(&pad_a_l);
+    let a_pos_1 = seq_a.len() as u32;
+    seq_a.extend_from_slice(&span_a);
+    let a_pos_2 = (seq_a.len() - m_len) as u32;
+    seq_a.extend_from_slice(&pad_a_r);
+    let a_pos_3 = seq_a.len() as u32;
+    seq_a.extend_from_slice(m_r1);
+
+    let mut seq_b = Vec::new();
+    seq_b.extend_from_slice(m_l2);
+    let b_pos_0 = 0u32;
+    seq_b.extend_from_slice(&pad_b_l);
+    let b_pos_1 = seq_b.len() as u32;
+    seq_b.extend_from_slice(&span_b);
+    let b_pos_2 = (seq_b.len() - m_len) as u32;
+    seq_b.extend_from_slice(&pad_b_r);
+    let b_pos_3 = seq_b.len() as u32;
+    seq_b.extend_from_slice(m_r2);
+
+    let mins_a = vec![
+        ReadMin { oriented: 0, pos: a_pos_0, end: a_pos_0 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 2, pos: a_pos_1, end: a_pos_1 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 4, pos: a_pos_2, end: a_pos_2 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 6, pos: a_pos_3, end: a_pos_3 + m_len as u32, synthetic: false },
+    ];
+    let mins_b = vec![
+        ReadMin { oriented: 8, pos: b_pos_0, end: b_pos_0 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 2, pos: b_pos_1, end: b_pos_1 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 4, pos: b_pos_2, end: b_pos_2 + m_len as u32, synthetic: false },
+        ReadMin { oriented: 10, pos: b_pos_3, end: b_pos_3 + m_len as u32, synthetic: false },
+    ];
+
+    // Put 20 Genome B reads BEFORE 2 Genome A reads so global capping at 15 would completely
+    // starve Genome A without context matching.
+    let mut all_reads = Vec::new();
+    let mut all_mins = Vec::new();
+    for _ in 0..20 {
+        all_reads.push(seq_b.clone());
+        all_mins.push(mins_b.clone());
+    }
+    for _ in 0..2 {
+        all_reads.push(seq_a.clone());
+        all_mins.push(mins_a.clone());
+    }
+
+    let dir = temp_test_dir("shared_pair_ctx");
+    let reads_fa = dir.join("reads.fa");
+    let out_dir = dir.join("out");
+    write_fasta(&reads_fa, &all_reads);
+
+    let pass2 = Pass2Result {
+        unitigs: vec![
+            FinalUnitig { seq: vec![0, 2, 4, 6], cov: 2.0, is_circular: false, num_edges: 3, k_origin: 8 },
+            FinalUnitig { seq: vec![8, 2, 4, 10], cov: 20.0, is_circular: false, num_edges: 3, k_origin: 8 },
+        ],
+        links: Vec::new(),
+        pass_stats: Vec::new(),
+    };
+
+    let p3 = run_pass3(&reads_fa, &out_dir, &all_mins, &[], &pass2, m_len, 100, 2).unwrap();
+    assert_eq!(p3.fallback_edges, 0);
+    assert_eq!(p3.contigs.len(), 2);
+
+    let c_a = p3.contigs.iter().find(|c| c.orig_unitig_id == 0).unwrap();
+    let c_b = p3.contigs.iter().find(|c| c.orig_unitig_id == 1).unwrap();
+    assert!(
+        c_a.seq.windows(span_a.len()).any(|w| w == span_a.as_slice()),
+        "Genome A contig must contain Genome A's true edge sequence"
+    );
+    assert!(
+        !c_a.seq.windows(100).any(|w| w == &[b'C'; 100][..]),
+        "Genome A contig must not contain foreign Genome B sequence"
+    );
+    assert!(
+        c_b.seq.windows(span_b.len()).any(|w| w == span_b.as_slice()),
+        "Genome B contig must contain Genome B's true edge sequence"
+    );
+    assert!(
+        !c_b.seq.windows(100).any(|w| w == &[b'A'; 100][..]),
+        "Genome B contig must not contain foreign Genome A sequence"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_unobserved_edge_breaks_contig_instead_of_fabricating_sequence() {
+    use lr_asm_rs::mdbg::{FinalUnitig, Pass2Result};
+    use lr_asm_rs::minimizer::ReadMin;
+    use lr_asm_rs::reconstruct::run_pass3;
+
+    // Unitig has minimizers [0, 2, 4, 6]. Reads observe edges (0, 2) and (4, 6), but NO read
+    // observes edge (2, 4). Pass 3 must break the contig into 2 pure pieces instead of gluing
+    // them with 26 bp of decoded minimizers.
+    let mut rng = Rng::new(8282);
+    let m_len = 13usize;
+    let left_read = random_dna(250, &mut rng);
+    let right_read = random_dna(260, &mut rng);
+
+    let left_mins = vec![
+        ReadMin { oriented: 0, pos: 0, end: m_len as u32, synthetic: false },
+        ReadMin { oriented: 2, pos: (left_read.len() - m_len) as u32, end: left_read.len() as u32, synthetic: false },
+    ];
+    let right_mins = vec![
+        ReadMin { oriented: 4, pos: 0, end: m_len as u32, synthetic: false },
+        ReadMin { oriented: 6, pos: (right_read.len() - m_len) as u32, end: right_read.len() as u32, synthetic: false },
+    ];
+
+    let dir = temp_test_dir("unobserved_break");
+    let reads_fa = dir.join("reads.fa");
+    let out_dir = dir.join("out");
+    write_fasta(&reads_fa, &[left_read.clone(), right_read.clone()]);
+
+    // Test both linear and circular unitigs missing edge (2, 4).
+    let pass2_lin = Pass2Result {
+        unitigs: vec![FinalUnitig {
+            seq: vec![0, 2, 4, 6],
+            cov: 5.0,
+            is_circular: false,
+            num_edges: 3,
+            k_origin: 8,
+        }],
+        links: Vec::new(),
+        pass_stats: Vec::new(),
+    };
+    let p3_lin = run_pass3(
+        &reads_fa,
+        &out_dir,
+        &[left_mins.clone(), right_mins.clone()],
+        &[],
+        &pass2_lin,
+        m_len,
+        100,
+        1,
+    )
+    .unwrap();
+    assert_eq!(p3_lin.fallback_edges, 1);
+    assert_eq!(p3_lin.contigs.len(), 2, "unobserved middle edge must break linear unitig into 2 contigs");
+    assert!(!p3_lin.contigs[0].is_circular && !p3_lin.contigs[1].is_circular);
+
+    // Circular unitig [0, 2, 4] where (0,2) and (4,0) are unobserved except (0,2) -> opens to linear.
+    let pass2_circ = Pass2Result {
+        unitigs: vec![FinalUnitig {
+            seq: vec![0, 2, 4],
+            cov: 5.0,
+            is_circular: true,
+            num_edges: 3,
+            k_origin: 8,
+        }],
+        links: Vec::new(),
+        pass_stats: Vec::new(),
+    };
+    let p3_circ = run_pass3(
+        &reads_fa,
+        &out_dir,
+        &[left_mins, right_mins],
+        &[],
+        &pass2_circ,
+        m_len,
+        100,
+        1,
+    )
+    .unwrap();
+    assert_eq!(p3_circ.fallback_edges, 2);
+    assert_eq!(p3_circ.contigs.len(), 1);
+    assert!(
+        !p3_circ.contigs[0].is_circular,
+        "circular unitig with missing edge must not be marked circular"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_determinism_across_thread_counts() {
+    let mut rng = Rng::new(9191);
+    let genome = random_dna(40_000, &mut rng);
+    let reads = simulate_circular_reads(&genome, 20.0, 8_000, 0.005, 0.002, 0.001, &mut rng);
+    let dir = temp_test_dir("lr_det");
+    let reads_fa = dir.join("reads.fa");
+    write_fasta(&reads_fa, &reads);
+
+    let mut cfg1 = AsmConfig {
+        input_path: reads_fa.clone(),
+        out_dir: dir.join("out1"),
+        threads: 1,
+        ..Default::default()
+    };
+    let rep1 = assemble(&cfg1).unwrap();
+    cfg1.out_dir = dir.join("out4");
+    cfg1.threads = 4;
+    let rep4 = assemble(&cfg1).unwrap();
+
+    assert_eq!(rep1.pass3.contigs.len(), rep4.pass3.contigs.len());
+    for (a, b) in rep1.pass3.contigs.iter().zip(rep4.pass3.contigs.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.seq, b.seq);
+        assert_eq!(a.is_circular, b.is_circular);
+    }
+    let fa1 = fs::read_to_string(dir.join("out1/contigs.fasta")).unwrap();
+    let fa4 = fs::read_to_string(dir.join("out4/contigs.fasta")).unwrap();
+    assert_eq!(fa1, fa4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
