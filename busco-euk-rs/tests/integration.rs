@@ -849,3 +849,191 @@ prot_part - 430 famB - 300 1e-40 200.0 0.0 1 1 1e-40 1e-40 200.0 0.0 1 117 1 117
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cross_sample_table_independence_and_ambiguous_ownership() {
+    let mut rng = Lcg(1313);
+    let seq = rng.aa_seq(80);
+    let hmm_txt = make_hmmer3_text("X1", "X1", &seq, true);
+
+    let tmp = unique_tmp_dir("cross_sample");
+    let hmm_p = tmp.join("x1.hmm");
+    let sc_p = tmp.join("scores_cutoff");
+    let len_p = tmp.join("lengths_cutoff");
+    fs::write(&hmm_p, &hmm_txt).unwrap();
+    fs::write(&sc_p, "X1\t20.0\n").unwrap();
+    fs::write(&len_p, "X1\t0\t5.0\t80.0\n").unwrap();
+
+    let a_faa = tmp.join("a.faa");
+    let b_faa = tmp.join("b.faa");
+    let c_faa = tmp.join("c.faa");
+    let aa_str = std::str::from_utf8(&seq).unwrap();
+    fs::write(&a_faa, format!(">x\n{}\n", aa_str)).unwrap();
+    fs::write(&b_faa, format!(">x\n{}\n", aa_str)).unwrap();
+    fs::write(&c_faa, format!(">z\n{}\n", aa_str)).unwrap();
+
+    let dom_p = tmp.join("rows.dom");
+    fs::write(
+        &dom_p,
+        "x - 80 X1 - 80 1e-30 120.0 0.0 1 1 1e-30 1e-30 120.0 0.0 1 80 1 80 1 80 0.99 -\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_busco-euk-rs");
+
+    // 1. Sample C alone (only protein z) must NOT receive row for x -> Missing.
+    let out_c = tmp.join("out_c");
+    let st_c = Command::new(bin)
+        .args([
+            "assess",
+            "--hmms",
+            hmm_p.to_str().unwrap(),
+            "--scores-cutoff",
+            sc_p.to_str().unwrap(),
+            "--lengths-cutoff",
+            len_p.to_str().unwrap(),
+            "--domtblout",
+            dom_p.to_str().unwrap(),
+            "-i",
+            c_faa.to_str().unwrap(),
+            "-o",
+            out_c.to_str().unwrap(),
+            "-q",
+        ])
+        .status()
+        .unwrap();
+    assert!(st_c.success());
+    let ft_c = fs::read_to_string(out_c.join("full_table.tsv")).unwrap();
+    assert!(ft_c.contains("c\tX1\tMissing\t"), "c alone full_table:\n{}", ft_c);
+
+    // 2. Sample A + Sample C -> A is Complete, C remains Missing (independent of peers).
+    let out_ac = tmp.join("out_ac");
+    let st_ac = Command::new(bin)
+        .args([
+            "assess",
+            "--hmms",
+            hmm_p.to_str().unwrap(),
+            "--scores-cutoff",
+            sc_p.to_str().unwrap(),
+            "--lengths-cutoff",
+            len_p.to_str().unwrap(),
+            "--domtblout",
+            dom_p.to_str().unwrap(),
+            "-i",
+            a_faa.to_str().unwrap(),
+            "-i",
+            c_faa.to_str().unwrap(),
+            "-o",
+            out_ac.to_str().unwrap(),
+            "-q",
+        ])
+        .status()
+        .unwrap();
+    assert!(st_ac.success());
+    let ft_ac = fs::read_to_string(out_ac.join("full_table.tsv")).unwrap();
+    assert!(ft_ac.contains("a\tX1\tComplete\t"), "a+c full_table:\n{}", ft_ac);
+    assert!(ft_ac.contains("c\tX1\tMissing\t"), "a+c full_table:\n{}", ft_ac);
+
+    // 3. Sample A + Sample B sharing local ID x -> must fail with ambiguous ownership error.
+    let out_ab = tmp.join("out_ab");
+    let res_ab = Command::new(bin)
+        .args([
+            "assess",
+            "--hmms",
+            hmm_p.to_str().unwrap(),
+            "--scores-cutoff",
+            sc_p.to_str().unwrap(),
+            "--lengths-cutoff",
+            len_p.to_str().unwrap(),
+            "--domtblout",
+            dom_p.to_str().unwrap(),
+            "-i",
+            a_faa.to_str().unwrap(),
+            "-i",
+            b_faa.to_str().unwrap(),
+            "-o",
+            out_ab.to_str().unwrap(),
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_ab.status.success(), "ambiguous ownership must fail");
+    let stderr = String::from_utf8_lossy(&res_ab.stderr);
+    assert!(
+        stderr.contains("Ambiguous table target ownership"),
+        "stderr:\n{}",
+        stderr
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_invalid_domain_and_tblout_tables_are_rejected_and_empty_tables_preserved() {
+    // Valid empty (comment-only) domtblout and tblout tables must succeed with 0 hits.
+    let empty = "# comment line\n\n";
+    assert!(parse_hmmer_domtblout_reader(empty.as_bytes()).unwrap().is_empty());
+    assert!(parse_hmmer_tblout_reader(empty.as_bytes()).unwrap().is_empty());
+
+    // Out-of-bounds domain coordinates (11..18 with declared lengths 8) must fail with line number.
+    let oob = "x - 8 X1 - 8 1e-10 40.0 0.0 1 1 1e-10 1e-10 40.0 0.0 11 18 11 18 11 18 0.99 -\n";
+    let err_oob = parse_hmmer_domtblout_reader(oob.as_bytes()).unwrap_err();
+    assert!(err_oob.to_string().contains("line 1"), "err: {}", err_oob);
+
+    // Infinite score must fail.
+    let inf_row = "x - 8 X1 - 8 1e-10 inf 0.0 1 1 1e-10 1e-10 40.0 0.0 1 8 1 8 1 8 0.99 -\n";
+    assert!(parse_hmmer_domtblout_reader(inf_row.as_bytes()).is_err());
+
+    // NA score must fail (not silently return empty / Missing).
+    let na_row = "x - 8 X1 - 8 1e-10 NA 0.0 1 1 1e-10 1e-10 40.0 0.0 1 8 1 8 1 8 0.99 -\n";
+    let err_na = parse_hmmer_domtblout_reader(na_row.as_bytes()).unwrap_err();
+    assert!(err_na.to_string().contains("line 1"), "err: {}", err_na);
+
+    // Ordinary tblout passed under explicit domtblout parser must fail (not silently return Missing).
+    let plain_tbl = "x - X1 - 1e-10 40.0 0.0 1e-10 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n";
+    assert!(parse_hmmer_domtblout_reader(plain_tbl.as_bytes()).is_err());
+
+    // Plain tblout with NA score or inf E-value must also fail.
+    let bad_tbl = "x - X1 - 1e-10 NA 0.0 1e-10 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n";
+    assert!(parse_hmmer_tblout_reader(bad_tbl.as_bytes()).is_err());
+    let inf_tbl = "x - X1 - inf 40.0 0.0 1e-10 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n";
+    assert!(parse_hmmer_tblout_reader(inf_tbl.as_bytes()).is_err());
+}
+
+#[test]
+fn test_unknown_length_never_passes_zero_cutoff_as_complete() {
+    let mut rng = Lcg(1616);
+    let seq = rng.aa_seq(8);
+    let hmm_txt = make_hmmer3_text("X1", "X1", &seq, true);
+    let parsed = parse_hmm_reader(hmm_txt.as_bytes()).unwrap();
+    // length_mean = 8.0, length_sigma = 5.0 -> (8 - 2*5).max(0) == 0.0 cutoff.
+    let mp = parsed[0]
+        .clone()
+        .into_marker_profile(20.0, 8.0, 5.0, "Euk_Core".to_string(), 0.0);
+    assert_eq!(min_complete_length(&mp), 0.0);
+    let odb = EukOdb {
+        name: "zero_cutoff".to_string(),
+        version: "0.1.0".to_string(),
+        markers: vec![mp],
+    };
+
+    // Coordinate-free tblout without -i produces aligned_len == 0 (unknown) -> must NOT be Complete.
+    let tbl_txt = "x - X1 - 1e-10 40.0 0.0 1e-10 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n";
+    let tbl_hits = parse_hmmer_tblout_reader(tbl_txt.as_bytes()).unwrap();
+    let hits_unk = hits_from_tblout(&odb, &tbl_hits, None);
+    assert_eq!(hits_unk.len(), 1);
+    assert_eq!(hits_unk[0].aligned_len, 0);
+
+    let res_unk = evaluate_hits("zero_unk", "tblout", &odb, &hits_unk, Default::default(), None, true, 0.01);
+    assert_eq!(res_unk.n_complete, 0, "unknown length must never be Complete");
+    assert_eq!(res_unk.n_fragmented, 1);
+    assert_eq!(res_unk.rows[0].status, MarkerStatus::Fragmented);
+
+    // Coordinate-complete domtblout hit with aligned_len = 8 still qualifies as Complete.
+    let dom_txt = "x - 8 X1 - 8 1e-10 40.0 0.0 1 1 1e-10 1e-10 40.0 0.0 1 8 1 8 1 8 0.99 -\n";
+    let dom_hits = parse_hmmer_domtblout_reader(dom_txt.as_bytes()).unwrap();
+    let hits_dom = hits_from_tblout(&odb, &dom_hits, None);
+    let res_dom = evaluate_hits("zero_dom", "domtblout", &odb, &hits_dom, Default::default(), None, true, 0.01);
+    assert_eq!(res_dom.n_single, 1);
+    assert_eq!(res_dom.rows[0].status, MarkerStatus::CompleteSingle);
+}

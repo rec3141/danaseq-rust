@@ -12,8 +12,8 @@ mod tnf;
 use cluster::{cluster_tax_medoid, ClusterConfig};
 use features::{build_features_from_fasta, build_features_from_precomputed, encode_joint_features};
 use io::{
-    read_abundance_tsv, read_depths_jgi, read_fasta, read_features_tsv, write_bin_fastas,
-    write_contig2bin,
+    ensure_clean_bins_dir, read_abundance_tsv, read_depths_jgi, read_fasta, read_features_tsv,
+    write_bin_fastas, write_contig2bin,
 };
 use taxonomy::{build_taxon_table, read_taxonomy_map, TaxonTable};
 
@@ -207,6 +207,10 @@ fn parse_args() -> Result<CliConfig, String> {
 
 fn run(cfg: CliConfig) -> Result<(), String> {
     let t_total = Instant::now();
+
+    if let (Some(ref bins_dir), Some(_)) = (&cfg.bins_dir, &cfg.fasta) {
+        ensure_clean_bins_dir(bins_dir)?;
+    }
 
     // Stage 1: Load sequences/depths or precomputed features and compute 103-dim TNF + abundance.
     let t1 = Instant::now();
@@ -1206,5 +1210,166 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(p3_bp, 150_000, "150 kb minor-phylum residual must be preserved intact");
+    }
+
+    #[test]
+    fn test_generic_contigname_depths_retains_all_samples() {
+        let dir = env::temp_dir().join(format!("vamb_tax_rs_test_generic_d_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let generic = dir.join("generic.tsv");
+        fs::write(&generic, "contigName\ts1\ts2\na\t15\t3\nb\t5\t3\n").unwrap();
+
+        let d_jgi = read_depths_jgi(&generic).unwrap();
+        let d_ab = read_abundance_tsv(&generic).unwrap();
+        assert_eq!(d_jgi.n_samples, 2, "generic contigName header must keep both samples");
+        assert_eq!(d_jgi.sample_names, vec!["s1", "s2"]);
+        assert_eq!(d_jgi.depths["a"], vec![15.0, 3.0]);
+        assert_eq!(d_jgi.depths["b"], vec![5.0, 3.0]);
+        assert_eq!(d_jgi.n_samples, d_ab.n_samples);
+        assert_eq!(d_jgi.sample_names, d_ab.sample_names);
+        assert_eq!(d_jgi.depths, d_ab.depths);
+
+        // Full 3-column JGI metadata header still parses as JGI.
+        let jgi_3col = dir.join("jgi3.tsv");
+        fs::write(
+            &jgi_3col,
+            "contigName\tcontigLen\ttotalAvgDepth\na\t5000\t12.5\nb\t5000\t4.0\n",
+        )
+        .unwrap();
+        let d3 = read_depths_jgi(&jgi_3col).unwrap();
+        assert_eq!(d3.n_samples, 1);
+        assert_eq!(d3.sample_names, vec!["totalAvgDepth"]);
+        assert_eq!(d3.depths["a"], vec![12.5]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_damaged_and_short_depth_rows_rejected_with_diagnostics() {
+        let dir = env::temp_dir().join(format!("vamb_tax_rs_test_damaged_d_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Short row with single malformed token "bad" replacing two numeric fields.
+        let short_bad = dir.join("short_bad.tsv");
+        fs::write(&short_bad, "contig\ts1\ts2\na\t15\t3\nb\tbad\n").unwrap();
+        let err_short = read_depths_jgi(&short_bad).err().expect("short row must fail");
+        assert!(err_short.contains(":3"), "expected line 3 diagnostic, got: {err_short}");
+        assert!(
+            read_abundance_tsv(&short_bad).is_err(),
+            "read_abundance_tsv must also reject short row"
+        );
+
+        // Same column count but non-numeric token in column 2.
+        let non_num = dir.join("non_num.tsv");
+        fs::write(&non_num, "contig\ts1\ts2\na\t15\t3\nb\tbad\t3\n").unwrap();
+        let err_num = read_depths_jgi(&non_num).err().expect("non-numeric depth must fail");
+        assert!(
+            err_num.contains(":3") && err_num.contains("column 2"),
+            "expected line 3 column 2 diagnostic, got: {err_num}"
+        );
+
+        // Non-finite and negative depths rejected.
+        for (name, body) in [
+            ("nan.tsv", "contig\ts1\ts2\na\tNaN\t3\n"),
+            ("inf.tsv", "contig\ts1\ts2\na\tinf\t3\n"),
+            ("neg.tsv", "contig\ts1\ts2\na\t-2.5\t3\n"),
+            ("headerless_bad.tsv", "a\t15\tbad\n"),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            assert!(
+                read_depths_jgi(&p).is_err(),
+                "invalid depth table '{name}' must be rejected"
+            );
+            assert!(
+                read_abundance_tsv(&p).is_err(),
+                "invalid abundance table '{name}' must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reused_bins_dir_with_stale_fastas_rejected_before_writing() {
+        let dir = env::temp_dir().join(format!("vamb_tax_rs_test_stale_bins_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fa = dir.join("asm.fa");
+        let seq = make_synthetic_dna(888, 3000, 0.5, 0);
+        let seq_s = std::str::from_utf8(&seq).unwrap();
+        fs::write(&fa, format!(">a\n{seq_s}\n>b\n{seq_s}\n")).unwrap();
+
+        let ab = dir.join("generic.tsv");
+        fs::write(&ab, "contigName\ts1\ts2\na\t15\t3\nb\t5\t3\n").unwrap();
+
+        let bins_dir = dir.join("bins");
+        let out_tsv = dir.join("bins.tsv");
+
+        // Run 1: minfasta=0 emits FASTAs into fresh bins_dir.
+        run(CliConfig {
+            fasta: Some(fa.clone()),
+            depths: None,
+            abundance: Some(ab.clone()),
+            features: None,
+            taxonomy: None,
+            out: out_tsv.clone(),
+            bins_dir: Some(bins_dir.clone()),
+            bin_prefix: "vamb_tax_rs".to_string(),
+            min_len: 100,
+            min_bin_bp: 0,
+            allow_missing_depths: false,
+            tax_weight: 0.0,
+            threads: 1,
+            seed: 42,
+            tnf_dim: 8,
+            tax_dim: 8,
+            alpha: None,
+            medoid_radius: 0.05,
+            max_radius: 0.30,
+        })
+        .unwrap();
+        let initial_tsv = fs::read_to_string(&out_tsv).unwrap();
+        assert!(!initial_tsv.is_empty(), "run 1 should emit binned contigs");
+        assert!(bins_dir.join("vamb_tax_rs_001.fa").exists());
+
+        // Run 2: reusing the same --bins-dir with minfasta=100000 (0 bins) must error before touching -o.
+        let err = run(CliConfig {
+            fasta: Some(fa.clone()),
+            depths: None,
+            abundance: Some(ab),
+            features: None,
+            taxonomy: None,
+            out: out_tsv.clone(),
+            bins_dir: Some(bins_dir.clone()),
+            bin_prefix: "vamb_tax_rs".to_string(),
+            min_len: 100,
+            min_bin_bp: 100_000,
+            allow_missing_depths: false,
+            tax_weight: 0.0,
+            threads: 1,
+            seed: 42,
+            tnf_dim: 8,
+            tax_dim: 8,
+            alpha: None,
+            medoid_radius: 0.05,
+            max_radius: 0.30,
+        });
+        assert!(err.is_err(), "reusing non-empty --bins-dir must be rejected");
+        assert_eq!(
+            fs::read_to_string(&out_tsv).unwrap(),
+            initial_tsv,
+            "failed run must not overwrite -o TSV"
+        );
+
+        // Direct write_bin_fastas call with empty map must also reject stale FASTAs.
+        let empty_map: HashMap<String, String> = HashMap::new();
+        assert!(write_bin_fastas(&fa, &bins_dir, &empty_map).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

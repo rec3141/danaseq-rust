@@ -5,11 +5,14 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::classify::{check_bin_consistency, classify_sequences, ClassifyConfig, ClassifyMode};
+use crate::classify::{
+    check_bin_consistency, classify_sequences, run_classify, write_consistency_tsv, ClassifyConfig,
+    ClassifyMode,
+};
 use crate::db::{
     build_db, load_dir_with_taxonomy, parse_taxonomy, BuildEntry, QuickCladeDb,
 };
-use crate::fastx::SeqRecord;
+use crate::fastx::{read_all_records, SeqRecord};
 use crate::sketch::{
     containment_to_ani, finalize_sketch_u64, sketch_dna_25mers_into, DEFAULT_SCALE,
 };
@@ -726,6 +729,146 @@ fn test_parse_taxonomy_missing_ranks_and_unmatched_genomes() {
     );
     let entries_allow = load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv, true).unwrap();
     assert_eq!(entries_allow.len(), 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_conflicting_aliases_rejected_and_exact_filename_wins() {
+    let tmp = std::env::temp_dir().join("quickclade_test_alias_conflict");
+    let _ = fs::remove_dir_all(&tmp);
+    let gdir = tmp.join("genomes");
+    fs::create_dir_all(&gdir).unwrap();
+
+    let dna = gen_markov_dna(4000, &[[0.25; 4]; 4], 911);
+    write_fasta(&gdir.join("x_genomic.fa"), &[("c1", &dna)]);
+
+    // Two mapping rows collapsing to alias "x" must fail in both row orders.
+    let tsv_ab = tmp.join("alias_ab.tsv");
+    fs::write(
+        &tsv_ab,
+        "x_protein\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Alpha\n\
+         RS_x\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__Beta\n",
+    )
+    .unwrap();
+    let tsv_ba = tmp.join("alias_ba.tsv");
+    fs::write(
+        &tsv_ba,
+        "RS_x\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__Beta\n\
+         x_protein\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Alpha\n",
+    )
+    .unwrap();
+    assert!(
+        load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv_ab, false).is_err(),
+        "conflicting aliases (order AB) must fail"
+    );
+    assert!(
+        load_dir_with_taxonomy(gdir.to_str().unwrap(), &tsv_ba, false).is_err(),
+        "conflicting aliases (order BA) must fail"
+    );
+
+    // Literal filename must win over derived alias in both row orders.
+    let exact_ab = tmp.join("exact_ab.tsv");
+    fs::write(
+        &exact_ab,
+        "x\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Alpha\n\
+         x_genomic.fa\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__Beta\n",
+    )
+    .unwrap();
+    let exact_ba = tmp.join("exact_ba.tsv");
+    fs::write(
+        &exact_ba,
+        "x_genomic.fa\td__Bacteria;p__P2;c__C2;o__O2;f__F2;g__G2;s__Beta\n\
+         x\td__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__Alpha\n",
+    )
+    .unwrap();
+    for tsv in [&exact_ab, &exact_ba] {
+        let entries = load_dir_with_taxonomy(gdir.to_str().unwrap(), tsv, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].genome_id, "x_genomic.fa");
+        assert!(entries[0].taxonomy.contains("s__Beta"));
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_bin_consistency_unevaluated_when_no_contigs_pass_min_len() {
+    let tmp = std::env::temp_dir().join("quickclade_test_unevaluated");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let ref_fa = tmp.join("ref.fa");
+    let ref_dna = gen_markov_dna(40_000, &[[0.25; 4]; 4], 921);
+    write_fasta(&ref_fa, &[("r1", &ref_dna)]);
+    let db = build_db(
+        &[BuildEntry {
+            genome_id: "Ref1".to_string(),
+            fasta_path: ref_fa,
+            taxonomy: "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 a".to_string(),
+        }],
+        DEFAULT_SCALE,
+        1,
+    )
+    .unwrap();
+
+    let tiny_fa = tmp.join("tiny.fa");
+    write_fasta(&tiny_fa, &[("short1", b"ACGT")]);
+    let cfg = ClassifyConfig {
+        mode: ClassifyMode::Bin,
+        check_bin_consistency: true,
+        min_contig_len: 2000,
+        threads: 1,
+        ..ClassifyConfig::default()
+    };
+    let (_res, cons) = run_classify(&db, &[tiny_fa.to_string_lossy().into_owned()], None, &cfg).unwrap();
+    assert_eq!(cons.len(), 1);
+    assert_eq!(cons[0].n_contigs_evaluated, 0);
+    assert_eq!(cons[0].evaluated_bp, 0);
+    assert_eq!(cons[0].status, "UNEVALUATED");
+    assert!(cons[0].dominant_family_bp_frac.is_nan());
+    assert!(cons[0].conflicting_bp_frac.is_nan());
+
+    let cons_tsv = tmp.join("tiny.consistency.tsv");
+    write_consistency_tsv(&cons_tsv, &cons).unwrap();
+    let txt = fs::read_to_string(&cons_tsv).unwrap();
+    let row = txt.lines().nth(1).unwrap();
+    let cols: Vec<&str> = row.split('\t').collect();
+    assert_eq!(cols[1], "UNEVALUATED");
+    assert_eq!(cols[9], "NA");
+    assert_eq!(cols[12], "NA");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_truncated_and_malformed_fastq_rejected() {
+    let tmp = std::env::temp_dir().join("quickclade_test_bad_fastq");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let cases = [
+        ("missing_plus_and_qual.fq", "@r1\nACGT\n"),
+        ("missing_qual.fq", "@r1\nACGT\n+\n"),
+        ("missing_seq.fq", "@r1\n"),
+        ("bad_separator.fq", "@r1\nACGT\n-\nIIII\n"),
+        ("mismatched_qual_len.fq", "@r1\nACGT\n+\nIII\n"),
+    ];
+    for (name, body) in cases {
+        let p = tmp.join(name);
+        fs::write(&p, body).unwrap();
+        assert!(
+            read_all_records(&p).is_err(),
+            "malformed/truncated FASTQ '{name}' must return an error"
+        );
+    }
+
+    let ok_fq = tmp.join("good.fq");
+    fs::write(&ok_fq, "@r1 desc\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let recs = read_all_records(&ok_fq).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].id, "r1");
+    assert_eq!(recs[0].seq, b"ACGTACGT");
 
     let _ = fs::remove_dir_all(&tmp);
 }

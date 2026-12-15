@@ -12,10 +12,15 @@ use std::process::Command;
 use crate::bin_cmd::{run_bin, BinArgs};
 use crate::cluster::{recursive_partition, EukDataset, PartitionConfig};
 use crate::features::{extract_all_features, KmerTables};
-use crate::io::{read_contig2bin, read_fasta_filtered, ContigRecord, DepthMatrix};
+use crate::io::{
+    read_contig2bin, read_fasta_filtered, write_bins_fasta_from_file, ContigRecord, DepthMatrix,
+};
 use crate::linalg::Rng64;
 use crate::peel_cmd::{run_peel, PeelArgs};
-use crate::qc::{builtin_euk60_catalog, parse_external_hits, run_qc, score_bin_qc, QcArgs};
+use crate::qc::{
+    builtin_euk60_catalog, load_custom_markers, parse_external_hits,
+    parse_external_hits_with_thresholds, run_qc, score_bin_qc, QcArgs,
+};
 
 /// Generates a synthetic eukaryotic contig with target GC, CpG multiplier, and Markov-1 dinucleotide bias.
 fn synth_euk_contig(
@@ -673,6 +678,186 @@ fn test_peel_bins_dir_preserves_short_contigs_matching_tsv() {
     let (bin_recs, _) = read_fasta_filtered(&bins_dir.join("binZ.fa"), 0, None).unwrap();
     assert_eq!(bin_recs.len(), 11);
     assert!(bin_recs.iter().any(|r| r.id == "Z_short" && r.seq.len() == 800));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_qc_min_len_filter_does_not_reassign_hit_owner() {
+    let dir = temp_test_dir("qc_post_filter_owner");
+    let fa = dir.join("asm.fa");
+    let bins = dir.join("bins.tsv");
+    let markers = dir.join("markers.tsv");
+    let hits = dir.join("hits.tsv");
+    let out1 = dir.join("qc_m1.tsv");
+    let out5 = dir.join("qc_m5.tsv");
+
+    fs::write(&fa, ">x\nACGTACGTACGTACGT\n>x_1\nAC\n").unwrap();
+    fs::write(&bins, "x\tA\nx_1\tB\n").unwrap();
+    fs::write(&markers, "X1\tX1\tX1\tAAAAAAAA\n").unwrap();
+    fs::write(&hits, "x_1\tX1\n").unwrap();
+
+    // At min_contig_len = 1: B gets the hit (100%, HQ) and A stays at 0% (LQ).
+    run_qc(&QcArgs {
+        fasta: Some(fa.clone()),
+        bins: Some(bins.clone()),
+        hits: Some(hits.clone()),
+        euk_markers: Some(markers.clone()),
+        out: out1.clone(),
+        min_contig_len: 1,
+        threads: 1,
+        ..QcArgs::default()
+    })
+    .unwrap();
+    let t1 = fs::read_to_string(&out1).unwrap();
+    let row_a1 = t1.lines().find(|l| l.starts_with("A\t")).unwrap();
+    let row_b1 = t1.lines().find(|l| l.starts_with("B\t")).unwrap();
+    assert!(row_a1.contains("\t0.00\t0.00\tLQ\t"), "A at m=1: {}", row_a1);
+    assert!(row_b1.contains("\t100.00\t0.00\tHQ\t"), "B at m=1: {}", row_b1);
+
+    // At min_contig_len = 5: x_1 is filtered out, yet exact ownership stays with x_1 so A remains 0% (LQ).
+    run_qc(&QcArgs {
+        fasta: Some(fa.clone()),
+        bins: Some(bins.clone()),
+        hits: Some(hits),
+        euk_markers: Some(markers.clone()),
+        out: out5.clone(),
+        min_contig_len: 5,
+        threads: 1,
+        ..QcArgs::default()
+    })
+    .unwrap();
+    let t5 = fs::read_to_string(&out5).unwrap();
+    let row_a5 = t5.lines().find(|l| l.starts_with("A\t")).unwrap();
+    assert!(
+        row_a5.contains("\t0.00\t0.00\tLQ\t"),
+        "A must stay 0% when x_1 is filtered out: {}",
+        row_a5
+    );
+
+    // Genuine ORF suffix x_2 (not an input contig ID) still resolves to contig x in bin A.
+    let hits_orf = dir.join("hits_orf.tsv");
+    let out_orf = dir.join("qc_orf.tsv");
+    fs::write(&hits_orf, "x_2\tX1\n").unwrap();
+    run_qc(&QcArgs {
+        fasta: Some(fa),
+        bins: Some(bins),
+        hits: Some(hits_orf),
+        euk_markers: Some(markers),
+        out: out_orf.clone(),
+        min_contig_len: 5,
+        threads: 1,
+        ..QcArgs::default()
+    })
+    .unwrap();
+    let torf = fs::read_to_string(&out_orf).unwrap();
+    let row_aorf = torf.lines().find(|l| l.starts_with("A\t")).unwrap();
+    assert!(row_aorf.contains("\t100.00\t0.00\tHQ\t"), "ORF hit on x: {}", row_aorf);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_qc_external_hits_numeric_domtblout_malformed_fields_and_nonfinite_limits() {
+    let dir = temp_test_dir("qc_format_checks");
+    let markers_p = dir.join("markers.tsv");
+    fs::write(&markers_p, "X1\tX1\tX1\tAAAAAAAA\n").unwrap();
+    let cat = load_custom_markers(&markers_p).unwrap();
+
+    // 1. Numeric query_name `123` with accession `X1` in domtblout must not be hijacked by BLAST m8.
+    let num_dom = dir.join("numeric.dom");
+    fs::write(
+        &num_dom,
+        "x - 16 123 X1 16 1e-20 80.0 0.0 1 1 1e-20 1e-20 80.0 0.0 1 16 1 16 1 16 0.99 -\n",
+    )
+    .unwrap();
+    let parsed_dom = parse_external_hits_with_thresholds(&num_dom, &cat, 1e-5, 30.0).unwrap();
+    assert_eq!(parsed_dom.hits.len(), 1);
+    assert_eq!(parsed_dom.hits[0].raw_target, "x");
+
+    // 2. Standard tblout with E-value = NA must return Err (never fall through to generic TSV).
+    let bad_eval = dir.join("bad_eval.tbl");
+    fs::write(
+        &bad_eval,
+        "x - X1 - NA 1.0 0.0 1e-10 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n",
+    )
+    .unwrap();
+    assert!(parse_external_hits_with_thresholds(&bad_eval, &cat, 1e-5, 30.0).is_err());
+
+    // 3. Standard tblout with valid E-value and score = NA must return Err (never bypass min_bitscore).
+    let bad_score = dir.join("bad_score.tbl");
+    fs::write(
+        &bad_score,
+        "x - X1 - 1e-50 NA 0.0 1e-50 40.0 0.0 1.0 1 0 0 1 1 1 1 -\n",
+    )
+    .unwrap();
+    assert!(parse_external_hits_with_thresholds(&bad_score, &cat, 1e-5, 30.0).is_err());
+
+    // 4. Non-finite limits (NaN / Inf / negative E-value) must be rejected.
+    let good_tbl = dir.join("good.tbl");
+    fs::write(
+        &good_tbl,
+        "x - X1 - 1.0 5.0 0.0 1.0 5.0 0.0 1.0 1 0 0 1 1 1 1 -\n",
+    )
+    .unwrap();
+    assert!(parse_external_hits_with_thresholds(&good_tbl, &cat, f64::NAN, 30.0).is_err());
+    assert!(parse_external_hits_with_thresholds(&good_tbl, &cat, 1e-5, f64::NAN).is_err());
+    assert!(parse_external_hits_with_thresholds(&good_tbl, &cat, -1.0, 30.0).is_err());
+    assert!(parse_external_hits_with_thresholds(&good_tbl, &cat, f64::INFINITY, 30.0).is_err());
+
+    // CLI parser also rejects NaN limits.
+    let cli_nan = crate::parse_qc(&[
+        "--fasta".into(),
+        "a.fa".into(),
+        "-o".into(),
+        "out.tsv".into(),
+        "--max-evalue".into(),
+        "NaN".into(),
+        "--min-bitscore".into(),
+        "NaN".into(),
+    ]);
+    assert!(cli_nan.is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_peel_rejects_unmatched_mapping_ids_before_publishing_outputs() {
+    let dir = temp_test_dir("peel_unmatched");
+    let fa = dir.join("asm.fa");
+    let bins_in = dir.join("in.tsv");
+    let bins_out = dir.join("out.tsv");
+    let bins_dir = dir.join("bins_out");
+
+    fs::write(&fa, ">x\nACGTACGTACGTACGT\n").unwrap();
+    fs::write(&bins_in, "x\tA\ny\tB\n").unwrap();
+
+    let err = run_peel(&PeelArgs {
+        fasta: fa.clone(),
+        bins: bins_in,
+        out: bins_out.clone(),
+        bins_dir: Some(bins_dir.clone()),
+        min_contig_len: 1,
+        threads: 1,
+        ..PeelArgs::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("absent from FASTA"), "err: {}", err);
+    assert!(err.contains("y"), "err: {}", err);
+    assert!(!bins_out.exists(), "output TSV must not be published on unmatched IDs");
+    assert!(!bins_dir.exists(), "bins_dir must not be published on unmatched IDs");
+
+    // Direct streaming writer also diagnoses missing mapped contigs and handles valid streaming cleanly.
+    let mut good_map = HashMap::new();
+    good_map.insert("x".to_string(), "A".to_string());
+    let n_bins = write_bins_fasta_from_file(&fa, &bins_dir, &good_map).unwrap();
+    assert_eq!(n_bins, 1);
+    let a_txt = fs::read_to_string(bins_dir.join("A.fa")).unwrap();
+    assert_eq!(a_txt, ">x\nACGTACGTACGTACGT\n");
+
+    let mut bad_map = good_map.clone();
+    bad_map.insert("y".to_string(), "B".to_string());
+    assert!(write_bins_fasta_from_file(&fa, &dir.join("bad_bins"), &bad_map).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

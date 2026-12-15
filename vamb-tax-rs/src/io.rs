@@ -189,6 +189,37 @@ pub fn read_fasta(path: &Path, min_len: usize) -> Result<Vec<ContigRecord>, Stri
     Ok(records)
 }
 
+fn parse_depth_value(
+    tok: &str,
+    path: &Path,
+    line_no: usize,
+    col_idx: usize,
+    col_name: &str,
+) -> Result<f32, String> {
+    let trimmed = tok.trim();
+    let v = trimmed.parse::<f32>().map_err(|_| {
+        format!(
+            "Malformed numeric depth '{}' at {}:{} column {} ('{}')",
+            trimmed,
+            path.display(),
+            line_no,
+            col_idx + 1,
+            col_name
+        )
+    })?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!(
+            "Invalid depth value '{}' at {}:{} column {} ('{}'): expected finite non-negative number",
+            trimmed,
+            path.display(),
+            line_no,
+            col_idx + 1,
+            col_name
+        ));
+    }
+    Ok(v)
+}
+
 /// Read a MetaBAT2 JGI depth table (`contigName contigLen totalAvgDepth s1 s1-var ...`)
 /// or a generic tab-separated depth/abundance table (`contig d1 d2 ...`), dropping
 /// all-zero sample columns automatically.
@@ -208,11 +239,12 @@ pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
     if cols.len() < 2 {
         return Err(format!("Depth file {} has fewer than 2 columns", path.display()));
     }
+    let expected_cols = cols.len();
 
     let is_jgi = cols.len() >= 3
-        && (cols[0].eq_ignore_ascii_case("contigName")
-            || cols[1].eq_ignore_ascii_case("contigLen")
-            || cols[2].eq_ignore_ascii_case("totalAvgDepth"));
+        && cols[0].eq_ignore_ascii_case("contigName")
+        && cols[1].eq_ignore_ascii_case("contigLen")
+        && cols[2].eq_ignore_ascii_case("totalAvgDepth");
 
     let mut sample_col_indices = Vec::new();
     let mut sample_names = Vec::new();
@@ -230,16 +262,18 @@ pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
             sample_names.push(cols[2].to_string());
         }
     } else {
-        let first_is_data = cols[1].parse::<f32>().is_ok();
+        let first_is_data = cols[1].trim().parse::<f32>().is_ok_and(|v| v.is_finite());
         if first_is_data {
+            if cols[0].trim().is_empty() {
+                return Err(format!("Missing contig ID at {}:1 column 1", path.display()));
+            }
             for idx in 1..cols.len() {
                 sample_col_indices.push(idx);
                 sample_names.push(format!("s{}", idx - 1));
             }
             let mut vals = Vec::with_capacity(sample_col_indices.len());
-            for &idx in &sample_col_indices {
-                let v = cols[idx].parse::<f32>().unwrap_or(0.0);
-                vals.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+            for (j, &idx) in sample_col_indices.iter().enumerate() {
+                vals.push(parse_depth_value(cols[idx], path, 1, idx, &sample_names[j])?);
             }
             init_depths.insert(cols[0].to_string(), vals);
         } else {
@@ -250,7 +284,14 @@ pub fn read_depths_jgi(path: &Path) -> Result<DepthTable, String> {
         }
     }
 
-    read_depth_rows(&mut reader, &sample_col_indices, sample_names, init_depths)
+    read_depth_rows(
+        path,
+        &mut reader,
+        expected_cols,
+        &sample_col_indices,
+        sample_names,
+        init_depths,
+    )
 }
 
 /// Read a VAMB abundance TSV (`contigname\ts1\ts2...`).
@@ -270,19 +311,22 @@ pub fn read_abundance_tsv(path: &Path) -> Result<DepthTable, String> {
     if cols.len() < 2 {
         return Err(format!("Abundance file {} has fewer than 2 columns", path.display()));
     }
-    let first_is_data = cols[1].parse::<f32>().is_ok();
+    let expected_cols = cols.len();
+    let first_is_data = cols[1].trim().parse::<f32>().is_ok_and(|v| v.is_finite());
     let mut sample_col_indices = Vec::new();
     let mut sample_names = Vec::new();
     let mut depths = HashMap::new();
     if first_is_data {
+        if cols[0].trim().is_empty() {
+            return Err(format!("Missing contig ID at {}:1 column 1", path.display()));
+        }
         for idx in 1..cols.len() {
             sample_col_indices.push(idx);
             sample_names.push(format!("s{}", idx - 1));
         }
         let mut vals = Vec::with_capacity(sample_col_indices.len());
-        for &idx in &sample_col_indices {
-            let v = cols[idx].parse::<f32>().unwrap_or(0.0);
-            vals.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        for (j, &idx) in sample_col_indices.iter().enumerate() {
+            vals.push(parse_depth_value(cols[idx], path, 1, idx, &sample_names[j])?);
         }
         depths.insert(cols[0].to_string(), vals);
     } else {
@@ -291,11 +335,20 @@ pub fn read_abundance_tsv(path: &Path) -> Result<DepthTable, String> {
             sample_names.push(col.to_string());
         }
     }
-    read_depth_rows(&mut reader, &sample_col_indices, sample_names, depths)
+    read_depth_rows(
+        path,
+        &mut reader,
+        expected_cols,
+        &sample_col_indices,
+        sample_names,
+        depths,
+    )
 }
 
 fn read_depth_rows<R: BufRead>(
+    path: &Path,
     reader: &mut R,
+    expected_cols: usize,
     sample_col_indices: &[usize],
     sample_names: Vec<String>,
     mut depths: HashMap<String, Vec<f32>>,
@@ -309,29 +362,40 @@ fn read_depth_rows<R: BufRead>(
     }
 
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let n = reader
             .read_line(&mut line)
-            .map_err(|e| format!("Error reading depth row: {}", e))?;
+            .map_err(|e| format!("Error reading depth row at {}:{}: {}", path.display(), line_no + 1, e))?;
         if n == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.is_empty() {
-            continue;
+        if cols.len() != expected_cols {
+            return Err(format!(
+                "Malformed depth row at {}:{} (expected {} columns, got {})",
+                path.display(),
+                line_no,
+                expected_cols,
+                cols.len()
+            ));
+        }
+        if cols[0].trim().is_empty() {
+            return Err(format!(
+                "Missing contig ID at {}:{} column 1",
+                path.display(),
+                line_no
+            ));
         }
         let mut vals = Vec::with_capacity(n_samples);
         for (j, &idx) in sample_col_indices.iter().enumerate() {
-            let v = cols
-                .get(idx)
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.0);
-            let vc = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+            let vc = parse_depth_value(cols[idx], path, line_no, idx, &sample_names[j])?;
             col_sums[j] += vc as f64;
             vals.push(vc);
         }
@@ -403,61 +467,91 @@ pub fn read_features_tsv(path: &Path, min_len: usize) -> Result<PrecomputedTable
     let mut any_negative_tnf = false;
     let mut first_row_sum = 0.0f64;
 
+    let expected_cols = cols.len();
+    let col_names: Vec<String> = cols.iter().map(|s| s.to_string()).collect();
     let mut line = String::new();
+    let mut line_no = 1usize;
     loop {
         line.clear();
         let bytes = reader
             .read_line(&mut line)
-            .map_err(|e| format!("Error reading features TSV: {}", e))?;
+            .map_err(|e| format!("Error reading features TSV at {}:{}: {}", path.display(), line_no + 1, e))?;
         if bytes == 0 {
             break;
         }
+        line_no += 1;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             continue;
         }
-        let mut iter = trimmed.split('\t');
-        let cname = match iter.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let clen: usize = match iter.next().and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => continue,
-        };
+        let row_cols: Vec<&str> = trimmed.split('\t').collect();
+        if row_cols.len() != expected_cols {
+            return Err(format!(
+                "Malformed features row at {}:{} (expected {} columns, got {})",
+                path.display(),
+                line_no,
+                expected_cols,
+                row_cols.len()
+            ));
+        }
+        let cname = row_cols[0];
+        if cname.trim().is_empty() {
+            return Err(format!(
+                "Missing contig ID at {}:{} column 1",
+                path.display(),
+                line_no
+            ));
+        }
+        let clen: usize = row_cols[1].trim().parse().map_err(|_| {
+            format!(
+                "Malformed contig length '{}' at {}:{} column 2",
+                row_cols[1],
+                path.display(),
+                line_no
+            )
+        })?;
         if clen < min_len {
             continue;
         }
         let mut row_d = Vec::with_capacity(n_samples);
         let mut row_t = Vec::with_capacity(tnf_dim);
-        let mut col_idx = 2usize;
-        let mut d_pos = 0usize;
-        let mut t_pos = 0usize;
-        for tok in iter {
-            if d_pos < depth_cols.len() && col_idx == depth_cols[d_pos] {
-                let v = tok.parse::<f32>().unwrap_or(0.0);
-                row_d.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
-                d_pos += 1;
-            } else if t_pos < tnf_cols.len() && col_idx == tnf_cols[t_pos] {
-                let v = tok.parse::<f32>().unwrap_or(0.0);
-                let vc = if v.is_finite() { v } else { 0.0 };
-                if vc < -1e-6 {
-                    any_negative_tnf = true;
-                }
-                if names.is_empty() {
-                    first_row_sum += vc as f64;
-                }
-                row_t.push(vc);
-                t_pos += 1;
+        for &idx in &depth_cols {
+            row_d.push(parse_depth_value(row_cols[idx], path, line_no, idx, &col_names[idx])?);
+        }
+        for &idx in &tnf_cols {
+            let tok = row_cols[idx].trim();
+            let vc = tok.parse::<f32>().map_err(|_| {
+                format!(
+                    "Malformed numeric TNF value '{}' at {}:{} column {} ('{}')",
+                    tok,
+                    path.display(),
+                    line_no,
+                    idx + 1,
+                    col_names[idx]
+                )
+            })?;
+            if !vc.is_finite() {
+                return Err(format!(
+                    "Non-finite TNF value '{}' at {}:{} column {} ('{}')",
+                    tok,
+                    path.display(),
+                    line_no,
+                    idx + 1,
+                    col_names[idx]
+                ));
             }
-            col_idx += 1;
+            if vc < -1e-6 {
+                any_negative_tnf = true;
+            }
+            if names.is_empty() {
+                first_row_sum += vc as f64;
+            }
+            row_t.push(vc);
         }
-        if row_d.len() == n_samples && row_t.len() == tnf_dim {
-            names.push(cname.to_string());
-            lengths.push(clen);
-            depths.extend_from_slice(&row_d);
-            tnf.extend_from_slice(&row_t);
-        }
+        names.push(cname.to_string());
+        lengths.push(clen);
+        depths.extend_from_slice(&row_d);
+        tnf.extend_from_slice(&row_t);
     }
 
     let tnf_is_raw_freq = !any_negative_tnf && (first_row_sum - 1.0).abs() < 0.05;
@@ -493,12 +587,65 @@ pub fn write_contig2bin(path: &Path, pairs: &[(String, String)]) -> Result<(), S
     Ok(())
 }
 
+fn is_fasta_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".gz").unwrap_or(&lower);
+    stripped.ends_with(".fa") || stripped.ends_with(".fna") || stripped.ends_with(".fasta")
+}
+
+/// Reject an existing `--bins-dir` that already contains FASTA files so a new
+/// (possibly smaller or empty) bin mapping is never paired with stale FASTAs.
+pub fn ensure_clean_bins_dir(bins_dir: &Path) -> Result<(), String> {
+    if !bins_dir.exists() {
+        return Ok(());
+    }
+    if !bins_dir.is_dir() {
+        return Err(format!(
+            "--bins-dir {} exists and is not a directory",
+            bins_dir.display()
+        ));
+    }
+    let mut existing = Vec::new();
+    let entries = fs::read_dir(bins_dir)
+        .map_err(|e| format!("Failed to inspect bins dir {}: {}", bins_dir.display(), e))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("Failed to inspect bins dir {}: {}", bins_dir.display(), e))?;
+        if let Some(name) = entry.file_name().to_str() {
+            if is_fasta_filename(name) {
+                existing.push(name.to_string());
+            }
+        }
+    }
+    if !existing.is_empty() {
+        existing.sort();
+        let preview = existing
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = if existing.len() > 5 {
+            format!(" (and {} more)", existing.len() - 5)
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "Refusing to write into --bins-dir {}: directory already contains {} FASTA file(s) ({preview}{extra}); use a fresh directory or remove stale FASTAs first",
+            bins_dir.display(),
+            existing.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Stream sequences from `fasta_path` into `<bins_dir>/<bin_id>.fa` FASTA files.
 pub fn write_bin_fastas(
     fasta_path: &Path,
     bins_dir: &Path,
     contig_to_bin: &HashMap<String, String>,
 ) -> Result<usize, String> {
+    ensure_clean_bins_dir(bins_dir)?;
     fs::create_dir_all(bins_dir)
         .map_err(|e| format!("Failed to create bins dir {}: {}", bins_dir.display(), e))?;
     if contig_to_bin.is_empty() {

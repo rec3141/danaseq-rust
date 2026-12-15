@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 
@@ -393,18 +393,177 @@ fn check_unmatched_files(
     Ok(total_skipped)
 }
 
+enum TaxEntry {
+    Unique { dense_id: u32, source: String },
+    Conflict(Vec<String>),
+}
+
+fn insert_tax_entry(
+    map: &mut HashMap<String, TaxEntry>,
+    key: String,
+    dense_id: u32,
+    source: &str,
+) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(
+                key,
+                TaxEntry::Unique {
+                    dense_id,
+                    source: source.to_string(),
+                },
+            );
+        }
+        Some(TaxEntry::Unique {
+            dense_id: prev_id,
+            source: prev_src,
+        }) => {
+            if *prev_id != dense_id {
+                let mut srcs = vec![prev_src.clone()];
+                if !srcs.iter().any(|s| s == source) {
+                    srcs.push(source.to_string());
+                }
+                map.insert(key, TaxEntry::Conflict(srcs));
+            }
+        }
+        Some(TaxEntry::Conflict(srcs)) => {
+            if srcs.len() < 4 && !srcs.iter().any(|s| s == source) {
+                srcs.push(source.to_string());
+            }
+        }
+    }
+}
+
+fn resolve_genome_taxon(
+    file_path: &Path,
+    exact_map: &HashMap<String, TaxEntry>,
+    alias_map: &HashMap<String, TaxEntry>,
+    seqid_map: &HashMap<String, u32>,
+    taxonomy: &Taxonomy,
+) -> io::Result<Option<u32>> {
+    let file_name = file_path.file_name().and_then(|s| s.to_str());
+    let stem = genome_stem(file_path);
+
+    // Resolve literal filename and literal stem before derived aliases.
+    if let Some(name) = file_name {
+        if let Some(entry) = exact_map.get(name) {
+            return match entry {
+                TaxEntry::Unique { dense_id, .. } => Ok(Some(*dense_id)),
+                TaxEntry::Conflict(srcs) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "conflicting exact taxonomy entries for genome '{}' ({}): {}",
+                        file_path.display(),
+                        name,
+                        srcs.join(", ")
+                    ),
+                )),
+            };
+        }
+    }
+    if let Some(entry) = exact_map.get(&stem) {
+        return match entry {
+            TaxEntry::Unique { dense_id, .. } => Ok(Some(*dense_id)),
+            TaxEntry::Conflict(srcs) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "conflicting exact taxonomy entries for genome '{}' (stem '{}'): {}",
+                    file_path.display(),
+                    stem,
+                    srcs.join(", ")
+                ),
+            )),
+        };
+    }
+
+    // Fallback to derived aliases, rejecting any ambiguous or conflicting match.
+    let keys = candidate_genome_keys(&stem);
+    let mut matched: Option<(u32, String)> = None;
+    for k in &keys {
+        if let Some(entry) = alias_map.get(k) {
+            match entry {
+                TaxEntry::Conflict(srcs) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ambiguous alias '{}' for genome '{}' matches conflicting taxonomy entries: {}",
+                            k,
+                            file_path.display(),
+                            srcs.join(", ")
+                        ),
+                    ));
+                }
+                TaxEntry::Unique { dense_id, source } => match &matched {
+                    None => matched = Some((*dense_id, source.clone())),
+                    Some((prev_id, prev_src)) if *prev_id != *dense_id => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting alias matches for genome '{}': '{}' vs '{}'",
+                                file_path.display(),
+                                prev_src,
+                                source
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+    if let Some((dense_id, _)) = matched {
+        return Ok(Some(dense_id));
+    }
+
+    // Fallback to seqid2taxid (literal filename/stem before derived aliases).
+    if let Some(name) = file_name {
+        if let Some(dense) = seqid_map.get(name).and_then(|&ext| taxonomy.dense_of(ext)) {
+            return Ok(Some(dense));
+        }
+    }
+    if let Some(dense) = seqid_map.get(&stem).and_then(|&ext| taxonomy.dense_of(ext)) {
+        return Ok(Some(dense));
+    }
+    let mut seqid_matched: Option<(u32, &str)> = None;
+    for k in &keys {
+        if let Some(dense) = seqid_map.get(k).and_then(|&ext| taxonomy.dense_of(ext)) {
+            match seqid_matched {
+                None => seqid_matched = Some((dense, k.as_str())),
+                Some((prev_id, prev_k)) if prev_id != dense => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "conflicting seqid2taxid alias matches for genome '{}': '{}' vs '{}'",
+                            file_path.display(),
+                            prev_k,
+                            k
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(seqid_matched.map(|(id, _)| id))
+}
+
 pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)> {
-    let mut stem_to_dense: HashMap<String, u32> = HashMap::new();
-    let mut fallback_to_dense: HashMap<String, u32> = HashMap::new();
+    let mut exact_to_dense: HashMap<String, TaxEntry> = HashMap::new();
+    let mut alias_to_dense: HashMap<String, TaxEntry> = HashMap::new();
     let mut manifest_jobs: Vec<ReferenceJob> = Vec::new();
 
     let taxonomy = match &opts.taxonomy_source {
         TaxonomySource::LineageTsv(path) => {
             let (tax, entries) = Taxonomy::from_lineage_tsv(path)?;
             for e in entries {
-                stem_to_dense.insert(e.genome_id.clone(), e.dense_id);
+                insert_tax_entry(
+                    &mut exact_to_dense,
+                    e.genome_id.clone(),
+                    e.dense_id,
+                    &e.genome_id,
+                );
                 for key in candidate_genome_keys(&e.genome_id) {
-                    fallback_to_dense.entry(key).or_insert(e.dense_id);
+                    insert_tax_entry(&mut alias_to_dense, key, e.dense_id, &e.genome_id);
                 }
                 if let Some(fp) = e.fasta_path {
                     manifest_jobs.push(ReferenceJob {
@@ -426,22 +585,13 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
 
     let mut jobs: Vec<ReferenceJob> = manifest_jobs;
     for file_path in collect_fasta_files(&opts.genomes)? {
-        let stem = genome_stem(&file_path);
-        let keys = candidate_genome_keys(&stem);
-        let default_dense = keys
-            .iter()
-            .find_map(|k| stem_to_dense.get(k).copied())
-            .or_else(|| {
-                file_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(|n| stem_to_dense.get(n).copied())
-            })
-            .or_else(|| keys.iter().find_map(|k| fallback_to_dense.get(k).copied()))
-            .or_else(|| {
-                keys.iter()
-                    .find_map(|k| seqid_map.get(k).and_then(|&ext| taxonomy.dense_of(ext)))
-            });
+        let default_dense = resolve_genome_taxon(
+            &file_path,
+            &exact_to_dense,
+            &alias_to_dense,
+            &seqid_map,
+            &taxonomy,
+        )?;
         jobs.push(ReferenceJob {
             path: file_path,
             default_dense_id: default_dense,
@@ -530,16 +680,33 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
         },
     }
 
+    struct BuildFlowState {
+        next_job: usize,
+        cur_job: usize,
+        in_flight: usize,
+        abort: bool,
+    }
+
     const BATCH_PAIRS: usize = 65536;
-    const MAX_AHEAD_BATCHES: u64 = 4;
+    const INITIAL_BATCH_CAP: usize = 1024;
+    const CUR_JOB_RESERVE: usize = 4;
+    let max_in_flight: usize = (threads * 4).max(8);
+    let max_ahead_jobs: usize = (threads * 2).max(4);
 
     let (table, total_seqs, total_skipped, total_residues) = loop {
         let mut table = CompactHashTable::with_capacity_pow2(cap);
         let mut per_file_counts = vec![FileScanCounts::default(); jobs.len()];
 
-        let next_job_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
-        let turn = (Mutex::new(0usize), Condvar::new());
+        let flow = (
+            Mutex::new(BuildFlowState {
+                next_job: 0,
+                cur_job: 0,
+                in_flight: 0,
+                abort: false,
+            }),
+            Condvar::new(),
+        );
 
         let build_result: Result<io::Result<()>, TableFull> = thread::scope(|s| {
             let (tx, rx) = mpsc::channel::<JobMsg>();
@@ -550,23 +717,62 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
                 let jobs_ref = &jobs;
                 let tax_ref = &taxonomy;
                 let seqid_ref = &seqid_map;
-                let next_ref = &next_job_idx;
                 let abort_ref = &abort;
-                let turn_ref = &turn;
+                let flow_ref = &flow;
                 let cfg = opts.config;
                 let translate_refs = opts.translate_refs;
                 handles.push(s.spawn(move || -> io::Result<Vec<(usize, FileScanCounts)>> {
                     let mut scratch = MinimizerScratch::new(window);
                     let mut local_counts = Vec::new();
-                    loop {
-                        if abort_ref.load(Ordering::Relaxed) {
-                            break;
+
+                    let signal_abort = || {
+                        abort_ref.store(true, Ordering::Relaxed);
+                        let (lock, cv) = flow_ref;
+                        lock.lock().unwrap().abort = true;
+                        cv.notify_all();
+                    };
+
+                    let claim_job = || -> Option<usize> {
+                        let (lock, cv) = flow_ref;
+                        let mut st = lock.lock().unwrap();
+                        loop {
+                            if st.abort || st.next_job >= jobs_ref.len() {
+                                return None;
+                            }
+                            let is_current = st.next_job == st.cur_job;
+                            let under_budget = st.in_flight < max_in_flight
+                                && st.next_job.saturating_sub(st.cur_job) < max_ahead_jobs;
+                            if is_current || under_budget {
+                                let j = st.next_job;
+                                st.next_job += 1;
+                                return Some(j);
+                            }
+                            st = cv.wait(st).unwrap();
                         }
-                        let job_idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if job_idx >= jobs_ref.len() {
-                            break;
+                    };
+
+                    let acquire_send_slot = |job_idx: usize| -> bool {
+                        let (lock, cv) = flow_ref;
+                        let mut st = lock.lock().unwrap();
+                        loop {
+                            if st.abort {
+                                return false;
+                            }
+                            let allowed = if job_idx == st.cur_job {
+                                st.in_flight < max_in_flight + CUR_JOB_RESERVE
+                            } else {
+                                st.in_flight < max_in_flight
+                            };
+                            if allowed {
+                                st.in_flight += 1;
+                                return true;
+                            }
+                            st = cv.wait(st).unwrap();
                         }
-                        let mut batch: Vec<(u64, u32)> = Vec::with_capacity(BATCH_PAIRS);
+                    };
+
+                    while let Some(job_idx) = claim_job() {
+                        let mut batch: Vec<(u64, u32)> = Vec::with_capacity(INITIAL_BATCH_CAP);
                         let mut seq: u64 = 0;
 
                         let scan_res = scan_file_hashes(
@@ -582,19 +788,14 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
                                 }
                                 batch.push((h, dense_id));
                                 if batch.len() >= BATCH_PAIRS {
-                                    if seq >= MAX_AHEAD_BATCHES {
-                                        let (lock, cv) = turn_ref;
-                                        let mut cur = lock.lock().unwrap();
-                                        while *cur < job_idx && !abort_ref.load(Ordering::Relaxed) {
-                                            cur = cv.wait(cur).unwrap();
-                                        }
-                                    }
-                                    if abort_ref.load(Ordering::Relaxed) {
+                                    if !acquire_send_slot(job_idx) {
                                         batch.clear();
                                         return;
                                     }
-                                    let send_buf =
-                                        std::mem::replace(&mut batch, Vec::with_capacity(BATCH_PAIRS));
+                                    let send_buf = std::mem::replace(
+                                        &mut batch,
+                                        Vec::with_capacity(INITIAL_BATCH_CAP),
+                                    );
                                     if tx_w
                                         .send(JobMsg::Batch {
                                             job_idx,
@@ -603,7 +804,7 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
                                         })
                                         .is_err()
                                     {
-                                        abort_ref.store(true, Ordering::Relaxed);
+                                        signal_abort();
                                         return;
                                     }
                                     seq += 1;
@@ -614,22 +815,36 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
                         let fc = match scan_res {
                             Ok(fc) => fc,
                             Err(e) => {
-                                abort_ref.store(true, Ordering::Relaxed);
-                                turn_ref.1.notify_all();
+                                signal_abort();
                                 return Err(e);
                             }
                         };
 
                         if !abort_ref.load(Ordering::Relaxed) {
                             if !batch.is_empty() {
-                                let _ = tx_w.send(JobMsg::Batch {
-                                    job_idx,
-                                    seq,
-                                    pairs: batch,
-                                });
+                                if !acquire_send_slot(job_idx) {
+                                    break;
+                                }
+                                if tx_w
+                                    .send(JobMsg::Batch {
+                                        job_idx,
+                                        seq,
+                                        pairs: batch,
+                                    })
+                                    .is_err()
+                                {
+                                    signal_abort();
+                                    break;
+                                }
                                 seq += 1;
                             }
-                            let _ = tx_w.send(JobMsg::Done { job_idx, seq });
+                            if !acquire_send_slot(job_idx) {
+                                break;
+                            }
+                            if tx_w.send(JobMsg::Done { job_idx, seq }).is_err() {
+                                signal_abort();
+                                break;
+                            }
                             local_counts.push((job_idx, fc));
                         }
                     }
@@ -663,17 +878,26 @@ pub fn build_database(opts: &BuildOptions) -> io::Result<(Database, BuildStats)>
                                 if table.insert_lca(h, dense_id, &taxonomy).is_err() {
                                     overflowed = true;
                                     abort.store(true, Ordering::Relaxed);
-                                    turn.1.notify_all();
+                                    let (lock, cv) = &flow;
+                                    lock.lock().unwrap().abort = true;
+                                    cv.notify_all();
                                     break 'recv_loop;
                                 }
                             }
                             cur_seq += 1;
+                            let (lock, cv) = &flow;
+                            let mut st = lock.lock().unwrap();
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                            cv.notify_all();
                         }
                         None => {
                             cur_job += 1;
                             cur_seq = 0;
-                            *turn.0.lock().unwrap() = cur_job;
-                            turn.1.notify_all();
+                            let (lock, cv) = &flow;
+                            let mut st = lock.lock().unwrap();
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                            st.cur_job = cur_job;
+                            cv.notify_all();
                         }
                     }
                 }

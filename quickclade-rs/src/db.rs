@@ -209,6 +209,125 @@ fn candidate_genome_keys(stem: &str) -> Vec<String> {
     keys
 }
 
+enum TaxEntry {
+    Unique { gid: String, tax: String },
+    Conflict(Vec<String>),
+}
+
+fn insert_tax_entry(
+    map: &mut HashMap<String, TaxEntry>,
+    key: String,
+    gid: &str,
+    tax: &str,
+) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(
+                key,
+                TaxEntry::Unique {
+                    gid: gid.to_string(),
+                    tax: tax.to_string(),
+                },
+            );
+        }
+        Some(TaxEntry::Unique {
+            gid: prev_gid,
+            tax: prev_tax,
+        }) => {
+            if prev_gid != gid || prev_tax != tax {
+                let mut srcs = vec![prev_gid.clone()];
+                if !srcs.iter().any(|s| s == gid) {
+                    srcs.push(gid.to_string());
+                }
+                map.insert(key, TaxEntry::Conflict(srcs));
+            }
+        }
+        Some(TaxEntry::Conflict(srcs)) => {
+            if srcs.len() < 4 && !srcs.iter().any(|s| s == gid) {
+                srcs.push(gid.to_string());
+            }
+        }
+    }
+}
+
+fn resolve_taxonomy_entry<'a>(
+    path: &Path,
+    stem: &str,
+    exact_map: &'a HashMap<String, TaxEntry>,
+    alias_map: &'a HashMap<String, TaxEntry>,
+) -> io::Result<Option<(&'a str, &'a str)>> {
+    // Resolve literal filename and literal stem before derived aliases.
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if let Some(entry) = exact_map.get(name) {
+            return match entry {
+                TaxEntry::Unique { gid, tax } => Ok(Some((gid.as_str(), tax.as_str()))),
+                TaxEntry::Conflict(srcs) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "conflicting exact taxonomy entries for genome '{}' ({}): {}",
+                        path.display(),
+                        name,
+                        srcs.join(", ")
+                    ),
+                )),
+            };
+        }
+    }
+    if let Some(entry) = exact_map.get(stem) {
+        return match entry {
+            TaxEntry::Unique { gid, tax } => Ok(Some((gid.as_str(), tax.as_str()))),
+            TaxEntry::Conflict(srcs) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "conflicting exact taxonomy entries for genome '{}' (stem '{}'): {}",
+                    path.display(),
+                    stem,
+                    srcs.join(", ")
+                ),
+            )),
+        };
+    }
+
+    // Fallback to derived aliases, rejecting ambiguous or conflicting matches.
+    let keys = candidate_genome_keys(stem);
+    let mut matched: Option<(&'a str, &'a str)> = None;
+    for k in &keys {
+        if let Some(entry) = alias_map.get(k) {
+            match entry {
+                TaxEntry::Conflict(srcs) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ambiguous alias '{}' for genome '{}' matches conflicting taxonomy rows: {}",
+                            k,
+                            path.display(),
+                            srcs.join(", ")
+                        ),
+                    ));
+                }
+                TaxEntry::Unique { gid, tax } => match matched {
+                    None => matched = Some((gid.as_str(), tax.as_str())),
+                    Some((prev_gid, prev_tax))
+                        if prev_gid != gid.as_str() || prev_tax != tax.as_str() =>
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting alias matches for genome '{}': '{}' vs '{}'",
+                                path.display(),
+                                prev_gid,
+                                gid
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+    Ok(matched)
+}
+
 /// Build manifest entries from a genome directory + two-column taxonomy TSV (`genome_id\ttaxonomy`).
 /// Fails if any genome FASTA has no matching taxonomy entry unless `allow_unmatched` is true.
 pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
@@ -218,8 +337,8 @@ pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
 ) -> io::Result<Vec<BuildEntry>> {
     let f = File::open(taxonomy_tsv)?;
     let reader = BufReader::new(f);
-    let mut exact_map: HashMap<String, (String, String)> = HashMap::new();
-    let mut fallback_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut exact_map: HashMap<String, TaxEntry> = HashMap::new();
+    let mut alias_map: HashMap<String, TaxEntry> = HashMap::new();
     let mut first_record = true;
     for line in reader.lines() {
         let line = line?;
@@ -237,14 +356,12 @@ pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
                 continue;
             }
         }
-        let gid = cols[0].trim().to_string();
-        let tax = cols[1].trim().to_string();
-        for key in candidate_genome_keys(&gid) {
-            fallback_map
-                .entry(key)
-                .or_insert_with(|| (gid.clone(), tax.clone()));
+        let gid = cols[0].trim();
+        let tax = cols[1].trim();
+        insert_tax_entry(&mut exact_map, gid.to_string(), gid, tax);
+        for key in candidate_genome_keys(gid) {
+            insert_tax_entry(&mut alias_map, key, gid, tax);
         }
-        exact_map.insert(gid.clone(), (gid, tax));
     }
 
     let paths = collect_input_paths(&[genomes_dir.to_string()])?;
@@ -252,21 +369,12 @@ pub fn load_dir_with_taxonomy<P: AsRef<Path>>(
     let mut unmatched: Vec<String> = Vec::new();
     for p in paths {
         let gid = stem_id(&p);
-        let keys = candidate_genome_keys(&gid);
-        let matched = keys
-            .iter()
-            .find_map(|k| exact_map.get(k))
-            .or_else(|| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(|n| exact_map.get(n))
-            })
-            .or_else(|| keys.iter().find_map(|k| fallback_map.get(k)));
+        let matched = resolve_taxonomy_entry(&p, &gid, &exact_map, &alias_map)?;
         if let Some((canon_id, tax)) = matched {
             entries.push(BuildEntry {
-                genome_id: canon_id.clone(),
+                genome_id: canon_id.to_string(),
                 fasta_path: p,
-                taxonomy: tax.clone(),
+                taxonomy: tax.to_string(),
             });
         } else if allow_unmatched {
             eprintln!(

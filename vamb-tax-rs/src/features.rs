@@ -140,6 +140,14 @@ pub fn build_features_from_fasta(
         names.push(rec.name.clone());
         lengths.push(rec.seq.len());
         if let Some(vals) = depth_table.depths.get(&rec.name) {
+            if vals.len() != depth_table.n_samples {
+                return Err(format!(
+                    "Depth table entry for contig '{}' has {} sample value(s), expected {}",
+                    rec.name,
+                    vals.len(),
+                    depth_table.n_samples
+                ));
+            }
             let copy_len = vals.len().min(n_samples);
             raw_depths[i * n_samples..i * n_samples + copy_len].copy_from_slice(&vals[..copy_len]);
         } else {

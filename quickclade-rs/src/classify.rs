@@ -867,22 +867,32 @@ fn summarize_bin_consistency(
         .get(&dominant_family)
         .map(|&(_, bp)| bp)
         .unwrap_or(0);
-    let dominant_family_bp_frac = if fam_called_bp > 0 {
+    let unevaluated = contig_res.is_empty() || evaluated_bp == 0;
+    let dominant_family_bp_frac = if unevaluated {
+        f32::NAN
+    } else if fam_called_bp > 0 {
         dom_fam_bp as f32 / fam_called_bp as f32
-    } else if evaluated_bp > 0 {
+    } else {
         (evaluated_bp.saturating_sub(conflicting_bp)) as f32 / evaluated_bp as f32
-    } else {
-        1.0
     };
-    let conflicting_bp_frac = if evaluated_bp > 0 {
-        conflicting_bp as f32 / evaluated_bp as f32
+    let conflicting_bp_frac = if unevaluated {
+        f32::NAN
     } else {
-        0.0
+        conflicting_bp as f32 / evaluated_bp as f32
     };
 
-    let contaminated = conflicting_bp_frac >= 0.01
-        || (n_conflicting_contigs >= 2 && conflicting_bp >= 5000)
-        || (high_conf_family_conflicts >= 1 && conflicting_bp >= 5000);
+    let contaminated = !unevaluated
+        && (conflicting_bp_frac >= 0.01
+            || (n_conflicting_contigs >= 2 && conflicting_bp >= 5000)
+            || (high_conf_family_conflicts >= 1 && conflicting_bp >= 5000));
+
+    let status = if unevaluated {
+        "UNEVALUATED"
+    } else if contaminated {
+        "CONTAMINATED"
+    } else {
+        "CLEAN"
+    };
 
     let contaminant_families = if contam_fams.is_empty() {
         "none".to_string()
@@ -905,7 +915,7 @@ fn summarize_bin_consistency(
 
     BinConsistencyResult {
         bin_id: bin_id.to_string(),
-        status: if contaminated { "CONTAMINATED" } else { "CLEAN" },
+        status,
         n_contigs_total,
         n_contigs_evaluated: contig_res.len(),
         total_bp,
@@ -1129,10 +1139,17 @@ pub fn write_consistency_tsv<P: AsRef<Path>>(
         w,
         "bin_id\tstatus\tn_contigs_total\tn_contigs_evaluated\ttotal_bp\tevaluated_bp\tdominant_domain\tdominant_phylum\tdominant_family\tdominant_family_bp_frac\tn_conflicting_contigs\tconflicting_bp\tconflicting_bp_frac\tcontaminant_families\tcontaminant_phyla"
     )?;
+    let fmt_frac = |v: f32| -> String {
+        if v.is_finite() {
+            format!("{v:.4}")
+        } else {
+            "NA".to_string()
+        }
+    };
     for b in rows {
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             b.bin_id,
             b.status,
             b.n_contigs_total,
@@ -1142,10 +1159,10 @@ pub fn write_consistency_tsv<P: AsRef<Path>>(
             b.dominant_domain,
             b.dominant_phylum,
             b.dominant_family,
-            b.dominant_family_bp_frac,
+            fmt_frac(b.dominant_family_bp_frac),
             b.n_conflicting_contigs,
             b.conflicting_bp,
-            b.conflicting_bp_frac,
+            fmt_frac(b.conflicting_bp_frac),
             b.contaminant_families,
             b.contaminant_phyla,
         )?;

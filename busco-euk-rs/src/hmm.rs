@@ -423,28 +423,33 @@ pub fn parse_hmmer_domtblout(path: &Path) -> io::Result<Vec<TbloutHit>> {
 /// Parses HMMER3 `--tblout` or `--domtblout` lines from any `BufRead`.
 pub fn parse_hmmer_tblout_reader<R: BufRead>(reader: R) -> io::Result<Vec<TbloutHit>> {
     let mut hits = Vec::new();
-    for line in reader.lines() {
+    let mut detected_dom: Option<bool> = None;
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
         let line = line?;
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') {
+            if t.contains("hmm coord") || (t.contains("tlen") && t.contains("qlen")) {
+                detected_dom = Some(true);
+            }
             continue;
         }
         let p: Vec<&str> = t.split_whitespace().collect();
-        if let Some(dom) = try_parse_domtblout_cols(&p) {
-            hits.push(dom);
-        } else if p.len() >= 6 {
-            if let (Ok(eval), Ok(sc)) = (p[4].parse::<f64>(), p[5].parse::<f32>()) {
-                hits.push(TbloutHit {
-                    target_name: p[0].to_string(),
-                    query_name: p[2].to_string(),
-                    evalue: eval,
-                    score: sc,
-                    hmm_from: None,
-                    hmm_to: None,
-                    ali_from: None,
-                    ali_to: None,
-                });
+        let is_dom = match detected_dom {
+            Some(v) => v,
+            None => {
+                let looks_dom = looks_like_domtblout_row(&p);
+                detected_dom = Some(looks_dom);
+                looks_dom
             }
+        };
+        if is_dom {
+            hits.push(parse_domtblout_cols(&p, line_no)?);
+        } else {
+            hits.push(parse_tblout_cols(&p, line_no)?);
         }
     }
     Ok(hits)
@@ -453,40 +458,178 @@ pub fn parse_hmmer_tblout_reader<R: BufRead>(reader: R) -> io::Result<Vec<Tblout
 /// Parses HMMER3 `--domtblout` lines from any `BufRead`.
 pub fn parse_hmmer_domtblout_reader<R: BufRead>(reader: R) -> io::Result<Vec<TbloutHit>> {
     let mut hits = Vec::new();
-    for line in reader.lines() {
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
         let line = line?;
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
         let p: Vec<&str> = t.split_whitespace().collect();
-        if let Some(dom) = try_parse_domtblout_cols(&p) {
-            hits.push(dom);
-        }
+        hits.push(parse_domtblout_cols(&p, line_no)?);
     }
     Ok(hits)
 }
 
-fn try_parse_domtblout_cols(p: &[&str]) -> Option<TbloutHit> {
+fn looks_like_domtblout_row(p: &[&str]) -> bool {
+    p.len() >= 21
+        && p[2].parse::<usize>().is_ok()
+        && p[5].parse::<usize>().is_ok()
+        && p[9].parse::<usize>().is_ok()
+        && p[10].parse::<usize>().is_ok()
+}
+
+fn invalid_table_row(line_no: usize, msg: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("line {}: {}", line_no, msg))
+}
+
+fn parse_finite_f64_nonneg(tok: &str, field: &str, line_no: usize) -> io::Result<f64> {
+    let v = tok
+        .parse::<f64>()
+        .map_err(|_| invalid_table_row(line_no, format!("invalid {} '{}'", field, tok)))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(invalid_table_row(
+            line_no,
+            format!("{} must be finite and >= 0 (got '{}')", field, tok),
+        ));
+    }
+    Ok(v)
+}
+
+fn parse_finite_f32(tok: &str, field: &str, line_no: usize) -> io::Result<f32> {
+    let v = tok
+        .parse::<f32>()
+        .map_err(|_| invalid_table_row(line_no, format!("invalid {} '{}'", field, tok)))?;
+    if !v.is_finite() {
+        return Err(invalid_table_row(
+            line_no,
+            format!("{} must be finite (got '{}')", field, tok),
+        ));
+    }
+    Ok(v)
+}
+
+fn parse_usize_pos(tok: &str, field: &str, line_no: usize) -> io::Result<usize> {
+    let v = tok
+        .parse::<usize>()
+        .map_err(|_| invalid_table_row(line_no, format!("invalid {} '{}'", field, tok)))?;
+    if v == 0 {
+        return Err(invalid_table_row(
+            line_no,
+            format!("{} must be >= 1 (got 0)", field),
+        ));
+    }
+    Ok(v)
+}
+
+fn parse_tblout_cols(p: &[&str], line_no: usize) -> io::Result<TbloutHit> {
+    if p.len() < 6 {
+        return Err(invalid_table_row(
+            line_no,
+            format!(
+                "expected at least 6 columns for HMMER3 tblout row, found {}",
+                p.len()
+            ),
+        ));
+    }
+    let eval = parse_finite_f64_nonneg(p[4], "E-value", line_no)?;
+    let score = parse_finite_f32(p[5], "score", line_no)?;
+    if p.len() >= 7 {
+        let _bias = parse_finite_f32(p[6], "bias", line_no)?;
+    }
+    if p.len() >= 10 {
+        let _best_eval = parse_finite_f64_nonneg(p[7], "best-domain E-value", line_no)?;
+        let _best_score = parse_finite_f32(p[8], "best-domain score", line_no)?;
+        let _best_bias = parse_finite_f32(p[9], "best-domain bias", line_no)?;
+    }
+    Ok(TbloutHit {
+        target_name: p[0].to_string(),
+        query_name: p[2].to_string(),
+        evalue: eval,
+        score,
+        hmm_from: None,
+        hmm_to: None,
+        ali_from: None,
+        ali_to: None,
+    })
+}
+
+fn parse_domtblout_cols(p: &[&str], line_no: usize) -> io::Result<TbloutHit> {
     if p.len() < 21 {
-        return None;
+        return Err(invalid_table_row(
+            line_no,
+            format!(
+                "expected at least 21 columns for HMMER3 domtblout row, found {}",
+                p.len()
+            ),
+        ));
     }
     // HMMER3 domtblout columns:
     // 0:target 1:tacc 2:tlen 3:query 4:qacc 5:qlen 6:full_eval 7:full_score 8:full_bias
     // 9:# 10:of 11:c-Evalue 12:i-Evalue 13:dom_score 14:dom_bias
-    // 15:hmm_from 16:hmm_to 17:ali_from 18:ali_to 19:env_from 20:env_to
-    let _tlen: usize = p[2].parse().ok()?;
-    let _qlen: usize = p[5].parse().ok()?;
-    let eval: f64 = p[6].parse().ok()?;
-    let score: f32 = p[7].parse().ok()?;
-    let hmm_from: usize = p[15].parse().ok()?;
-    let hmm_to: usize = p[16].parse().ok()?;
-    let ali_from: usize = p[17].parse().ok()?;
-    let ali_to: usize = p[18].parse().ok()?;
-    if hmm_from == 0 || hmm_to < hmm_from || ali_from == 0 || ali_to < ali_from {
-        return None;
+    // 15:hmm_from 16:hmm_to 17:ali_from 18:ali_to 19:env_from 20:env_to [21:acc]
+    let tlen = parse_usize_pos(p[2], "tlen", line_no)?;
+    let qlen = parse_usize_pos(p[5], "qlen", line_no)?;
+    let eval = parse_finite_f64_nonneg(p[6], "full E-value", line_no)?;
+    let score = parse_finite_f32(p[7], "full score", line_no)?;
+    let _bias = parse_finite_f32(p[8], "full bias", line_no)?;
+    let dom_num = parse_usize_pos(p[9], "domain index", line_no)?;
+    let dom_of = parse_usize_pos(p[10], "domain count", line_no)?;
+    if dom_num > dom_of {
+        return Err(invalid_table_row(
+            line_no,
+            format!("domain index {} exceeds domain count {}", dom_num, dom_of),
+        ));
     }
-    Some(TbloutHit {
+    let _c_eval = parse_finite_f64_nonneg(p[11], "c-Evalue", line_no)?;
+    let _i_eval = parse_finite_f64_nonneg(p[12], "i-Evalue", line_no)?;
+    let _dom_score = parse_finite_f32(p[13], "domain score", line_no)?;
+    let _dom_bias = parse_finite_f32(p[14], "domain bias", line_no)?;
+    let hmm_from = parse_usize_pos(p[15], "hmm_from", line_no)?;
+    let hmm_to = parse_usize_pos(p[16], "hmm_to", line_no)?;
+    let ali_from = parse_usize_pos(p[17], "ali_from", line_no)?;
+    let ali_to = parse_usize_pos(p[18], "ali_to", line_no)?;
+    let env_from = parse_usize_pos(p[19], "env_from", line_no)?;
+    let env_to = parse_usize_pos(p[20], "env_to", line_no)?;
+
+    if hmm_to < hmm_from || hmm_to > qlen {
+        return Err(invalid_table_row(
+            line_no,
+            format!(
+                "hmm coordinates {}..{} out of declared qlen bounds 1..={}",
+                hmm_from, hmm_to, qlen
+            ),
+        ));
+    }
+    if ali_to < ali_from || ali_to > tlen {
+        return Err(invalid_table_row(
+            line_no,
+            format!(
+                "ali coordinates {}..{} out of declared tlen bounds 1..={}",
+                ali_from, ali_to, tlen
+            ),
+        ));
+    }
+    if env_to < env_from || env_to > tlen {
+        return Err(invalid_table_row(
+            line_no,
+            format!(
+                "env coordinates {}..{} out of declared tlen bounds 1..={}",
+                env_from, env_to, tlen
+            ),
+        ));
+    }
+    if p.len() >= 22 && p[21] != "-" {
+        let acc = parse_finite_f32(p[21], "accuracy", line_no)?;
+        if !(0.0..=1.0).contains(&acc) {
+            return Err(invalid_table_row(
+                line_no,
+                format!("accuracy must be in [0, 1] (got '{}')", p[21]),
+            ));
+        }
+    }
+
+    Ok(TbloutHit {
         target_name: p[0].to_string(),
         query_name: p[3].to_string(),
         evalue: eval,

@@ -15,7 +15,7 @@ use crate::cluster::{
 };
 use crate::features::extract_bin_features;
 use crate::io::{
-    json_escape, peak_rss_mb, read_contig2bin, read_euk_ids, read_fasta_filtered,
+    json_escape, peak_rss_mb, read_contig2bin, read_euk_ids, read_fasta_filtered_with_all_ids,
     write_bins_fasta_from_file, write_contig2bin, DepthMatrix,
 };
 use crate::linalg::{fit_diag_gmm, kmeans_pp_weighted, weighted_silhouette};
@@ -87,11 +87,39 @@ pub fn run_peel(args: &PeelArgs) -> Result<(), String> {
         bin_to_ctgs.entry(bid.clone()).or_default().push(cid.clone());
     }
 
-    // Stream only contigs belonging to input bins.
+    // Stream only contigs belonging to input bins while recording every contig ID in the FASTA.
     let binned_ids: HashSet<String> = input_pairs.iter().map(|(c, _)| c.clone()).collect();
-    let (mut records, total_seen) =
-        read_fasta_filtered(&args.fasta, args.min_contig_len, Some(&binned_ids))?;
+    let mut fasta_all_ids: HashSet<String> = HashSet::new();
+    let (mut records, total_seen) = read_fasta_filtered_with_all_ids(
+        &args.fasta,
+        args.min_contig_len,
+        Some(&binned_ids),
+        Some(&mut fasta_all_ids),
+    )?;
     let t_read = t0.elapsed().as_secs_f64();
+
+    // Reject unmatched bin-table contig IDs before publishing mapping TSV or per-bin FASTAs.
+    let mut missing_ids: Vec<&str> = binned_ids
+        .iter()
+        .filter(|id| !fasta_all_ids.contains(*id))
+        .map(|s| s.as_str())
+        .collect();
+    if !missing_ids.is_empty() {
+        missing_ids.sort_unstable();
+        let sample = missing_ids
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "bins file {} references {} contig(s) absent from FASTA {} (e.g. {})",
+            args.bins.display(),
+            missing_ids.len(),
+            args.fasta.display(),
+            sample
+        ));
+    }
 
     // Precompute bin lengths from loaded records so we only extract k-mers for candidate bins.
     let mut id_to_rec_idx: HashMap<String, usize> = HashMap::with_capacity(records.len());

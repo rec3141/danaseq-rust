@@ -257,11 +257,17 @@ fn parse_qc(args: &[String]) -> Result<QcArgs, String> {
                 cfg.max_evalue = next_val(args, &mut i, flag)?
                     .parse()
                     .map_err(|_| "invalid --max-evalue".to_string())?;
+                if !cfg.max_evalue.is_finite() || cfg.max_evalue < 0.0 {
+                    return Err("invalid --max-evalue: must be finite and >= 0".to_string());
+                }
             }
             "--min-bitscore" => {
                 cfg.min_bitscore = next_val(args, &mut i, flag)?
                     .parse()
                     .map_err(|_| "invalid --min-bitscore".to_string())?;
+                if !cfg.min_bitscore.is_finite() {
+                    return Err("invalid --min-bitscore: must be finite".to_string());
+                }
             }
             "--euk-markers" => {
                 cfg.euk_markers = Some(PathBuf::from(next_val(args, &mut i, flag)?));

@@ -1,7 +1,7 @@
 //! FASTA, depth-table, eukscreen TSV, contig-to-bin, and JSON I/O utilities.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
 
@@ -168,6 +168,17 @@ pub fn read_fasta_filtered(
     min_len: usize,
     allowed_ids: Option<&HashSet<String>>,
 ) -> Result<(Vec<ContigRecord>, usize), String> {
+    read_fasta_filtered_with_all_ids(path, min_len, allowed_ids, None)
+}
+
+/// Streams FASTA records (`>= min_len`, optionally restricted to `allowed_ids`) from plain or `.gz` FASTA,
+/// optionally populating `all_seen_ids` with every contig ID present in the file prior to filtering.
+pub fn read_fasta_filtered_with_all_ids(
+    path: &Path,
+    min_len: usize,
+    allowed_ids: Option<&HashSet<String>>,
+    mut all_seen_ids: Option<&mut HashSet<String>>,
+) -> Result<(Vec<ContigRecord>, usize), String> {
     let mut reader = open_maybe_gz(path)?;
     let mut records = Vec::new();
     let mut total_seen = 0usize;
@@ -207,6 +218,9 @@ pub fn read_fasta_filtered(
                 .position(|&b| b == b' ' || b == b'\t')
                 .unwrap_or(header.len());
             let id = String::from_utf8_lossy(&header[..id_end]).into_owned();
+            if let Some(seen) = all_seen_ids.as_deref_mut() {
+                seen.insert(id.clone());
+            }
             cur_keep = match allowed_ids {
                 Some(set) => set.contains(&id),
                 None => true,
@@ -373,16 +387,131 @@ pub fn write_bins_fasta(
     Ok(n_written)
 }
 
-/// Streams `fasta_path` (plain or `.gz`, with no minimum length cutoff) and writes one FASTA file
-/// per bin into `bins_dir` (`<bin_id>.fa`) so every contig present in `contig_to_bin` is preserved.
+/// Streams `fasta_path` (plain or `.gz`, with no minimum length cutoff) record-by-record into
+/// per-bin FASTA files (`<bin_id>.fa`) inside `bins_dir` without loading the assembly into memory.
 pub fn write_bins_fasta_from_file(
     fasta_path: &Path,
     bins_dir: &Path,
     contig_to_bin: &HashMap<String, String>,
 ) -> Result<usize, String> {
-    let allowed: HashSet<String> = contig_to_bin.keys().cloned().collect();
-    let (records, _) = read_fasta_filtered(fasta_path, 0, Some(&allowed))?;
-    write_bins_fasta(bins_dir, &records, contig_to_bin)
+    const MAX_OPEN_WRITERS: usize = 64;
+
+    fs::create_dir_all(bins_dir)
+        .map_err(|e| format!("failed to create {}: {}", bins_dir.display(), e))?;
+
+    let mut reader = open_maybe_gz(fasta_path)?;
+    let mut writers: HashMap<String, BufWriter<File>> = HashMap::new();
+    let mut created_bins: HashSet<String> = HashSet::new();
+    let mut written_contigs: HashSet<String> = HashSet::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(16384);
+    let mut cur_bin: Option<String> = None;
+    let mut col: usize = 0;
+
+    let finish_record =
+        |cur_bin: &mut Option<String>,
+         col: &mut usize,
+         writers: &mut HashMap<String, BufWriter<File>>|
+         -> Result<(), String> {
+            if let Some(bid) = cur_bin.take() {
+                if *col > 0 {
+                    if let Some(w) = writers.get_mut(&bid) {
+                        w.write_all(b"\n").map_err(|e| e.to_string())?;
+                    }
+                    *col = 0;
+                }
+            }
+            Ok(())
+        };
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("error reading FASTA {}: {}", fasta_path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = trim_crlf(&buf);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed[0] == b'>' {
+            finish_record(&mut cur_bin, &mut col, &mut writers)?;
+            let header = &trimmed[1..];
+            let id_end = header
+                .iter()
+                .position(|&b| b == b' ' || b == b'\t')
+                .unwrap_or(header.len());
+            let id = String::from_utf8_lossy(&header[..id_end]).into_owned();
+            if let Some(bid) = contig_to_bin.get(&id) {
+                if !writers.contains_key(bid) {
+                    if writers.len() >= MAX_OPEN_WRITERS {
+                        if let Some(evict_key) = writers.keys().next().cloned() {
+                            if let Some(mut old_w) = writers.remove(&evict_key) {
+                                old_w.flush().map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                    let out_path = bins_dir.join(format!("{}.fa", bid));
+                    let file = if created_bins.insert(bid.clone()) {
+                        File::create(&out_path)
+                            .map_err(|e| format!("failed to create {}: {}", out_path.display(), e))?
+                    } else {
+                        OpenOptions::new()
+                            .append(true)
+                            .open(&out_path)
+                            .map_err(|e| format!("failed to reopen {}: {}", out_path.display(), e))?
+                    };
+                    writers.insert(bid.clone(), BufWriter::with_capacity(1 << 16, file));
+                }
+                let w = writers.get_mut(bid).unwrap();
+                writeln!(w, ">{}", id).map_err(|e| e.to_string())?;
+                written_contigs.insert(id);
+                cur_bin = Some(bid.clone());
+                col = 0;
+            }
+        } else if let Some(ref bid) = cur_bin {
+            let w = writers.get_mut(bid).unwrap();
+            let mut offset = 0usize;
+            while offset < trimmed.len() {
+                let take = (80 - col).min(trimmed.len() - offset);
+                for &b in &trimmed[offset..offset + take] {
+                    let up = b.to_ascii_uppercase();
+                    w.write_all(&[up]).map_err(|e| e.to_string())?;
+                }
+                offset += take;
+                col += take;
+                if col == 80 {
+                    w.write_all(b"\n").map_err(|e| e.to_string())?;
+                    col = 0;
+                }
+            }
+        }
+    }
+
+    finish_record(&mut cur_bin, &mut col, &mut writers)?;
+    for (_, mut w) in writers {
+        w.flush().map_err(|e| e.to_string())?;
+    }
+
+    if written_contigs.len() < contig_to_bin.len() {
+        let mut missing: Vec<&str> = contig_to_bin
+            .keys()
+            .filter(|id| !written_contigs.contains(*id))
+            .map(|s| s.as_str())
+            .collect();
+        missing.sort_unstable();
+        let sample = missing.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "cannot materialize all bins in {}: {} mapped contig(s) absent from FASTA {} (e.g. {})",
+            bins_dir.display(),
+            missing.len(),
+            fasta_path.display(),
+            sample
+        ));
+    }
+
+    Ok(created_bins.len())
 }
 
 /// Escapes a string as a JSON literal.

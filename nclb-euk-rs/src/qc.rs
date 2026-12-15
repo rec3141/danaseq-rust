@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::features::{base_to_bits, extract_all_features};
 use crate::gz::open_maybe_gz;
 use crate::io::{
-    json_escape, peak_rss_mb, read_contig2bin, read_fasta_filtered, ContigRecord,
+    json_escape, peak_rss_mb, read_contig2bin, read_fasta_filtered_with_all_ids, ContigRecord,
 };
 
 #[derive(Debug, Clone)]
@@ -266,7 +266,9 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
     };
 
     // Assemble per-bin contig groups from either `--bins-dir`, `--fasta + --bins`, or single `--fasta`.
+    // Record every unfiltered input contig ID so exact hit attribution stays independent of min_contig_len.
     let mut bin_records: BTreeMap<String, Vec<ContigRecord>> = BTreeMap::new();
+    let mut all_known_contigs: HashSet<String> = HashSet::new();
     if let Some(ref bdir) = args.bins_dir {
         let mut entries: Vec<PathBuf> = fs::read_dir(bdir)
             .map_err(|e| format!("failed to read {}: {}", bdir.display(), e))?
@@ -294,7 +296,12 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
                 .trim_end_matches(".fna")
                 .trim_end_matches(".fa")
                 .to_string();
-            let (recs, _) = read_fasta_filtered(&p, args.min_contig_len, None)?;
+            let (recs, _) = read_fasta_filtered_with_all_ids(
+                &p,
+                args.min_contig_len,
+                None,
+                Some(&mut all_known_contigs),
+            )?;
             if !recs.is_empty() {
                 bin_records.insert(bid, recs);
             }
@@ -305,10 +312,16 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
             let mut c2b: HashMap<String, String> = HashMap::with_capacity(pairs.len());
             let mut allow: HashSet<String> = HashSet::with_capacity(pairs.len());
             for (c, b) in pairs {
+                all_known_contigs.insert(c.clone());
                 allow.insert(c.clone());
                 c2b.insert(c, b);
             }
-            let (recs, _) = read_fasta_filtered(fasta_path, args.min_contig_len, Some(&allow))?;
+            let (recs, _) = read_fasta_filtered_with_all_ids(
+                fasta_path,
+                args.min_contig_len,
+                Some(&allow),
+                Some(&mut all_known_contigs),
+            )?;
             for r in recs {
                 if let Some(b) = c2b.get(&r.id) {
                     bin_records.entry(b.clone()).or_default().push(r);
@@ -320,7 +333,12 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("genome")
                 .to_string();
-            let (recs, _) = read_fasta_filtered(fasta_path, args.min_contig_len, None)?;
+            let (recs, _) = read_fasta_filtered_with_all_ids(
+                fasta_path,
+                args.min_contig_len,
+                None,
+                Some(&mut all_known_contigs),
+            )?;
             bin_records.insert(bid, recs);
         }
     } else {
@@ -337,11 +355,6 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
         )?),
         None => None,
     };
-
-    let all_known_contigs: HashSet<String> = bin_records
-        .values()
-        .flat_map(|recs| recs.iter().map(|r| r.id.clone()))
-        .collect();
 
     let marker_source = if external_hits.is_some() {
         "external_hits".to_string()
@@ -453,6 +466,7 @@ impl ExternalHits {
 }
 
 /// Scores one bin's eukaryotic genomic statistics and universal marker completeness/contamination.
+#[cfg(test)]
 pub fn score_bin_qc(
     bid: &str,
     recs: &[ContigRecord],
@@ -615,6 +629,19 @@ pub fn parse_external_hits_with_thresholds(
     max_evalue: f64,
     min_bitscore: f64,
 ) -> Result<ExternalHits, String> {
+    if !max_evalue.is_finite() || max_evalue < 0.0 {
+        return Err(format!(
+            "invalid max_evalue '{}': must be finite and >= 0",
+            max_evalue
+        ));
+    }
+    if !min_bitscore.is_finite() {
+        return Err(format!(
+            "invalid min_bitscore '{}': must be finite",
+            min_bitscore
+        ));
+    }
+
     // Build multi-family alias lookup table (case-insensitive, stripping Pfam `.version` suffixes).
     let mut alias_map: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, fam) in catalog.iter().enumerate() {
@@ -639,6 +666,8 @@ pub fn parse_external_hits_with_thresholds(
     // Deduplicate and narrow overlapping family candidate sets per `(raw_target, gene_key)`.
     let mut per_gene: HashMap<(String, String), Vec<Vec<usize>>> = HashMap::new();
     let mut gene_order: Vec<(String, String)> = Vec::new();
+    let mut format_hint: Option<ExternalHitFormat> = None;
+    let mut line_no: usize = 0;
 
     loop {
         line.clear();
@@ -648,8 +677,17 @@ pub fn parse_external_hits_with_thresholds(
         if n == 0 {
             break;
         }
+        line_no += 1;
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') {
+            if t.contains("hmm coord") || (t.contains("tlen") && t.contains("qlen")) {
+                format_hint = Some(ExternalHitFormat::HmmerDomtblout);
+            } else if t.contains("target name") && t.contains("full sequence") {
+                format_hint = Some(ExternalHitFormat::HmmerTblout);
+            }
             continue;
         }
 
@@ -661,7 +699,12 @@ pub fn parse_external_hits_with_thresholds(
             t.split_whitespace().collect()
         };
         if cols.len() < 2 {
-            continue;
+            return Err(format!(
+                "{} line {}: expected at least 2 columns, found {}",
+                path.display(),
+                line_no,
+                cols.len()
+            ));
         }
         // Skip header rows.
         if cols[0].eq_ignore_ascii_case("contig")
@@ -688,44 +731,102 @@ pub fn parse_external_hits_with_thresholds(
                     }
                 }
             }
-        } else if is_blast_m8_row(&cols) {
-            // DIAMOND / BLAST tabular (outfmt 6): E-value col 10, bitscore col 11, subject col 1.
-            let evalue: f64 = cols[10].parse().unwrap_or(f64::INFINITY);
-            let bitscore: f64 = cols[11].parse().unwrap_or(f64::NEG_INFINITY);
-            if !evalue.is_finite()
-                || evalue > max_evalue
-                || !bitscore.is_finite()
-                || bitscore < min_bitscore
-            {
-                continue;
+        } else if cols.len() <= 4 && format_hint.is_none() {
+            // Generic 2–4 column TSV (`contig_or_gene \t marker`).
+            for &ci in &[1usize, 2usize, 3usize] {
+                if let Some(&raw_tok) = cols.get(ci) {
+                    collect_token_matches(raw_tok, &alias_map, &mut line_matches);
+                }
             }
-            collect_token_matches(cols[1], &alias_map, &mut line_matches);
-        } else if is_hmmer_domtblout_row(&cols) {
+        } else if matches!(format_hint, Some(ExternalHitFormat::HmmerDomtblout))
+            || is_hmmer_domtblout_schema(&cols)
+        {
             // HMMER3 domtblout: query_name col 3, query_acc col 4, full E-value col 6, full score col 7.
-            let evalue: f64 = cols[6].parse().unwrap_or(f64::INFINITY);
-            let bitscore: f64 = cols[7].parse().unwrap_or(f64::NEG_INFINITY);
-            if !evalue.is_finite()
-                || evalue > max_evalue
-                || !bitscore.is_finite()
-                || bitscore < min_bitscore
-            {
+            if cols.len() < 21 {
+                return Err(format!(
+                    "{} line {}: expected at least 21 columns for HMMER domtblout row, found {}",
+                    path.display(),
+                    line_no,
+                    cols.len()
+                ));
+            }
+            let tlen = parse_hit_pos_usize(cols[2], "tlen", path, line_no)?;
+            let qlen = parse_hit_pos_usize(cols[5], "qlen", path, line_no)?;
+            let evalue = parse_hit_nonneg_f64(cols[6], "full E-value", path, line_no)?;
+            let bitscore = parse_hit_finite_f64(cols[7], "full score", path, line_no)?;
+            let _bias = parse_hit_finite_f64(cols[8], "full bias", path, line_no)?;
+            let dom_num = parse_hit_pos_usize(cols[9], "domain index", path, line_no)?;
+            let dom_of = parse_hit_pos_usize(cols[10], "domain count", path, line_no)?;
+            if dom_num > dom_of {
+                return Err(format!(
+                    "{} line {}: domain index {} exceeds domain count {}",
+                    path.display(),
+                    line_no,
+                    dom_num,
+                    dom_of
+                ));
+            }
+            let hmm_from = parse_hit_pos_usize(cols[15], "hmm_from", path, line_no)?;
+            let hmm_to = parse_hit_pos_usize(cols[16], "hmm_to", path, line_no)?;
+            let ali_from = parse_hit_pos_usize(cols[17], "ali_from", path, line_no)?;
+            let ali_to = parse_hit_pos_usize(cols[18], "ali_to", path, line_no)?;
+            let env_from = parse_hit_pos_usize(cols[19], "env_from", path, line_no)?;
+            let env_to = parse_hit_pos_usize(cols[20], "env_to", path, line_no)?;
+            if hmm_to < hmm_from || hmm_to > qlen {
+                return Err(format!(
+                    "{} line {}: hmm coordinates {}..{} out of qlen bounds 1..={}",
+                    path.display(),
+                    line_no,
+                    hmm_from,
+                    hmm_to,
+                    qlen
+                ));
+            }
+            if ali_to < ali_from || ali_to > tlen || env_to < env_from || env_to > tlen {
+                return Err(format!(
+                    "{} line {}: alignment/envelope coordinates out of tlen bounds 1..={}",
+                    path.display(),
+                    line_no,
+                    tlen
+                ));
+            }
+            if evalue > max_evalue || bitscore < min_bitscore {
                 continue;
             }
             for &ci in &[3usize, 4usize] {
                 collect_token_matches(cols[ci], &alias_map, &mut line_matches);
             }
-        } else if is_hmmer_tblout_row(&cols) {
-            // HMMER3 tblout: query_name col 2, query_acc col 3, full E-value col 4, optional full score col 5.
-            let evalue: f64 = cols[4].parse().unwrap_or(f64::INFINITY);
-            if !evalue.is_finite() || evalue > max_evalue {
+        } else if !matches!(format_hint, Some(ExternalHitFormat::HmmerTblout))
+            && is_blast_m8_schema(&cols)
+        {
+            // DIAMOND / BLAST tabular (outfmt 6): E-value col 10, bitscore col 11, subject col 1.
+            let _pident = parse_hit_finite_f64(cols[2], "pident", path, line_no)?;
+            let evalue = parse_hit_nonneg_f64(cols[10], "E-value", path, line_no)?;
+            let bitscore = parse_hit_finite_f64(cols[11], "bitscore", path, line_no)?;
+            if evalue > max_evalue || bitscore < min_bitscore {
                 continue;
             }
-            if let Some(sc_str) = cols.get(5) {
-                if let Ok(sc) = sc_str.parse::<f64>() {
-                    if !sc.is_finite() || sc < min_bitscore {
-                        continue;
-                    }
-                }
+            collect_token_matches(cols[1], &alias_map, &mut line_matches);
+        } else if matches!(format_hint, Some(ExternalHitFormat::HmmerTblout))
+            || is_hmmer_tblout_schema(&cols)
+        {
+            // HMMER3 tblout: query_name col 2, query_acc col 3, full E-value col 4, optional full score col 5.
+            if cols.len() < 5 {
+                return Err(format!(
+                    "{} line {}: expected at least 5 columns for HMMER tblout row, found {}",
+                    path.display(),
+                    line_no,
+                    cols.len()
+                ));
+            }
+            let evalue = parse_hit_nonneg_f64(cols[4], "E-value", path, line_no)?;
+            let bitscore = if let Some(&sc_str) = cols.get(5) {
+                Some(parse_hit_finite_f64(sc_str, "bitscore", path, line_no)?)
+            } else {
+                None
+            };
+            if evalue > max_evalue || bitscore.map(|sc| sc < min_bitscore).unwrap_or(false) {
+                continue;
             }
             for &ci in &[2usize, 3usize] {
                 if let Some(&raw_tok) = cols.get(ci) {
@@ -733,12 +834,12 @@ pub fn parse_external_hits_with_thresholds(
                 }
             }
         } else {
-            // Generic 2–4 column TSV (`contig_or_gene \t marker`).
-            for &ci in &[1usize, 2usize, 3usize] {
-                if let Some(&raw_tok) = cols.get(ci) {
-                    collect_token_matches(raw_tok, &alias_map, &mut line_matches);
-                }
-            }
+            return Err(format!(
+                "{} line {}: malformed or unrecognized external hits row ({} columns)",
+                path.display(),
+                line_no,
+                cols.len()
+            ));
         }
 
         if let Some(cands) = resolve_line_candidates(&line_matches) {
@@ -767,26 +868,85 @@ pub fn parse_external_hits_with_thresholds(
     Ok(ExternalHits::from_hits(hits))
 }
 
-fn is_blast_m8_row(cols: &[&str]) -> bool {
-    cols.len() >= 12
-        && cols[2].parse::<f64>().is_ok()
-        && cols[3].parse::<u64>().is_ok()
-        && cols[10].parse::<f64>().is_ok()
-        && cols[11].parse::<f64>().is_ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalHitFormat {
+    HmmerDomtblout,
+    HmmerTblout,
 }
 
-fn is_hmmer_domtblout_row(cols: &[&str]) -> bool {
+fn parse_hit_finite_f64(tok: &str, field: &str, path: &Path, line_no: usize) -> Result<f64, String> {
+    let v = tok.parse::<f64>().map_err(|_| {
+        format!(
+            "{} line {}: invalid {} '{}'",
+            path.display(),
+            line_no,
+            field,
+            tok
+        )
+    })?;
+    if !v.is_finite() {
+        return Err(format!(
+            "{} line {}: {} must be finite (got '{}')",
+            path.display(),
+            line_no,
+            field,
+            tok
+        ));
+    }
+    Ok(v)
+}
+
+fn parse_hit_nonneg_f64(tok: &str, field: &str, path: &Path, line_no: usize) -> Result<f64, String> {
+    let v = parse_hit_finite_f64(tok, field, path, line_no)?;
+    if v < 0.0 {
+        return Err(format!(
+            "{} line {}: {} must be >= 0 (got '{}')",
+            path.display(),
+            line_no,
+            field,
+            tok
+        ));
+    }
+    Ok(v)
+}
+
+fn parse_hit_pos_usize(tok: &str, field: &str, path: &Path, line_no: usize) -> Result<usize, String> {
+    let v = tok.parse::<usize>().map_err(|_| {
+        format!(
+            "{} line {}: invalid {} '{}'",
+            path.display(),
+            line_no,
+            field,
+            tok
+        )
+    })?;
+    if v == 0 {
+        return Err(format!(
+            "{} line {}: {} must be >= 1 (got 0)",
+            path.display(),
+            line_no,
+            field
+        ));
+    }
+    Ok(v)
+}
+
+fn is_hmmer_domtblout_schema(cols: &[&str]) -> bool {
     cols.len() >= 21
         && cols[2].parse::<usize>().is_ok()
         && cols[5].parse::<usize>().is_ok()
-        && cols[6].parse::<f64>().is_ok()
-        && cols[7].parse::<f64>().is_ok()
-        && cols[15].parse::<usize>().is_ok()
-        && cols[16].parse::<usize>().is_ok()
+        && cols[9].parse::<usize>().is_ok()
+        && cols[10].parse::<usize>().is_ok()
 }
 
-fn is_hmmer_tblout_row(cols: &[&str]) -> bool {
-    cols.len() >= 5 && cols[4].parse::<f64>().is_ok()
+fn is_blast_m8_schema(cols: &[&str]) -> bool {
+    cols.len() == 12 && (3..=9).all(|k| cols[k].parse::<u64>().is_ok())
+}
+
+fn is_hmmer_tblout_schema(cols: &[&str]) -> bool {
+    cols.len() == 5
+        || cols.len() == 6
+        || (cols.len() >= 18 && (11..=17).all(|k| cols[k].parse::<u64>().is_ok()))
 }
 
 fn collect_token_matches<'a>(

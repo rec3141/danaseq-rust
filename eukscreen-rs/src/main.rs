@@ -17,9 +17,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use depths::DepthTable;
-use fasta::{read_fasta, write_split_fasta_by_index, ClassLabel, Contig};
+use fasta::{
+    is_seekable_file, paths_refer_to_same_file, read_fasta, write_split_fasta_by_index, ClassLabel,
+    Contig,
+};
 use features::{extract_features, ContigFeatures, KmerTables, NUM_FEATURES, NUM_UNIVERSAL_FEATURES};
-use metrics::{compute_binary_metrics, stratified_group_kfold};
+use metrics::{
+    compute_binary_metrics, compute_metrics_with_abstentions, stratified_group_kfold,
+};
 use model::{sigmoid, EnsembleModel, GbdtModel, MlpModel};
 
 struct CliArgs {
@@ -146,6 +151,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 args.euk_threshold = next(&mut i, flag)?
                     .parse()
                     .map_err(|_| "invalid --euk-threshold".to_string())?;
+                if !args.euk_threshold.is_finite() || !(0.0..=1.0).contains(&args.euk_threshold) {
+                    return Err("invalid --euk-threshold: must be finite in [0, 1]".to_string());
+                }
             }
             "--seed" => {
                 args.seed = next(&mut i, flag)?
@@ -532,6 +540,42 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| "predict mode requires -o <out.tsv>".to_string())?;
 
+    if paths_refer_to_same_file(input, output) {
+        return Err(format!(
+            "output TSV {} aliases input FASTA {}; choose a different -o path",
+            output.display(),
+            input.display()
+        ));
+    }
+    if let Some(split_dir) = &args.split_fasta {
+        if !is_seekable_file(input)? {
+            return Err(format!(
+                "--split-fasta requires a regular seekable input file; {} cannot be re-read",
+                input.display()
+            ));
+        }
+        let prok_path = split_dir.join("prok.fa");
+        let euk_path = split_dir.join("euk_org.fa");
+        if paths_refer_to_same_file(input, &prok_path)
+            || paths_refer_to_same_file(input, &euk_path)
+        {
+            return Err(format!(
+                "split output directory {} aliases input FASTA {}; choose a different --split-fasta directory",
+                split_dir.display(),
+                input.display()
+            ));
+        }
+        if paths_refer_to_same_file(output, &prok_path)
+            || paths_refer_to_same_file(output, &euk_path)
+        {
+            return Err(format!(
+                "split output directory {} aliases output TSV {}; choose distinct output paths",
+                split_dir.display(),
+                output.display()
+            ));
+        }
+    }
+
     let model = load_model(args)?;
     let depth_table = match &args.depths {
         Some(p) => Some(DepthTable::from_file(p)?),
@@ -555,7 +599,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
     .map_err(|e| format!("write error: {}", e))?;
 
     let mut class_map: HashMap<usize, ClassLabel> = HashMap::with_capacity(contigs.len());
-    let mut prob_non_prok_map: HashMap<String, f64> = HashMap::new();
+    let mut eval_pred_map: HashMap<String, (ClassLabel, f64)> = HashMap::new();
     let mut n_prok = 0usize;
     let mut n_euk = 0usize;
     let mut n_org = 0usize;
@@ -592,7 +636,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
             class_map.insert(c.record_index, pred.class_label);
         }
         if args.labels.is_some() {
-            prob_non_prok_map.insert(c.id.clone(), pred.prob_euk + pred.prob_org);
+            eval_pred_map.insert(c.id.clone(), (pred.class_label, pred.prob_euk + pred.prob_org));
         }
     }
     writer.flush().map_err(|e| format!("flush error: {}", e))?;
@@ -611,17 +655,32 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
         let label_map = read_labels(labels_path)?;
         let mut ys = Vec::new();
         let mut ps = Vec::new();
+        let mut preds = Vec::new();
+        let mut abstained = Vec::new();
         for (id, rec) in &label_map {
-            if let Some(&p) = prob_non_prok_map.get(id) {
+            if let Some(&(cls, p)) = eval_pred_map.get(id) {
                 ys.push(rec.is_euk);
                 ps.push(p);
+                preds.push(cls.is_non_prok());
+                abstained.push(cls == ClassLabel::Unknown);
             }
         }
         if !ys.is_empty() {
-            let m = compute_binary_metrics(&ys, &ps, args.euk_threshold);
+            let m = compute_metrics_with_abstentions(&ys, &ps, &preds, &abstained);
             eprintln!(
-                "[eval] n={} AUROC={:.5} F1={:.4} sens={:.4} spec={:.4} prec={:.4} TP={} FN={} TN={} FP={}",
-                m.n, m.auroc, m.f1, m.sensitivity, m.specificity, m.precision, m.tp, m.fn_, m.tn, m.fp
+                "[eval] n={} classified={} abstained={} AUROC={:.5} F1={:.4} sens={:.4} spec={:.4} prec={:.4} TP={} FN={} TN={} FP={}",
+                m.n,
+                m.classified,
+                m.abstained,
+                m.auroc,
+                m.f1,
+                m.sensitivity,
+                m.specificity,
+                m.precision,
+                m.tp,
+                m.fn_,
+                m.tn,
+                m.fp
             );
         }
     }
@@ -884,5 +943,50 @@ mod tests {
                 b.prok_structure.prok_structure_score.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn predict_rejects_split_alias_and_counts_unknown_abstentions() {
+        let dir = std::env::temp_dir().join(format!("eukscreen_test_predict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let split_dir = dir.join("split");
+        fs::create_dir_all(&split_dir).unwrap();
+
+        let prok_fa = split_dir.join("prok.fa");
+        let rec = ">x\nNNNNNNNNNNNNNNNN\n";
+        fs::write(&prok_fa, rec).unwrap();
+        let out_tsv = dir.join("out.tsv");
+
+        let alias_args = CliArgs {
+            input: Some(prok_fa.clone()),
+            output: Some(out_tsv.clone()),
+            split_fasta: Some(split_dir.clone()),
+            min_len: 1,
+            threads: 1,
+            ..CliArgs::default()
+        };
+        let err = run_predict(&alias_args).unwrap_err();
+        assert!(err.contains("aliases input FASTA"), "unexpected err: {}", err);
+        assert_eq!(fs::read_to_string(&prok_fa).unwrap(), rec);
+
+        // Non-aliasing run on N-only positive-labeled contig writes `unknown` and routes to prok.fa.
+        let labels_tsv = dir.join("labels.tsv");
+        fs::write(&labels_tsv, "x\teukarya\n").unwrap();
+        let clean_split = dir.join("split_ok");
+        let ok_args = CliArgs {
+            input: Some(prok_fa),
+            output: Some(out_tsv.clone()),
+            labels: Some(labels_tsv),
+            split_fasta: Some(clean_split.clone()),
+            min_len: 1,
+            threads: 1,
+            ..CliArgs::default()
+        };
+        run_predict(&ok_args).unwrap();
+        let tsv_text = fs::read_to_string(&out_tsv).unwrap();
+        assert!(tsv_text.contains("x\tunknown\t"), "tsv:\n{}", tsv_text);
+        assert!(fs::read_to_string(clean_split.join("prok.fa")).unwrap().contains(">x"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1392,4 +1392,530 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_conflicting_aliases_rejected_and_exact_filename_wins() {
+        let dir = temp_dir("alias_conflict");
+        let seq = make_synthetic_dna(1234, 1500);
+        let fa = dir.join("x_genomic.fa");
+        fs::write(&fa, format!(">c1\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+
+        // Two rows colliding on derived alias "x" must fail in both row orders.
+        let alias_ab = dir.join("alias_ab.tsv");
+        fs::write(
+            &alias_ab,
+            "x_protein\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Alpha\n\
+             RS_x\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Beta\n",
+        )
+        .unwrap();
+        let alias_ba = dir.join("alias_ba.tsv");
+        fs::write(
+            &alias_ba,
+            "RS_x\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Beta\n\
+             x_protein\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Alpha\n",
+        )
+        .unwrap();
+
+        for (tag, lin) in [("ab", &alias_ab), ("ba", &alias_ba)] {
+            let res = build_database(&BuildOptions {
+                taxonomy_source: TaxonomySource::LineageTsv(lin.clone()),
+                genomes: vec![fa.clone()],
+                seqid2taxid: None,
+                config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+                translate_refs: false,
+                allow_unmatched: false,
+                threads: 1,
+                max_load: 0.65,
+                capacity_override: None,
+                out_db: dir.join(format!("conflict_{tag}.tkdb")),
+            });
+            assert!(
+                res.is_err(),
+                "expected conflicting alias error for row order {tag}"
+            );
+        }
+
+        // Literal filename must take precedence over derived alias regardless of row order.
+        let exact_ab = dir.join("exact_ab.tsv");
+        fs::write(
+            &exact_ab,
+            "x\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Alpha\n\
+             x_genomic.fa\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Beta\n",
+        )
+        .unwrap();
+        let exact_ba = dir.join("exact_ba.tsv");
+        fs::write(
+            &exact_ba,
+            "x_genomic.fa\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Beta\n\
+             x\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__Alpha\n",
+        )
+        .unwrap();
+
+        for (tag, lin) in [("ab", &exact_ab), ("ba", &exact_ba)] {
+            let db_path = dir.join(format!("exact_{tag}.tkdb"));
+            build_database(&BuildOptions {
+                taxonomy_source: TaxonomySource::LineageTsv(lin.clone()),
+                genomes: vec![fa.clone()],
+                seqid2taxid: None,
+                config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+                translate_refs: false,
+                allow_unmatched: false,
+                threads: 1,
+                max_load: 0.65,
+                capacity_override: None,
+                out_db: db_path.clone(),
+            })
+            .unwrap();
+            let out = dir.join(format!("exact_{tag}.out"));
+            run_classify(&ClassifyOptions {
+                db_path,
+                inputs: vec![fa.clone()],
+                paired: false,
+                query_protein: false,
+                threads: 1,
+                confidence: 0.0,
+                min_hit_groups: 1,
+                use_names: true,
+                output: Some(out.clone()),
+                report: None,
+                report_zero_counts: false,
+                contig_tsv: None,
+                max_reads: None,
+            })
+            .unwrap();
+            let text = fs::read_to_string(&out).unwrap();
+            assert!(
+                text.contains("Beta"),
+                "literal filename must resolve to Beta for order {tag}, got: {text}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_classify_rejects_input_output_path_and_inode_collisions() {
+        let dir = temp_dir("io_collision");
+        let seq = make_synthetic_dna(2222, 1500);
+        let fa = dir.join("input.fa");
+        let fa_content = format!(">r1\n{}\n", String::from_utf8_lossy(&seq));
+        fs::write(&fa, &fa_content).unwrap();
+
+        let lin = dir.join("lin.tsv");
+        fs::write(
+            &lin,
+            format!("input\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__G one\t{}\n", fa.display()),
+        )
+        .unwrap();
+        let db_path = dir.join("col.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_path.clone(),
+        })
+        .unwrap();
+
+        // Direct path collision.
+        let r_same = run_classify(&ClassifyOptions {
+            db_path: db_path.clone(),
+            inputs: vec![fa.clone()],
+            paired: false,
+            query_protein: false,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(fa.clone()),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        assert!(r_same.is_err(), "same input/output path must be rejected");
+        assert_eq!(fs::read_to_string(&fa).unwrap(), fa_content, "input must stay intact");
+
+        // Hardlink and symlink inode collisions.
+        let hard = dir.join("hard_alias.fa");
+        fs::hard_link(&fa, &hard).unwrap();
+        let r_hard = run_classify(&ClassifyOptions {
+            db_path: db_path.clone(),
+            inputs: vec![fa.clone()],
+            paired: false,
+            query_protein: false,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(hard.clone()),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        assert!(r_hard.is_err(), "hardlink input/output collision must be rejected");
+        assert_eq!(fs::read_to_string(&fa).unwrap(), fa_content);
+
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym_alias.fa");
+            std::os::unix::fs::symlink(&fa, &sym).unwrap();
+            let r_sym = run_classify(&ClassifyOptions {
+                db_path: db_path.clone(),
+                inputs: vec![fa.clone()],
+                paired: false,
+                query_protein: false,
+                threads: 1,
+                confidence: 0.0,
+                min_hit_groups: 1,
+                use_names: false,
+                output: None,
+                report: None,
+                report_zero_counts: false,
+                contig_tsv: Some(sym),
+                max_reads: None,
+            });
+            assert!(r_sym.is_err(), "symlink input/contig-tsv collision must be rejected");
+            assert_eq!(fs::read_to_string(&fa).unwrap(), fa_content);
+        }
+
+        // Report colliding with output.
+        let dup_out = dir.join("dup.tsv");
+        let r_dup = run_classify(&ClassifyOptions {
+            db_path,
+            inputs: vec![fa],
+            paired: false,
+            query_protein: false,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dup_out.clone()),
+            report: Some(dup_out),
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        assert!(r_dup.is_err(), "colliding output and report paths must be rejected");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_paired_unequal_length_rejected_and_max_reads_zero() {
+        let dir = temp_dir("paired_and_max_reads");
+        let seq = make_synthetic_dna(3333, 1500);
+        let ref_fa = dir.join("ref.fa");
+        fs::write(&ref_fa, format!(">c1\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+        let lin = dir.join("lin.tsv");
+        fs::write(
+            &lin,
+            format!("ref\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__G one\t{}\n", ref_fa.display()),
+        )
+        .unwrap();
+        let db_path = dir.join("pm.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_path.clone(),
+        })
+        .unwrap();
+
+        let s1 = std::str::from_utf8(&seq[0..120]).unwrap();
+        let s2 = std::str::from_utf8(&seq[120..240]).unwrap();
+        let two_rec = dir.join("both.fa");
+        let one_rec = dir.join("single.fa");
+        fs::write(&two_rec, format!(">r1/1\n{s1}\n>r2/1\n{s2}\n")).unwrap();
+        fs::write(&one_rec, format!(">r1/2\n{s1}\n")).unwrap();
+
+        // Unequal paired files must fail with pair number and offending file.
+        let err_r2_short = run_classify(&ClassifyOptions {
+            db_path: db_path.clone(),
+            inputs: vec![two_rec.clone(), one_rec.clone()],
+            paired: true,
+            query_protein: false,
+            threads: 2,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dir.join("p1.out")),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        assert!(err_r2_short.is_err(), "unequal paired inputs (R2 short) must fail");
+        let msg1 = err_r2_short.err().unwrap().to_string();
+        assert!(msg1.contains("pair 2") && msg1.contains("single.fa"), "unexpected error: {msg1}");
+
+        let err_r1_short = run_classify(&ClassifyOptions {
+            db_path: db_path.clone(),
+            inputs: vec![one_rec.clone(), two_rec.clone()],
+            paired: true,
+            query_protein: false,
+            threads: 2,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dir.join("p2.out")),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        assert!(err_r1_short.is_err(), "unequal paired inputs (R1 short) must fail");
+        let msg2 = err_r1_short.err().unwrap().to_string();
+        assert!(msg2.contains("pair 2") && msg2.contains("single.fa"), "unexpected error: {msg2}");
+
+        // --max-reads 0 emits 0 records for both single-end and paired-end.
+        let out_zero_se = dir.join("zero_se.out");
+        let st_se = run_classify(&ClassifyOptions {
+            db_path: db_path.clone(),
+            inputs: vec![two_rec.clone()],
+            paired: false,
+            query_protein: false,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(out_zero_se.clone()),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: Some(0),
+        })
+        .unwrap();
+        assert_eq!(st_se.total_items, 0);
+        assert!(fs::read_to_string(&out_zero_se).unwrap().is_empty());
+
+        let out_zero_pe = dir.join("zero_pe.out");
+        let st_pe = run_classify(&ClassifyOptions {
+            db_path,
+            inputs: vec![two_rec, one_rec],
+            paired: true,
+            query_protein: false,
+            threads: 1,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(out_zero_pe.clone()),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: Some(0),
+        })
+        .unwrap();
+        assert_eq!(st_pe.total_items, 0);
+        assert!(fs::read_to_string(&out_zero_pe).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_deterministic_build_bounded_buffering_when_job0_stalls() {
+        let dir = temp_dir("bounded_build");
+        let n_files = 24usize;
+        let fifo0 = dir.join("gen_00.fa");
+        let fifo16 = dir.join("gen_16.fa");
+        assert!(process::Command::new("mkfifo").arg(&fifo0).status().unwrap().success());
+        assert!(process::Command::new("mkfifo").arg(&fifo16).status().unwrap().success());
+
+        let seq0 = make_synthetic_dna(7000, 1200);
+        let seq16 = make_synthetic_dna(7016, 1200);
+        let mut lin_body = String::new();
+        let mut lin_ref_body = String::new();
+        let reg0 = dir.join("ref_00.fa");
+        let reg16 = dir.join("ref_16.fa");
+        fs::write(&reg0, format!(">c0\n{}\n", String::from_utf8_lossy(&seq0))).unwrap();
+        fs::write(&reg16, format!(">c16\n{}\n", String::from_utf8_lossy(&seq16))).unwrap();
+
+        for i in 0..n_files {
+            let gid = format!("gen_{i:02}");
+            let tax = format!("d__Bacteria;p__P;c__C;o__O;f__F;g__G{i};s__G{i} sp");
+            if i == 0 {
+                lin_body.push_str(&format!("{gid}\t{tax}\t{}\n", fifo0.display()));
+                lin_ref_body.push_str(&format!("{gid}\t{tax}\t{}\n", reg0.display()));
+            } else if i == 16 {
+                lin_body.push_str(&format!("{gid}\t{tax}\t{}\n", fifo16.display()));
+                lin_ref_body.push_str(&format!("{gid}\t{tax}\t{}\n", reg16.display()));
+            } else {
+                let fa = dir.join(format!("{gid}.fa"));
+                let seq = make_synthetic_dna(7000 + i as u64, 1200);
+                fs::write(&fa, format!(">c{i}\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+                lin_body.push_str(&format!("{gid}\t{tax}\t{}\n", fa.display()));
+                lin_ref_body.push_str(&format!("{gid}\t{tax}\t{}\n", fa.display()));
+            }
+        }
+
+        let lin_fifo = dir.join("lin_fifo.tsv");
+        let lin_ref = dir.join("lin_ref.tsv");
+        fs::write(&lin_fifo, lin_body).unwrap();
+        fs::write(&lin_ref, lin_ref_body).unwrap();
+
+        let db_ref = dir.join("ref_t1.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin_ref),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: Some(16384),
+            out_db: db_ref.clone(),
+        })
+        .unwrap();
+
+        let db_fifo = dir.join("fifo_t2.tkdb");
+        let db_fifo_cl = db_fifo.clone();
+        let builder = std::thread::spawn(move || {
+            build_database(&BuildOptions {
+                taxonomy_source: TaxonomySource::LineageTsv(lin_fifo),
+                genomes: vec![],
+                seqid2taxid: None,
+                config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+                translate_refs: false,
+                allow_unmatched: false,
+                threads: 2,
+                max_load: 0.65,
+                capacity_override: Some(16384),
+                out_db: db_fifo_cl,
+            })
+        });
+
+        // Open FIFO 0 for writing and stall it before writing any data.
+        let mut w0 = fs::OpenOptions::new().write(true).open(&fifo0).unwrap();
+
+        // Probe FIFO 16 in a helper thread: bounded lookahead must prevent worker 2
+        // from opening job 16 while job 0 is stalled.
+        let (tx16, rx16) = std::sync::mpsc::channel();
+        let fifo16_cl = fifo16.clone();
+        let t16 = std::thread::spawn(move || {
+            let mut w16 = fs::OpenOptions::new().write(true).open(&fifo16_cl).unwrap();
+            let _ = tx16.send(());
+            writeln!(w16, ">c16\n{}", String::from_utf8_lossy(&seq16)).unwrap();
+        });
+
+        assert!(
+            rx16.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "worker opened job 16 while job 0 was stalled; build buffering is unbounded"
+        );
+
+        // Release job 0; job 16 must then open and the build must match the -t 1 reference.
+        writeln!(w0, ">c0\n{}", String::from_utf8_lossy(&seq0)).unwrap();
+        drop(w0);
+
+        rx16.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("job 16 did not open after job 0 finished");
+        t16.join().unwrap();
+        builder.join().unwrap().unwrap();
+
+        assert_eq!(
+            fs::read(&db_ref).unwrap(),
+            fs::read(&db_fifo).unwrap(),
+            "bounded parallel build must remain byte-identical to single-threaded build"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_classify_write_error_returns_promptly_on_open_input_pipe() {
+        let dev_full = PathBuf::from("/dev/full");
+        if !dev_full.exists() {
+            return;
+        }
+        let dir = temp_dir("open_pipe_write_err");
+        let seq = make_synthetic_dna(4444, 1500);
+        let fa = dir.join("ref.fa");
+        fs::write(&fa, format!(">c1\n{}\n", String::from_utf8_lossy(&seq))).unwrap();
+        let lin = dir.join("lin.tsv");
+        fs::write(
+            &lin,
+            format!("ref\td__Bacteria;p__P;c__C;o__O;f__F;g__G;s__G one\t{}\n", fa.display()),
+        )
+        .unwrap();
+        let db_path = dir.join("pipe.tkdb");
+        build_database(&BuildOptions {
+            taxonomy_source: TaxonomySource::LineageTsv(lin),
+            genomes: vec![],
+            seqid2taxid: None,
+            config: MinimizerConfig::dna(31, 21, 0).unwrap(),
+            translate_refs: false,
+            allow_unmatched: false,
+            threads: 1,
+            max_load: 0.65,
+            capacity_override: None,
+            out_db: db_path.clone(),
+        })
+        .unwrap();
+
+        let fifo = dir.join("in.fa");
+        assert!(process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let fifo_w = fifo.clone();
+        let read_seq = std::str::from_utf8(&seq[0..80]).unwrap().to_string();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::io::BufWriter::new(
+                fs::OpenOptions::new().write(true).open(&fifo_w).unwrap(),
+            );
+            let long_prefix = "x".repeat(300);
+            // Write 2049 FASTA records so record 2048 terminates and flushes the
+            // 2048-record batch while the producer stays blocked on record 2049.
+            for i in 0..2049usize {
+                if writeln!(f, ">{long_prefix}_{i}\n{read_seq}").is_err() {
+                    break;
+                }
+            }
+            let _ = f.flush();
+            // Keep write end open until run_classify returns on the write error.
+            let _ = release_rx.recv();
+        });
+
+        let t0 = Instant::now();
+        let res = run_classify(&ClassifyOptions {
+            db_path,
+            inputs: vec![fifo],
+            paired: false,
+            query_protein: false,
+            threads: 2,
+            confidence: 0.0,
+            min_hit_groups: 1,
+            use_names: false,
+            output: Some(dev_full),
+            report: None,
+            report_zero_counts: false,
+            contig_tsv: None,
+            max_reads: None,
+        });
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        let _ = writer.join();
+
+        assert!(res.is_err(), "expected /dev/full write error");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "classify waited too long on open input pipe after write error: {:?}",
+            elapsed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

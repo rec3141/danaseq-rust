@@ -57,27 +57,71 @@ impl FastxReader {
                 } else if first == b'>' {
                     self.is_fastq = Some(false);
                 } else {
-                    continue;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "expected '>' or '@' at start of FASTA/FASTQ, got byte 0x{first:02x}"
+                        ),
+                    ));
                 }
             }
 
             if self.is_fastq == Some(true) {
                 if first != b'@' {
-                    continue;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed FASTQ record: expected '@' header line, got byte 0x{first:02x}"
+                        ),
+                    ));
                 }
                 let id = extract_id(&header[1..]);
                 let mut seq = Vec::new();
                 self.line_buf.clear();
                 if self.reader.read_until(b'\n', &mut self.line_buf)? == 0 {
-                    return Ok(None);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("truncated FASTQ record '{id}': missing sequence line"),
+                    ));
                 }
                 trim_eol(&mut self.line_buf);
                 seq.extend_from_slice(&self.line_buf);
-                // Skip '+' separator and quality lines.
+
+                // Require '+' separator line.
                 self.line_buf.clear();
-                let _ = self.reader.read_until(b'\n', &mut self.line_buf)?;
+                if self.reader.read_until(b'\n', &mut self.line_buf)? == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("truncated FASTQ record '{id}': missing '+' separator line"),
+                    ));
+                }
+                trim_eol(&mut self.line_buf);
+                if self.line_buf.first() != Some(&b'+') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("malformed FASTQ record '{id}': expected '+' separator line"),
+                    ));
+                }
+
+                // Require quality line with matching length.
                 self.line_buf.clear();
-                let _ = self.reader.read_until(b'\n', &mut self.line_buf)?;
+                if self.reader.read_until(b'\n', &mut self.line_buf)? == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("truncated FASTQ record '{id}': missing quality line"),
+                    ));
+                }
+                trim_eol(&mut self.line_buf);
+                if self.line_buf.len() != seq.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed FASTQ record '{id}': quality length ({}) does not match sequence length ({})",
+                            self.line_buf.len(),
+                            seq.len()
+                        ),
+                    ));
+                }
                 return Ok(Some(SeqRecord { id, seq }));
             } else {
                 if first != b'>' {

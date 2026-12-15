@@ -1,12 +1,12 @@
 //! Exact Kraken2 root-to-leaf weighted LCA path scoring, `--confidence` rank
 //! climbing, and multi-threaded streaming single/paired-end classification.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::db::Database;
@@ -264,6 +264,171 @@ fn write_contig_tsv_line<W: Write>(
     }
 }
 
+fn normalize_path(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let parent = p.parent()?;
+    let name = p.file_name()?;
+    let dir = if parent.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else {
+        std::fs::canonicalize(parent).ok()?
+    };
+    Some(dir.join(name))
+}
+
+fn same_target(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.file_type().is_char_device() && mb.file_type().is_char_device() {
+                return false;
+            }
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    if let (Some(na), Some(nb)) = (normalize_path(a), normalize_path(b)) {
+        return na == nb;
+    }
+    a == b
+}
+
+fn validate_io_paths(opts: &ClassifyOptions) -> io::Result<()> {
+    let mut inputs: Vec<(&str, &Path)> = Vec::with_capacity(opts.inputs.len() + 1);
+    inputs.push(("database", opts.db_path.as_path()));
+    for p in &opts.inputs {
+        if p.to_string_lossy() != "-" {
+            inputs.push(("input", p.as_path()));
+        }
+    }
+
+    let mut outputs: Vec<(&str, &Path)> = Vec::new();
+    if let Some(ref p) = opts.output {
+        if p.to_string_lossy() != "-" {
+            outputs.push(("--output", p.as_path()));
+        }
+    }
+    if let Some(ref p) = opts.contig_tsv {
+        outputs.push(("--contig-tsv", p.as_path()));
+    }
+    if let Some(ref p) = opts.report {
+        outputs.push(("--report", p.as_path()));
+    }
+
+    for &(out_lbl, out_p) in &outputs {
+        for &(in_lbl, in_p) in &inputs {
+            if same_target(out_p, in_p) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite {in_lbl} '{}' with {out_lbl} '{}': paths refer to the same file",
+                        in_p.display(),
+                        out_p.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            let (l1, p1) = outputs[i];
+            let (l2, p2) = outputs[j];
+            if same_target(p1, p2) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write {l1} '{}' and {l2} '{}' to the same file",
+                        p1.display(),
+                        p2.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct WorkQueueState {
+    buf: VecDeque<WorkBatch>,
+    eof: bool,
+    cancelled: bool,
+}
+
+struct BoundedWorkQueue {
+    cap: usize,
+    state: Mutex<WorkQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl BoundedWorkQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: Mutex::new(WorkQueueState {
+                buf: VecDeque::with_capacity(cap.max(1)),
+                eof: false,
+                cancelled: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push(&self, batch: WorkBatch) -> bool {
+        let mut st = self.state.lock().unwrap();
+        while st.buf.len() >= self.cap && !st.cancelled {
+            st = self.not_full.wait(st).unwrap();
+        }
+        if st.cancelled {
+            return false;
+        }
+        st.buf.push_back(batch);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<WorkBatch> {
+        let mut st = self.state.lock().unwrap();
+        while st.buf.is_empty() && !st.eof && !st.cancelled {
+            st = self.not_empty.wait(st).unwrap();
+        }
+        if st.cancelled {
+            return None;
+        }
+        let item = st.buf.pop_front();
+        if item.is_some() {
+            self.not_full.notify_one();
+        }
+        item
+    }
+
+    fn finish(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.eof = true;
+        self.not_empty.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.cancelled = true;
+        st.buf.clear();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+struct FinishGuard(Arc<BoundedWorkQueue>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
     if opts.inputs.is_empty() {
         return Err(io::Error::new(
@@ -277,6 +442,8 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
             "--paired requires exactly two input files (R1 and R2)",
         ));
     }
+
+    validate_io_paths(opts)?;
 
     let db = Arc::new(Database::load(&opts.db_path)?);
     let threads = opts.threads.max(1);
@@ -317,119 +484,134 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
     let min_hit_groups = opts.min_hit_groups;
     let use_names = opts.use_names;
 
-    let io_result: io::Result<()> = thread::scope(|s| {
-        let (work_tx, work_rx) = mpsc::sync_channel::<WorkBatch>(threads * 2);
-        let (res_tx, res_rx) = mpsc::sync_channel::<BatchOutput>(threads * 2);
-        let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
-        let cancelled = Arc::new(AtomicBool::new(false));
+    let work_q = Arc::new(BoundedWorkQueue::new(threads * 2));
+    let cancelled = Arc::new(AtomicBool::new(false));
 
-        // Producer thread: stream single or paired-end sequences in bounded batches.
-        let inputs = opts.inputs.clone();
-        let paired = opts.paired;
-        let max_reads = opts.max_reads;
-        let cancel_prod = Arc::clone(&cancelled);
-        let producer = s.spawn(move || -> io::Result<()> {
-            let mut batch_id: u64 = 0;
-            let mut items: Vec<WorkItem> = Vec::with_capacity(BATCH_MAX_ITEMS);
-            let mut batch_bp: usize = 0;
-            let mut emitted: u64 = 0;
+    // Producer runs on an owned thread so a fatal write error can return
+    // immediately without waiting on an open, idle input pipe or FIFO.
+    let inputs = opts.inputs.clone();
+    let paired = opts.paired;
+    let max_reads = opts.max_reads;
+    let cancel_prod = Arc::clone(&cancelled);
+    let prod_q = Arc::clone(&work_q);
+    let producer = thread::spawn(move || -> io::Result<()> {
+        let _finish_guard = FinishGuard(Arc::clone(&prod_q));
+        let mut batch_id: u64 = 0;
+        let mut items: Vec<WorkItem> = Vec::with_capacity(BATCH_MAX_ITEMS);
+        let mut batch_bp: usize = 0;
+        let mut emitted: u64 = 0;
 
-            let flush_batch = |batch_id: &mut u64,
-                               items: &mut Vec<WorkItem>,
-                               batch_bp: &mut usize|
-             -> bool {
-                if !items.is_empty() {
-                    let send_items = std::mem::replace(items, Vec::with_capacity(BATCH_MAX_ITEMS));
-                    if work_tx
-                        .send(WorkBatch {
-                            batch_id: *batch_id,
-                            items: send_items,
-                        })
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    *batch_id += 1;
-                    *batch_bp = 0;
+        let flush_batch = |batch_id: &mut u64,
+                           items: &mut Vec<WorkItem>,
+                           batch_bp: &mut usize|
+         -> bool {
+            if !items.is_empty() {
+                let send_items = std::mem::replace(items, Vec::with_capacity(BATCH_MAX_ITEMS));
+                if !prod_q.push(WorkBatch {
+                    batch_id: *batch_id,
+                    items: send_items,
+                }) {
+                    return false;
                 }
-                true
-            };
+                *batch_id += 1;
+                *batch_bp = 0;
+            }
+            true
+        };
 
-            if paired {
-                let mut r1 = SeqReader::open(&inputs[0])?;
-                let mut r2 = SeqReader::open(&inputs[1])?;
-                while !cancel_prod.load(Ordering::Relaxed) {
-                    let (Some(rec1), Some(rec2)) = (r1.next_record()?, r2.next_record()?) else {
-                        break;
-                    };
-                    batch_bp += rec1.seq.len() + rec2.seq.len();
-                    items.push(WorkItem::Pair(rec1, rec2));
-                    emitted += 1;
-                    if items.len() >= BATCH_MAX_ITEMS || batch_bp >= BATCH_MAX_BP {
-                        if !flush_batch(&mut batch_id, &mut items, &mut batch_bp) {
-                            return Ok(());
-                        }
-                    }
-                    if let Some(lim) = max_reads {
-                        if emitted >= lim {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                'outer: for path in &inputs {
-                    if cancel_prod.load(Ordering::Relaxed) {
+        if paired {
+            let mut r1 = SeqReader::open(&inputs[0])?;
+            let mut r2 = SeqReader::open(&inputs[1])?;
+            while !cancel_prod.load(Ordering::Relaxed) {
+                if let Some(lim) = max_reads {
+                    if emitted >= lim {
                         break;
                     }
-                    let mut reader = SeqReader::open(path)?;
-                    while !cancel_prod.load(Ordering::Relaxed) {
-                        let Some(rec) = reader.next_record()? else {
-                            break;
-                        };
-                        batch_bp += rec.seq.len();
-                        items.push(WorkItem::Single(rec));
+                }
+                match (r1.next_record()?, r2.next_record()?) {
+                    (Some(rec1), Some(rec2)) => {
+                        batch_bp += rec1.seq.len() + rec2.seq.len();
+                        items.push(WorkItem::Pair(rec1, rec2));
                         emitted += 1;
                         if items.len() >= BATCH_MAX_ITEMS || batch_bp >= BATCH_MAX_BP {
                             if !flush_batch(&mut batch_id, &mut items, &mut batch_bp) {
                                 return Ok(());
                             }
                         }
-                        if let Some(lim) = max_reads {
-                            if emitted >= lim {
-                                break 'outer;
-                            }
+                    }
+                    (None, None) => break,
+                    (Some(_), None) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unequal paired-end inputs at pair {}: {} ended early while {} still has records",
+                                emitted + 1,
+                                inputs[1].display(),
+                                inputs[0].display(),
+                            ),
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unequal paired-end inputs at pair {}: {} ended early while {} still has records",
+                                emitted + 1,
+                                inputs[0].display(),
+                                inputs[1].display(),
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else {
+            'outer: for path in &inputs {
+                if cancel_prod.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut reader = SeqReader::open(path)?;
+                while !cancel_prod.load(Ordering::Relaxed) {
+                    if let Some(lim) = max_reads {
+                        if emitted >= lim {
+                            break 'outer;
+                        }
+                    }
+                    let Some(rec) = reader.next_record()? else {
+                        break;
+                    };
+                    batch_bp += rec.seq.len();
+                    items.push(WorkItem::Single(rec));
+                    emitted += 1;
+                    if items.len() >= BATCH_MAX_ITEMS || batch_bp >= BATCH_MAX_BP {
+                        if !flush_batch(&mut batch_id, &mut items, &mut batch_bp) {
+                            return Ok(());
                         }
                     }
                 }
             }
-            if !cancel_prod.load(Ordering::Relaxed) {
-                let _ = flush_batch(&mut batch_id, &mut items, &mut batch_bp);
-            }
-            drop(work_tx);
-            Ok(())
-        });
+        }
+        if !cancel_prod.load(Ordering::Relaxed) {
+            let _ = flush_batch(&mut batch_id, &mut items, &mut batch_bp);
+        }
+        Ok(())
+    });
+
+    let write_err: Option<io::Error> = thread::scope(|s| {
+        let (res_tx, res_rx) = mpsc::sync_channel::<BatchOutput>(threads * 2);
 
         // Worker threads: classify batches in parallel against shared read-only Database.
         let mut workers = Vec::with_capacity(threads);
         for _ in 0..threads {
-            let rx_w = Arc::clone(&work_rx);
+            let q_w = Arc::clone(&work_q);
             let tx_w = res_tx.clone();
             let db_w = Arc::clone(&db);
             let cancel_w = Arc::clone(&cancelled);
             workers.push(s.spawn(move || {
                 let mut scratch = MinimizerScratch::new(window);
                 let mut hit_map: HashMap<u32, u32> = HashMap::with_capacity(64);
-                loop {
-                    if cancel_w.load(Ordering::Relaxed) {
+                while !cancel_w.load(Ordering::Relaxed) {
+                    let Some(batch) = q_w.pop() else {
                         break;
-                    }
-                    let batch = {
-                        let guard = rx_w.lock().unwrap();
-                        guard.recv()
-                    };
-                    let batch = match batch {
-                        Ok(b) => b,
-                        Err(_) => break,
                     };
                     if cancel_w.load(Ordering::Relaxed) {
                         break;
@@ -474,9 +656,6 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                 }
             }));
         }
-        // Drop main-thread copies so closing `res_rx` allows workers to drop `work_rx`
-        // and unblock the producer immediately on downstream write errors.
-        drop(work_rx);
         drop(res_tx);
 
         // Collector on main thread: preserve exact input order and accumulate report counts.
@@ -502,6 +681,7 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                         if let Err(e) = write_classified_line(w, line, &db.taxonomy, use_names) {
                             write_err = Some(e);
                             cancelled.store(true, Ordering::Relaxed);
+                            work_q.cancel();
                             break 'collect;
                         }
                     }
@@ -511,6 +691,7 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
                         if let Err(e) = write_contig_tsv_line(cw, line, &db.taxonomy) {
                             write_err = Some(e);
                             cancelled.store(true, Ordering::Relaxed);
+                            work_q.cancel();
                             break 'collect;
                         }
                     }
@@ -525,15 +706,13 @@ pub fn run_classify(opts: &ClassifyOptions) -> io::Result<ClassifyStats> {
         for w in workers {
             w.join().unwrap();
         }
-        let prod_res = producer.join().unwrap();
-        if let Some(e) = write_err {
-            Err(e)
-        } else {
-            prod_res
-        }
+        write_err
     });
 
-    io_result?;
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    producer.join().unwrap()?;
 
     if let Some(mut w) = out_writer {
         w.flush()?;

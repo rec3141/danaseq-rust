@@ -1,12 +1,14 @@
 //! CLI entry point for `busco-euk-rs`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use busco_euk_rs::assess::{evaluate_hits, hits_from_tblout, AssessmentResult};
+use busco_euk_rs::assess::{
+    evaluate_hits, hits_from_tblout, validate_tblout_hits_against_odb, AssessmentResult,
+};
 use busco_euk_rs::fasta::{compute_assembly_stats, read_fasta, FastaRecord};
 use busco_euk_rs::hmm::{parse_hmmer_domtblout, parse_hmmer_tblout};
 use busco_euk_rs::odb::{build_from_hmms, build_odb, BuildOdbConfig, EukOdb};
@@ -388,6 +390,7 @@ fn run_assess(args: &[String]) -> Result<(), String> {
             parse_hmmer_tblout(tbl_p)
                 .map_err(|e| format!("Failed to parse tblout {}: {}", tbl_p.display(), e))?
         };
+        validate_tblout_hits_against_odb(&odb, &tbl_hits)?;
         let has_coords = tbl_hits.iter().all(|h| h.hmm_from.is_some() && h.hmm_to.is_some());
         let mode_label = if force_dom || (has_coords && !tbl_hits.is_empty()) {
             "domtblout"
@@ -416,49 +419,54 @@ fn run_assess(args: &[String]) -> Result<(), String> {
                 t0.elapsed().as_secs_f64(),
             );
             results.push(res);
-        } else if sample_files.len() == 1 {
-            let t0 = Instant::now();
-            let sf = &sample_files[0];
-            let prots = read_fasta(sf)
-                .map_err(|e| format!("Failed to read {}: {}", sf.display(), e))?;
-            let stats = compute_assembly_stats(&prots, false);
-            let sample_name = stem_name(sf);
-            let hits = hits_from_tblout(&odb, &tbl_hits, Some(&prots));
-            if !has_coords && hits.iter().any(|h| h.aligned_len == 0) {
-                eprintln!(
-                    "[busco-euk-rs] WARNING: some --tblout targets were not found in {}; \
-                     their aligned lengths could not be determined (use --domtblout for coordinate-complete tables).",
-                    sf.display()
-                );
-            }
-            let res = evaluate_hits(
-                &sample_name,
-                mode_label,
-                &odb,
-                &hits,
-                stats,
-                None,
-                ploidy_check,
-                t0.elapsed().as_secs_f64(),
-            );
-            results.push(res);
         } else {
-            // Multiple -i samples paired with a shared --tblout/--domtblout: partition hits per sample by target ID.
+            // Load all supplied -i proteomes up front so target membership is enforced identically
+            // for 1 or N samples and ambiguous cross-sample target IDs are rejected before output.
+            let mut loaded_samples: Vec<(String, Vec<FastaRecord>, HashSet<String>)> =
+                Vec::with_capacity(sample_files.len());
             for sf in &sample_files {
-                let t0 = Instant::now();
                 let prots = read_fasta(sf)
                     .map_err(|e| format!("Failed to read {}: {}", sf.display(), e))?;
-                let id_set: HashSet<&str> = prots.iter().map(|p| p.id.as_str()).collect();
+                let id_set: HashSet<String> = prots.iter().map(|p| p.id.clone()).collect();
+                loaded_samples.push((stem_name(sf), prots, id_set));
+            }
+
+            if loaded_samples.len() > 1 && !tbl_hits.is_empty() {
+                let tbl_targets: HashSet<&str> =
+                    tbl_hits.iter().map(|h| h.target_name.as_str()).collect();
+                let mut target_owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                for (sname, _, id_set) in &loaded_samples {
+                    for &t in &tbl_targets {
+                        if id_set.contains(t) {
+                            target_owners.entry(t).or_default().push(sname.as_str());
+                        }
+                    }
+                }
+                let mut conflicts: Vec<String> = Vec::new();
+                for (target, owners) in target_owners {
+                    if owners.len() > 1 {
+                        conflicts.push(format!("'{}' in [{}]", target, owners.join(", ")));
+                    }
+                }
+                if !conflicts.is_empty() {
+                    return Err(format!(
+                        "Ambiguous table target ownership across -i inputs: {}; use unique target IDs across samples or supply per-sample tables",
+                        conflicts.join("; ")
+                    ));
+                }
+            }
+
+            for (sample_name, prots, id_set) in &loaded_samples {
+                let t0 = Instant::now();
                 let sample_hits: Vec<_> = tbl_hits
                     .iter()
                     .filter(|h| id_set.contains(h.target_name.as_str()))
                     .cloned()
                     .collect();
-                let stats = compute_assembly_stats(&prots, false);
-                let sample_name = stem_name(sf);
-                let hits = hits_from_tblout(&odb, &sample_hits, Some(&prots));
+                let stats = compute_assembly_stats(prots, false);
+                let hits = hits_from_tblout(&odb, &sample_hits, Some(prots));
                 let res = evaluate_hits(
-                    &sample_name,
+                    sample_name,
                     mode_label,
                     &odb,
                     &hits,

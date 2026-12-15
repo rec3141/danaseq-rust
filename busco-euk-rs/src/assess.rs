@@ -214,7 +214,8 @@ pub fn evaluate_hits(
         let mut complete_hits: Vec<&MarkerHit> = Vec::new();
         let mut frag_hits: Vec<&MarkerHit> = Vec::new();
         for &h in group {
-            if (h.aligned_len as f32) >= min_len {
+            // Unknown or zero aligned length cannot qualify as Complete even when min_len == 0.
+            if h.aligned_len > 0 && (h.aligned_len as f32) >= min_len {
                 complete_hits.push(h);
             } else {
                 frag_hits.push(h);
@@ -491,6 +492,54 @@ fn determine_diploid_flag(
     }
 }
 
+/// Validates parsed `--tblout`/`--domtblout` hits for finite scores and ODB HMM coordinate bounds.
+pub fn validate_tblout_hits_against_odb(
+    odb: &EukOdb,
+    tbl_hits: &[TbloutHit],
+) -> Result<(), String> {
+    let mut marker_map: HashMap<&str, usize> = HashMap::new();
+    for (i, m) in odb.markers.iter().enumerate() {
+        marker_map.insert(m.id.as_str(), i);
+        marker_map.insert(m.name.as_str(), i);
+    }
+
+    for (idx, h) in tbl_hits.iter().enumerate() {
+        if !h.evalue.is_finite() || h.evalue < 0.0 {
+            return Err(format!(
+                "hit #{} (target '{}', query '{}'): E-value must be finite and >= 0",
+                idx + 1,
+                h.target_name,
+                h.query_name
+            ));
+        }
+        if !h.score.is_finite() {
+            return Err(format!(
+                "hit #{} (target '{}', query '{}'): score must be finite",
+                idx + 1,
+                h.target_name,
+                h.query_name
+            ));
+        }
+        if let Some(&m_idx) = marker_map.get(h.query_name.as_str()) {
+            let m_len = odb.markers[m_idx].length;
+            if let (Some(hf), Some(ht)) = (h.hmm_from, h.hmm_to) {
+                if hf == 0 || ht < hf || ht > m_len {
+                    return Err(format!(
+                        "hit #{} (target '{}', query '{}'): hmm coordinates {}..{} out of ODB marker bounds 1..={}",
+                        idx + 1,
+                        h.target_name,
+                        h.query_name,
+                        hf,
+                        ht,
+                        m_len
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Converts external `hmmsearch --tblout` or `--domtblout` hits (paired with optional protein
 /// sequences for alignment coordinates and `--ploidy-check` AA identity) into `MarkerHit` records.
 ///
@@ -520,10 +569,13 @@ pub fn hits_from_tblout(
     // Best-HMM-per-target assignment, preserving all domain intervals for the winning marker.
     let mut best_marker_by_target: HashMap<&str, (usize, f32)> = HashMap::new();
     for h in tbl_hits {
+        if proteins.is_some() && !prot_map.contains_key(h.target_name.as_str()) {
+            continue;
+        }
         let Some(&m_idx) = marker_map.get(h.query_name.as_str()) else {
             continue;
         };
-        if h.score < odb.markers[m_idx].score_cutoff {
+        if !h.score.is_finite() || h.score < odb.markers[m_idx].score_cutoff {
             continue;
         }
         let replace = match best_marker_by_target.get(h.target_name.as_str()) {

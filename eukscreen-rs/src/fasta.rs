@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 #[derive(Debug, Clone)]
 pub struct Contig {
@@ -37,14 +40,67 @@ impl ClassLabel {
     }
 }
 
-fn open_fasta_reader(path: &Path) -> Result<(Box<dyn BufRead>, Option<Child>), String> {
-    let mut probe = File::open(path)
-        .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+struct GzipChild {
+    child: Child,
+    feeder: Option<JoinHandle<()>>,
+}
+
+fn read_magic_prefix(file: &mut File) -> io::Result<([u8; 2], usize)> {
     let mut magic = [0u8; 2];
-    let n = probe
-        .read(&mut magic)
+    let mut n = 0usize;
+    while n < magic.len() {
+        match file.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((magic, n))
+}
+
+/// Returns true if `path` opens as a seekable regular file (suitable for multi-pass operations).
+pub fn is_seekable_file(path: &Path) -> Result<bool, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    Ok(file.seek(SeekFrom::Current(0)).is_ok())
+}
+
+fn resolve_path_for_alias(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = path.parent()?;
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let canon_parent = fs::canonicalize(parent_dir).ok()?;
+    let file_name = path.file_name()?;
+    Some(canon_parent.join(file_name))
+}
+
+/// Returns true if `a` and `b` refer to the same underlying file (via inode identity or canonical path).
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        #[cfg(unix)]
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+        let _ = (&ma, &mb);
+    }
+    match (resolve_path_for_alias(a), resolve_path_for_alias(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn open_fasta_reader(path: &Path) -> Result<(Box<dyn BufRead>, Option<GzipChild>), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    let (magic, n) = read_magic_prefix(&mut file)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-    drop(probe);
 
     let has_gz_ext = path
         .extension()
@@ -54,30 +110,72 @@ fn open_fasta_reader(path: &Path) -> Result<(Box<dyn BufRead>, Option<Child>), S
     let is_gz = has_gz_ext || (n == 2 && magic == [0x1f, 0x8b]);
 
     if is_gz {
-        let mut child = Command::new("gzip")
-            .arg("-dc")
-            .arg(path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to launch gzip -dc for {}: {}", path.display(), e))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "failed to capture gzip stdout".to_string())?;
-        Ok((Box::new(BufReader::with_capacity(1 << 20, stdout)), Some(child)))
+        if file.seek(SeekFrom::Start(0)).is_ok() {
+            drop(file);
+            let mut child = Command::new("gzip")
+                .arg("-dc")
+                .arg(path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to launch gzip -dc for {}: {}", path.display(), e))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "failed to capture gzip stdout".to_string())?;
+            Ok((
+                Box::new(BufReader::with_capacity(1 << 20, stdout)),
+                Some(GzipChild {
+                    child,
+                    feeder: None,
+                }),
+            ))
+        } else {
+            let mut child = Command::new("gzip")
+                .arg("-dc")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to launch gzip -dc for {}: {}", path.display(), e))?;
+            let mut child_stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "failed to capture gzip stdin".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "failed to capture gzip stdout".to_string())?;
+            let prefix = magic[..n].to_vec();
+            let feeder = std::thread::spawn(move || {
+                if child_stdin.write_all(&prefix).is_ok() {
+                    let _ = io::copy(&mut file, &mut child_stdin);
+                }
+            });
+            Ok((
+                Box::new(BufReader::with_capacity(1 << 20, stdout)),
+                Some(GzipChild {
+                    child,
+                    feeder: Some(feeder),
+                }),
+            ))
+        }
     } else {
-        let file = File::open(path)
-            .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
-        Ok((Box::new(BufReader::with_capacity(1 << 20, file)), None))
+        // Preserve the probed magic prefix on the same open handle so non-seekable pipes keep byte 0.
+        let chained = Cursor::new(magic[..n].to_vec()).chain(file);
+        Ok((Box::new(BufReader::with_capacity(1 << 20, chained)), None))
     }
 }
 
-fn finish_gzip_child(child: Option<Child>, path: &Path) -> Result<(), String> {
-    if let Some(c) = child {
-        let output = c
+fn finish_gzip_child(child: Option<GzipChild>, path: &Path) -> Result<(), String> {
+    if let Some(gz) = child {
+        let output = gz
+            .child
             .wait_with_output()
             .map_err(|e| format!("failed to wait for gzip -dc on {}: {}", path.display(), e))?;
+        if let Some(feeder) = gz.feeder {
+            let _ = feeder.join();
+        }
         if !output.status.success() {
             let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(format!(
@@ -95,10 +193,10 @@ fn finish_gzip_child(child: Option<Child>, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn abort_gzip_child(child: Option<Child>) {
-    if let Some(mut c) = child {
-        let _ = c.kill();
-        let _ = c.wait();
+fn abort_gzip_child(child: Option<GzipChild>) {
+    if let Some(mut gz) = child {
+        let _ = gz.child.kill();
+        let _ = gz.child.wait();
     }
 }
 
@@ -213,11 +311,28 @@ fn write_split_fasta_with<F>(
 where
     F: FnMut(usize, &str) -> bool,
 {
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("failed to create {}: {}", out_dir.display(), e))?;
-
     let prok_path = out_dir.join("prok.fa");
     let euk_path = out_dir.join("euk_org.fa");
+
+    if paths_refer_to_same_file(input_path, &prok_path)
+        || paths_refer_to_same_file(input_path, &euk_path)
+    {
+        return Err(format!(
+            "split output directory {} aliases input FASTA {}; choose a different --split-fasta directory",
+            out_dir.display(),
+            input_path.display()
+        ));
+    }
+    if paths_refer_to_same_file(&prok_path, &euk_path) {
+        return Err(format!(
+            "split output files {} and {} alias the same path",
+            prok_path.display(),
+            euk_path.display()
+        ));
+    }
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {}", out_dir.display(), e))?;
 
     let mut prok_out = BufWriter::with_capacity(
         1 << 18,
@@ -393,6 +508,103 @@ mod tests {
         assert!(!euk_txt.contains("CCCCCCCCCC"));
         assert!(prok_txt.contains("CCCCCCCCCC"));
         assert!(!prok_txt.contains("AAAAAAAAAA"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_fasta_preserves_first_record_from_non_seekable_fifo_plain_and_gzip() {
+        let dir = std::env::temp_dir().join(format!("eukscreen_test_fifo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Plain FASTA over a FIFO (non-seekable stream).
+        let fifo_plain = dir.join("plain.fifo");
+        let st = Command::new("mkfifo").arg(&fifo_plain).status().unwrap();
+        assert!(st.success());
+        let writer_path = fifo_plain.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = File::create(&writer_path).unwrap();
+            f.write_all(b">x\nNNNNNNNNNNNNNNNN\n>y\nACGTACGTACGTACGT\n").unwrap();
+        });
+        let (contigs, total) = read_fasta(&fifo_plain, 1, None).unwrap();
+        writer.join().unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(contigs.len(), 2);
+        assert_eq!(contigs[0].id, "x");
+        assert_eq!(contigs[0].seq.len(), 16);
+        assert_eq!(contigs[1].id, "y");
+
+        // Gzip-compressed FASTA over a FIFO without .gz extension.
+        let plain_src = dir.join("src.fa");
+        fs::write(&plain_src, ">gx\nACGTACGTACGTACGT\n").unwrap();
+        let gz_bytes = Command::new("gzip")
+            .arg("-c")
+            .arg(&plain_src)
+            .output()
+            .unwrap()
+            .stdout;
+
+        let fifo_gz = dir.join("gz_stream.fifo");
+        let st = Command::new("mkfifo").arg(&fifo_gz).status().unwrap();
+        assert!(st.success());
+        let gz_writer_path = fifo_gz.clone();
+        let gz_payload = gz_bytes.clone();
+        let gz_writer = std::thread::spawn(move || {
+            let mut f = File::create(&gz_writer_path).unwrap();
+            f.write_all(&gz_payload).unwrap();
+        });
+        let (gz_contigs, gz_total) = read_fasta(&fifo_gz, 1, None).unwrap();
+        gz_writer.join().unwrap();
+        assert_eq!(gz_total, 1);
+        assert_eq!(gz_contigs.len(), 1);
+        assert_eq!(gz_contigs[0].id, "gx");
+
+        // Truncated gzip stream over a FIFO must return an error.
+        let fifo_trunc = dir.join("gz_trunc.fifo");
+        let st = Command::new("mkfifo").arg(&fifo_trunc).status().unwrap();
+        assert!(st.success());
+        let trunc_writer_path = fifo_trunc.clone();
+        let trunc_payload = gz_bytes[..gz_bytes.len() - 4].to_vec();
+        let trunc_writer = std::thread::spawn(move || {
+            let mut f = File::create(&trunc_writer_path).unwrap();
+            let _ = f.write_all(&trunc_payload);
+        });
+        assert!(read_fasta(&fifo_trunc, 1, None).is_err());
+        trunc_writer.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_fasta_rejects_input_output_aliases_without_truncating_input() {
+        let dir = std::env::temp_dir().join(format!("eukscreen_test_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let split_dir = dir.join("split");
+        fs::create_dir_all(&split_dir).unwrap();
+
+        let prok_in = split_dir.join("prok.fa");
+        let original = ">x\nNNNNNNNNNNNNNNNN\n";
+        fs::write(&prok_in, original).unwrap();
+
+        let labels: HashMap<usize, ClassLabel> = HashMap::new();
+        let err = write_split_fasta_by_index(&prok_in, &split_dir, &labels).unwrap_err();
+        assert!(err.contains("aliases input FASTA"), "unexpected err: {}", err);
+        assert_eq!(fs::read_to_string(&prok_in).unwrap(), original);
+
+        let euk_in = split_dir.join("euk_org.fa");
+        fs::write(&euk_in, original).unwrap();
+        assert!(write_split_fasta_by_index(&euk_in, &split_dir, &labels).is_err());
+        assert_eq!(fs::read_to_string(&euk_in).unwrap(), original);
+
+        #[cfg(unix)]
+        {
+            let link_in = dir.join("alias_link.fa");
+            std::os::unix::fs::symlink(&prok_in, &link_in).unwrap();
+            assert!(write_split_fasta_by_index(&link_in, &split_dir, &labels).is_err());
+            assert_eq!(fs::read_to_string(&prok_in).unwrap(), original);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
