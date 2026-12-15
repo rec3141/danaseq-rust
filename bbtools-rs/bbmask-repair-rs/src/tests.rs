@@ -911,3 +911,115 @@ fn demuxbyname_colliding_sanitized_keys_do_not_truncate() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repair_rejects_truncated_header_only_fastq_tail() {
+    let dir = temp_dir("repair_trunc_tail");
+    let inp = dir.join("trunc.fq");
+    let out = dir.join("out.fq");
+
+    // Complete FASTQ record followed by header-only tail for mate 2.
+    fs::write(&inp, "@x/1\nACGT\n+\nIIII\n@x/2\n").unwrap();
+
+    for toss in [false, true] {
+        let err = run_repair_config(&RepairConfig {
+            in1: inp.to_str().unwrap().to_string(),
+            out1: out.to_str().unwrap().to_string(),
+            toss_broken_reads: toss,
+            ..Default::default()
+        })
+        .expect_err("header-only FASTQ tail must be rejected");
+        assert!(
+            err.contains("truncated FASTQ"),
+            "unexpected error for toss={toss}: {err}"
+        );
+    }
+
+    // Missing quality line after '+' on an empty read must also be rejected.
+    let no_qual = dir.join("no_qual.fq");
+    fs::write(&no_qual, "@x/1\nACGT\n+\nIIII\n@x/2\n\n+\n").unwrap();
+    let err = run_repair_config(&RepairConfig {
+        in1: no_qual.to_str().unwrap().to_string(),
+        out1: out.to_str().unwrap().to_string(),
+        ..Default::default()
+    })
+    .expect_err("FASTQ missing quality line must be rejected");
+    assert!(err.contains("truncated FASTQ"), "unexpected error: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn demuxbyname_rejects_overlapping_out2_destinations() {
+    let dir = temp_dir("demux_out2_overlap");
+    let in1 = dir.join("r1.fa");
+    let in2 = dir.join("r2.fa");
+    fs::write(&in1, ">x1\nACGT\n>y1\nTGCA\n").unwrap();
+    fs::write(&in2, ">x2\nGGGG\n>y2\nCCCC\n").unwrap();
+
+    // Missing '%' placeholder in out2 must fail before truncating across bins.
+    let err1 = run_demux_config(&DemuxConfig {
+        in1: in1.to_str().unwrap().to_string(),
+        in2: in2.to_str().unwrap().to_string(),
+        out1: dir.join("first_%.fa").to_str().unwrap().to_string(),
+        out2: dir.join("second.fa").to_str().unwrap().to_string(),
+        length: 1,
+        ..Default::default()
+    })
+    .expect_err("out2 without '%' must be rejected");
+    assert!(err1.contains("out2"), "unexpected error: {err1}");
+
+    // Identical out1 and out2 templates must also be rejected.
+    let err2 = run_demux_config(&DemuxConfig {
+        in1: in1.to_str().unwrap().to_string(),
+        in2: in2.to_str().unwrap().to_string(),
+        out1: dir.join("same_%.fa").to_str().unwrap().to_string(),
+        out2: dir.join("same_%.fa").to_str().unwrap().to_string(),
+        length: 1,
+        ..Default::default()
+    })
+    .expect_err("colliding out1 and out2 must be rejected");
+    assert!(err2.contains("collision"), "unexpected error: {err2}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn demuxbyname_eviction_propagates_disk_full_errors() {
+    use std::os::unix::fs::symlink;
+
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+
+    for ext in ["fa", "fa.gz"] {
+        let dir = temp_dir(&format!("demux_evict_full_{ext}"));
+        let evict_dir = dir.join("evict");
+        fs::create_dir_all(&evict_dir).unwrap();
+        let inp = dir.join("in.fa");
+
+        let mut content = String::new();
+        for id in 100..=196 {
+            content.push_str(&format!(">{id}\nACGTACGT\n"));
+        }
+        fs::write(&inp, content).unwrap();
+
+        let full_target = evict_dir.join(format!("100.{ext}"));
+        symlink("/dev/full", &full_target).unwrap();
+
+        let err = run_demux_config(&DemuxConfig {
+            in1: inp.to_str().unwrap().to_string(),
+            out1: evict_dir.join(format!("%.{ext}")).to_str().unwrap().to_string(),
+            length: 3,
+            ..Default::default()
+        })
+        .expect_err("evicting a writer backed by /dev/full must fail");
+        assert!(
+            err.contains("flush error") || err.contains("write error"),
+            "unexpected error for {ext}: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

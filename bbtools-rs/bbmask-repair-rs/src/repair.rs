@@ -262,23 +262,23 @@ pub fn run_repair_config(cfg: &RepairConfig) -> Result<RepairStats, String> {
         None
     };
 
-    let out2_ref: Option<&mut dyn Write> = out2.as_mut().map(|b| &mut **b as &mut dyn Write);
-    let outs_ref: Option<&mut dyn Write> = outs.as_mut().map(|b| &mut **b as &mut dyn Write);
+    let out2_ref: Option<&mut dyn Write> = out2.as_mut().map(|b| b as &mut dyn Write);
+    let outs_ref: Option<&mut dyn Write> = outs.as_mut().map(|b| b as &mut dyn Write);
 
     let stats = if !cfg.in2.is_empty() {
-        run_twin_files(cfg, q_shift, &mut *out1, out2_ref, outs_ref)?
+        run_twin_files(cfg, q_shift, &mut out1, out2_ref, outs_ref)?
     } else if cfg.fint {
-        run_fint(cfg, q_shift, &mut *out1, out2_ref, outs_ref)?
+        run_fint(cfg, q_shift, &mut out1, out2_ref, outs_ref)?
     } else {
-        run_interleaved_repair(cfg, q_shift, &mut *out1, out2_ref, outs_ref)?
+        run_interleaved_repair(cfg, q_shift, &mut out1, out2_ref, outs_ref)?
     };
 
-    out1.flush().map_err(|e| format!("flush error: {e}"))?;
+    out1.finish().map_err(|e| format!("flush error: {e}"))?;
     if let Some(ref mut w) = out2 {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     if let Some(ref mut w) = outs {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     let elapsed = t0.elapsed().as_secs_f64();

@@ -1,7 +1,7 @@
 //! Thread-safe exact per-base coverage accumulator producing BBMap-format `covstats.txt` and `covhist.txt`.
 
 use crate::align::Alignment;
-use crate::gz::open_writer;
+use crate::gz::open_writer_with_overwrite;
 use crate::seq::Contig;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -250,13 +250,24 @@ impl CovAccumulator {
         covstats_path: Option<&str>,
         covhist_path: Option<&str>,
     ) -> io::Result<()> {
+        self.write_reports_with_overwrite(contigs, covstats_path, covhist_path, true)
+    }
+
+    /// Writes `covstats.txt` and/or `covhist.txt`, respecting `overwrite` and finalizing gzip outputs.
+    pub fn write_reports_with_overwrite(
+        &self,
+        contigs: &[Contig],
+        covstats_path: Option<&str>,
+        covhist_path: Option<&str>,
+        overwrite: bool,
+    ) -> io::Result<()> {
         if covstats_path.is_none() && covhist_path.is_none() {
             return Ok(());
         }
         let (stats, hist) = self.finalize(contigs);
 
         if let Some(path) = covstats_path {
-            let mut w = open_writer(path)?;
+            let mut w = open_writer_with_overwrite(path, overwrite)?;
             writeln!(
                 w,
                 "#ID\tAvg_fold\tLength\tRef_GC\tCovered_percent\tCovered_bases\tPlus_reads\tMinus_reads\tRead_GC\tMedian_fold\tStd_Dev"
@@ -278,16 +289,16 @@ impl CovAccumulator {
                     s.std_dev
                 )?;
             }
-            w.flush()?;
+            w.finish()?;
         }
 
         if let Some(path) = covhist_path {
-            let mut w = open_writer(path)?;
+            let mut w = open_writer_with_overwrite(path, overwrite)?;
             writeln!(w, "#Coverage\tnumBases")?;
             for (cov, bases) in &hist {
                 writeln!(w, "{}\t{}", cov, bases)?;
             }
-            w.flush()?;
+            w.finish()?;
         }
 
         Ok(())

@@ -3,6 +3,7 @@
 //! Streams single-end or paired-end reads in fixed intervals and tracks exact unique
 //! k-mer discovery rates for first k-mers, random k-mers, and R1+R2 pair k-mers.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -131,20 +132,39 @@ fn base_read_id(id: &[u8]) -> &[u8] {
     }
 }
 
-/// Peeks the first two records of a file to auto-detect interleaved paired-end reads.
-fn detect_interleaved(path: &str) -> io::Result<bool> {
-    if path == "-" || path.eq_ignore_ascii_case("stdin") || path.to_ascii_lowercase().starts_with("stdin.") {
+/// Peeks up to two records from `fx1` into `prefetched` and returns whether they form an
+/// interleaved pair. Replaying `prefetched` avoids reopening pipes, FIFOs, or stdin.
+fn peek_detect_interleaved<R: io::BufRead>(
+    fx: &mut FastxReader<R>,
+    prefetched: &mut VecDeque<FastxRecord>,
+) -> io::Result<bool> {
+    let mut r1 = FastxRecord::default();
+    if !fx.next_record(&mut r1)? {
         return Ok(false);
     }
-    let mut fx = FastxReader::new(open_auto_reader(path)?);
-    let mut r1 = FastxRecord::default();
     let mut r2 = FastxRecord::default();
-    if !fx.next_record(&mut r1)? || !fx.next_record(&mut r2)? {
+    if !fx.next_record(&mut r2)? {
+        prefetched.push_back(r1);
         return Ok(false);
     }
     let id1 = base_read_id(r1.id());
     let id2 = base_read_id(r2.id());
-    Ok(!id1.is_empty() && id1 == id2)
+    let is_paired = !id1.is_empty() && id1 == id2;
+    prefetched.push_back(r1);
+    prefetched.push_back(r2);
+    Ok(is_paired)
+}
+
+fn next_record_with_prefetch<R: io::BufRead>(
+    fx: &mut FastxReader<R>,
+    prefetched: &mut VecDeque<FastxRecord>,
+    rec: &mut FastxRecord,
+) -> io::Result<bool> {
+    if let Some(front) = prefetched.pop_front() {
+        *rec = front;
+        return Ok(true);
+    }
+    fx.next_record(rec)
 }
 
 fn kmer_passes_minprob(
@@ -255,19 +275,20 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
         ));
     }
     let interval = cfg.interval.max(1);
-    let paired = if cfg.in2.is_some() {
+    let mut fx1 = FastxReader::new(open_auto_reader(&cfg.in1)?);
+    let mut prefetched: VecDeque<FastxRecord> = VecDeque::with_capacity(2);
+    let mut fx2 = match &cfg.in2 {
+        Some(p2) => Some(FastxReader::new(open_auto_reader(p2)?)),
+        None => None,
+    };
+
+    let paired = if fx2.is_some() {
         true
     } else {
         match cfg.interleaved {
             Some(v) => v,
-            None => detect_interleaved(&cfg.in1)?,
+            None => peek_detect_interleaved(&mut fx1, &mut prefetched)?,
         }
-    };
-
-    let mut fx1 = FastxReader::new(open_auto_reader(&cfg.in1)?);
-    let mut fx2 = match &cfg.in2 {
-        Some(p2) => Some(FastxReader::new(open_auto_reader(p2)?)),
-        None => None,
     };
 
     let mut out = AutoWriter::create(&cfg.out, cfg.overwrite, cfg.ziplevel)?;
@@ -344,7 +365,18 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
                 break;
             }
         }
-        if !fx1.next_record(&mut rec1)? {
+        if !next_record_with_prefetch(&mut fx1, &mut prefetched, &mut rec1)? {
+            if let Some(ref mut r2_reader) = fx2 {
+                if r2_reader.next_record(&mut rec2)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "paired input in1 ended before in2 at pair {}",
+                            items_processed + 1
+                        ),
+                    ));
+                }
+            }
             break;
         }
         reads_processed += 1;
@@ -384,7 +416,7 @@ pub fn run_bbcountunique(cfg: &CountUniqueConfig) -> io::Result<CountUniqueSumma
             let got_r2 = if let Some(ref mut r2_reader) = fx2 {
                 r2_reader.next_record(&mut rec2)?
             } else {
-                fx1.next_record(&mut rec2)?
+                next_record_with_prefetch(&mut fx1, &mut prefetched, &mut rec2)?
             };
             if !got_r2 {
                 return Err(io::Error::new(

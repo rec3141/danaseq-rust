@@ -562,6 +562,7 @@ fn test_end_to_end_map_coordinate_sort_and_empty_ref() {
         max_occ: 500,
         threads: 2,
         sort_order: SortOrder::Coordinate,
+        overwrite: true,
         align: AlignConfig::default(),
         cmdline: "bbmap-rs test".to_string(),
     };
@@ -897,6 +898,114 @@ fn test_dehost_bbidx_deterministic_across_threads() {
     idx1.save(&p1).unwrap();
     idx4.save(&p4).unwrap();
     assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p4).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_map_gzip_write_propagates_dev_full_error() {
+    use std::os::unix::fs::symlink;
+
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+
+    let dir = temp_dir("map_gz_full");
+    let ref_fa = dir.join("ref.fa");
+    let reads_fa = dir.join("reads.fa");
+    let full_gz = dir.join("full.sam.gz");
+    std::fs::write(&ref_fa, ">c1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
+    std::fs::write(&reads_fa, ">r1\nACGTACGTACGTACGTACGT\n>r2\nCGTACGTACGTACGTACGTA\n").unwrap();
+    symlink("/dev/full", &full_gz).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bbmap-rs");
+    let out = std::process::Command::new(bin)
+        .args([
+            "map",
+            &format!("ref={}", ref_fa.display()),
+            &format!("in={}", reads_fa.display()),
+            &format!("out={}", full_gz.display()),
+            "t=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "map writing compressed SAM to /dev/full must fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_map_and_index_enforce_overwrite_refusal() {
+    let dir = temp_dir("ow_refusal");
+    let ref_fa = dir.join("ref.fa");
+    let reads_fa = dir.join("reads.fa");
+    let exist_sam = dir.join("exist.sam");
+    let exist_idx = dir.join("exist.bbidx");
+    std::fs::write(&ref_fa, ">c1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
+    std::fs::write(&reads_fa, ">r1\nACGTACGTACGTACGTACGT\n").unwrap();
+    std::fs::write(&exist_sam, "SENTINEL_SAM").unwrap();
+    std::fs::write(&exist_idx, "SENTINEL_IDX").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bbmap-rs");
+
+    for flag in ["ow=f", "overwrite=f"] {
+        let out = std::process::Command::new(bin)
+            .args([
+                "map",
+                &format!("ref={}", ref_fa.display()),
+                &format!("in={}", reads_fa.display()),
+                &format!("out={}", exist_sam.display()),
+                flag,
+                "t=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "map with {flag} must refuse overwrite");
+        assert_eq!(
+            std::fs::read_to_string(&exist_sam).unwrap(),
+            "SENTINEL_SAM",
+            "existing SAM must remain untouched with {flag}"
+        );
+    }
+
+    let out_idx = std::process::Command::new(bin)
+        .args([
+            "index",
+            &format!("ref={}", ref_fa.display()),
+            &format!("out={}", exist_idx.display()),
+            "ow=f",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_idx.status.success(), "index with ow=f must refuse overwrite");
+    assert_eq!(std::fs::read_to_string(&exist_idx).unwrap(), "SENTINEL_IDX");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fastq_reader_rejects_mixed_fasta_fastq_and_bad_separator() {
+    let dir = temp_dir("malformed_fastx");
+    let mixed = dir.join("mixed.fa");
+    std::fs::write(&mixed, ">r1\nAAAAA\n@Q\nCCCCC\n+\nIIIII\n").unwrap();
+
+    let mut r = FastqReader::open(mixed.to_str().unwrap()).unwrap();
+    let err = r
+        .next_record()
+        .expect_err("concatenated FASTQ record inside FASTA must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let bad_sep = dir.join("bad_sep.fq");
+    std::fs::write(&bad_sep, "@r1\nACGTACGT\nBAD\nIIIIIIII\n").unwrap();
+    let mut r2 = FastqReader::open(bad_sep.to_str().unwrap()).unwrap();
+    let err2 = r2
+        .next_record()
+        .expect_err("FASTQ record with non-'+' separator must be rejected");
+    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

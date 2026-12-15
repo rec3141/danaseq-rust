@@ -1,7 +1,7 @@
 //! Ultra-compact canonical 31-mer cache-line Blocked Bloom Filter (`.bbidx`)
 //! and strictly pair-preserving host decontamination (`dehost`, equivalent to `removehuman.sh`).
 
-use crate::gz::open_writer;
+use crate::gz::{open_writer_with_overwrite, OutputWriter};
 use crate::minimizer::{extract_minimizers_ascii, hash64, Minimizer};
 use crate::seq::{base_to_2bit, stream_fasta, ReadInput, ReadUnit};
 use std::fs::File;
@@ -545,16 +545,29 @@ fn insert_slice_atomic(
 
 /// Output routing targets for `dehost` (either single/interleaved or separate R1/R2 files).
 pub enum SplitWriter {
-    Single(Box<dyn Write + Send>),
-    Paired(Box<dyn Write + Send>, Box<dyn Write + Send>),
+    Single(OutputWriter),
+    Paired(OutputWriter, OutputWriter),
 }
 
 impl SplitWriter {
     pub fn open(out1: Option<&str>, out2: Option<&str>) -> io::Result<Option<Self>> {
+        Self::open_with_overwrite(out1, out2, true)
+    }
+
+    pub fn open_with_overwrite(
+        out1: Option<&str>,
+        out2: Option<&str>,
+        overwrite: bool,
+    ) -> io::Result<Option<Self>> {
         match (out1, out2) {
             (None, None) => Ok(None),
-            (Some(p1), None) => Ok(Some(Self::Single(open_writer(p1)?))),
-            (Some(p1), Some(p2)) => Ok(Some(Self::Paired(open_writer(p1)?, open_writer(p2)?))),
+            (Some(p1), None) => Ok(Some(Self::Single(open_writer_with_overwrite(
+                p1, overwrite,
+            )?))),
+            (Some(p1), Some(p2)) => Ok(Some(Self::Paired(
+                open_writer_with_overwrite(p1, overwrite)?,
+                open_writer_with_overwrite(p2, overwrite)?,
+            ))),
             (None, Some(_)) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "out2 specified without out1",
@@ -586,6 +599,16 @@ impl SplitWriter {
             Self::Paired(w1, w2) => {
                 w1.flush()?;
                 w2.flush()
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Single(w) => w.finish(),
+            Self::Paired(w1, w2) => {
+                w1.finish()?;
+                w2.finish()
             }
         }
     }
@@ -671,10 +694,10 @@ pub fn run_dehost(
     }
 
     if let Some(w) = outu.as_mut() {
-        w.flush()?;
+        w.finish()?;
     }
     if let Some(w) = outm.as_mut() {
-        w.flush()?;
+        w.finish()?;
     }
     Ok(stats)
 }

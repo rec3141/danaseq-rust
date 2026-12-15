@@ -140,6 +140,12 @@ impl GzWriter {
 
 impl Write for GzWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed || self.handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gzip writer already closed",
+            ));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -194,15 +200,83 @@ pub fn open_reader(path: &str) -> io::Result<Box<dyn BufRead + Send>> {
     }
 }
 
+/// Output writer supporting stdout, plain files, and gzip files with explicit finalization.
+pub enum OutputWriter {
+    Plain(BufWriter<File>),
+    Stdout(BufWriter<io::Stdout>),
+    Gzip(BufWriter<GzWriter>),
+}
+
+impl OutputWriter {
+    /// Flushes buffered bytes and closes gzip streams, propagating any I/O or `gzclose` error.
+    pub fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Stdout(w) => w.flush(),
+            Self::Gzip(w) => {
+                w.flush()?;
+                w.get_mut().finish()
+            }
+        }
+    }
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Stdout(w) => w.write(buf),
+            Self::Gzip(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Stdout(w) => w.flush(),
+            Self::Gzip(w) => w.flush(),
+        }
+    }
+}
+
+/// Returns `AlreadyExists` when `overwrite` is false and `path` already exists on disk.
+pub fn check_overwrite(path: &str, overwrite: bool) -> io::Result<()> {
+    if overwrite
+        || path == "-"
+        || path.eq_ignore_ascii_case("stdout")
+        || path.eq_ignore_ascii_case("stdout.sam")
+        || path.eq_ignore_ascii_case("null")
+        || path.eq_ignore_ascii_case("none")
+    {
+        return Ok(());
+    }
+    let p = Path::new(path);
+    if p.exists() || p.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("output file '{}' already exists (use ow=t to overwrite)", path),
+        ));
+    }
+    Ok(())
+}
+
 /// Opens an output path for writing, using gzip compression when the path ends with `.gz`.
 /// Supports `-`, `stdout`, and `stdout.sam` to write to standard output.
-pub fn open_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
+pub fn open_writer(path: &str) -> io::Result<OutputWriter> {
+    open_writer_with_overwrite(path, true)
+}
+
+/// Opens an output path for writing, refusing to overwrite existing files when `overwrite` is false.
+pub fn open_writer_with_overwrite(path: &str, overwrite: bool) -> io::Result<OutputWriter> {
     if path == "-"
         || path.eq_ignore_ascii_case("stdout")
         || path.eq_ignore_ascii_case("stdout.sam")
     {
         let stdout = io::stdout();
-        return Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, stdout)));
+        return Ok(OutputWriter::Stdout(BufWriter::with_capacity(
+            IO_BUF_SIZE,
+            stdout,
+        )));
     }
     if path.to_ascii_lowercase().ends_with(".bam") {
         return Err(io::Error::new(
@@ -213,11 +287,12 @@ pub fn open_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
             ),
         ));
     }
-    if path.ends_with(".gz") {
+    check_overwrite(path, overwrite)?;
+    if path.to_ascii_lowercase().ends_with(".gz") {
         let gz = GzWriter::create(path, 3)?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, gz)))
+        Ok(OutputWriter::Gzip(BufWriter::with_capacity(IO_BUF_SIZE, gz)))
     } else {
         let f = File::create(path)?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f)))
+        Ok(OutputWriter::Plain(BufWriter::with_capacity(IO_BUF_SIZE, f)))
     }
 }

@@ -1217,4 +1217,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn seq_reader_rejects_malformed_fastq_and_mixed_fasta() {
+        let tmp = std::env::temp_dir().join(format!("sketch_rs_malformed_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let seq35 = "ACGTACGTACGTACGTACGTACGTACGTACGTACG";
+        let bad_sep = tmp.join("bad_sep.fq");
+        fs::write(&bad_sep, format!("@r1\n{seq35}\nBAD\nI\n")).unwrap();
+        let mut r1 = SeqReader::open(&bad_sep).unwrap();
+        let mut id = String::new();
+        let mut seq = Vec::new();
+        let err1 = r1
+            .next_record(&mut id, &mut seq)
+            .expect_err("FASTQ with BAD separator must fail");
+        assert!(err1.contains("'+'"), "unexpected error: {err1}");
+
+        let bad_len = tmp.join("bad_len.fq");
+        fs::write(&bad_len, format!("@r1\n{seq35}\n+\nI\n")).unwrap();
+        let mut r2 = SeqReader::open(&bad_len).unwrap();
+        let err2 = r2
+            .next_record(&mut id, &mut seq)
+            .expect_err("FASTQ with mismatched quality length must fail");
+        assert!(err2.contains("length"), "unexpected error: {err2}");
+
+        let mixed_fa = tmp.join("mixed.fa");
+        fs::write(&mixed_fa, ">r1\nAAAAA\n@Q\nCCCCC\n+\nIIIII\n").unwrap();
+        let mut r3 = SeqReader::open(&mixed_fa).unwrap();
+        let err3 = r3
+            .next_record(&mut id, &mut seq)
+            .expect_err("FASTA containing concatenated FASTQ record must fail");
+        assert!(err3.contains("FASTA"), "unexpected error: {err3}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

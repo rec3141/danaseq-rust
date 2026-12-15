@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::cli::{expand_ref_paths, ref_name_from_path, ParsedArgs};
-use crate::io::{load_fasta_records, PairInput, PairWriter, ReadUnit};
+use crate::io::{load_fasta_records, normalize_output_key, PairInput, PairWriter, ReadUnit};
 use crate::seq::{for_each_minimizer, normalize_dna, revcomp_into, splitmix64};
 
 const SCORE_MATCH: i32 = 100;
@@ -912,6 +912,55 @@ pub fn run_bbsplit(args: &ParsedArgs) -> Result<(), String> {
         named_out_map.insert(name.clone(), path.clone());
     }
 
+    // Validate all output destinations up front so no two writers target the same file.
+    let mut claimed_outputs: HashMap<String, String> = HashMap::new();
+    let mut claim_output = |path: &str, label: String| -> Result<(), String> {
+        let key = normalize_output_key(path);
+        if let Some(prev) = claimed_outputs.insert(key, label.clone()) {
+            return Err(format!(
+                "bbsplit output collision: '{path}' is assigned to both {prev} and {label}"
+            ));
+        }
+        Ok(())
+    };
+    if let Some(ref p) = outu1 {
+        claim_output(p, "outu".to_string())?;
+    }
+    if let Some(ref p) = outu2 {
+        claim_output(p, "outu2".to_string())?;
+    }
+    if let Some(ref p) = refstats_path {
+        claim_output(p, "refstats".to_string())?;
+    }
+    if let Some(ref p) = scafstats_path {
+        claim_output(p, "scafstats".to_string())?;
+    }
+    for rinfo in &index.refs {
+        if let Some(explicit) = named_out_map.get(&rinfo.name) {
+            let (p1, p2) = PairWriter::resolve_pattern_paths(explicit, &rinfo.name);
+            claim_output(&p1, format!("ref '{}'", rinfo.name))?;
+            if let Some(ref p2s) = p2 {
+                claim_output(p2s, format!("ref '{}' (R2)", rinfo.name))?;
+            }
+        } else if let Some(ref pat) = basename {
+            let (p1, p2) = PairWriter::resolve_pattern_paths(pat, &rinfo.name);
+            claim_output(&p1, format!("ref '{}'", rinfo.name))?;
+            if let Some(ref p2s) = p2 {
+                claim_output(p2s, format!("ref '{}' (R2)", rinfo.name))?;
+            }
+        }
+        if ambiguous2 == Ambig2Mode::Split {
+            if let Some(ref pat) = basename {
+                let amb_name = format!("AMBIGUOUS_{}", rinfo.name);
+                let (p1, p2) = PairWriter::resolve_pattern_paths(pat, &amb_name);
+                claim_output(&p1, format!("ambiguous ref '{}'", rinfo.name))?;
+                if let Some(ref p2s) = p2 {
+                    claim_output(p2s, format!("ambiguous ref '{}' (R2)", rinfo.name))?;
+                }
+            }
+        }
+    }
+
     let n_refs = index.refs.len();
     let mut ref_writers: Vec<Option<PairWriter>> = Vec::with_capacity(n_refs);
     let mut ambig_split_writers: Vec<Option<PairWriter>> = Vec::with_capacity(n_refs);
@@ -1129,13 +1178,13 @@ pub fn run_bbsplit(args: &ParsedArgs) -> Result<(), String> {
     }
 
     for w in ref_writers.iter_mut().flatten() {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     for w in ambig_split_writers.iter_mut().flatten() {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     if let Some(ref mut w) = outu_writer {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     if let Some(ref path) = refstats_path {

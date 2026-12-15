@@ -821,3 +821,79 @@ fn test_bbcountunique_paired_r1_r2_isolation_defaults_and_interleaved_auto() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_bbcountunique_pipe_auto_detects_interleaved_without_reopen() {
+    let dir = temp_dir("cu_fifo_interleaved");
+    let fifo = dir.join("reads.fa");
+    let out = dir.join("out.txt");
+
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo failed");
+    assert!(status.success());
+
+    let payload = b">x/1\nACGTAC\n>x/2\nTGCATG\n".to_vec();
+    let fifo_writer = fifo.clone();
+    let writer_handle = std::thread::spawn(move || {
+        let mut f = fs::File::create(&fifo_writer).expect("open fifo for write");
+        f.write_all(&payload).expect("write fifo payload");
+    });
+
+    let summary = run_bbcountunique(&CountUniqueConfig {
+        in1: fifo.to_str().unwrap().to_string(),
+        out: out.to_str().unwrap().to_string(),
+        k: 3,
+        interval: 1,
+        interleaved: None,
+        ..Default::default()
+    })
+    .expect("bbcountunique should read interleaved FIFO in a single pass");
+
+    writer_handle.join().expect("fifo writer thread panicked");
+    assert_eq!(summary.reads_processed, 2);
+    assert_eq!(summary.pairs_processed, 1);
+    assert_eq!(summary.rows.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bbcountunique_rejects_unequal_paired_inputs_both_directions() {
+    let dir = temp_dir("cu_unequal_pairs");
+    let one = dir.join("one.fa");
+    let two = dir.join("two.fa");
+    let out1 = dir.join("out1.txt");
+    let out2 = dir.join("out2.txt");
+
+    write_fasta_file(&one, &[("r1", b"ACGTAC")]);
+    write_fasta_file(&two, &[("r1", b"TGCATG"), ("r2", b"GGGCCC")]);
+
+    // in1 shorter than in2 must fail.
+    let err_short_r1 = run_bbcountunique(&CountUniqueConfig {
+        in1: one.to_str().unwrap().to_string(),
+        in2: Some(two.to_str().unwrap().to_string()),
+        out: out1.to_str().unwrap().to_string(),
+        k: 3,
+        interval: 1,
+        ..Default::default()
+    })
+    .expect_err("must reject in1 shorter than in2");
+    assert_eq!(err_short_r1.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // in1 longer than in2 must also fail.
+    let err_short_r2 = run_bbcountunique(&CountUniqueConfig {
+        in1: two.to_str().unwrap().to_string(),
+        in2: Some(one.to_str().unwrap().to_string()),
+        out: out2.to_str().unwrap().to_string(),
+        k: 3,
+        interval: 1,
+        ..Default::default()
+    })
+    .expect_err("must reject in1 longer than in2");
+    assert_eq!(err_short_r2.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    let _ = fs::remove_dir_all(&dir);
+}

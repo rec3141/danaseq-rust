@@ -10,7 +10,7 @@ pub mod seq;
 
 use align::{align_pair, align_single, AlignConfig, AlignScratch};
 use covstats::CovAccumulator;
-use gz::open_writer;
+use gz::{check_overwrite, open_writer_with_overwrite, OutputWriter};
 use minimizer::MinimizerIndex;
 use sam::{format_pair_sam, format_single_sam, write_sam_header, SamLine, SortOrder};
 use seq::{read_fasta_packed, ReadInput, ReadUnit};
@@ -32,6 +32,7 @@ pub struct MapConfig {
     pub max_occ: usize,
     pub threads: usize,
     pub sort_order: SortOrder,
+    pub overwrite: bool,
     pub align: AlignConfig,
     pub cmdline: String,
 }
@@ -52,6 +53,16 @@ pub struct MapStats {
 
 /// Runs the multi-threaded `map` pipeline: builds minimizer index, maps reads, writes SAM + covstats/covhist.
 pub fn run_map(cfg: &MapConfig) -> io::Result<MapStats> {
+    if let Some(p) = cfg.out_sam.as_deref() {
+        check_overwrite(p, cfg.overwrite)?;
+    }
+    if let Some(p) = cfg.covstats_path.as_deref() {
+        check_overwrite(p, cfg.overwrite)?;
+    }
+    if let Some(p) = cfg.covhist_path.as_deref() {
+        check_overwrite(p, cfg.overwrite)?;
+    }
+
     let t0 = std::time::Instant::now();
     let contigs = read_fasta_packed(&cfg.ref_path)?;
     let n_threads = cfg.threads.max(1);
@@ -62,9 +73,9 @@ pub fn run_map(cfg: &MapConfig) -> io::Result<MapStats> {
     let cov = CovAccumulator::new(&index.contigs);
     let mut input = ReadInput::open(&cfg.in1, cfg.in2.as_deref(), cfg.interleaved)?;
 
-    let mut sam_writer: Option<Box<dyn Write + Send>> = match cfg.out_sam.as_deref() {
+    let mut sam_writer: Option<OutputWriter> = match cfg.out_sam.as_deref() {
         Some(p) if !p.eq_ignore_ascii_case("null") && !p.eq_ignore_ascii_case("none") => {
-            let mut w = open_writer(p)?;
+            let mut w = open_writer_with_overwrite(p, cfg.overwrite)?;
             write_sam_header(&mut w, &index.contigs, cfg.sort_order, &cfg.cmdline)?;
             Some(w)
         }
@@ -228,13 +239,14 @@ pub fn run_map(cfg: &MapConfig) -> io::Result<MapStats> {
                 w.write_all(sl.line.as_bytes())?;
             }
         }
-        w.flush()?;
+        w.finish()?;
     }
 
-    cov.write_reports(
+    cov.write_reports_with_overwrite(
         &index.contigs,
         cfg.covstats_path.as_deref(),
         cfg.covhist_path.as_deref(),
+        cfg.overwrite,
     )?;
 
     let map_secs = t1.elapsed().as_secs_f64();

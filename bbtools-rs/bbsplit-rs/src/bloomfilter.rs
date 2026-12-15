@@ -643,10 +643,10 @@ pub fn run_bloomfilter(args: &ParsedArgs) -> Result<(), String> {
     }
 
     if let Some(ref mut w) = outm_writer {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     if let Some(ref mut w) = outu_writer {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     let elapsed = t0.elapsed().as_secs_f64();

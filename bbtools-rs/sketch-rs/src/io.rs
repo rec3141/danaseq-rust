@@ -193,13 +193,28 @@ impl SeqReader {
             if n == 0 {
                 break;
             }
-            if self.line_buf[0] == b'>' {
-                let trimmed = trim_ascii(&self.line_buf[1..]);
-                self.pending_header = Some(first_token(trimmed));
+            let trimmed = trim_ascii(&self.line_buf);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed[0] == b'>' {
+                self.pending_header = Some(first_token(trim_ascii(&trimmed[1..])));
                 break;
+            }
+            if trimmed[0] == b'@' || trimmed[0] == b'+' {
+                return Err(format!(
+                    "Malformed FASTA: unexpected '{}' line inside sequence",
+                    trimmed[0] as char
+                ));
             }
             for &b in &self.line_buf {
                 if b > b' ' {
+                    if !(b.is_ascii_alphabetic() || matches!(b, b'-' | b'*')) {
+                        return Err(format!(
+                            "Malformed FASTA: unexpected sequence byte '{}' (0x{:02x})",
+                            b as char, b
+                        ));
+                    }
                     out_seq.push(b);
                 }
             }
@@ -241,11 +256,8 @@ impl SeqReader {
         if n == 0 {
             return Err("Truncated FASTQ record before sequence".to_string());
         }
-        for &b in &self.line_buf {
-            if b > b' ' {
-                out_seq.push(b);
-            }
-        }
+        let seq_line = strip_eol_slice(&self.line_buf);
+        out_seq.extend_from_slice(seq_line);
 
         // '+' separator line
         self.line_buf.clear();
@@ -256,6 +268,10 @@ impl SeqReader {
         if n == 0 {
             return Err("Truncated FASTQ record before '+' line".to_string());
         }
+        let sep_line = strip_eol_slice(&self.line_buf);
+        if sep_line.first() != Some(&b'+') {
+            return Err("Malformed FASTQ: expected '+' separator line".to_string());
+        }
 
         // Quality line
         self.line_buf.clear();
@@ -265,6 +281,14 @@ impl SeqReader {
             .map_err(|e| format!("FASTQ quality read error: {}", e))?;
         if n == 0 {
             return Err("Truncated FASTQ record before quality line".to_string());
+        }
+        let qual_line = strip_eol_slice(&self.line_buf);
+        if qual_line.len() != out_seq.len() {
+            return Err(format!(
+                "Malformed FASTQ: sequence length ({}) != quality length ({})",
+                out_seq.len(),
+                qual_line.len()
+            ));
         }
 
         Ok(true)
@@ -292,6 +316,17 @@ impl SeqReader {
         }
         Ok(batch)
     }
+}
+
+fn strip_eol_slice(mut s: &[u8]) -> &[u8] {
+    while let Some(&last) = s.last() {
+        if last == b'\n' || last == b'\r' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 fn trim_ascii(mut s: &[u8]) -> &[u8] {

@@ -85,7 +85,6 @@ extern "C" {
     ) -> c_int;
     fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
     fn deflateEnd(strm: *mut ZStream) -> c_int;
-    #[cfg(test)]
     fn crc32(crc: c_ulong, buf: *const u8, len: c_uint) -> c_ulong;
 }
 
@@ -117,11 +116,9 @@ impl RawInflater {
         &mut self,
         src: &[u8],
         expected_len: usize,
+        expected_crc: u32,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::other(format!(
@@ -161,10 +158,31 @@ impl RawInflater {
         }
 
         dst.truncate(start_len + written);
-        if expected_len != 0 && written != expected_len {
+        if written != expected_len {
+            dst.truncate(start_len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("BGZF inflated size mismatch: expected {expected_len}, got {written}"),
+            ));
+        }
+        let actual_crc = if written == 0 {
+            0u32
+        } else {
+            unsafe {
+                crc32(
+                    0,
+                    dst[start_len..start_len + written].as_ptr(),
+                    written as c_uint,
+                ) as u32
+            }
+        };
+        if actual_crc != expected_crc {
+            dst.truncate(start_len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+                ),
             ));
         }
         Ok(())
@@ -451,7 +469,7 @@ pub fn compress_bgzf(data: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+pub fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let mut strm = ZStream::default();
     let rc = unsafe {
         deflateInit2_(
@@ -504,6 +522,7 @@ fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 struct RawBgzfBlock {
     cdata: Vec<u8>,
     isize_val: usize,
+    crc32: u32,
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
@@ -601,6 +620,12 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
             "corrupt BGZF optional headers",
         ));
     }
+    let crc32_val = u32::from_le_bytes([
+        body[payload_end],
+        body[payload_end + 1],
+        body[payload_end + 2],
+        body[payload_end + 3],
+    ]);
     let isize_val = u32::from_le_bytes([
         body[payload_end + 4],
         body[payload_end + 5],
@@ -615,7 +640,11 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         body[payload_start..payload_end].to_vec()
     };
 
-    Ok(Some(RawBgzfBlock { cdata, isize_val }))
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        isize_val,
+        crc32: crc32_val,
+    }))
 }
 
 /// Checks whether a file starts with a BGZF header (`\x1f\x8b\x08`, `FEXTRA`, `BC` subfield).
@@ -712,8 +741,12 @@ impl<R: Read> BgzfSeqReader<R> {
                     return Ok(false);
                 }
                 Some(block) => {
-                    self.inflater
-                        .inflate_raw(&block.cdata, block.isize_val, &mut self.buf)?;
+                    self.inflater.inflate_raw(
+                        &block.cdata,
+                        block.isize_val,
+                        block.crc32,
+                        &mut self.buf,
+                    )?;
                     if !self.buf.is_empty() {
                         return Ok(true);
                     }
@@ -742,7 +775,7 @@ impl<R: Read> Read for BgzfSeqReader<R> {
 /// Multi-threaded pipelined BGZF reader inflating block batches across workers.
 pub struct BgzfParallelReader {
     out_rx: Option<Receiver<(usize, io::Result<Vec<u8>>)>>,
-    pending: BTreeMap<usize, Vec<u8>>,
+    pending: BTreeMap<usize, io::Result<Vec<u8>>>,
     next_batch_id: usize,
     cur_buf: Vec<u8>,
     cur_pos: usize,
@@ -779,7 +812,9 @@ impl BgzfParallelReader {
                     let mut out = Vec::with_capacity(total_out);
                     let mut err = None;
                     for b in &blocks {
-                        if let Err(e) = inflater.inflate_raw(&b.cdata, b.isize_val, &mut out) {
+                        if let Err(e) =
+                            inflater.inflate_raw(&b.cdata, b.isize_val, b.crc32, &mut out)
+                        {
                             err = Some(e);
                             break;
                         }
@@ -794,33 +829,44 @@ impl BgzfParallelReader {
                 }
             }));
         }
-        drop(out_tx);
+        let producer_err_tx = out_tx;
 
         handles.push(thread::spawn(move || {
             let mut batch_id = 0usize;
             loop {
                 let mut blocks = Vec::with_capacity(BLOCKS_PER_BATCH);
-                let mut io_err = false;
+                let mut read_err: Option<io::Error> = None;
+                let mut reached_eof = false;
                 for _ in 0..BLOCKS_PER_BATCH {
                     match read_next_bgzf_block(&mut reader) {
                         Ok(Some(b)) => blocks.push(b),
-                        Ok(None) => break,
-                        Err(_) => {
-                            io_err = true;
+                        Ok(None) => {
+                            reached_eof = true;
+                            break;
+                        }
+                        Err(e) => {
+                            read_err = Some(e);
                             break;
                         }
                     }
                 }
-                if io_err || blocks.is_empty() {
+                if !blocks.is_empty() {
+                    let target = batch_id % num_workers;
+                    if worker_txs[target].send((batch_id, blocks)).is_err() {
+                        break;
+                    }
+                    batch_id += 1;
+                }
+                if let Some(e) = read_err {
+                    let _ = producer_err_tx.send((batch_id, Err(e)));
                     break;
                 }
-                let target = batch_id % num_workers;
-                if worker_txs[target].send((batch_id, blocks)).is_err() {
+                if reached_eof {
                     break;
                 }
-                batch_id += 1;
             }
             drop(worker_txs);
+            drop(producer_err_tx);
         }));
 
         Ok(Self {
@@ -838,8 +884,9 @@ impl BgzfParallelReader {
         self.cur_buf.clear();
         self.cur_pos = 0;
         loop {
-            if let Some(buf) = self.pending.remove(&self.next_batch_id) {
+            if let Some(res) = self.pending.remove(&self.next_batch_id) {
                 self.next_batch_id += 1;
+                let buf = res?;
                 if !buf.is_empty() {
                     self.cur_buf = buf;
                     return Ok(true);
@@ -854,19 +901,26 @@ impl BgzfParallelReader {
                 }
             };
             match rx.recv() {
-                Ok((id, Ok(buf))) => {
+                Ok((id, res)) => {
                     if id == self.next_batch_id {
                         self.next_batch_id += 1;
+                        let buf = res?;
                         if !buf.is_empty() {
                             self.cur_buf = buf;
                             return Ok(true);
                         }
                     } else {
-                        self.pending.insert(id, buf);
+                        self.pending.insert(id, res);
                     }
                 }
-                Ok((_, Err(e))) => return Err(e),
                 Err(_) => {
+                    while let Some((_, res)) = self.pending.pop_first() {
+                        let buf = res?;
+                        if !buf.is_empty() {
+                            self.cur_buf = buf;
+                            return Ok(true);
+                        }
+                    }
                     self.eof = true;
                     return Ok(false);
                 }

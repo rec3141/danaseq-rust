@@ -161,6 +161,11 @@ pub struct Contig {
     pub seq: PackedSeq,
 }
 
+#[inline(always)]
+fn is_valid_fasta_seq_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'-' | b'*')
+}
+
 /// Reads all records from a FASTA file (plain or gzipped) into 2-bit packed `Contig`s.
 pub fn read_fasta_packed(path: &str) -> io::Result<Vec<Contig>> {
     let mut reader = open_reader(path)?;
@@ -196,6 +201,24 @@ pub fn read_fasta_packed(path: &str) -> io::Result<Vec<Contig>> {
                 .unwrap_or(header.len());
             cur_name = Some(String::from_utf8_lossy(&header[..end]).into_owned());
         } else {
+            if cur_name.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTA: sequence line before '>' header: {:?}",
+                        String::from_utf8_lossy(&line[..line.len().min(32)])
+                    ),
+                ));
+            }
+            if let Some(&bad) = line.iter().find(|&&b| !is_valid_fasta_seq_byte(b)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTA sequence line contains unexpected byte '{}' (0x{:02x})",
+                        bad as char, bad
+                    ),
+                ));
+            }
             cur_seq.extend_from_slice(&line);
         }
     }
@@ -243,6 +266,24 @@ where
             cur_name.clear();
             cur_name.push_str(&String::from_utf8_lossy(&header[..end]));
         } else {
+            if cur_name.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTA: sequence line before '>' header: {:?}",
+                        String::from_utf8_lossy(&line[..line.len().min(32)])
+                    ),
+                ));
+            }
+            if let Some(&bad) = line.iter().find(|&&b| !is_valid_fasta_seq_byte(b)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "malformed FASTA sequence line contains unexpected byte '{}' (0x{:02x})",
+                        bad as char, bad
+                    ),
+                ));
+            }
             cur_seq.extend_from_slice(&line);
         }
     }
@@ -296,6 +337,7 @@ pub struct FastqReader {
     reader: Box<dyn BufRead + Send>,
     buf: Vec<u8>,
     pending_header: Option<Vec<u8>>,
+    detected_fasta: Option<bool>,
 }
 
 impl FastqReader {
@@ -304,6 +346,7 @@ impl FastqReader {
             reader: open_reader(path)?,
             buf: Vec::with_capacity(512),
             pending_header: None,
+            detected_fasta: None,
         })
     }
 
@@ -328,6 +371,13 @@ impl FastqReader {
         };
 
         if first_line[0] == b'>' {
+            if self.detected_fasta == Some(false) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected FASTA '>' record inside FASTQ stream",
+                ));
+            }
+            self.detected_fasta = Some(true);
             let header = first_line[1..].to_vec();
             let mut seq = Vec::with_capacity(256);
             loop {
@@ -343,6 +393,25 @@ impl FastqReader {
                 if self.buf[0] == b'>' {
                     self.pending_header = Some(self.buf.clone());
                     break;
+                }
+                if self.buf[0] == b'@' || self.buf[0] == b'+' {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed FASTA: unexpected '{}' line inside FASTA sequence: {:?}",
+                            self.buf[0] as char,
+                            String::from_utf8_lossy(&self.buf[..self.buf.len().min(32)])
+                        ),
+                    ));
+                }
+                if let Some(&bad) = self.buf.iter().find(|&&b| !is_valid_fasta_seq_byte(b)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed FASTA sequence line contains unexpected byte '{}' (0x{:02x})",
+                            bad as char, bad
+                        ),
+                    ));
                 }
                 seq.reserve(self.buf.len());
                 for &b in &self.buf {
@@ -362,6 +431,13 @@ impl FastqReader {
                 ),
             ));
         }
+        if self.detected_fasta == Some(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected FASTQ '@' record inside FASTA stream",
+            ));
+        }
+        self.detected_fasta = Some(false);
         let header = first_line[1..].to_vec();
 
         // Line 2: sequence
@@ -386,6 +462,16 @@ impl FastqReader {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated FASTQ record at '+' line",
+            ));
+        }
+        strip_eol(&mut self.buf);
+        if self.buf.first() != Some(&b'+') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed FASTQ record: expected '+' separator line, got {:?}",
+                    String::from_utf8_lossy(&self.buf[..self.buf.len().min(32)])
+                ),
             ));
         }
 

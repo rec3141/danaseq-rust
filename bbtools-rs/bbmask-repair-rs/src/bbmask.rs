@@ -680,7 +680,7 @@ pub fn run_bbmask_config(cfg: &BbMaskConfig) -> Result<BbMaskStats, String> {
             stats.entropy_masked += e;
             stats.repeat_masked += r;
             stats.sam_masked += s;
-            write_masked_record(&mut *writer, &rec, &ws.mask, cfg)
+            write_masked_record(&mut writer, &rec, &ws.mask, cfg)
                 .map_err(|err| format!("write error: {err}"))?;
         }
     } else {
@@ -764,7 +764,7 @@ pub fn run_bbmask_config(cfg: &BbMaskConfig) -> Result<BbMaskStats, String> {
     }
 
     writer
-        .flush()
+        .finish()
         .map_err(|e| format!("flush error: {e}"))?;
 
     let elapsed = t0.elapsed().as_secs_f64();

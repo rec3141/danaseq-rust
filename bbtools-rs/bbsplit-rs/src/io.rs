@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[link(name = "z")]
 extern "C" {
@@ -140,6 +140,12 @@ impl GzWriter {
 
 impl Write for GzWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed || self.handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gzip writer already closed",
+            ));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -207,10 +213,97 @@ pub fn open_reader(path: &str) -> io::Result<Box<dyn BufRead + Send>> {
     }
 }
 
-/// Open a buffered writer, using gzip compression when `path` ends with `.gz`.
-pub fn open_writer(path: &str, zip_level: u8) -> io::Result<Box<dyn Write + Send>> {
+/// Output writer supporting stdout, plain files, and gzip files with explicit finalization.
+pub enum OutputWriter {
+    Plain(BufWriter<File>),
+    Stdout(BufWriter<io::Stdout>),
+    Gzip(BufWriter<GzWriter>),
+}
+
+impl OutputWriter {
+    /// Flushes buffered bytes and closes gzip streams, propagating any I/O or `gzclose` error.
+    pub fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Stdout(w) => w.flush(),
+            Self::Gzip(w) => {
+                w.flush()?;
+                w.get_mut().finish()
+            }
+        }
+    }
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Stdout(w) => w.write(buf),
+            Self::Gzip(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Stdout(w) => w.flush(),
+            Self::Gzip(w) => w.flush(),
+        }
+    }
+}
+
+/// Canonicalizes an output path (or its nearest existing ancestor) for collision checks.
+pub fn normalize_output_key(path: &str) -> String {
     if is_stdout_spec(path) {
-        return Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, io::stdout())));
+        return "<stdout>".to_string();
+    }
+    let p = Path::new(path);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon.to_string_lossy().into_owned();
+    }
+    let mut abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    abs = clean;
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out.to_string_lossy().into_owned();
+        }
+        cur = parent;
+    }
+    abs.to_string_lossy().into_owned()
+}
+
+/// Open a buffered writer, using gzip compression when `path` ends with `.gz`.
+pub fn open_writer(path: &str, zip_level: u8) -> io::Result<OutputWriter> {
+    if is_stdout_spec(path) {
+        return Ok(OutputWriter::Stdout(BufWriter::with_capacity(
+            IO_BUF_SIZE,
+            io::stdout(),
+        )));
     }
     if let Some(parent) = Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -219,10 +312,16 @@ pub fn open_writer(path: &str, zip_level: u8) -> io::Result<Box<dyn Write + Send
     }
     if path.to_ascii_lowercase().ends_with(".gz") {
         let gz = GzWriter::create(path, zip_level)?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, gz)))
+        Ok(OutputWriter::Gzip(BufWriter::with_capacity(
+            IO_BUF_SIZE,
+            gz,
+        )))
     } else {
         let f = File::create(path)?;
-        Ok(Box::new(BufWriter::with_capacity(IO_BUF_SIZE, f)))
+        Ok(OutputWriter::Plain(BufWriter::with_capacity(
+            IO_BUF_SIZE,
+            f,
+        )))
     }
 }
 
@@ -463,8 +562,8 @@ impl PairInput {
 
 /// Synchronized output stream for either single-file (SE or interleaved PE) or twin R1/R2 files.
 pub struct PairWriter {
-    w1: Box<dyn Write + Send>,
-    w2: Option<Box<dyn Write + Send>>,
+    w1: OutputWriter,
+    w2: Option<OutputWriter>,
 }
 
 impl PairWriter {
@@ -477,36 +576,40 @@ impl PairWriter {
         Ok(Self { w1, w2 })
     }
 
-    /// Open a BBTools pattern path such as `out_%.fq.gz` (interleaved) or `out_%_#.fq.gz` (twin files).
-    pub fn open_from_pattern(pattern: &str, name: &str, zip_level: u8) -> io::Result<Self> {
+    /// Resolve a BBTools pattern path into its concrete output path(s).
+    pub fn resolve_pattern_paths(pattern: &str, name: &str) -> (String, Option<String>) {
         let expanded = pattern.replace('%', name);
         if expanded.contains('#') {
-            let p1 = expanded.replace('#', "1");
-            let p2 = expanded.replace('#', "2");
-            Self::open(&p1, Some(&p2), zip_level)
+            (expanded.replace('#', "1"), Some(expanded.replace('#', "2")))
         } else {
-            Self::open(&expanded, None, zip_level)
+            (expanded, None)
         }
+    }
+
+    /// Open a BBTools pattern path such as `out_%.fq.gz` (interleaved) or `out_%_#.fq.gz` (twin files).
+    pub fn open_from_pattern(pattern: &str, name: &str, zip_level: u8) -> io::Result<Self> {
+        let (p1, p2) = Self::resolve_pattern_paths(pattern, name);
+        Self::open(&p1, p2.as_deref(), zip_level)
     }
 
     /// Write a single-end read or paired-end pair while maintaining exact mate synchronization.
     #[inline]
     pub fn write_unit(&mut self, unit: &ReadUnit) -> io::Result<()> {
-        unit.r1.write_to(&mut *self.w1)?;
+        unit.r1.write_to(&mut self.w1)?;
         if let Some(ref r2) = unit.r2 {
             if let Some(ref mut w2) = self.w2 {
-                r2.write_to(&mut **w2)?;
+                r2.write_to(w2)?;
             } else {
-                r2.write_to(&mut *self.w1)?;
+                r2.write_to(&mut self.w1)?;
             }
         }
         Ok(())
     }
 
-    pub fn flush(&mut self) -> io::Result<()> {
-        self.w1.flush()?;
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.w1.finish()?;
         if let Some(ref mut w2) = self.w2 {
-            w2.flush()?;
+            w2.finish()?;
         }
         Ok(())
     }

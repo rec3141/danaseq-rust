@@ -397,6 +397,43 @@ pub fn open_input(path: &str) -> io::Result<BufReader<Box<dyn Read + Send>>> {
     Ok(BufReader::with_capacity(IO_BUF_SIZE, reader))
 }
 
+/// Output stream supporting plain, gzip-compressed, and background-threaded gzip writes
+/// with explicit finalization error propagation.
+pub enum OutputWriter {
+    Plain(BufWriter<Box<dyn Write + Send>>),
+    Gzip(GzipWriter<BufWriter<Box<dyn Write + Send>>>),
+    Threaded(ThreadedWriter),
+}
+
+impl OutputWriter {
+    /// Finalizes compression (if gzipped), joins any background writer thread, and flushes all bytes.
+    pub fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Gzip(g) => g.finish(),
+            Self::Threaded(t) => t.finish_thread(),
+        }
+    }
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Gzip(g) => g.write(buf),
+            Self::Threaded(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Gzip(g) => g.flush(),
+            Self::Threaded(t) => t.flush(),
+        }
+    }
+}
+
 /// Background-thread buffered writer overlapping gzip compression with producer work.
 pub struct ThreadedWriter {
     tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
@@ -405,13 +442,13 @@ pub struct ThreadedWriter {
 }
 
 impl ThreadedWriter {
-    pub fn new(mut inner: Box<dyn Write + Send>) -> Self {
+    pub fn new(mut inner: OutputWriter) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
         let handle = std::thread::spawn(move || -> io::Result<()> {
             while let Ok(chunk) = rx.recv() {
                 inner.write_all(&chunk)?;
             }
-            inner.flush()
+            inner.finish()
         });
         Self {
             tx: Some(tx),
@@ -477,10 +514,10 @@ pub fn open_output_async(
     ziplevel: c_int,
     append: bool,
     threaded: bool,
-) -> io::Result<Box<dyn Write + Send>> {
+) -> io::Result<OutputWriter> {
     let w = open_output(path, ziplevel, append)?;
     if threaded && wants_gzip(path) {
-        Ok(Box::new(ThreadedWriter::new(w)))
+        Ok(OutputWriter::Threaded(ThreadedWriter::new(w)))
     } else {
         Ok(w)
     }
@@ -488,9 +525,9 @@ pub fn open_output_async(
 
 /// Open a plain or gzipped output stream. When `append` is true, appends new bytes
 /// (including valid concatenated gzip members when writing `.gz`).
-pub fn open_output(path: &str, ziplevel: c_int, append: bool) -> io::Result<Box<dyn Write + Send>> {
+pub fn open_output(path: &str, ziplevel: c_int, append: bool) -> io::Result<OutputWriter> {
     let raw: Box<dyn Write + Send> = if is_stdout_spec(path) {
-        Box::new(BufWriter::with_capacity(IO_BUF_SIZE, io::stdout()))
+        Box::new(io::stdout())
     } else {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {
@@ -502,12 +539,13 @@ pub fn open_output(path: &str, ziplevel: c_int, append: bool) -> io::Result<Box<
         } else {
             File::create(path)?
         };
-        Box::new(BufWriter::with_capacity(IO_BUF_SIZE, file))
+        Box::new(file)
     };
+    let buffered = BufWriter::with_capacity(IO_BUF_SIZE, raw);
     if wants_gzip(path) {
-        Ok(Box::new(GzipWriter::new(raw, ziplevel)?))
+        Ok(OutputWriter::Gzip(GzipWriter::new(buffered, ziplevel)?))
     } else {
-        Ok(raw)
+        Ok(OutputWriter::Plain(buffered))
     }
 }
 
@@ -625,11 +663,14 @@ impl SeqReader {
             }
             Ok(true)
         } else {
-            // FASTQ: sequence line(s) until '+', then matching quality line(s).
+            // FASTQ: require sequence line(s), '+' separator line, and quality line(s).
             self.line_buf.clear();
             let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
             if n == 0 {
-                return Ok(true);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FASTQ record: missing sequence line",
+                ));
             }
             trim_line_end(&mut self.line_buf);
             rec.seq.extend_from_slice(&self.line_buf);
@@ -639,7 +680,10 @@ impl SeqReader {
                 self.line_buf.clear();
                 let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
                 if n == 0 {
-                    return Ok(true);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated FASTQ record: missing '+' separator line",
+                    ));
                 }
                 trim_line_end(&mut self.line_buf);
                 if self.line_buf.first() == Some(&b'+') {
@@ -651,18 +695,22 @@ impl SeqReader {
             let mut qual = Vec::with_capacity(rec.seq.len());
             self.line_buf.clear();
             let n = self.reader.read_until(b'\n', &mut self.line_buf)?;
-            if n > 0 {
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FASTQ record: missing quality line",
+                ));
+            }
+            trim_line_end(&mut self.line_buf);
+            qual.extend_from_slice(&self.line_buf);
+            while qual.len() < rec.seq.len() {
+                self.line_buf.clear();
+                let m = self.reader.read_until(b'\n', &mut self.line_buf)?;
+                if m == 0 {
+                    break;
+                }
                 trim_line_end(&mut self.line_buf);
                 qual.extend_from_slice(&self.line_buf);
-                while qual.len() < rec.seq.len() {
-                    self.line_buf.clear();
-                    let m = self.reader.read_until(b'\n', &mut self.line_buf)?;
-                    if m == 0 {
-                        break;
-                    }
-                    trim_line_end(&mut self.line_buf);
-                    qual.extend_from_slice(&self.line_buf);
-                }
             }
             if self.q_shift != 0 {
                 let shift = self.q_shift as i16;

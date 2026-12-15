@@ -1,6 +1,7 @@
 //! Unit and integration tests for `bbsplit-rs` (`bbsplit`, `seal`, and `bloomfilter`).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -888,6 +889,72 @@ fn test_bbsplit_refstats_tied_ambiguous_and_seal_ambig_reads_column() {
     assert!(rpkm_txt.contains("#Name\tLength\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads\n"));
     let refst_txt = fs::read_to_string(&seal_refstats).unwrap();
     assert!(refst_txt.contains("#Name\tLength\tScaffolds\tBases\tCoverage\tReads\tRPKM\tFrags\tFPKM\tAmbigReads\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_seal_gzip_write_propagates_dev_full_error() {
+    use std::os::unix::fs::symlink;
+
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+
+    let dir = temp_dir("seal_gz_full");
+    let ref_fa = dir.join("ref.fa");
+    let in_fa = dir.join("in.fa");
+    let full_gz = dir.join("full.fa.gz");
+    fs::write(&ref_fa, ">r1\nACGTACGTACGTACGTACGTACGTACGTACGTA\n").unwrap();
+    fs::write(
+        &in_fa,
+        ">q1\nACGTACGTACGTACGTACGTACGTACGTACGTA\n>q2\nACGTACGTACGTACGTACGTACGTACGTACGTA\n",
+    )
+    .unwrap();
+    symlink("/dev/full", &full_gz).unwrap();
+
+    let err = run_seal(&parse_str_args(&[
+        format!("ref={}", ref_fa.display()),
+        format!("in={}", in_fa.display()),
+        format!("outm={}", full_gz.display()),
+        "k=15".to_string(),
+        "t=1".to_string(),
+    ]))
+    .expect_err("seal writing compressed output to /dev/full must fail");
+    assert!(
+        err.contains("flush error") || err.contains("gzclose") || err.contains("write error"),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_seal_rejects_colliding_pattern_destinations() {
+    let dir = temp_dir("seal_pattern_collision");
+    let ref_fa = dir.join("ref.fa");
+    let in_fa = dir.join("in.fa");
+    let pat = dir.join("x%.fa");
+
+    let seq_a = "ACGTACGTACGTACGTACGTACGTACGTACGTA";
+    let seq_b = "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT";
+    fs::write(&ref_fa, format!(">a:b\n{seq_a}\n>a_b\n{seq_b}\n")).unwrap();
+    fs::write(&in_fa, format!(">q1\n{seq_a}\n>q2\n{seq_b}\n")).unwrap();
+
+    let err = run_seal(&parse_str_args(&[
+        format!("ref={}", ref_fa.display()),
+        format!("in={}", in_fa.display()),
+        format!("pattern={}", pat.display()),
+        "k=15".to_string(),
+        "t=1".to_string(),
+    ]))
+    .expect_err("seal must reject colliding sanitized pattern destinations");
+    assert!(err.contains("collision"), "unexpected error: {err}");
+    assert!(
+        !dir.join("xa_b.fa").exists(),
+        "colliding destination must not be created"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

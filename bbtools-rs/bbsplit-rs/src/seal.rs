@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::cli::{expand_ref_paths, ref_name_from_path, ParsedArgs};
-use crate::io::{load_fasta_records, PairInput, PairWriter, ReadUnit};
+use crate::io::{load_fasta_records, normalize_output_key, PairInput, PairWriter, ReadUnit};
 use crate::seq::{for_each_kmer, middle_mask, splitmix64, BASE_TO_2BIT};
 
 const AMBIG_BIT: u32 = 1u32 << 31;
@@ -557,6 +557,49 @@ pub fn run_seal(args: &ParsedArgs) -> Result<(), String> {
     )?);
     let idx_secs = t0.elapsed().as_secs_f64();
 
+    // Validate all output destinations up front so no two writers ever open the same file.
+    let mut claimed_outputs: HashMap<String, String> = HashMap::new();
+    let mut claim_output = |path: &str, label: String| -> Result<(), String> {
+        let key = normalize_output_key(path);
+        if let Some(prev) = claimed_outputs.insert(key, label.clone()) {
+            return Err(format!(
+                "seal output collision: '{path}' is assigned to both {prev} and {label}"
+            ));
+        }
+        Ok(())
+    };
+    if let Some(ref p) = out1 {
+        claim_output(p, "out".to_string())?;
+    }
+    if let Some(ref p) = out2 {
+        claim_output(p, "out2".to_string())?;
+    }
+    if let Some(ref p) = outu1 {
+        claim_output(p, "outu".to_string())?;
+    }
+    if let Some(ref p) = outu2 {
+        claim_output(p, "outu2".to_string())?;
+    }
+    if let Some(ref p) = stats_path {
+        claim_output(p, "stats".to_string())?;
+    }
+    if let Some(ref p) = rpkm_path {
+        claim_output(p, "rpkm".to_string())?;
+    }
+    if let Some(ref p) = refstats_path {
+        claim_output(p, "refstats".to_string())?;
+    }
+    if let Some(ref pat) = pattern {
+        for c in &table.classes {
+            let cname = sanitize_filename(&c.name);
+            let (p1, p2) = PairWriter::resolve_pattern_paths(pat, &cname);
+            claim_output(&p1, format!("pattern class '{}'", c.name))?;
+            if let Some(ref p2s) = p2 {
+                claim_output(p2s, format!("pattern class '{}' (R2)", c.name))?;
+            }
+        }
+    }
+
     let mut outm_writer = match out1 {
         Some(ref p1) => Some(
             PairWriter::open(p1, out2.as_deref(), zip_level)
@@ -731,13 +774,13 @@ pub fn run_seal(args: &ParsedArgs) -> Result<(), String> {
     }
 
     if let Some(ref mut w) = outm_writer {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     if let Some(ref mut w) = outu_writer {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     for w in pattern_writers.values_mut() {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     if let Some(ref path) = stats_path {

@@ -1150,3 +1150,80 @@ fn read_all_seqs(path: &PathBuf) -> Vec<Vec<u8>> {
     }
     out
 }
+
+#[test]
+fn test_bgzf_parallel_framing_error_and_crc32_verification() {
+    use crate::zlib::{open_bam_stream, write_bgzf_block};
+    use std::io::Read;
+
+    let dir = temp_dir("bgzf_framing_crc");
+
+    // Build a valid BGZF SAM stream: 1 header block + 65 single-record blocks + EOF block.
+    let mut valid_bgzf = Vec::new();
+    let mut expected_plain = Vec::new();
+    let hdr = b"@HD\tVN:1.6\n@SQ\tSN:c1\tLN:100\n";
+    write_bgzf_block(hdr, &mut valid_bgzf).unwrap();
+    expected_plain.extend_from_slice(hdr);
+    for i in 0..65 {
+        let rec = format!("r{i}\t0\tc1\t1\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n");
+        write_bgzf_block(rec.as_bytes(), &mut valid_bgzf).unwrap();
+        expected_plain.extend_from_slice(rec.as_bytes());
+    }
+    let valid_before_eof_len = valid_bgzf.len();
+    write_bgzf_block(&[], &mut valid_bgzf).unwrap();
+
+    // Control: valid stream decodes identically at t=1 and t=4.
+    let valid_path = dir.join("valid.sam.bgz");
+    fs::write(&valid_path, &valid_bgzf).unwrap();
+    for threads in [1usize, 4] {
+        let mut r = open_bam_stream(&valid_path, threads).unwrap();
+        let mut decoded = Vec::new();
+        r.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, expected_plain, "valid BGZF mismatch at t={threads}");
+    }
+
+    // Truncated framing: 65 valid blocks followed by a 9-byte partial BGZF header must fail at t=1 and t=4.
+    let mut trunc_bgzf = valid_bgzf[..valid_before_eof_len].to_vec();
+    trunc_bgzf.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0]);
+    let trunc_path = dir.join("trunc.sam.bgz");
+    fs::write(&trunc_path, &trunc_bgzf).unwrap();
+    for threads in [1usize, 4] {
+        let mut r = open_bam_stream(&trunc_path, threads).unwrap();
+        let mut decoded = Vec::new();
+        let err = r
+            .read_to_end(&mut decoded)
+            .expect_err("truncated BGZF header must fail");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected error at t={threads}: {err}"
+        );
+    }
+
+    // CRC32 corruption: flip one byte in the first block's CRC32 trailer (bytes -8..-4 of block 0).
+    let mut crc_bad = Vec::new();
+    write_bgzf_block(hdr, &mut crc_bad).unwrap();
+    let crc_offset = crc_bad.len() - 8;
+    crc_bad[crc_offset] ^= 0xff;
+    write_bgzf_block(&[], &mut crc_bad).unwrap();
+    let crc_path = dir.join("bad_crc.sam.bgz");
+    fs::write(&crc_path, &crc_bad).unwrap();
+    for threads in [1usize, 4] {
+        let mut r = open_bam_stream(&crc_path, threads).unwrap();
+        let mut decoded = Vec::new();
+        let err = r
+            .read_to_end(&mut decoded)
+            .expect_err("corrupt BGZF CRC32 must fail");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "unexpected CRC error at t={threads}: {err}"
+        );
+        assert!(
+            err.to_string().contains("CRC32"),
+            "expected CRC32 message at t={threads}, got: {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

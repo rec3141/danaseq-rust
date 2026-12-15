@@ -1,7 +1,7 @@
 //! Streaming exact, prefix, and substring sequence subsetting and exclusion (`filterbyname.sh`).
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::Path;
 use std::time::Instant;
 
@@ -450,13 +450,13 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
             if keep && len_ok {
                 let (s1, q1) = slice_record(&rec1, cfg);
                 let (s2, q2) = slice_record(&rec2, cfg);
-                write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                write_record_parts(&mut w1, &rec1.header, s1, q1, cfg.fasta_wrap)
                     .map_err(|e| format!("write error: {e}"))?;
                 if let Some(ref mut writer2) = w2 {
-                    write_record_parts(&mut **writer2, &rec2.header, s2, q2, cfg.fasta_wrap)
+                    write_record_parts(writer2, &rec2.header, s2, q2, cfg.fasta_wrap)
                         .map_err(|e| format!("write error: {e}"))?;
                 } else {
-                    write_record_parts(&mut *w1, &rec2.header, s2, q2, cfg.fasta_wrap)
+                    write_record_parts(&mut w1, &rec2.header, s2, q2, cfg.fasta_wrap)
                         .map_err(|e| format!("write error: {e}"))?;
                 }
                 stats.reads_out += 2;
@@ -483,13 +483,13 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
                     if len_ok {
                         let (s1, q1) = slice_record(&rec1, cfg);
                         let (s2, q2) = slice_record(&rec2, cfg);
-                        write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                        write_record_parts(&mut w1, &rec1.header, s1, q1, cfg.fasta_wrap)
                             .map_err(|e| format!("write error: {e}"))?;
                         if let Some(ref mut writer2) = w2 {
-                            write_record_parts(&mut **writer2, &rec2.header, s2, q2, cfg.fasta_wrap)
+                            write_record_parts(writer2, &rec2.header, s2, q2, cfg.fasta_wrap)
                                 .map_err(|e| format!("write error: {e}"))?;
                         } else {
-                            write_record_parts(&mut *w1, &rec2.header, s2, q2, cfg.fasta_wrap)
+                            write_record_parts(&mut w1, &rec2.header, s2, q2, cfg.fasta_wrap)
                                 .map_err(|e| format!("write error: {e}"))?;
                         }
                         stats.reads_out += 2;
@@ -497,7 +497,7 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
                     }
                 } else if rec1.seq.len() >= cfg.min_len {
                     let (s1, q1) = slice_record(&rec1, cfg);
-                    write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                    write_record_parts(&mut w1, &rec1.header, s1, q1, cfg.fasta_wrap)
                         .map_err(|e| format!("write error: {e}"))?;
                     stats.reads_out += 1;
                     stats.bases_out += s1.len() as u64;
@@ -515,7 +515,7 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
             let keep = if cfg.include { hit } else { !hit };
             if keep && rec1.seq.len() >= cfg.min_len {
                 let (s1, q1) = slice_record(&rec1, cfg);
-                write_record_parts(&mut *w1, &rec1.header, s1, q1, cfg.fasta_wrap)
+                write_record_parts(&mut w1, &rec1.header, s1, q1, cfg.fasta_wrap)
                     .map_err(|e| format!("write error: {e}"))?;
                 stats.reads_out += 1;
                 stats.bases_out += s1.len() as u64;
@@ -523,9 +523,9 @@ pub fn run_filterbyname_config(cfg: &FilterByNameConfig) -> Result<FilterByNameS
         }
     }
 
-    w1.flush().map_err(|e| format!("flush error: {e}"))?;
+    w1.finish().map_err(|e| format!("flush error: {e}"))?;
     if let Some(ref mut writer2) = w2 {
-        writer2.flush().map_err(|e| format!("flush error: {e}"))?;
+        writer2.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     let elapsed = t0.elapsed().as_secs_f64();

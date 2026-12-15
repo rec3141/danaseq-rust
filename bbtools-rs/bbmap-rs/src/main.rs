@@ -6,6 +6,7 @@ use bbmap_rs::dehost::{
     is_bbidx_file, run_dehost, BlockedBloomIndex, DehostFilterConfig, DehostIndexConfig,
     SplitWriter,
 };
+use bbmap_rs::gz::check_overwrite;
 use bbmap_rs::sam::SortOrder;
 use bbmap_rs::seq::{QTrimMode, ReadInput};
 use bbmap_rs::{run_map, MapConfig};
@@ -130,6 +131,14 @@ fn parse_bool(s: &str) -> Option<bool> {
         "t" | "true" | "1" | "yes" | "y" => Some(true),
         "f" | "false" | "0" | "no" | "n" => Some(false),
         _ => None,
+    }
+}
+
+fn parse_overwrite(parsed: &ParsedArgs) -> Result<bool, String> {
+    if let Some(v) = parsed.get(&["ow", "overwrite"]) {
+        parse_bool(v).ok_or_else(|| format!("invalid overwrite value: {}", v))
+    } else {
+        Ok(true)
     }
 }
 
@@ -444,6 +453,8 @@ fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
         None
     };
 
+    let overwrite = parse_overwrite(parsed)?;
+
     let cfg = MapConfig {
         ref_path,
         in1,
@@ -457,6 +468,7 @@ fn cmd_map(parsed: &ParsedArgs, cmdline: String) -> Result<(), String> {
         max_occ,
         threads,
         sort_order,
+        overwrite,
         align: AlignConfig {
             minid,
             maxindel,
@@ -552,6 +564,8 @@ fn cmd_index(parsed: &ParsedArgs) -> Result<(), String> {
         .map(|s| s.parse().map_err(|_| format!("invalid threads: {}", s)))
         .transpose()?
         .unwrap_or(2);
+    let overwrite = parse_overwrite(parsed)?;
+    check_overwrite(out_path, overwrite).map_err(|e| format!("index failed: {}", e))?;
 
     let t0 = std::time::Instant::now();
     let idx_cfg = DehostIndexConfig {
@@ -695,6 +709,11 @@ fn cmd_dehost(parsed: &ParsedArgs) -> Result<(), String> {
         None
     };
 
+    let overwrite = parse_overwrite(parsed)?;
+    for p in [outu1, outu2, outm1, outm2, save_idx].into_iter().flatten() {
+        check_overwrite(p, overwrite).map_err(|e| format!("dehost failed: {}", e))?;
+    }
+
     let t0 = std::time::Instant::now();
     let idx_cfg = DehostIndexConfig {
         k,
@@ -709,8 +728,10 @@ fn cmd_dehost(parsed: &ParsedArgs) -> Result<(), String> {
     let t1 = std::time::Instant::now();
     let mut input =
         ReadInput::open(in1, in2, interleaved).map_err(|e| format!("failed to open input: {}", e))?;
-    let outu = SplitWriter::open(outu1, outu2).map_err(|e| format!("failed to open outu: {}", e))?;
-    let outm = SplitWriter::open(outm1, outm2).map_err(|e| format!("failed to open outm: {}", e))?;
+    let outu = SplitWriter::open_with_overwrite(outu1, outu2, overwrite)
+        .map_err(|e| format!("failed to open outu: {}", e))?;
+    let outm = SplitWriter::open_with_overwrite(outm1, outm2, overwrite)
+        .map_err(|e| format!("failed to open outm: {}", e))?;
     let filter_cfg = DehostFilterConfig {
         min_hits,
         min_id,

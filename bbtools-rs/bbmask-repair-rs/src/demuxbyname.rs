@@ -3,14 +3,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use crate::cli::{
-    check_overwrite, parse_args, parse_bool, parse_delimiter, parse_isize, parse_usize, ArgItem,
-    Delimiter,
+    check_overwrite, is_stdout_spec, parse_args, parse_bool, parse_delimiter, parse_isize,
+    parse_usize, ArgItem, Delimiter,
 };
-use crate::io::{hash_bytes, open_input, open_output, write_record, SeqReader, SeqRecord};
+use crate::io::{
+    hash_bytes, open_input, open_output, write_record, OutputWriter, SeqReader, SeqRecord,
+};
 
 const MAX_OPEN_WRITERS: usize = 96;
 
@@ -438,6 +440,51 @@ fn match_header_to_bin(header: &[u8], cfg: &DemuxConfig, matcher: &mut BinMatche
     None
 }
 
+/// Canonicalizes an output path (or its nearest existing ancestor) for collision detection.
+fn normalize_path_key(path: &str) -> String {
+    if is_stdout_spec(path) {
+        return "<stdout>".to_string();
+    }
+    let p = Path::new(path);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon.to_string_lossy().into_owned();
+    }
+    let mut abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    abs = clean;
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out.to_string_lossy().into_owned();
+        }
+        cur = parent;
+    }
+    abs.to_string_lossy().into_owned()
+}
+
 /// Bounded-handle pool for writing to arbitrarily many demux output files.
 struct WriterPool {
     out1_tmpl: String,
@@ -446,12 +493,13 @@ struct WriterPool {
     ziplevel: i32,
     overwrite: bool,
     created: HashSet<(String, Option<String>)>,
+    path_owners: HashMap<String, String>,
     open_order: VecDeque<(String, Option<String>)>,
-    open_writers: HashMap<(String, Option<String>), (Box<dyn Write + Send>, Option<Box<dyn Write + Send>>)>,
+    open_writers: HashMap<(String, Option<String>), (OutputWriter, Option<OutputWriter>)>,
 }
 
 impl WriterPool {
-    fn new(cfg: &DemuxConfig, has_in2: bool) -> Self {
+    fn new(cfg: &DemuxConfig, has_in2: bool, reserved_paths: HashMap<String, String>) -> Self {
         let has_hash = cfg.out1.contains('#');
         let paired_twin = has_in2 && (has_hash || !cfg.out2.is_empty());
         Self {
@@ -461,6 +509,7 @@ impl WriterPool {
             ziplevel: cfg.ziplevel,
             overwrite: cfg.overwrite,
             created: HashSet::new(),
+            path_owners: reserved_paths,
             open_order: VecDeque::new(),
             open_writers: HashMap::new(),
         }
@@ -498,6 +547,32 @@ impl WriterPool {
     ) -> Result<(), String> {
         let path_key = self.resolve_paths(bin_name);
         if !self.open_writers.contains_key(&path_key) {
+            let (ref p1, ref p2) = path_key;
+            let k1 = normalize_path_key(p1);
+            let k2 = p2.as_deref().map(normalize_path_key);
+            if k2.as_deref() == Some(k1.as_str()) {
+                return Err(format!(
+                    "demuxbyname output collision: out1 and out2 both resolve to '{p1}'"
+                ));
+            }
+            if let Some(owner) = self.path_owners.get(&k1) {
+                if owner != bin_name {
+                    return Err(format!(
+                        "demuxbyname output collision: '{p1}' is already assigned to '{owner}'"
+                    ));
+                }
+            }
+            if let Some(ref k2s) = k2 {
+                if let Some(owner) = self.path_owners.get(k2s) {
+                    if owner != bin_name {
+                        let p2s = p2.as_deref().unwrap_or("");
+                        return Err(format!(
+                            "demuxbyname output collision: '{p2s}' is already assigned to '{owner}'"
+                        ));
+                    }
+                }
+            }
+
             let max_slots = if self.paired_twin {
                 MAX_OPEN_WRITERS / 2
             } else {
@@ -506,15 +581,14 @@ impl WriterPool {
             while self.open_writers.len() >= max_slots {
                 if let Some(evict) = self.open_order.pop_front() {
                     if let Some((mut w1, w2)) = self.open_writers.remove(&evict) {
-                        let _ = w1.flush();
+                        w1.finish().map_err(|e| format!("flush error: {e}"))?;
                         if let Some(mut w2) = w2 {
-                            let _ = w2.flush();
+                            w2.finish().map_err(|e| format!("flush error: {e}"))?;
                         }
                     }
                 }
             }
             let append = self.created.contains(&path_key);
-            let (ref p1, ref p2) = path_key;
             if !append {
                 check_overwrite(p1, self.overwrite)?;
                 if let Some(ref p2s) = p2 {
@@ -530,19 +604,23 @@ impl WriterPool {
                 ),
                 None => None,
             };
+            self.path_owners.insert(k1, bin_name.to_string());
+            if let Some(k2s) = k2 {
+                self.path_owners.insert(k2s, bin_name.to_string());
+            }
             self.created.insert(path_key.clone());
             self.open_order.push_back(path_key.clone());
             self.open_writers.insert(path_key.clone(), (w1, w2));
         }
 
         let (w1, w2) = self.open_writers.get_mut(&path_key).unwrap();
-        write_record(&mut **w1, r1, fasta_wrap).map_err(|e| format!("write error: {e}"))?;
+        write_record(w1, r1, fasta_wrap).map_err(|e| format!("write error: {e}"))?;
         if let Some(rec2) = r2 {
             if let Some(ref mut writer2) = w2 {
-                write_record(&mut **writer2, rec2, fasta_wrap)
+                write_record(writer2, rec2, fasta_wrap)
                     .map_err(|e| format!("write error: {e}"))?;
             } else {
-                write_record(&mut **w1, rec2, fasta_wrap)
+                write_record(w1, rec2, fasta_wrap)
                     .map_err(|e| format!("write error: {e}"))?;
             }
         }
@@ -551,9 +629,9 @@ impl WriterPool {
 
     fn flush_all(&mut self) -> Result<(), String> {
         for (_, (mut w1, w2)) in self.open_writers.drain() {
-            w1.flush().map_err(|e| format!("flush error: {e}"))?;
+            w1.finish().map_err(|e| format!("flush error: {e}"))?;
             if let Some(mut w2) = w2 {
-                w2.flush().map_err(|e| format!("flush error: {e}"))?;
+                w2.finish().map_err(|e| format!("flush error: {e}"))?;
             }
         }
         Ok(())
@@ -603,6 +681,18 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
             cfg.out1
         ));
     }
+    if !cfg.out2.is_empty() && !cfg.out2.contains('%') {
+        return Err(format!(
+            "demuxbyname out2='{}' must contain '%' placeholder",
+            cfg.out2
+        ));
+    }
+    if !cfg.out2.is_empty() && cfg.out1 == cfg.out2 {
+        return Err(format!(
+            "demuxbyname output collision: out1 and out2 share template '{}'",
+            cfg.out1
+        ));
+    }
 
     let t0 = Instant::now();
     let names = load_names_spec(&cfg.names_spec)?;
@@ -622,12 +712,26 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
     };
 
     let has_in2 = r2.is_some();
-    let mut pool = WriterPool::new(cfg, has_in2);
+    let mut reserved_paths: HashMap<String, String> = HashMap::new();
+    let mut reserve_path = |path: &str, label: &str| -> Result<(), String> {
+        let key = normalize_path_key(path);
+        if let Some(prev) = reserved_paths.insert(key, label.to_string()) {
+            return Err(format!(
+                "demuxbyname output collision: '{path}' is used by both {prev} and {label}"
+            ));
+        }
+        Ok(())
+    };
+    if !cfg.stats_path.is_empty() {
+        reserve_path(&cfg.stats_path, "stats")?;
+    }
 
     let (mut outu1, mut outu2) = if !cfg.outu1.is_empty() {
         if cfg.outu1.contains('#') && has_in2 {
             let p1 = cfg.outu1.replace('#', "1");
             let p2 = cfg.outu1.replace('#', "2");
+            reserve_path(&p1, "outu1")?;
+            reserve_path(&p2, "outu2")?;
             check_overwrite(&p1, cfg.overwrite)?;
             check_overwrite(&p2, cfg.overwrite)?;
             (
@@ -635,9 +739,11 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
                 Some(open_output(&p2, cfg.ziplevel, false).map_err(|e| format!("{e}"))?),
             )
         } else {
+            reserve_path(&cfg.outu1, "outu1")?;
             check_overwrite(&cfg.outu1, cfg.overwrite)?;
             let w1 = open_output(&cfg.outu1, cfg.ziplevel, false).map_err(|e| format!("{e}"))?;
             let w2 = if !cfg.outu2.is_empty() {
+                reserve_path(&cfg.outu2, "outu2")?;
                 check_overwrite(&cfg.outu2, cfg.overwrite)?;
                 Some(open_output(&cfg.outu2, cfg.ziplevel, false).map_err(|e| format!("{e}"))?)
             } else {
@@ -648,6 +754,7 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
     } else {
         (None, None)
     };
+    let mut pool = WriterPool::new(cfg, has_in2, reserved_paths);
 
     let mut stats = DemuxStats::default();
     let mut rec1 = SeqRecord {
@@ -693,13 +800,13 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
                 stats.unmatched_reads += 2;
                 stats.unmatched_bases += bases;
                 if let Some(ref mut wu1) = outu1 {
-                    write_record(&mut **wu1, &rec1, cfg.fasta_wrap)
+                    write_record(wu1, &rec1, cfg.fasta_wrap)
                         .map_err(|e| format!("write error: {e}"))?;
                     if let Some(ref mut wu2) = outu2 {
-                        write_record(&mut **wu2, &rec2, cfg.fasta_wrap)
+                        write_record(wu2, &rec2, cfg.fasta_wrap)
                             .map_err(|e| format!("write error: {e}"))?;
                     } else {
-                        write_record(&mut **wu1, &rec2, cfg.fasta_wrap)
+                        write_record(wu1, &rec2, cfg.fasta_wrap)
                             .map_err(|e| format!("write error: {e}"))?;
                     }
                 }
@@ -726,7 +833,7 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
                 stats.unmatched_reads += 1;
                 stats.unmatched_bases += bases;
                 if let Some(ref mut wu1) = outu1 {
-                    write_record(&mut **wu1, &rec1, cfg.fasta_wrap)
+                    write_record(wu1, &rec1, cfg.fasta_wrap)
                         .map_err(|e| format!("write error: {e}"))?;
                 }
             }
@@ -735,10 +842,10 @@ pub fn run_demux_config(cfg: &DemuxConfig) -> Result<DemuxStats, String> {
 
     pool.flush_all()?;
     if let Some(ref mut w) = outu1 {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
     if let Some(ref mut w) = outu2 {
-        w.flush().map_err(|e| format!("flush error: {e}"))?;
+        w.finish().map_err(|e| format!("flush error: {e}"))?;
     }
 
     let mut counts: Vec<(String, u64, u64)> = matcher

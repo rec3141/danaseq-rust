@@ -858,7 +858,7 @@ pub fn run_poretrim_config(cfg: &PoreTrimConfig) -> Result<PoreTrimStats, String
         }
     }
 
-    writer.flush().map_err(|e| format!("flush error: {e}"))?;
+    writer.finish().map_err(|e| format!("flush error: {e}"))?;
 
     if let Some(ref sp) = cfg.stats_path {
         write_poretrim_stats(sp, &stats)?;
