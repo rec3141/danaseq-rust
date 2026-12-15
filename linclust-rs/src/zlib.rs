@@ -203,19 +203,57 @@ impl<R: Read> Read for GzReader<R> {
     }
 }
 
-/// Opens a file and wraps it in `GzReader` when the magic bytes match gzip (`0x1f 0x8b`).
+struct PrefixReader<R> {
+    prefix: [u8; 2],
+    pos: usize,
+    len: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let avail = self.len - self.pos;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn read_magic(reader: &mut impl Read) -> io::Result<([u8; 2], usize)> {
+    let mut magic = [0u8; 2];
+    let mut n = 0usize;
+    while n < 2 {
+        match reader.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((magic, n))
+}
+
+/// Opens a file or pipe once and wraps it in `GzReader` when the magic bytes match gzip (`0x1f 0x8b`),
+/// without losing the probe bytes.
 pub fn open_maybe_gzip(path: &Path) -> io::Result<Box<dyn Read>> {
     let mut f = File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
-    drop(f);
-    let f2 = File::open(path)?;
+    let (magic, n) = read_magic(&mut f)?;
+    let prefixed = PrefixReader {
+        prefix: magic,
+        pos: 0,
+        len: n,
+        inner: f,
+    };
     if n == 2 && magic == [0x1f, 0x8b] {
         Ok(Box::new(BufReader::with_capacity(
             IO_BUF_SIZE,
-            GzReader::new(f2)?,
+            GzReader::new(prefixed)?,
         )))
     } else {
-        Ok(Box::new(BufReader::with_capacity(IO_BUF_SIZE, f2)))
+        Ok(Box::new(BufReader::with_capacity(IO_BUF_SIZE, prefixed)))
     }
 }

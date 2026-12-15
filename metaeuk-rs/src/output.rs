@@ -4,9 +4,9 @@
 //! - `metaeuk.gff`: GFF3 `gene` -> `mRNA` -> `exon` -> `CDS` hierarchy
 //! - `metaeuk_headers.tsv`: 6-column MetaEuk headersMap TSV
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::splice::PredictedGene;
 
@@ -67,30 +67,205 @@ pub struct OutputPaths {
 }
 
 impl OutputPaths {
-    pub fn from_prefix_or_dir(out: &Path, is_dir: bool) -> io::Result<Self> {
+    /// Resolves the four MetaEuk output paths without creating directories.
+    pub fn resolve(out: &Path, is_dir: bool) -> Self {
         if is_dir || out.is_dir() || out.to_string_lossy().ends_with('/') {
-            std::fs::create_dir_all(out)?;
-            Ok(Self {
+            Self {
                 proteins: out.join("metaeuk_proteins.fas"),
                 codons: out.join("metaeuk_codon.fas"),
                 gff: out.join("metaeuk.gff"),
                 headers: out.join("metaeuk_headers.tsv"),
-            })
-        } else {
-            if let Some(parent) = out.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
             }
+        } else {
             let base = out.to_string_lossy();
-            Ok(Self {
+            Self {
                 proteins: PathBuf::from(format!("{}_proteins.fas", base)),
                 codons: PathBuf::from(format!("{}_codon.fas", base)),
                 gff: PathBuf::from(format!("{}.gff", base)),
                 headers: PathBuf::from(format!("{}_headers.tsv", base)),
-            })
+            }
         }
     }
+
+    /// Returns all four resolved output file paths.
+    pub fn as_paths(&self) -> [&Path; 4] {
+        [
+            self.proteins.as_path(),
+            self.codons.as_path(),
+            self.gff.as_path(),
+            self.headers.as_path(),
+        ]
+    }
+
+    pub fn from_prefix_or_dir(out: &Path, is_dir: bool) -> io::Result<Self> {
+        let resolved = Self::resolve(out, is_dir);
+        if is_dir || out.is_dir() || out.to_string_lossy().ends_with('/') {
+            std::fs::create_dir_all(out)?;
+        } else if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathId {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Normalized(PathBuf),
+}
+
+fn is_dev_null(path: &Path) -> bool {
+    if path == Path::new("/dev/null") {
+        return true;
+    }
+    fs::canonicalize(path)
+        .map(|p| p == Path::new("/dev/null"))
+        .unwrap_or(false)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_with_suffix(start: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = start;
+    loop {
+        if let Ok(canon) = fs::canonicalize(probe) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) if parent != probe => {
+                suffix.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn resolve_path_id(path: &Path) -> io::Result<PathId> {
+    if let Ok(meta) = fs::metadata(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(PathId::Inode(meta.dev(), meta.ino()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            if let Ok(canon) = fs::canonicalize(path) {
+                return Ok(PathId::Normalized(canon));
+            }
+        }
+    }
+
+    let mut cur = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    for _ in 0..16 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = fs::read_link(&cur) {
+                    cur = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                    };
+                    if let Ok(m) = fs::metadata(&cur) {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            return Ok(PathId::Inode(m.dev(), m.ino()));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = m;
+                            if let Ok(canon) = fs::canonicalize(&cur) {
+                                return Ok(PathId::Normalized(canon));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if let Some(resolved) = canonicalize_with_suffix(&cur) {
+        return Ok(PathId::Normalized(resolved));
+    }
+    let cleaned = normalize_lexical(&cur);
+    if let Some(resolved) = canonicalize_with_suffix(&cleaned) {
+        return Ok(PathId::Normalized(resolved));
+    }
+    Ok(PathId::Normalized(cleaned))
+}
+
+/// Rejects overlapping output paths and output paths that alias any input path.
+pub fn validate_io_paths(inputs: &[&Path], outputs: &[&Path]) -> io::Result<()> {
+    let mut out_ids: Vec<(&Path, PathId)> = Vec::with_capacity(outputs.len());
+    for &out in outputs {
+        if is_dev_null(out) {
+            continue;
+        }
+        let id = resolve_path_id(out)?;
+        for &(prev_path, ref prev_id) in &out_ids {
+            if *prev_id == id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "overlapping output paths: '{}' and '{}' resolve to the same file",
+                        prev_path.display(),
+                        out.display()
+                    ),
+                ));
+            }
+        }
+        out_ids.push((out, id));
+    }
+
+    for &inp in inputs {
+        if is_dev_null(inp) {
+            continue;
+        }
+        let in_id = resolve_path_id(inp)?;
+        for &(out_path, ref out_id) in &out_ids {
+            if *out_id == in_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output path '{}' aliases input path '{}'",
+                        out_path.display(),
+                        inp.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes all four MetaEuk-compatible output files (`proteins.fas`, `codon.fas`, `.gff`, `headers.tsv`).

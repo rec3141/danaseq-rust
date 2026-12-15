@@ -13,7 +13,7 @@ use std::time::Instant;
 use metaeuk_rs::abinitio::{predict_contig_abinitio, CodingModel};
 use metaeuk_rs::fasta::{read_fasta, FastaRecord};
 use metaeuk_rs::homology::{predict_contig_homology, resolve_overlaps, ProteinIndex};
-use metaeuk_rs::output::{write_metaeuk_outputs, OutputPaths};
+use metaeuk_rs::output::{validate_io_paths, write_metaeuk_outputs, OutputPaths};
 use metaeuk_rs::splice::{PredictConfig, PredictedGene};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,9 +77,15 @@ fn parse_args() -> Result<CliArgs, String> {
         println!("metaeuk-rs {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
+    parse_args_from(&raw)
+}
 
+fn parse_args_from(raw: &[String]) -> Result<CliArgs, String> {
     let mut idx = 0;
-    if matches!(raw[0].as_str(), "predict" | "easy-predict") {
+    if raw
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "predict" | "easy-predict"))
+    {
         idx = 1;
     }
 
@@ -168,15 +174,23 @@ fn parse_args() -> Result<CliArgs, String> {
                 idx += 2;
             }
             "--metaeuk-tcov" | "--tcov" => {
-                cfg.metaeuk_tcov = next_val(idx, arg)?
+                let v: f64 = next_val(idx, arg)?
                     .parse()
                     .map_err(|_| "invalid --metaeuk-tcov".to_string())?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--metaeuk-tcov must be a finite number in [0.0, 1.0]".to_string());
+                }
+                cfg.metaeuk_tcov = v;
                 idx += 2;
             }
             "--metaeuk-eval" | "--eval" | "-e" => {
-                cfg.metaeuk_eval = next_val(idx, arg)?
+                let v: f64 = next_val(idx, arg)?
                     .parse()
                     .map_err(|_| "invalid --metaeuk-eval".to_string())?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--metaeuk-eval must be a finite number >= 0.0".to_string());
+                }
+                cfg.metaeuk_eval = v;
                 idx += 2;
             }
             "--no-gc-ag" => {
@@ -391,6 +405,25 @@ fn main() {
         std::process::exit(2);
     }
 
+    let planned_outputs = OutputPaths::resolve(Path::new(&args.output), args.output_is_dir);
+    let mut planned_inputs: Vec<&Path> = vec![args.input.as_path()];
+    if let Some(p) = args.db.as_deref() {
+        planned_inputs.push(p);
+    }
+    if let Some(p) = args.eukscreen_tsv.as_deref() {
+        planned_inputs.push(p);
+    }
+    if let Some(p) = args.tiara_tsv.as_deref() {
+        planned_inputs.push(p);
+    }
+    if let Some(p) = args.whokaryote_tsv.as_deref() {
+        planned_inputs.push(p);
+    }
+    if let Err(e) = validate_io_paths(&planned_inputs, &planned_outputs.as_paths()) {
+        eprintln!("[ERROR] {}", e);
+        std::process::exit(1);
+    }
+
     let keep_ids = match load_contig_filter(&args) {
         Ok(k) => k,
         Err(e) => {
@@ -509,4 +542,36 @@ fn main() {
         gt_ag_pct,
         t0.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_rejects_nonfinite_numeric_options() {
+        for flag in ["--metaeuk-tcov", "--metaeuk-eval"] {
+            for bad in ["NaN", "inf", "-inf", "-0.1"] {
+                let raw = vec![
+                    "-i".to_string(),
+                    "in.fa".to_string(),
+                    flag.to_string(),
+                    bad.to_string(),
+                ];
+                assert!(
+                    parse_args_from(&raw).is_err(),
+                    "expected error for {} {}",
+                    flag,
+                    bad
+                );
+            }
+        }
+        let high_tcov = vec![
+            "-i".to_string(),
+            "in.fa".to_string(),
+            "--metaeuk-tcov".to_string(),
+            "1.5".to_string(),
+        ];
+        assert!(parse_args_from(&high_tcov).is_err());
+    }
 }

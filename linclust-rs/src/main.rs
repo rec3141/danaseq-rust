@@ -2,7 +2,9 @@
 
 use linclust_rs::align::CovMode;
 use linclust_rs::fasta::{SeqDb, SeqTypeMode};
-use linclust_rs::io::{summarize_clusters, write_cluster_outputs, write_derep_outputs};
+use linclust_rs::io::{
+    summarize_clusters, validate_io_paths, write_cluster_outputs, write_derep_outputs,
+};
 use linclust_rs::linclust::{run_linclust, ClusterMode, LinclustConfig};
 use std::collections::HashSet;
 use std::env;
@@ -209,8 +211,8 @@ fn run_cli(subcmd: &str, args: &[String]) {
                 let parsed: f64 = v
                     .parse()
                     .unwrap_or_else(|_| die(&format!("invalid --kmer-per-seq-scale '{}'", v)));
-                if parsed < 0.0 {
-                    die("--kmer-per-seq-scale must be >= 0.0");
+                if !parsed.is_finite() || parsed < 0.0 {
+                    die("--kmer-per-seq-scale must be a finite number >= 0.0");
                 }
                 cfg.kmer_per_seq_scale = Some(parsed);
             }
@@ -257,8 +259,27 @@ fn run_cli(subcmd: &str, args: &[String]) {
     }
     let out_target = output.unwrap_or_else(|| die("output path (-o) is required"));
 
-    let t0 = Instant::now();
     let path_refs: Vec<&Path> = inputs.iter().map(|p| p.as_path()).collect();
+    let planned_outputs: Vec<PathBuf> = match subcmd {
+        "cluster" => vec![
+            PathBuf::from(format!("{}_cluster.tsv", out_target)),
+            PathBuf::from(format!("{}_rep.fa", out_target)),
+            PathBuf::from(format!("{}_summary.json", out_target)),
+        ],
+        "derep-genes" => {
+            let out_dir = Path::new(&out_target);
+            vec![
+                out_dir.join("gene_catalog.fa"),
+                out_dir.join("sample_to_cluster.tsv"),
+                out_dir.join("derep_summary.json"),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    let out_refs: Vec<&Path> = planned_outputs.iter().map(|p| p.as_path()).collect();
+    validate_io_paths(&path_refs, &out_refs).unwrap_or_else(|e| die(&e.to_string()));
+
+    let t0 = Instant::now();
     let db = SeqDb::from_fasta_files(&path_refs, seq_type_mode)
         .unwrap_or_else(|e| die(&format!("failed to read input FASTA: {}", e)));
 

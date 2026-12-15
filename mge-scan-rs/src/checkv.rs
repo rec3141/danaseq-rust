@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::fasta::{
-    base_to_idx, load_circular_ids, load_proteins_faa, write_fasta_record, Contig, FastaStream,
-    ProteinRecord,
+    base_to_idx, load_circular_ids, load_proteins_faa, validate_io_paths, write_fasta_record,
+    Contig, FastaStream, ProteinRecord,
 };
 use crate::features::{detect_terminal_repeats, Topology};
 use crate::marker_db::{MarkerDb, SearchWorkspace};
@@ -532,6 +532,43 @@ fn estimate_hmm_completeness(
 
 /// Runs the `checkv` subcommand with streaming batches across `cfg.threads` worker threads.
 pub fn run_checkv(cfg: &CheckvConfig) -> Result<(), String> {
+    let mut quality_path = cfg.output.clone();
+    let mut contam_path = cfg.contamination_out.clone();
+    let mut provirus_fa_path = cfg.provirus_fasta.clone();
+    let mut viruses_fa_path: Option<PathBuf> = None;
+
+    if let Some(dir) = &cfg.out_dir {
+        if quality_path.as_os_str().is_empty() {
+            quality_path = dir.join("quality_summary.tsv");
+        }
+        if contam_path.is_none() {
+            contam_path = Some(dir.join("contamination.tsv"));
+        }
+        if provirus_fa_path.is_none() {
+            provirus_fa_path = Some(dir.join("proviruses.fna"));
+        }
+        viruses_fa_path = Some(dir.join("viruses.fna"));
+    }
+
+    let mut inputs: Vec<&Path> = vec![cfg.input.as_path(), cfg.checkv_db.as_path()];
+    if let Some(p) = cfg.faa.as_deref() {
+        inputs.push(p);
+    }
+    if let Some(p) = cfg.circular_ids.as_deref() {
+        inputs.push(p);
+    }
+    let mut outputs: Vec<&Path> = vec![quality_path.as_path()];
+    if let Some(p) = contam_path.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = provirus_fa_path.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = viruses_fa_path.as_deref() {
+        outputs.push(p);
+    }
+    validate_io_paths(&inputs, &outputs)?;
+
     let n_threads = cfg.threads.max(1);
     let t0 = std::time::Instant::now();
     let db = MarkerDb::load_or_build_checkv(&cfg.checkv_db, n_threads)?;
@@ -564,25 +601,11 @@ pub fn run_checkv(cfg: &CheckvConfig) -> Result<(), String> {
         Some(p) => Some(load_circular_ids(p)?),
         None => None,
     };
-
-    let mut quality_path = cfg.output.clone();
-    let mut contam_path = cfg.contamination_out.clone();
-    let mut provirus_fa_path = cfg.provirus_fasta.clone();
-    let mut viruses_fa_path: Option<PathBuf> = None;
+    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
 
     if let Some(dir) = &cfg.out_dir {
         fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create out-dir {}: {}", dir.display(), e))?;
-        if quality_path.as_os_str().is_empty() {
-            quality_path = dir.join("quality_summary.tsv");
-        }
-        if contam_path.is_none() {
-            contam_path = Some(dir.join("contamination.tsv"));
-        }
-        if provirus_fa_path.is_none() {
-            provirus_fa_path = Some(dir.join("proviruses.fna"));
-        }
-        viruses_fa_path = Some(dir.join("viruses.fna"));
     }
 
     if let Some(parent) = quality_path.parent() {
@@ -603,6 +626,11 @@ pub fn run_checkv(cfg: &CheckvConfig) -> Result<(), String> {
 
     let mut contam_out = match &contam_path {
         Some(p) => {
+            if let Some(par) = p.parent() {
+                if !par.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(par);
+                }
+            }
             let mut w = BufWriter::new(
                 File::create(p).map_err(|e| format!("create {}: {}", p.display(), e))?,
             );
@@ -637,7 +665,6 @@ pub fn run_checkv(cfg: &CheckvConfig) -> Result<(), String> {
         None => None,
     };
 
-    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
     let mut n_complete = 0usize;
     let mut n_high = 0usize;
     let mut n_med = 0usize;

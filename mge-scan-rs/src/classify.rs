@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::fasta::{
-    load_circular_ids, load_proteins_faa, write_fasta_record, Contig, FastaStream, ProteinRecord,
+    load_circular_ids, load_proteins_faa, validate_io_paths, write_fasta_record, Contig,
+    FastaStream, ProteinRecord,
 };
 use crate::features::{
     calc_karlin_rho, classify_gene_hallmark, extract_contig_features, karlin_delta, ContigFeatures,
@@ -831,6 +832,48 @@ pub fn detect_proviruses(
 
 /// Runs the full `classify` subcommand with streaming batches across `cfg.threads` worker threads.
 pub fn run_classify(cfg: &ClassifyConfig) -> Result<(), String> {
+    let mut provirus_tsv_path = cfg.provirus_out.clone();
+    let mut provirus_fa_path = cfg.provirus_fasta.clone();
+    let mut out_dir_paths: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = &cfg.out_dir {
+        out_dir_paths.push(dir.join("virus_summary.tsv"));
+        out_dir_paths.push(dir.join("plasmid_summary.tsv"));
+        out_dir_paths.push(dir.join("virus.fna"));
+        out_dir_paths.push(dir.join("plasmid.fna"));
+        if provirus_tsv_path.is_none() {
+            provirus_tsv_path = Some(dir.join("provirus.tsv"));
+        }
+        if provirus_fa_path.is_none() {
+            provirus_fa_path = Some(dir.join("provirus.fna"));
+        }
+    }
+
+    let mut inputs: Vec<&Path> = vec![cfg.input.as_path()];
+    if !cfg.seq_only {
+        if let Some(p) = cfg.marker_db.as_deref() {
+            inputs.push(p);
+        }
+    }
+    for opt in [&cfg.faa, &cfg.gff, &cfg.tsv, &cfg.depths, &cfg.circular_ids] {
+        if let Some(p) = opt.as_deref() {
+            inputs.push(p);
+        }
+    }
+    let mut outputs: Vec<&Path> = vec![cfg.output.as_path()];
+    if let Some(p) = cfg.markers_out.as_deref() {
+        outputs.push(p);
+    }
+    for p in &out_dir_paths {
+        outputs.push(p.as_path());
+    }
+    if let Some(p) = provirus_tsv_path.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = provirus_fa_path.as_deref() {
+        outputs.push(p);
+    }
+    validate_io_paths(&inputs, &outputs)?;
+
     let n_threads = cfg.threads.max(1);
     let marker_db = if cfg.seq_only {
         None
@@ -861,6 +904,7 @@ pub fn run_classify(cfg: &ClassifyConfig) -> Result<(), String> {
         Some(p) => Some(load_circular_ids(p)?),
         None => None,
     };
+    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
 
     if let Some(parent) = cfg.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -904,8 +948,6 @@ pub fn run_classify(cfg: &ClassifyConfig) -> Result<(), String> {
     let mut plasmid_sum_out: Option<BufWriter<File>> = None;
     let mut virus_fa_out: Option<BufWriter<File>> = None;
     let mut plasmid_fa_out: Option<BufWriter<File>> = None;
-    let mut provirus_tsv_path = cfg.provirus_out.clone();
-    let mut provirus_fa_path = cfg.provirus_fasta.clone();
 
     if let Some(dir) = &cfg.out_dir {
         fs::create_dir_all(dir)
@@ -939,13 +981,6 @@ pub fn run_classify(cfg: &ClassifyConfig) -> Result<(), String> {
             File::create(dir.join("plasmid.fna"))
                 .map_err(|e| format!("create plasmid.fna: {}", e))?,
         ));
-
-        if provirus_tsv_path.is_none() {
-            provirus_tsv_path = Some(dir.join("provirus.tsv"));
-        }
-        if provirus_fa_path.is_none() {
-            provirus_fa_path = Some(dir.join("provirus.fna"));
-        }
     }
 
     let mut provirus_out = match &provirus_tsv_path {
@@ -982,7 +1017,6 @@ pub fn run_classify(cfg: &ClassifyConfig) -> Result<(), String> {
         None => None,
     };
 
-    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
     let mut n_chrom = 0usize;
     let mut n_plasmid = 0usize;
     let mut n_virus = 0usize;

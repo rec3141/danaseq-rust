@@ -11,7 +11,7 @@ use crate::align::{banded_gotoh_align, ProteinIndex, SearchWorkspace};
 use crate::blosum::encode_aa;
 use crate::io::{
     infer_contig_id, load_bakta_tsv, load_bins_tsv, load_gff3, load_hmmer_domtblout,
-    load_substrate_map, read_fasta, FastaRecord, GeneMeta,
+    load_substrate_map, read_fasta, validate_io_paths, FastaRecord, GeneMeta,
 };
 use crate::zlib::open_maybe_gz;
 
@@ -201,6 +201,53 @@ pub fn cazy_base_family(token: &str) -> String {
 
 /// Runs the dbCAN-compatible CAZyme annotation pipeline.
 pub fn run_cazy(cfg: &CazyConfig) -> io::Result<(Vec<CazyOverviewRow>, CazySummary)> {
+    if !cfg.ident_min.is_finite()
+        || !cfg.coverage_min.is_finite()
+        || !(0.0..=1.0).contains(&cfg.ident_min)
+        || !(0.0..=1.0).contains(&cfg.coverage_min)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CAZy identity/coverage thresholds must be finite values in [0.0, 1.0]",
+        ));
+    }
+    if !cfg.max_evalue.is_finite()
+        || cfg.max_evalue < 0.0
+        || !cfg.diamond_evalue.is_finite()
+        || cfg.diamond_evalue < 0.0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CAZy E-value thresholds must be finite and >= 0.0",
+        ));
+    }
+    let mut inputs: Vec<&Path> = Vec::new();
+    for opt in [
+        &cfg.protein_fasta,
+        &cfg.gff3,
+        &cfg.bakta_tsv,
+        &cfg.cazy_db,
+        &cfg.hmmer_domtblout,
+        &cfg.dbcan_sub_domtblout,
+        &cfg.diamond_tsv,
+        &cfg.substrate_map,
+        &cfg.bins_tsv,
+    ] {
+        if let Some(p) = opt.as_deref() {
+            inputs.push(p);
+        }
+    }
+    let mut outputs: Vec<&Path> = Vec::new();
+    if let Some(p) = cfg.output.as_deref() {
+        if p.as_os_str() != "-" {
+            outputs.push(p);
+        }
+    }
+    if let Some(p) = cfg.mag_summary.as_deref() {
+        outputs.push(p);
+    }
+    validate_io_paths(&inputs, &outputs)?;
+
     let mut meta_map: HashMap<String, GeneMeta> = HashMap::new();
     if let Some(ref gff_path) = cfg.gff3 {
         load_gff3(gff_path, &mut meta_map)?;

@@ -2,8 +2,9 @@
 //! contig-to-MAG bins TSV, HMMER3 `domtblout`, and dbCAN substrate mapping TSV.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, BufRead};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::zlib::open_maybe_gz;
 
@@ -309,16 +310,192 @@ pub fn load_bins_tsv(path: &Path) -> io::Result<HashMap<String, String>> {
     Ok(map)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathId {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Normalized(PathBuf),
+}
+
+fn is_dev_null(path: &Path) -> bool {
+    if path == Path::new("/dev/null") {
+        return true;
+    }
+    fs::canonicalize(path)
+        .map(|p| p == Path::new("/dev/null"))
+        .unwrap_or(false)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_with_suffix(start: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = start;
+    loop {
+        if let Ok(canon) = fs::canonicalize(probe) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) if parent != probe => {
+                suffix.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn resolve_path_id(path: &Path) -> io::Result<PathId> {
+    if let Ok(meta) = fs::metadata(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(PathId::Inode(meta.dev(), meta.ino()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            if let Ok(canon) = fs::canonicalize(path) {
+                return Ok(PathId::Normalized(canon));
+            }
+        }
+    }
+
+    let mut cur = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    // Follow dangling symlink chains so a broken link and its target resolve to one identity.
+    for _ in 0..16 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = fs::read_link(&cur) {
+                    cur = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                    };
+                    if let Ok(m) = fs::metadata(&cur) {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            return Ok(PathId::Inode(m.dev(), m.ino()));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = m;
+                            if let Ok(canon) = fs::canonicalize(&cur) {
+                                return Ok(PathId::Normalized(canon));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if let Some(resolved) = canonicalize_with_suffix(&cur) {
+        return Ok(PathId::Normalized(resolved));
+    }
+    let cleaned = normalize_lexical(&cur);
+    if let Some(resolved) = canonicalize_with_suffix(&cleaned) {
+        return Ok(PathId::Normalized(resolved));
+    }
+    Ok(PathId::Normalized(cleaned))
+}
+
+/// Rejects overlapping output paths and output paths that alias any input path.
+pub fn validate_io_paths(inputs: &[&Path], outputs: &[&Path]) -> io::Result<()> {
+    let mut out_ids: Vec<(&Path, PathId)> = Vec::with_capacity(outputs.len());
+    for &out in outputs {
+        if is_dev_null(out) {
+            continue;
+        }
+        let id = resolve_path_id(out)?;
+        for &(prev_path, ref prev_id) in &out_ids {
+            if *prev_id == id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "overlapping output paths: '{}' and '{}' resolve to the same file",
+                        prev_path.display(),
+                        out.display()
+                    ),
+                ));
+            }
+        }
+        out_ids.push((out, id));
+    }
+
+    for &inp in inputs {
+        if is_dev_null(inp) {
+            continue;
+        }
+        let in_id = resolve_path_id(inp)?;
+        for &(out_path, ref out_id) in &out_ids {
+            if *out_id == in_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output path '{}' aliases input path '{}'",
+                        out_path.display(),
+                        inp.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct DomtblCandidate {
+    col0: String,
+    col3: String,
+    tlen: u32,
+    qlen: u32,
+    evalue: f64,
+    score: f64,
+    hmm_from: u32,
+    hmm_to: u32,
+    ali_from: u32,
+    ali_to: u32,
+}
+
 /// Parses a HMMER3 `--domtblout` file (plain or `.gz`), supporting both `hmmscan`
 /// (target=HMM, query=sequence) and `hmmsearch` (target=sequence, query=HMM) layouts.
+/// Validates row shape and threshold eligibility while streaming so invalid or
+/// filtered rows are discarded immediately instead of being retained in memory.
 pub fn load_hmmer_domtblout(
     path: &Path,
     max_evalue: f64,
     min_cov: f64,
 ) -> io::Result<Vec<HmmerHit>> {
     let mut reader = open_maybe_gz(path)?;
-    let mut data_lines: Vec<String> = Vec::new();
+    let mut candidates: Vec<DomtblCandidate> = Vec::new();
     let mut detected_hmmsearch: Option<bool> = None;
+    let mut search_votes = 0i32;
+    let mut scan_votes = 0i32;
     let mut line = String::new();
 
     while reader.read_line(&mut line)? > 0 {
@@ -339,92 +516,137 @@ pub fn load_hmmer_domtblout(
             line.clear();
             continue;
         }
-        data_lines.push(trimmed.to_string());
-        line.clear();
-    }
 
-    // When no `# Program:` footer is present, infer hmmsearch vs hmmscan from coordinates and profile names.
-    let is_hmmsearch = detected_hmmsearch.unwrap_or_else(|| {
-        let mut search_votes = 0i32;
-        let mut scan_votes = 0i32;
-        for row in &data_lines {
-            let cols: Vec<&str> = row.split_whitespace().collect();
-            if cols.len() < 19 {
-                continue;
-            }
-            let tlen = cols[2].parse::<u32>().unwrap_or(0);
-            let qlen = cols[5].parse::<u32>().unwrap_or(0);
-            let hmm_to = cols[16].parse::<u32>().unwrap_or(0);
-            let ali_to = cols[18].parse::<u32>().unwrap_or(0);
-            if tlen > 0 && qlen > 0 {
-                if hmm_to > tlen && hmm_to <= qlen {
-                    search_votes += 4;
-                } else if hmm_to > qlen && hmm_to <= tlen {
-                    scan_votes += 4;
+        let mut iter = trimmed.split_whitespace();
+        let mut cols = [""; 19];
+        let mut filled = 0usize;
+        while filled < 19 {
+            match iter.next() {
+                Some(tok) => {
+                    cols[filled] = tok;
+                    filled += 1;
                 }
-                if ali_to > qlen && ali_to <= tlen {
-                    search_votes += 4;
-                } else if ali_to > tlen && ali_to <= qlen {
-                    scan_votes += 4;
-                }
-            }
-            let c0_hmm = looks_like_hmm_profile(cols[0], cols[1]);
-            let c3_hmm = looks_like_hmm_profile(cols[3], cols[4]);
-            if c3_hmm && !c0_hmm {
-                search_votes += 2;
-            } else if c0_hmm && !c3_hmm {
-                scan_votes += 2;
+                None => break,
             }
         }
-        search_votes > scan_votes
-    });
-
-    let mut hits = Vec::new();
-    for row in &data_lines {
-        let cols: Vec<&str> = row.split_whitespace().collect();
-        if cols.len() < 19 {
+        if filled < 19 {
+            line.clear();
             continue;
         }
-        // Standard HMMER3 domtblout columns:
-        // hmmscan:   0=HMM, 2=hmm_len, 3=sequence, 5=seq_len
-        // hmmsearch: 0=sequence, 2=seq_len, 3=HMM, 5=hmm_len
-        // Both: 6=full E-value, 12=i-Evalue, 13=dom score, 15=hmm_from, 16=hmm_to, 17=ali_from, 18=ali_to
-        let (target_name, hmm_len, query_id) = if is_hmmsearch {
-            (
-                cols[3].trim_end_matches(".hmm").to_string(),
-                cols[5].parse::<u32>().unwrap_or(1).max(1),
-                cols[0].to_string(),
-            )
-        } else {
-            (
-                cols[0].trim_end_matches(".hmm").to_string(),
-                cols[2].parse::<u32>().unwrap_or(1).max(1),
-                cols[3].to_string(),
-            )
+
+        let (Ok(tlen), Ok(qlen), Ok(hmm_from), Ok(hmm_to), Ok(ali_from), Ok(ali_to)) = (
+            cols[2].parse::<u32>(),
+            cols[5].parse::<u32>(),
+            cols[15].parse::<u32>(),
+            cols[16].parse::<u32>(),
+            cols[17].parse::<u32>(),
+            cols[18].parse::<u32>(),
+        ) else {
+            line.clear();
+            continue;
         };
-        let evalue = cols[12]
+
+        let evalue = match cols[12]
             .parse::<f64>()
             .or_else(|_| cols[6].parse::<f64>())
-            .unwrap_or(1.0);
-        let score = cols[13].parse::<f64>().unwrap_or(0.0);
-        let hmm_from = cols[15].parse::<u32>().unwrap_or(1);
-        let hmm_to = cols[16].parse::<u32>().unwrap_or(hmm_len);
-        let ali_from = cols[17].parse::<u32>().unwrap_or(1);
-        let ali_to = cols[18].parse::<u32>().unwrap_or(1);
-        let coverage = if hmm_to >= hmm_from {
-            (hmm_to - hmm_from + 1) as f64 / hmm_len as f64
+        {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                line.clear();
+                continue;
+            }
+        };
+        let score = match cols[13].parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                line.clear();
+                continue;
+            }
+        };
+
+        if tlen > 0 && qlen > 0 {
+            if hmm_to > tlen && hmm_to <= qlen {
+                search_votes += 4;
+            } else if hmm_to > qlen && hmm_to <= tlen {
+                scan_votes += 4;
+            }
+            if ali_to > qlen && ali_to <= tlen {
+                search_votes += 4;
+            } else if ali_to > tlen && ali_to <= qlen {
+                scan_votes += 4;
+            }
+        }
+        let c0_hmm = looks_like_hmm_profile(cols[0], cols[1]);
+        let c3_hmm = looks_like_hmm_profile(cols[3], cols[4]);
+        if c3_hmm && !c0_hmm {
+            search_votes += 2;
+        } else if c0_hmm && !c3_hmm {
+            scan_votes += 2;
+        }
+
+        let cov_scan = if hmm_to >= hmm_from {
+            (hmm_to - hmm_from + 1) as f64 / tlen.max(1) as f64
+        } else {
+            0.0
+        };
+        let cov_search = if hmm_to >= hmm_from {
+            (hmm_to - hmm_from + 1) as f64 / qlen.max(1) as f64
         } else {
             0.0
         };
 
-        if evalue <= max_evalue && coverage >= min_cov {
+        if evalue <= max_evalue && (cov_scan >= min_cov || cov_search >= min_cov) {
+            candidates.push(DomtblCandidate {
+                col0: cols[0].to_string(),
+                col3: cols[3].to_string(),
+                tlen,
+                qlen,
+                evalue,
+                score,
+                hmm_from,
+                hmm_to,
+                ali_from,
+                ali_to,
+            });
+        }
+        line.clear();
+    }
+
+    // When no `# Program:` footer is present, infer hmmsearch vs hmmscan from accumulated votes.
+    let is_hmmsearch = detected_hmmsearch.unwrap_or(search_votes > scan_votes);
+
+    let mut hits = Vec::with_capacity(candidates.len());
+    for row in candidates {
+        // Standard HMMER3 domtblout columns:
+        // hmmscan:   0=HMM, 2=hmm_len, 3=sequence, 5=seq_len
+        // hmmsearch: 0=sequence, 2=seq_len, 3=HMM, 5=hmm_len
+        let (target_name, hmm_len, query_id) = if is_hmmsearch {
+            (
+                row.col3.trim_end_matches(".hmm").to_string(),
+                row.qlen.max(1),
+                row.col0,
+            )
+        } else {
+            (
+                row.col0.trim_end_matches(".hmm").to_string(),
+                row.tlen.max(1),
+                row.col3,
+            )
+        };
+        let coverage = if row.hmm_to >= row.hmm_from {
+            (row.hmm_to - row.hmm_from + 1) as f64 / hmm_len as f64
+        } else {
+            0.0
+        };
+
+        if row.evalue <= max_evalue && coverage >= min_cov {
             hits.push(HmmerHit {
                 query_id,
                 target_name,
-                evalue,
-                score,
-                ali_from,
-                ali_to,
+                evalue: row.evalue,
+                score: row.score,
+                ali_from: row.ali_from,
+                ali_to: row.ali_to,
                 hmm_len,
                 coverage,
             });

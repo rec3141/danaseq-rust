@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::fasta::{base_to_idx, comp_base, revcomp, Contig, FastaStream};
+use crate::fasta::{base_to_idx, comp_base, revcomp, validate_io_paths, Contig, FastaStream};
 use crate::features::{classify_gene_hallmark, is_complex_repeat, GeneHallmarkClass};
 use crate::gff::{load_annotations, GeneRecord};
 
@@ -573,7 +573,24 @@ pub fn detect_integrons_on_contig(
 
 /// Runs the `integrons` subcommand and writes IntegronFinder-compatible `integrons.tsv` and `summary.tsv`.
 pub fn run_integrons(cfg: &IntegronConfig) -> Result<(), String> {
+    let mut inputs: Vec<&Path> = vec![cfg.input.as_path()];
+    if let Some(p) = cfg.gff.as_deref() {
+        inputs.push(p);
+    }
+    if let Some(p) = cfg.tsv.as_deref() {
+        inputs.push(p);
+    }
+    let mut outputs: Vec<&Path> = vec![cfg.output.as_path()];
+    if let Some(p) = cfg.summary_out.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = cfg.attc_out.as_deref() {
+        outputs.push(p);
+    }
+    validate_io_paths(&inputs, &outputs)?;
+
     let annotations = load_annotations(cfg.gff.as_deref(), cfg.tsv.as_deref())?;
+    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
 
     if let Some(parent) = cfg.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -631,7 +648,6 @@ pub fn run_integrons(cfg: &IntegronConfig) -> Result<(), String> {
         None => None,
     };
 
-    let mut stream = FastaStream::open(&cfg.input, cfg.min_len)?;
     let n_threads = cfg.threads.max(1);
     let ann_ref = annotations.as_ref();
 

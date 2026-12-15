@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::fasta::{base_to_idx, Contig, FastaStream};
+use crate::fasta::{base_to_idx, validate_io_paths, Contig, FastaStream};
 use crate::features::{is_mobility_gene, karlin_delta, rho_from_counts};
 use crate::gff::{load_annotations, GeneRecord};
 
@@ -350,7 +350,17 @@ fn revcomp_kmer16(mut k: u32) -> u32 {
 
 /// Runs the `islands` subcommand across the input assembly.
 pub fn run_islands(cfg: &IslandConfig) -> Result<(), String> {
+    let mut inputs: Vec<&Path> = vec![cfg.input.as_path()];
+    if let Some(p) = cfg.gff.as_deref() {
+        inputs.push(p);
+    }
+    if let Some(p) = cfg.tsv.as_deref() {
+        inputs.push(p);
+    }
+    validate_io_paths(&inputs, &[cfg.output.as_path()])?;
+
     let annotations = load_annotations(cfg.gff.as_deref(), cfg.tsv.as_deref())?;
+    let mut stream = FastaStream::open(&cfg.input, cfg.min_contig_len)?;
 
     if let Some(parent) = cfg.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -378,7 +388,6 @@ pub fn run_islands(cfg: &IslandConfig) -> Result<(), String> {
         IslandFormat::Bed => {}
     }
 
-    let mut stream = FastaStream::open(&cfg.input, cfg.min_contig_len)?;
     let n_threads = cfg.threads.max(1);
     let ann_ref = annotations.as_ref();
     let mut gi_counter = 0usize;

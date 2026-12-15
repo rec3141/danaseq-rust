@@ -105,33 +105,19 @@ fn cmd_amr(args: &[String]) -> Result<(), String> {
             }
             "--ident_min" | "--ident-min" => {
                 i += 1;
-                let mut v: f64 = need_arg(args, i, "--ident_min")?
-                    .parse()
-                    .map_err(|_| "invalid --ident_min float".to_string())?;
-                if v > 1.0 {
-                    v /= 100.0;
-                }
-                cfg.ident_min = v;
+                cfg.ident_min = parse_fraction(need_arg(args, i, "--ident_min")?, "--ident_min")?;
             }
             "--coverage_min" | "--coverage-min" => {
                 i += 1;
-                let mut v: f64 = need_arg(args, i, "--coverage_min")?
-                    .parse()
-                    .map_err(|_| "invalid --coverage_min float".to_string())?;
-                if v > 1.0 {
-                    v /= 100.0;
-                }
-                cfg.coverage_min = v;
+                cfg.coverage_min =
+                    parse_fraction(need_arg(args, i, "--coverage_min")?, "--coverage_min")?;
             }
             "--point-ident-min" => {
                 i += 1;
-                let mut v: f64 = need_arg(args, i, "--point-ident-min")?
-                    .parse()
-                    .map_err(|_| "invalid --point-ident-min float".to_string())?;
-                if v > 1.0 {
-                    v /= 100.0;
-                }
-                cfg.point_ident_min = v;
+                cfg.point_ident_min = parse_fraction(
+                    need_arg(args, i, "--point-ident-min")?,
+                    "--point-ident-min",
+                )?;
             }
             "-t" | "--threads" => {
                 i += 1;
@@ -241,35 +227,23 @@ fn cmd_cazy(args: &[String]) -> Result<(), String> {
             }
             "--ident_min" | "--ident-min" => {
                 i += 1;
-                let mut v: f64 = need_arg(args, i, "--ident-min")?
-                    .parse()
-                    .map_err(|_| "invalid --ident-min float".to_string())?;
-                if v > 1.0 {
-                    v /= 100.0;
-                }
-                cfg.ident_min = v;
+                cfg.ident_min = parse_fraction(need_arg(args, i, "--ident-min")?, "--ident-min")?;
             }
             "--coverage_min" | "--coverage-min" => {
                 i += 1;
-                let mut v: f64 = need_arg(args, i, "--coverage-min")?
-                    .parse()
-                    .map_err(|_| "invalid --coverage-min float".to_string())?;
-                if v > 1.0 {
-                    v /= 100.0;
-                }
-                cfg.coverage_min = v;
+                cfg.coverage_min =
+                    parse_fraction(need_arg(args, i, "--coverage-min")?, "--coverage-min")?;
             }
             "--evalue" => {
                 i += 1;
-                cfg.max_evalue = need_arg(args, i, "--evalue")?
-                    .parse()
-                    .map_err(|_| "invalid --evalue float".to_string())?;
+                cfg.max_evalue = parse_nonneg_finite(need_arg(args, i, "--evalue")?, "--evalue")?;
             }
             "--diamond-evalue" => {
                 i += 1;
-                cfg.diamond_evalue = need_arg(args, i, "--diamond-evalue")?
-                    .parse()
-                    .map_err(|_| "invalid --diamond-evalue float".to_string())?;
+                cfg.diamond_evalue = parse_nonneg_finite(
+                    need_arg(args, i, "--diamond-evalue")?,
+                    "--diamond-evalue",
+                )?;
             }
             "--min-tools" => {
                 i += 1;
@@ -319,6 +293,32 @@ fn need_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, S
     args.get(idx)
         .map(|s| s.as_str())
         .ok_or_else(|| format!("missing value for {}", flag))
+}
+
+fn parse_nonneg_finite(raw: &str, flag: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {} float", flag))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("{} must be a finite number >= 0.0", flag));
+    }
+    Ok(v)
+}
+
+fn parse_fraction(raw: &str, flag: &str) -> Result<f64, String> {
+    let mut v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {} float", flag))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("{} must be a finite value in [0, 1] or [0, 100]", flag));
+    }
+    if v > 1.0 {
+        v /= 100.0;
+    }
+    if v > 1.0 {
+        return Err(format!("{} must be in [0, 1] or [0, 100]", flag));
+    }
+    Ok(v)
 }
 
 fn print_help() {
@@ -373,4 +373,59 @@ fn print_cazy_help() {
       --min-tools <N>            Minimum agreeing evidence tracks [default: 1]\n\
   -t, --threads <N>              Worker threads [default: 2]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_cli_rejects_nonfinite_numeric_options_before_writing() {
+        let dir = std::env::temp_dir().join(format!("amr_scan_cli_nan_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty");
+        fs::write(&empty, b"").unwrap();
+        let out = dir.join("should_not_exist.tsv");
+
+        for bad in ["NaN", "inf", "-inf", "-1e-5"] {
+            let args = vec![
+                "--hmmer".to_string(),
+                empty.to_string_lossy().into_owned(),
+                "--diamond-evalue".to_string(),
+                bad.to_string(),
+                "-o".to_string(),
+                out.to_string_lossy().into_owned(),
+            ];
+            assert!(cmd_cazy(&args).is_err(), "expected error for --diamond-evalue {}", bad);
+            assert!(!out.exists());
+
+            let args_ev = vec![
+                "--hmmer".to_string(),
+                empty.to_string_lossy().into_owned(),
+                "--evalue".to_string(),
+                bad.to_string(),
+                "-o".to_string(),
+                out.to_string_lossy().into_owned(),
+            ];
+            assert!(cmd_cazy(&args_ev).is_err(), "expected error for --evalue {}", bad);
+            assert!(!out.exists());
+        }
+
+        for bad in ["NaN", "inf", "-inf", "-0.1", "150"] {
+            let args_amr = vec![
+                "-p".to_string(),
+                empty.to_string_lossy().into_owned(),
+                "--ident_min".to_string(),
+                bad.to_string(),
+                "-o".to_string(),
+                out.to_string_lossy().into_owned(),
+            ];
+            assert!(cmd_amr(&args_amr).is_err(), "expected error for --ident_min {}", bad);
+            assert!(!out.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

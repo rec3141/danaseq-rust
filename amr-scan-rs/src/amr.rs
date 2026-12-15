@@ -13,7 +13,8 @@ use crate::builtin_amr::{
     RRNA_23S_ACCESSION, RRNA_23S_POS2058_OFFSET, RRNA_23S_WINDOW,
 };
 use crate::io::{
-    infer_contig_id, load_bakta_tsv, load_bins_tsv, load_gff3, read_fasta, FastaRecord, GeneMeta,
+    infer_contig_id, load_bakta_tsv, load_bins_tsv, load_gff3, read_fasta, validate_io_paths,
+    FastaRecord, GeneMeta,
 };
 use crate::zlib::open_maybe_gz;
 
@@ -338,6 +339,43 @@ pub fn build_amr_database(
 
 /// Scans proteins and optional nucleotide contigs, returning sorted AMRFinderPlus hits and summary.
 pub fn run_amr(cfg: &AmrConfig) -> io::Result<(Vec<AmrHit>, AmrSummary)> {
+    if !cfg.ident_min.is_finite()
+        || !cfg.coverage_min.is_finite()
+        || !cfg.point_ident_min.is_finite()
+        || !(0.0..=1.0).contains(&cfg.ident_min)
+        || !(0.0..=1.0).contains(&cfg.coverage_min)
+        || !(0.0..=1.0).contains(&cfg.point_ident_min)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AMR identity/coverage thresholds must be finite values in [0.0, 1.0]",
+        ));
+    }
+    let mut inputs: Vec<&Path> = Vec::new();
+    for opt in [
+        &cfg.protein_fasta,
+        &cfg.nucleotide_fasta,
+        &cfg.gff3,
+        &cfg.bakta_tsv,
+        &cfg.db_fasta,
+        &cfg.mutations_tsv,
+        &cfg.bins_tsv,
+    ] {
+        if let Some(p) = opt.as_deref() {
+            inputs.push(p);
+        }
+    }
+    let mut outputs: Vec<&Path> = Vec::new();
+    if let Some(p) = cfg.output.as_deref() {
+        if p.as_os_str() != "-" {
+            outputs.push(p);
+        }
+    }
+    if let Some(p) = cfg.mag_summary.as_deref() {
+        outputs.push(p);
+    }
+    validate_io_paths(&inputs, &outputs)?;
+
     let mut meta_map: HashMap<String, GeneMeta> = HashMap::new();
     if let Some(ref gff_path) = cfg.gff3 {
         load_gff3(gff_path, &mut meta_map)?;

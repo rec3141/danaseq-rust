@@ -20,11 +20,12 @@ mod marker_db;
 mod orf;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use checkv::{run_checkv, CheckvConfig};
 use classify::{run_classify, ClassifyConfig};
+use fasta::validate_io_paths;
 use integrons::{run_integrons, IntegronConfig};
 use islands::{run_islands, IslandConfig, IslandFormat};
 use marker_db::MarkerDb;
@@ -163,6 +164,22 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {}", flag))
 }
 
+fn parse_finite_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let v: f64 = raw.parse().map_err(|_| format!("invalid {}", flag))?;
+    if !v.is_finite() {
+        return Err(format!("{} must be a finite number", flag));
+    }
+    Ok(v)
+}
+
+fn parse_nonneg_finite_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let v = parse_finite_f64(raw, flag)?;
+    if v < 0.0 {
+        return Err(format!("{} must be >= 0.0", flag));
+    }
+    Ok(v)
+}
+
 fn run_build_db(args: &[String]) -> Result<(), String> {
     let mut genomad_db: Option<PathBuf> = None;
     let mut checkv_db: Option<PathBuf> = None;
@@ -202,6 +219,14 @@ fn run_build_db(args: &[String]) -> Result<(), String> {
     }
 
     let out_path = output.ok_or("build-db requires -o/--output <PATH>")?;
+    let mut db_inputs: Vec<&Path> = Vec::new();
+    for opt in [&genomad_db, &checkv_db, &hmm_path, &faa_path, &meta_path] {
+        if let Some(p) = opt.as_deref() {
+            db_inputs.push(p);
+        }
+    }
+    validate_io_paths(&db_inputs, &[out_path.as_path()])?;
+
     let t0 = std::time::Instant::now();
     let db = if let Some(dir) = genomad_db {
         MarkerDb::build_from_genomad_dir(&dir, mini, threads.max(1))?
@@ -295,14 +320,14 @@ fn parse_classify(args: &[String]) -> Result<ClassifyConfig, String> {
                     .map_err(|_| "invalid --min-provirus-len")?
             }
             "--min-bitscore" => {
-                min_bitscore = next_arg(args, &mut i, "--min-bitscore")?
-                    .parse()
-                    .map_err(|_| "invalid --min-bitscore")?
+                min_bitscore =
+                    parse_finite_f64(&next_arg(args, &mut i, "--min-bitscore")?, "--min-bitscore")?;
             }
             "--max-evalue" => {
-                max_evalue = next_arg(args, &mut i, "--max-evalue")?
-                    .parse()
-                    .map_err(|_| "invalid --max-evalue")?
+                max_evalue = parse_nonneg_finite_f64(
+                    &next_arg(args, &mut i, "--max-evalue")?,
+                    "--max-evalue",
+                )?;
             }
             "-t" | "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -382,14 +407,14 @@ fn parse_checkv(args: &[String]) -> Result<CheckvConfig, String> {
                     .map_err(|_| "invalid --min-len")?
             }
             "--min-bitscore" => {
-                min_bitscore = next_arg(args, &mut i, "--min-bitscore")?
-                    .parse()
-                    .map_err(|_| "invalid --min-bitscore")?
+                min_bitscore =
+                    parse_finite_f64(&next_arg(args, &mut i, "--min-bitscore")?, "--min-bitscore")?;
             }
             "--max-evalue" => {
-                max_evalue = next_arg(args, &mut i, "--max-evalue")?
-                    .parse()
-                    .map_err(|_| "invalid --max-evalue")?
+                max_evalue = parse_nonneg_finite_f64(
+                    &next_arg(args, &mut i, "--max-evalue")?,
+                    "--max-evalue",
+                )?;
             }
             "-t" | "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -479,14 +504,11 @@ fn parse_islands(args: &[String]) -> Result<IslandConfig, String> {
                     .map_err(|_| "invalid --min-contig")?
             }
             "--z-thresh" => {
-                z_thresh = next_arg(args, &mut i, "--z-thresh")?
-                    .parse()
-                    .map_err(|_| "invalid --z-thresh")?
+                z_thresh = parse_finite_f64(&next_arg(args, &mut i, "--z-thresh")?, "--z-thresh")?;
             }
             "--min-delta" => {
-                min_delta = next_arg(args, &mut i, "--min-delta")?
-                    .parse()
-                    .map_err(|_| "invalid --min-delta")?
+                min_delta =
+                    parse_nonneg_finite_f64(&next_arg(args, &mut i, "--min-delta")?, "--min-delta")?;
             }
             "--no-require-mobility" => require_mobility = false,
             "-t" | "--threads" => {
@@ -555,9 +577,8 @@ fn parse_integrons(args: &[String]) -> Result<IntegronConfig, String> {
                     .map_err(|_| "invalid --calin-threshold")?
             }
             "--evalue" => {
-                max_evalue = next_arg(args, &mut i, "--evalue")?
-                    .parse()
-                    .map_err(|_| "invalid --evalue")?
+                max_evalue =
+                    parse_nonneg_finite_f64(&next_arg(args, &mut i, "--evalue")?, "--evalue")?;
             }
             "--min-len" => {
                 min_len = next_arg(args, &mut i, "--min-len")?
@@ -1956,5 +1977,191 @@ mod tests {
         );
         assert!(res_faa.warnings.contains("missing --faa protein coordinates"));
         assert!(!res_faa.provirus);
+    }
+
+    #[test]
+    fn test_missing_input_preserves_output_and_rejects_aliases_and_overlaps() {
+        use super::{
+            run_classify, run_integrons, run_islands, ClassifyConfig, IntegronConfig, IslandConfig,
+            IslandFormat,
+        };
+        let dir = std::env::temp_dir().join(format!("mge_scan_safety_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let prior = dir.join("prior.tsv");
+        fs::write(&prior, "prior_sentinel_content\n").unwrap();
+        let absent = dir.join("does_not_exist.fa");
+
+        // Missing input must preserve existing output across islands, integrons, and classify.
+        let isl_cfg = IslandConfig {
+            input: absent.clone(),
+            output: prior.clone(),
+            gff: None,
+            tsv: None,
+            format: IslandFormat::Tsv,
+            window: 8000,
+            step: 1000,
+            min_island_len: 8000,
+            min_contig_len: 16000,
+            z_thresh: 1.5,
+            min_delta: 35.0,
+            require_mobility: true,
+            threads: 1,
+        };
+        assert!(run_islands(&isl_cfg).is_err());
+        assert_eq!(fs::read_to_string(&prior).unwrap(), "prior_sentinel_content\n");
+
+        let int_cfg = IntegronConfig {
+            input: absent.clone(),
+            output: prior.clone(),
+            summary_out: None,
+            attc_out: None,
+            gff: None,
+            tsv: None,
+            max_dist: 4000,
+            calin_threshold: 2,
+            max_evalue: 1e-2,
+            min_len: 200,
+            threads: 1,
+        };
+        assert!(run_integrons(&int_cfg).is_err());
+        assert_eq!(fs::read_to_string(&prior).unwrap(), "prior_sentinel_content\n");
+
+        let cls_cfg = ClassifyConfig {
+            input: absent.clone(),
+            output: prior.clone(),
+            marker_db: None,
+            mini_db: false,
+            seq_only: true,
+            faa: None,
+            gff: None,
+            tsv: None,
+            depths: None,
+            circular_ids: None,
+            markers_out: None,
+            provirus_out: None,
+            provirus_fasta: None,
+            out_dir: None,
+            min_len: 1000,
+            min_provirus_contig: 10000,
+            min_provirus_len: 5000,
+            min_bitscore: 38.0,
+            max_evalue: 1e-3,
+            threads: 1,
+        };
+        assert!(run_classify(&cls_cfg).is_err());
+        assert_eq!(fs::read_to_string(&prior).unwrap(), "prior_sentinel_content\n");
+
+        // Hard-link input/output alias must be rejected and input preserved.
+        #[cfg(unix)]
+        {
+            let orig = dir.join("orig.fa");
+            let link = dir.join("hardlink.fa");
+            fs::write(&orig, ">c1\nACGTACGT\n").unwrap();
+            fs::hard_link(&orig, &link).unwrap();
+            let alias_cfg = IslandConfig {
+                input: orig.clone(),
+                output: link.clone(),
+                ..isl_cfg.clone()
+            };
+            assert!(run_islands(&alias_cfg).is_err());
+            assert_eq!(fs::read_to_string(&orig).unwrap(), ">c1\nACGTACGT\n");
+        }
+
+        // Overlapping outputs in integrons and classify must be rejected before creating files.
+        let empty = dir.join("empty.fa");
+        fs::write(&empty, b"").unwrap();
+        let overlap = dir.join("overlap.tsv");
+        let ov_int = IntegronConfig {
+            input: empty.clone(),
+            output: overlap.clone(),
+            summary_out: Some(overlap.clone()),
+            ..int_cfg
+        };
+        assert!(run_integrons(&ov_int).is_err());
+        assert!(!overlap.exists());
+
+        let out_dir = dir.join("cls_out_dir");
+        let ov_cls = ClassifyConfig {
+            input: empty,
+            output: out_dir.join("virus_summary.tsv"),
+            out_dir: Some(out_dir.clone()),
+            ..cls_cfg
+        };
+        assert!(run_classify(&ov_cls).is_err());
+        assert!(!out_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_rejects_nonfinite_numeric_options() {
+        use super::{parse_classify, parse_integrons, parse_islands};
+        for bad in ["NaN", "inf", "-inf"] {
+            let isl = vec![
+                "-i".into(),
+                "a.fa".into(),
+                "-o".into(),
+                "b.tsv".into(),
+                "--z-thresh".into(),
+                bad.into(),
+            ];
+            assert!(parse_islands(&isl).is_err());
+
+            let intg = vec![
+                "-i".into(),
+                "a.fa".into(),
+                "-o".into(),
+                "b.tsv".into(),
+                "--evalue".into(),
+                bad.into(),
+            ];
+            assert!(parse_integrons(&intg).is_err());
+
+            let cls = vec![
+                "-i".into(),
+                "a.fa".into(),
+                "-o".into(),
+                "b.tsv".into(),
+                "--max-evalue".into(),
+                bad.into(),
+            ];
+            assert!(parse_classify(&cls).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gzip_reader_preserves_magic_on_fifo_pipe() {
+        use std::io::Write;
+        use std::process::Command;
+
+        const GZ_FASTA: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 179, 75, 41, 205, 205, 173, 228, 114, 116, 118, 15,
+            65, 198, 92, 0, 202, 16, 249, 4, 24, 0, 0, 0,
+        ];
+
+        let dir = std::env::temp_dir().join(format!("mge_scan_fifo_gz_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("in.fa.gz");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = fs::File::create(&fifo_w).unwrap();
+            f.write_all(GZ_FASTA).unwrap();
+        });
+
+        let mut stream = FastaStream::open(&fifo, 1).unwrap();
+        let batch = stream.next_batch(16, 1024 * 1024).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, "dummy");
+        assert_eq!(batch[0].seq, b"ACGTACGTACGTACGT");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

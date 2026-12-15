@@ -506,4 +506,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_validate_io_paths_rejects_implicit_and_hardlink_aliases() {
+        use crate::output::validate_io_paths;
+
+        let dir = std::env::temp_dir().join(format!("metaeuk_alias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prefix = dir.join("sample");
+        let implicit_gff = dir.join("sample.gff");
+        std::fs::write(&implicit_gff, "sentinel_gff\n").unwrap();
+
+        let paths = OutputPaths::resolve(&prefix, false);
+        let err = validate_io_paths(&[implicit_gff.as_path()], &paths.as_paths()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&implicit_gff).unwrap(), "sentinel_gff\n");
+
+        #[cfg(unix)]
+        {
+            let hard = dir.join("hard_in.fa");
+            std::fs::hard_link(&implicit_gff, &hard).unwrap();
+            let err2 = validate_io_paths(&[hard.as_path()], &paths.as_paths()).unwrap_err();
+            assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gzip_reader_preserves_magic_on_fifo_pipe() {
+        use crate::fasta::read_fasta;
+        use std::io::Write;
+        use std::process::Command;
+
+        const GZ_FASTA: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 179, 75, 41, 205, 205, 173, 228, 114, 116, 118, 15,
+            65, 198, 92, 0, 202, 16, 249, 4, 24, 0, 0, 0,
+        ];
+
+        let dir = std::env::temp_dir().join(format!("metaeuk_fifo_gz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("in.fa.gz");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::File::create(&fifo_w).unwrap();
+            f.write_all(GZ_FASTA).unwrap();
+        });
+
+        let recs = read_fasta(&fifo, None, 1).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].id, "dummy");
+        assert_eq!(recs[0].seq, b"ACGTACGTACGTACGT");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

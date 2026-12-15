@@ -8,12 +8,12 @@ mod output;
 mod rules;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
 use engine::scan_dataset;
-use io::FxHashSet;
+use io::{validate_io_paths, FxHashSet};
 use model::{
     load_bakta_tsv, load_bins_tsv, load_circular_list, load_gff3, load_hmmer_tblout, load_pfam_tsv,
     GenomeDataset,
@@ -193,27 +193,39 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
             }
             "--max-evalue" => {
                 i += 1;
-                cfg.max_evalue = args
+                let v = args
                     .get(i)
                     .ok_or("--max-evalue requires a float")?
                     .parse::<f64>()
                     .map_err(|_| "invalid --max-evalue value")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--max-evalue must be a finite number >= 0.0".to_string());
+                }
+                cfg.max_evalue = v;
             }
             "--min-score" => {
                 i += 1;
-                cfg.min_score = args
+                let v = args
                     .get(i)
                     .ok_or("--min-score requires a float")?
                     .parse::<f64>()
                     .map_err(|_| "invalid --min-score value")?;
+                if !v.is_finite() {
+                    return Err("--min-score must be a finite number".to_string());
+                }
+                cfg.min_score = v;
             }
             "--min-profile-cov" | "--coverage-profile" => {
                 i += 1;
-                cfg.min_profile_cov = args
+                let v = args
                     .get(i)
                     .ok_or("--min-profile-cov requires a float")?
                     .parse::<f64>()
                     .map_err(|_| "invalid --min-profile-cov value")?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--min-profile-cov must be a finite number in [0.0, 1.0]".to_string());
+                }
+                cfg.min_profile_cov = v;
             }
             other => return Err(format!("unknown argument: {}", other)),
         }
@@ -235,6 +247,57 @@ fn load_rules(cfg: &CliConfig) -> Result<Vec<SystemRule>, String> {
         rules.extend(more);
     }
     Ok(rules)
+}
+
+fn validate_planned_paths(cfg: &CliConfig) -> Result<(), String> {
+    let mut input_bufs: Vec<PathBuf> = Vec::new();
+    if let Some(ref p) = cfg.gff {
+        input_bufs.push(p.clone());
+    }
+    if let Some(ref p) = cfg.bakta {
+        input_bufs.push(p.clone());
+    }
+    for p in &cfg.hmms {
+        input_bufs.push(p.clone());
+    }
+    for p in &cfg.pfams {
+        input_bufs.push(p.clone());
+    }
+    if !cfg.rules_arg.eq_ignore_ascii_case("builtin") {
+        input_bufs.push(PathBuf::from(&cfg.rules_arg));
+    }
+    if let Some(ref p) = cfg.extra_rules {
+        input_bufs.push(p.clone());
+    }
+    if let Some(ref p) = cfg.circular_list {
+        input_bufs.push(p.clone());
+    }
+    if let Some(ref p) = cfg.bins {
+        input_bufs.push(p.clone());
+    }
+
+    let mut output_bufs: Vec<PathBuf> = Vec::new();
+    if cfg.run_defense {
+        output_bufs.push(cfg.outdir.join("defense_systems.tsv"));
+        output_bufs.push(cfg.outdir.join("defense_genes.tsv"));
+    }
+    if cfg.run_macsy {
+        output_bufs.push(cfg.outdir.join("macsy_systems.tsv"));
+        output_bufs.push(cfg.outdir.join("macsy_summary.tsv"));
+    }
+    if cfg.run_bgc {
+        output_bufs.push(cfg.outdir.join("bgc_regions.tsv"));
+        output_bufs.push(cfg.outdir.join("bgc_regions.gff3"));
+        output_bufs.push(cfg.outdir.join("bgc_regions.gbk"));
+    }
+    if cfg.bins.is_some() {
+        output_bufs.push(cfg.outdir.join("mag_systems_detail.tsv"));
+        output_bufs.push(cfg.outdir.join("mag_summary.tsv"));
+    }
+
+    let inputs: Vec<&Path> = input_bufs.iter().map(|p| p.as_path()).collect();
+    let outputs: Vec<&Path> = output_bufs.iter().map(|p| p.as_path()).collect();
+    validate_io_paths(&inputs, &outputs).map_err(|e| e.to_string())
 }
 
 fn run(cfg: CliConfig) -> Result<(), String> {
@@ -267,6 +330,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     if cfg.gff.is_none() && cfg.bakta.is_none() {
         return Err("provide at least --gff <annotation.gff3> or --bakta <annotation.tsv>".to_string());
     }
+
+    validate_planned_paths(&cfg)?;
 
     let mut dataset = GenomeDataset::default();
     if let Some(ref gff) = cfg.gff {
@@ -979,5 +1044,101 @@ mod tests {
         assert!(res.bgc_regions[0].is_hybrid);
         assert!(res.bgc_regions[0].products.contains(&"NRPS".to_string()));
         assert!(res.bgc_regions[0].products.contains(&"terpene".to_string()));
+    }
+
+    #[test]
+    fn test_cli_rejects_nonfinite_numeric_options() {
+        for flag in ["--min-profile-cov", "--max-evalue", "--min-score"] {
+            for bad in ["NaN", "inf", "-inf"] {
+                let args = vec![
+                    "bgc-defense-rs".to_string(),
+                    "--gff".to_string(),
+                    "in.gff".to_string(),
+                    flag.to_string(),
+                    bad.to_string(),
+                ];
+                assert!(
+                    parse_args(&args).is_err(),
+                    "expected parse_args error for {} {}",
+                    flag,
+                    bad
+                );
+            }
+        }
+        let neg_cov = vec![
+            "bgc-defense-rs".to_string(),
+            "--min-profile-cov".to_string(),
+            "-0.1".to_string(),
+        ];
+        assert!(parse_args(&neg_cov).is_err());
+        let high_cov = vec![
+            "bgc-defense-rs".to_string(),
+            "--min-profile-cov".to_string(),
+            "1.5".to_string(),
+        ];
+        assert!(parse_args(&high_cov).is_err());
+    }
+
+    #[test]
+    fn test_implicit_output_input_alias_rejected() {
+        let tmp = std::env::temp_dir().join(format!("bgc_def_alias_{}", process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let gff_in = tmp.join("defense_systems.tsv");
+        std::fs::write(&gff_in, "sentinel_gff_bytes\n").unwrap();
+
+        let args = vec![
+            "bgc-defense-rs".to_string(),
+            "--gff".to_string(),
+            gff_in.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        let cfg = parse_args(&args).unwrap();
+        assert!(run(cfg).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&gff_in).unwrap(),
+            "sentinel_gff_bytes\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gzip_reader_preserves_magic_on_fifo_pipe() {
+        use std::io::Write;
+        use std::process::Command;
+
+        const GZ_GFF3: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 83, 86, 78, 79, 75, 211, 45, 75, 45, 42, 206, 204,
+            207, 83, 48, 230, 74, 46, 73, 55, 228, 12, 40, 202, 79, 201, 76, 79, 204, 225, 116,
+            118, 9, 230, 52, 228, 52, 54, 48, 224, 212, 227, 212, 230, 52, 224, 244, 116, 177, 77,
+            55, 180, 46, 0, 74, 151, 38, 151, 216, 102, 84, 22, 228, 151, 100, 164, 150, 100, 38,
+            39, 230, 112, 1, 0, 226, 132, 148, 130, 73, 0, 0, 0,
+        ];
+
+        let tmp = std::env::temp_dir().join(format!("bgc_def_fifo_gz_{}", process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fifo = tmp.join("in.gff3.gz");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::File::create(&fifo_w).unwrap();
+            f.write_all(GZ_GFF3).unwrap();
+        });
+
+        let mut ds = GenomeDataset::default();
+        load_gff3(&fifo, &mut ds).unwrap();
+        writer.join().unwrap();
+        ds.finalize(false, &FxHashSet::default());
+
+        assert_eq!(ds.total_genes(), 1);
+        assert_eq!(ds.contigs[0].genes[0].id, "g1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

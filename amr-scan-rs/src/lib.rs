@@ -739,4 +739,119 @@ geneWeak\tCAZ101|GH10\t45.0\t180\t90\t1\t1\t180\t1\t180\t1e-20\t95.0\n",
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_domtblout_streams_invalid_rows_without_retaining_garbage() {
+        use crate::io::load_hmmer_domtblout;
+
+        let dir = temp_dir("domtbl_stream_invalid");
+        let gz_path = dir.join("mostly_invalid.domtblout.gz");
+
+        let mut raw = String::new();
+        let bad_short = format!("!{}\n", "?".repeat(256));
+        for _ in 0..8192 {
+            raw.push_str(&bad_short);
+        }
+        // 20 non-numeric tokens must also be discarded during streaming validation.
+        for _ in 0..1024 {
+            raw.push_str("? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ?\n");
+        }
+        raw.push_str(
+            "GH5.hmm - 200 gene_valid - 300 1e-40 140.0 0.1 1 1 1e-42 1e-40 139.5 0.1 1 190 10 200 8 205 0.95\n",
+        );
+
+        let gz = gzip_compress(raw.as_bytes()).unwrap();
+        fs::write(&gz_path, gz).unwrap();
+
+        let hits = load_hmmer_domtblout(&gz_path, 1e-15, 0.35).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].query_id, "gene_valid");
+        assert_eq!(hits[0].target_name, "GH5");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_path_aliasing_and_overlapping_outputs_rejected() {
+        let dir = temp_dir("path_safety");
+        let inp = dir.join("input.domtblout");
+        fs::write(&inp, "sentinel_input_content\n").unwrap();
+
+        // Direct input/output aliasing in cazy must fail and preserve input.
+        let err = run_cazy(&CazyConfig {
+            hmmer_domtblout: Some(inp.clone()),
+            output: Some(inp.clone()),
+            threads: 1,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&inp).unwrap(), "sentinel_input_content\n");
+
+        // Hard-link alias in amr must fail and preserve input.
+        #[cfg(unix)]
+        {
+            let prot = dir.join("prot.faa");
+            let hard = dir.join("prot_link.faa");
+            fs::write(&prot, ">p1\nMKTAYIAKQRQISFVKSHFSRQ\n").unwrap();
+            fs::hard_link(&prot, &hard).unwrap();
+            let err = run_amr(&AmrConfig {
+                protein_fasta: Some(prot.clone()),
+                output: Some(hard.clone()),
+                include_builtin: false,
+                threads: 1,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                fs::read_to_string(&prot).unwrap(),
+                ">p1\nMKTAYIAKQRQISFVKSHFSRQ\n"
+            );
+        }
+
+        // Overlapping -o and --mag-summary must fail before creating the file.
+        let overlap = dir.join("overlap.tsv");
+        let err = run_cazy(&CazyConfig {
+            hmmer_domtblout: Some(inp.clone()),
+            output: Some(overlap.clone()),
+            mag_summary: Some(overlap.clone()),
+            threads: 1,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!overlap.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gzip_magic_preserved_on_fifo_pipe() {
+        use crate::io::read_fasta;
+        use std::io::Write;
+        use std::process::Command;
+
+        let dir = temp_dir("fifo_gzip");
+        let fifo = dir.join("in.faa.gz");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+
+        let payload = gzip_compress(b">pipe_seq\nMKTAYIAKQRQISFVKSHFSRQ\n").unwrap();
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = fs::File::create(&fifo_w).unwrap();
+            f.write_all(&payload).unwrap();
+        });
+
+        let recs = read_fasta(&fifo, true).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].id, "pipe_seq");
+        assert_eq!(recs[0].seq, b"MKTAYIAKQRQISFVKSHFSRQ");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

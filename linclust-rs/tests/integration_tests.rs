@@ -664,3 +664,109 @@ fn test_deterministic_tie_breaks_empty_drops_and_multi_input_summary() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_rejects_nonfinite_kmer_scale() {
+    let dir = temp_dir("nan_kmer_scale");
+    let empty = dir.join("empty.fa");
+    fs::write(&empty, b"").unwrap();
+    let out = dir.join("out_prefix");
+    let summary = PathBuf::from(format!("{}_summary.json", out.display()));
+
+    for bad in ["NaN", "inf", "-inf", "-0.5"] {
+        let status = Command::new(env!("CARGO_BIN_EXE_linclust-rs"))
+            .args([
+                "cluster",
+                "-i",
+                empty.to_str().unwrap(),
+                "--kmer-per-seq-scale",
+                bad,
+                "-o",
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "expected failure for --kmer-per-seq-scale {}", bad);
+        assert!(!summary.exists());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_rejects_implicit_input_output_alias() {
+    let dir = temp_dir("implicit_alias");
+    let prefix = dir.join("run");
+    let summary_in = PathBuf::from(format!("{}_summary.json", prefix.display()));
+    fs::write(&summary_in, "sentinel_summary\n").unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_linclust-rs"))
+        .args([
+            "cluster",
+            "-i",
+            summary_in.to_str().unwrap(),
+            "-o",
+            prefix.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert_eq!(fs::read_to_string(&summary_in).unwrap(), "sentinel_summary\n");
+
+    #[cfg(unix)]
+    {
+        let hard = dir.join("hard_in.fa");
+        fs::hard_link(&summary_in, &hard).unwrap();
+        let status2 = Command::new(env!("CARGO_BIN_EXE_linclust-rs"))
+            .args([
+                "cluster",
+                "-i",
+                hard.to_str().unwrap(),
+                "-o",
+                prefix.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!status2.success());
+        assert_eq!(fs::read_to_string(&summary_in).unwrap(), "sentinel_summary\n");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_reads_gzipped_fasta_from_stdin_pipe() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    const GZ_FASTA: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 179, 75, 41, 205, 205, 173, 228, 114, 116, 118, 15, 65,
+        198, 92, 0, 202, 16, 249, 4, 24, 0, 0, 0,
+    ];
+
+    let dir = temp_dir("pipe_gzip");
+    let out_prefix = dir.join("piped");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_linclust-rs"))
+        .args(["cluster", "-i", "/dev/stdin", "-o", out_prefix.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    child.stdin.take().unwrap().write_all(GZ_FASTA).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "linclust-rs failed on piped gzip stdin: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let rep_fa = fs::read_to_string(format!("{}_rep.fa", out_prefix.display())).unwrap();
+    assert!(rep_fa.contains(">dummy"));
+    assert!(rep_fa.contains("ACGTACGTACGTACGT"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
