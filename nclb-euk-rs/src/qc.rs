@@ -31,6 +31,8 @@ pub struct QcArgs {
     pub out: PathBuf,
     pub report: Option<PathBuf>,
     pub min_contig_len: usize,
+    pub max_evalue: f64,
+    pub min_bitscore: f64,
     pub threads: usize,
 }
 
@@ -45,6 +47,8 @@ impl Default for QcArgs {
             out: PathBuf::new(),
             report: None,
             min_contig_len: 500,
+            max_evalue: 1e-5,
+            min_bitscore: 30.0,
             threads: 2,
         }
     }
@@ -64,8 +68,10 @@ pub struct EukMarkerFamily {
 /// Curated 60-family eukaryotic universal single-copy marker catalog covering ribosomal proteins,
 /// translation elongation/initiation factors, RNA polymerases I/II/III, tubulins, actin, histones,
 /// chaperonins, proteasome, DNA replication, spliceosome, tRNA synthetases, and V-ATPase/ATP synthase.
-/// Every built-in conserved protein motif is >= 7 aa and unique to its family to keep random
-/// false-positive duplication negligible across 10-50 Mb eukaryotic genomes.
+/// Built-in 6-frame motif scanning pairs conserved 7–8 aa motifs with a stop-free ORF length and
+/// GC-calibrated random expectation filter (`E <= 1e-3`, or `>= 2` distinct family motifs within
+/// 3.5 kb) to bound spurious hits across 10–50 Mb genomes. For highest recall and specificity on
+/// large assemblies, supply external HMMER/DIAMOND annotations via `--hits`.
 pub fn builtin_euk60_catalog() -> Vec<EukMarkerFamily> {
     let raw: &[(&str, &str, &str, &[&str], &[&str])] = &[
         // --- RNA Polymerases & Transcription (6) ---
@@ -321,11 +327,21 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
         return Err("qc requires either --fasta or --bins-dir".to_string());
     }
 
-    // Parse optional external hits (`--hits`) mapping contig_id -> Vec<family_index>.
-    let external_hits: Option<HashMap<String, Vec<usize>>> = match &args.hits {
-        Some(p) => Some(parse_external_hits(p, &catalog)?),
+    // Parse optional external hits (`--hits`) preserving multi-family aliases and raw target IDs.
+    let external_hits: Option<ExternalHits> = match &args.hits {
+        Some(p) => Some(parse_external_hits_with_thresholds(
+            p,
+            &catalog,
+            args.max_evalue,
+            args.min_bitscore,
+        )?),
         None => None,
     };
+
+    let all_known_contigs: HashSet<String> = bin_records
+        .values()
+        .flat_map(|recs| recs.iter().map(|r| r.id.clone()))
+        .collect();
 
     let marker_source = if external_hits.is_some() {
         "external_hits".to_string()
@@ -335,11 +351,12 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
 
     let mut rows: Vec<BinQcRow> = Vec::with_capacity(bin_records.len());
     for (bid, recs) in &bin_records {
-        let row = score_bin_qc(
+        let row = score_bin_qc_with_known(
             bid,
             recs,
             &catalog,
             external_hits.as_ref(),
+            Some(&all_known_contigs),
             &marker_source,
             args.threads,
         );
@@ -373,12 +390,86 @@ pub fn run_qc(args: &QcArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// One deduplicated external gene hit mapping to one or more candidate marker families.
+#[derive(Debug, Clone)]
+pub struct ExternalGeneHit {
+    pub raw_target: String,
+    pub gene_key: String,
+    /// Sorted, deduplicated candidate marker family indices matched by this gene.
+    pub candidates: Vec<usize>,
+}
+
+/// Parsed external marker hits indexed by candidate contig IDs for unambiguous contig matching.
+#[derive(Debug, Clone)]
+pub struct ExternalHits {
+    pub hits: Vec<ExternalGeneHit>,
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl ExternalHits {
+    fn from_hits(hits: Vec<ExternalGeneHit>) -> Self {
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (hi, h) in hits.iter().enumerate() {
+            for key in candidate_contig_ids(&h.raw_target) {
+                by_key.entry(key).or_default().push(hi);
+            }
+        }
+        Self { hits, by_key }
+    }
+
+    fn hits_for_bin<'a>(
+        &'a self,
+        recs: &[ContigRecord],
+        all_known: Option<&HashSet<String>>,
+    ) -> Vec<&'a ExternalGeneHit> {
+        let bin_ids: HashSet<&str> = recs.iter().map(|r| r.id.as_str()).collect();
+        let mut cand_idxs: Vec<usize> = Vec::new();
+        for r in recs {
+            if let Some(idxs) = self.by_key.get(&r.id) {
+                cand_idxs.extend_from_slice(idxs);
+            }
+        }
+        cand_idxs.sort_unstable();
+        cand_idxs.dedup();
+
+        let mut matched = Vec::with_capacity(cand_idxs.len());
+        for hi in cand_idxs {
+            let h = &self.hits[hi];
+            for key in candidate_contig_ids(&h.raw_target) {
+                let is_known = match all_known {
+                    Some(known) => known.contains(&key),
+                    None => bin_ids.contains(key.as_str()),
+                };
+                if is_known {
+                    if bin_ids.contains(key.as_str()) {
+                        matched.push(h);
+                    }
+                    break;
+                }
+            }
+        }
+        matched
+    }
+}
+
 /// Scores one bin's eukaryotic genomic statistics and universal marker completeness/contamination.
 pub fn score_bin_qc(
     bid: &str,
     recs: &[ContigRecord],
     catalog: &[EukMarkerFamily],
-    external_hits: Option<&HashMap<String, Vec<usize>>>,
+    external_hits: Option<&ExternalHits>,
+    marker_source: &str,
+    threads: usize,
+) -> BinQcRow {
+    score_bin_qc_with_known(bid, recs, catalog, external_hits, None, marker_source, threads)
+}
+
+fn score_bin_qc_with_known(
+    bid: &str,
+    recs: &[ContigRecord],
+    catalog: &[EukMarkerFamily],
+    external_hits: Option<&ExternalHits>,
+    all_known: Option<&HashSet<String>>,
     marker_source: &str,
     threads: usize,
 ) -> BinQcRow {
@@ -418,18 +509,39 @@ pub fn score_bin_qc(
 
     // Count hits per marker family across contigs in this bin.
     let mut fam_counts = vec![0usize; catalog.len()];
-    if let Some(hit_map) = external_hits {
-        for r in recs {
-            // Match either exact contig ID or prefix before `_<orf_idx>`.
-            if let Some(fams) = hit_map.get(&r.id) {
-                for &fi in fams {
-                    fam_counts[fi] += 1;
-                }
+    if let Some(hit_table) = external_hits {
+        let bin_hits = hit_table.hits_for_bin(recs, all_known);
+        let mut shared_hits: Vec<&ExternalGeneHit> = Vec::new();
+        for h in bin_hits {
+            if h.candidates.len() == 1 {
+                fam_counts[h.candidates[0]] += 1;
+            } else if h.candidates.len() > 1 {
+                shared_hits.push(h);
+            }
+        }
+        // Assign shared-alias hits (e.g. Pfam accessions shared across paralogous families)
+        // narrowest candidate sets first, filling the least-represented family in each group
+        // so distinct genes carrying a shared Pfam do not collapse into one family.
+        shared_hits.sort_by(|a, b| {
+            a.candidates
+                .len()
+                .cmp(&b.candidates.len())
+                .then_with(|| a.candidates.cmp(&b.candidates))
+                .then_with(|| a.gene_key.cmp(&b.gene_key))
+        });
+        for h in shared_hits {
+            if let Some(&best_fi) = h
+                .candidates
+                .iter()
+                .min_by_key(|&&fi| (fam_counts[fi], fi))
+            {
+                fam_counts[best_fi] += 1;
             }
         }
     } else {
-        // Built-in 6-frame translated motif scan across contigs.
-        let motif_counts = scan_motifs_parallel(recs, catalog, threads);
+        // Built-in 6-frame translated motif scan across contigs with GC/ORF expectation guard.
+        let bin_gc = (gc / w_sum).clamp(0.15, 0.85);
+        let motif_counts = scan_motifs_parallel(recs, catalog, size_bp, bin_gc, threads);
         for (fi, &c) in motif_counts.iter().enumerate() {
             fam_counts[fi] = c;
         }
@@ -485,26 +597,48 @@ pub fn score_bin_qc(
     }
 }
 
-/// Parses external HMMER (`tblout`/`domtblout`), DIAMOND/BLAST tabular, Bakta TSV, or 2-col TSV hits.
-/// Returns `contig_id -> Vec<family_index>` (deduplicated per `(protein/gene, family)`).
+/// Parses external HMMER (`tblout`/`domtblout`), DIAMOND/BLAST tabular, Bakta TSV, or 2-col TSV hits
+/// with default significance thresholds (`max_evalue = 1e-5`, `min_bitscore = 30.0`).
+#[cfg(test)]
 pub fn parse_external_hits(
     path: &Path,
     catalog: &[EukMarkerFamily],
-) -> Result<HashMap<String, Vec<usize>>, String> {
-    // Build fast alias lookup table (case-insensitive, stripping Pfam `.version` suffixes).
-    let mut alias_map: HashMap<String, usize> = HashMap::new();
+) -> Result<ExternalHits, String> {
+    parse_external_hits_with_thresholds(path, catalog, 1e-5, 30.0)
+}
+
+/// Parses external HMMER (`tblout`/`domtblout`), DIAMOND/BLAST tabular, Bakta TSV, or 2-col TSV hits,
+/// filtering rows by `max_evalue` and `min_bitscore` when those columns are present.
+pub fn parse_external_hits_with_thresholds(
+    path: &Path,
+    catalog: &[EukMarkerFamily],
+    max_evalue: f64,
+    min_bitscore: f64,
+) -> Result<ExternalHits, String> {
+    // Build multi-family alias lookup table (case-insensitive, stripping Pfam `.version` suffixes).
+    let mut alias_map: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, fam) in catalog.iter().enumerate() {
-        alias_map.insert(fam.id.to_ascii_uppercase(), idx);
-        alias_map.insert(fam.symbol.to_ascii_uppercase(), idx);
-        for al in &fam.aliases {
-            alias_map.insert(al.to_ascii_uppercase(), idx);
+        for key in std::iter::once(fam.id.as_str())
+            .chain(std::iter::once(fam.symbol.as_str()))
+            .chain(fam.aliases.iter().map(|s| s.as_str()))
+        {
+            let norm = normalize_marker_token(key);
+            let entry = alias_map.entry(norm).or_default();
+            if !entry.contains(&idx) {
+                entry.push(idx);
+            }
         }
+    }
+    for v in alias_map.values_mut() {
+        v.sort_unstable();
+        v.dedup();
     }
 
     let mut reader = open_maybe_gz(path)?;
     let mut line = String::new();
-    let mut seen_gene_fam: HashSet<(String, usize)> = HashSet::new();
-    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    // Deduplicate and narrow overlapping family candidate sets per `(raw_target, gene_key)`.
+    let mut per_gene: HashMap<(String, String), Vec<Vec<usize>>> = HashMap::new();
+    let mut gene_order: Vec<(String, String)> = Vec::new();
 
     loop {
         line.clear();
@@ -519,7 +653,7 @@ pub fn parse_external_hits(
             continue;
         }
 
-        // Support both tab-delimited (DIAMOND/Bakta/2-col TSV) and whitespace-delimited (HMMER tblout).
+        // Support both tab-delimited (DIAMOND/Bakta/2-col TSV) and whitespace-delimited (HMMER tblout/domtblout).
         let is_tab = t.contains('\t');
         let cols: Vec<&str> = if is_tab {
             t.split('\t').collect()
@@ -538,56 +672,169 @@ pub fn parse_external_hits(
             continue;
         }
 
-        // Identify candidate gene/contig identifier and marker token across supported formats:
-        // - 2-col TSV: `contig_or_gene \t marker`
-        // - DIAMOND/BLAST m8: `qseqid \t sseqid \t pident ...`
-        // - HMMER tblout: `target_name(gene)  accession  query_name(marker)  query_acc  evalue ...`
-        // - Bakta TSV: `SequenceId \t Type \t Start \t Stop \t Strand \t LocusTag \t Gene \t Product \t DbXrefs`
-        let mut matched_fam: Option<usize> = None;
-        let mut gene_key = cols[0].to_string();
+        let raw_target = cols[0].to_string();
+        let mut gene_key = raw_target.clone();
+        let mut line_matches: Vec<&Vec<usize>> = Vec::new();
 
-        if is_tab && cols.len() >= 7 && (cols[1] == "cds" || cols[1] == "CDS") {
-            // Bakta TSV row: check Gene (col 6), Product (col 7), and DbXrefs (col 8).
+        if is_tab && cols.len() >= 7 && cols[1].eq_ignore_ascii_case("cds") {
+            // Bakta TSV row: check Gene (col 6) and DbXrefs (col 8).
             gene_key = cols.get(5).copied().unwrap_or(cols[0]).to_string();
             for &ci in &[6usize, 8usize] {
                 if let Some(toks) = cols.get(ci) {
                     for tok in toks.split(|c: char| c == ',' || c == ':' || c == ' ' || c == ';') {
-                        if let Some(&fi) = alias_map.get(&normalize_marker_token(tok)) {
-                            matched_fam = Some(fi);
-                            break;
+                        if let Some(fams) = alias_map.get(&normalize_marker_token(tok)) {
+                            line_matches.push(fams);
                         }
                     }
                 }
-                if matched_fam.is_some() {
-                    break;
+            }
+        } else if is_blast_m8_row(&cols) {
+            // DIAMOND / BLAST tabular (outfmt 6): E-value col 10, bitscore col 11, subject col 1.
+            let evalue: f64 = cols[10].parse().unwrap_or(f64::INFINITY);
+            let bitscore: f64 = cols[11].parse().unwrap_or(f64::NEG_INFINITY);
+            if !evalue.is_finite()
+                || evalue > max_evalue
+                || !bitscore.is_finite()
+                || bitscore < min_bitscore
+            {
+                continue;
+            }
+            collect_token_matches(cols[1], &alias_map, &mut line_matches);
+        } else if is_hmmer_domtblout_row(&cols) {
+            // HMMER3 domtblout: query_name col 3, query_acc col 4, full E-value col 6, full score col 7.
+            let evalue: f64 = cols[6].parse().unwrap_or(f64::INFINITY);
+            let bitscore: f64 = cols[7].parse().unwrap_or(f64::NEG_INFINITY);
+            if !evalue.is_finite()
+                || evalue > max_evalue
+                || !bitscore.is_finite()
+                || bitscore < min_bitscore
+            {
+                continue;
+            }
+            for &ci in &[3usize, 4usize] {
+                collect_token_matches(cols[ci], &alias_map, &mut line_matches);
+            }
+        } else if is_hmmer_tblout_row(&cols) {
+            // HMMER3 tblout: query_name col 2, query_acc col 3, full E-value col 4, optional full score col 5.
+            let evalue: f64 = cols[4].parse().unwrap_or(f64::INFINITY);
+            if !evalue.is_finite() || evalue > max_evalue {
+                continue;
+            }
+            if let Some(sc_str) = cols.get(5) {
+                if let Ok(sc) = sc_str.parse::<f64>() {
+                    if !sc.is_finite() || sc < min_bitscore {
+                        continue;
+                    }
+                }
+            }
+            for &ci in &[2usize, 3usize] {
+                if let Some(&raw_tok) = cols.get(ci) {
+                    collect_token_matches(raw_tok, &alias_map, &mut line_matches);
                 }
             }
         } else {
-            // Check columns 1, 2, 3 for a matching marker alias (covers 2-col, DIAMOND, HMMER tblout/domtblout).
+            // Generic 2–4 column TSV (`contig_or_gene \t marker`).
             for &ci in &[1usize, 2usize, 3usize] {
                 if let Some(&raw_tok) = cols.get(ci) {
-                    for sub in raw_tok.split(|c: char| c == '|' || c == ':' || c == ',') {
-                        if let Some(&fi) = alias_map.get(&normalize_marker_token(sub)) {
-                            matched_fam = Some(fi);
-                            break;
-                        }
-                    }
-                }
-                if matched_fam.is_some() {
-                    break;
+                    collect_token_matches(raw_tok, &alias_map, &mut line_matches);
                 }
             }
         }
 
-        if let Some(fi) = matched_fam {
-            let contig_id = strip_orf_suffix(cols[0]);
-            if seen_gene_fam.insert((gene_key, fi)) {
-                out.entry(contig_id).or_default().push(fi);
+        if let Some(cands) = resolve_line_candidates(&line_matches) {
+            let key = (raw_target, gene_key);
+            if !per_gene.contains_key(&key) {
+                gene_order.push(key.clone());
+            }
+            let groups = per_gene.entry(key).or_default();
+            merge_candidate_group(groups, cands);
+        }
+    }
+
+    let mut hits = Vec::new();
+    for key in gene_order {
+        if let Some(groups) = per_gene.remove(&key) {
+            for cands in groups {
+                hits.push(ExternalGeneHit {
+                    raw_target: key.0.clone(),
+                    gene_key: key.1.clone(),
+                    candidates: cands,
+                });
             }
         }
     }
 
-    Ok(out)
+    Ok(ExternalHits::from_hits(hits))
+}
+
+fn is_blast_m8_row(cols: &[&str]) -> bool {
+    cols.len() >= 12
+        && cols[2].parse::<f64>().is_ok()
+        && cols[3].parse::<u64>().is_ok()
+        && cols[10].parse::<f64>().is_ok()
+        && cols[11].parse::<f64>().is_ok()
+}
+
+fn is_hmmer_domtblout_row(cols: &[&str]) -> bool {
+    cols.len() >= 21
+        && cols[2].parse::<usize>().is_ok()
+        && cols[5].parse::<usize>().is_ok()
+        && cols[6].parse::<f64>().is_ok()
+        && cols[7].parse::<f64>().is_ok()
+        && cols[15].parse::<usize>().is_ok()
+        && cols[16].parse::<usize>().is_ok()
+}
+
+fn is_hmmer_tblout_row(cols: &[&str]) -> bool {
+    cols.len() >= 5 && cols[4].parse::<f64>().is_ok()
+}
+
+fn collect_token_matches<'a>(
+    raw_tok: &str,
+    alias_map: &'a HashMap<String, Vec<usize>>,
+    out: &mut Vec<&'a Vec<usize>>,
+) {
+    for sub in raw_tok.split(|c: char| c == '|' || c == ':' || c == ',') {
+        if let Some(fams) = alias_map.get(&normalize_marker_token(sub)) {
+            out.push(fams);
+        }
+    }
+}
+
+fn resolve_line_candidates(matches: &[&Vec<usize>]) -> Option<Vec<usize>> {
+    if matches.is_empty() {
+        return None;
+    }
+    // Prefer any specific single-family match over broader shared-domain aliases on the same row.
+    if let Some(spec) = matches.iter().find(|m| m.len() == 1) {
+        return Some((*spec).clone());
+    }
+    // Otherwise intersect overlapping shared-alias candidate sets to narrow to the most specific subset.
+    let mut cur = matches[0].clone();
+    for m in &matches[1..] {
+        let inter: Vec<usize> = cur.iter().copied().filter(|x| m.contains(x)).collect();
+        if !inter.is_empty() {
+            cur = inter;
+        } else if m.len() < cur.len() {
+            cur = (*m).clone();
+        }
+    }
+    Some(cur)
+}
+
+fn merge_candidate_group(groups: &mut Vec<Vec<usize>>, cands: Vec<usize>) {
+    for existing in groups.iter_mut() {
+        let inter: Vec<usize> = existing
+            .iter()
+            .copied()
+            .filter(|x| cands.contains(x))
+            .collect();
+        if !inter.is_empty() {
+            *existing = inter;
+            return;
+        }
+    }
+    groups.push(cands);
 }
 
 fn normalize_marker_token(raw: &str) -> String {
@@ -601,33 +848,99 @@ fn normalize_marker_token(raw: &str) -> String {
     up
 }
 
-fn strip_orf_suffix(id: &str) -> String {
-    // Strip Prodigal/MetaEuk protein suffix `contig_123` -> `contig` only when trailing token is purely digits
-    // AND there is an underscore before it, while keeping exact contig names like `contig_10` usable via fallback.
-    // Wait: if contig IDs themselves end in `_10`, stripping blindly would corrupt them!
-    // Check for double suffix (`contig_10_3` -> `contig_10`) or `|` delimiter (`contig|orf1` -> `contig`).
-    if let Some(pipe) = id.find('|') {
-        return id[..pipe].to_string();
-    }
-    if let Some(pos) = id.rfind('_') {
-        let prefix = &id[..pos];
-        let suffix = &id[pos + 1..];
-        if !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-            && prefix.contains('_')
-        {
-            return prefix.to_string();
+/// Generates candidate contig IDs for a gene/protein identifier in priority order:
+/// 1. Exact identifier (preserves contig IDs that themselves end in `_<digits>`).
+/// 2. Pipe-delimited fields (`MetaEuk` `T_acc|C_acc|strand|...` checks field 1 first, then field 0).
+/// 3. Trailing `_<digits>` ORF suffix removal (Prodigal/Pyrodigal/MetaGeneMark, with or without `_` in contig name).
+/// 4. Trailing `_g<digits>` or `.g<digits>.t<digits>` / `.t<digits>` transcript suffix removal.
+fn candidate_contig_ids(id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(4);
+    let mut push_unique = |s: &str| {
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+
+    push_unique(id);
+
+    if id.contains('|') {
+        let parts: Vec<&str> = id.split('|').collect();
+        // MetaEuk headers place contig accession in field 1 (`T_acc|C_acc|strand|...`).
+        if let Some(&c_acc) = parts.get(1) {
+            push_unique(c_acc);
+            if let Some(stripped) = strip_trailing_underscore_digits(c_acc) {
+                push_unique(stripped);
+            }
+        }
+        // Generic `contig|orf` headers place contig in field 0.
+        if let Some(&first) = parts.first() {
+            push_unique(first);
+            if let Some(stripped) = strip_trailing_underscore_digits(first) {
+                push_unique(stripped);
+            }
+        }
+        for &part in parts.iter().skip(2) {
+            if part != "+"
+                && part != "-"
+                && !part.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E')
+            {
+                push_unique(part);
+            }
         }
     }
-    id.to_string()
+
+    if let Some(stripped) = strip_trailing_underscore_digits(id) {
+        push_unique(stripped);
+    }
+
+    if let Some((left, right)) = id.rsplit_once("_g") {
+        if !right.is_empty() && right.bytes().all(|b| b.is_ascii_digit()) {
+            push_unique(left);
+        }
+    }
+
+    if let Some(dot) = id.rfind('.') {
+        let suf = &id[dot + 1..];
+        if (suf.starts_with('t') || suf.starts_with('g'))
+            && suf.len() >= 2
+            && suf[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let prefix = &id[..dot];
+            push_unique(prefix);
+            if let Some(dot2) = prefix.rfind('.') {
+                let suf2 = &prefix[dot2 + 1..];
+                if suf2.starts_with('g')
+                    && suf2.len() >= 2
+                    && suf2[1..].bytes().all(|b| b.is_ascii_digit())
+                {
+                    push_unique(&prefix[..dot2]);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn strip_trailing_underscore_digits(id: &str) -> Option<&str> {
+    let pos = id.rfind('_')?;
+    let prefix = &id[..pos];
+    let suffix = &id[pos + 1..];
+    if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some(prefix)
+    } else {
+        None
+    }
 }
 
 /// Scans all 6 translated reading frames of `recs` for conserved amino-acid motifs of `catalog`,
-/// counting distinct locus hits per family (deduplicating hits within 3,000 bp on the same contig
-/// so multi-motif hits within one gene count as a single copy).
+/// requiring either a GC- and ORF-length-calibrated single hit (`orf_len >= 60 aa` and random
+/// expectation `E <= 1e-3`) or `>= 2` distinct family motifs within 3,500 bp (`orf_len >= 30 aa`).
 fn scan_motifs_parallel(
     recs: &[ContigRecord],
     catalog: &[EukMarkerFamily],
+    bin_bp: u64,
+    bin_gc: f64,
     threads: usize,
 ) -> Vec<usize> {
     let n_fam = catalog.len();
@@ -635,19 +948,38 @@ fn scan_motifs_parallel(
         return vec![0; n_fam];
     }
 
+    // Compute per-AA and stop-codon random background probabilities at `bin_gc`.
+    let (aa_prob, p_stop) = codon_background_probs(bin_gc);
+    let mut motif_probs: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_fam);
     // Index motifs by their 5-aa prefix for O(1) lookup while scanning translated frames.
-    let mut prefix_index: HashMap<[u8; 5], Vec<(usize, Vec<u8>)>> = HashMap::new();
+    let mut prefix_index: HashMap<[u8; 5], Vec<(usize, usize, Vec<u8>)>> = HashMap::new();
     for (fi, fam) in catalog.iter().enumerate() {
-        for m in &fam.motifs {
+        let mut mp = Vec::with_capacity(fam.motifs.len());
+        for (mi, m) in fam.motifs.iter().enumerate() {
             let mb = m.as_bytes();
+            let mut p = 1.0f64;
+            for &ch in mb {
+                let idx = ch.wrapping_sub(b'A') as usize;
+                p *= if idx < 26 && aa_prob[idx] > 0.0 {
+                    aa_prob[idx]
+                } else {
+                    0.05
+                };
+            }
+            mp.push((mb.len(), p));
             if mb.len() >= 5 {
                 let mut key = [0u8; 5];
                 key.copy_from_slice(&mb[..5]);
-                prefix_index.entry(key).or_default().push((fi, mb.to_vec()));
+                prefix_index
+                    .entry(key)
+                    .or_default()
+                    .push((fi, mi, mb.to_vec()));
             }
         }
+        motif_probs.push(mp);
     }
 
+    let n_windows = (2.0 * (bin_bp.max(1) as f64)).max(1.0);
     let workers = threads.max(1).min(recs.len());
     let chunk_size = (recs.len() + workers - 1) / workers;
     let mut partials: Vec<Vec<usize>> = Vec::with_capacity(workers);
@@ -656,27 +988,36 @@ fn scan_motifs_parallel(
         let mut handles = Vec::with_capacity(workers);
         for chunk in recs.chunks(chunk_size) {
             let pmap = &prefix_index;
+            let mprobs = &motif_probs;
             handles.push(s.spawn(move || {
                 let mut counts = vec![0usize; n_fam];
                 for rec in chunk {
-                    let mut hit_positions: Vec<Vec<usize>> = vec![Vec::new(); n_fam];
+                    let mut hit_positions: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_fam];
                     scan_contig_6frame(&rec.seq, pmap, &mut hit_positions);
-                    // Cluster hits within 3,500 bp per family as one gene locus.
+                    // Cluster hits within 3,500 bp per family as one gene locus and verify significance.
                     for fi in 0..n_fam {
                         let pos = &mut hit_positions[fi];
                         if pos.is_empty() {
                             continue;
                         }
-                        pos.sort_unstable();
-                        let mut loci = 1usize;
-                        let mut last = pos[0];
-                        for &p in &pos[1..] {
-                            if p.saturating_sub(last) > 3500 {
-                                loci += 1;
-                                last = p;
+                        pos.sort_unstable_by_key(|&(bp, mi, orf)| (bp, mi, orf));
+                        let mut cluster_start = 0usize;
+                        for idx in 1..=pos.len() {
+                            let end_cluster = idx == pos.len()
+                                || pos[idx].0.saturating_sub(pos[idx - 1].0) > 3500;
+                            if end_cluster {
+                                if cluster_passes_motif_guard(
+                                    &pos[cluster_start..idx],
+                                    &mprobs[fi],
+                                    n_windows,
+                                    p_stop,
+                                    rec.seq.len(),
+                                ) {
+                                    counts[fi] += 1;
+                                }
+                                cluster_start = idx;
                             }
                         }
-                        counts[fi] += loci;
                     }
                 }
                 counts
@@ -696,10 +1037,70 @@ fn scan_motifs_parallel(
     total
 }
 
+fn codon_background_probs(gc: f64) -> ([f64; 26], f64) {
+    let pb = [(1.0 - gc) * 0.5, gc * 0.5, gc * 0.5, (1.0 - gc) * 0.5]; // A, C, G, T
+    let mut aa_prob = [0.0f64; 26];
+    let mut p_stop = 0.0f64;
+    for code in 0..64usize {
+        let p = pb[(code >> 4) & 3] * pb[(code >> 2) & 3] * pb[code & 3];
+        let aa = CODON_TABLE[code];
+        if aa == b'*' {
+            p_stop += p;
+        } else {
+            let idx = aa.wrapping_sub(b'A') as usize;
+            if idx < 26 {
+                aa_prob[idx] += p;
+            }
+        }
+    }
+    (aa_prob, p_stop.clamp(1e-4, 0.25))
+}
+
+#[inline]
+fn random_orf_prob(p_stop: f64, orf_len_aa: usize, motif_len: usize) -> f64 {
+    let rem = orf_len_aa.saturating_sub(motif_len) as f64;
+    let q = 1.0 - p_stop;
+    q.powf(rem) * (1.0 + rem * p_stop)
+}
+
+fn cluster_passes_motif_guard(
+    cluster: &[(usize, usize, usize)],
+    motif_probs: &[(usize, f64)],
+    n_windows: f64,
+    p_stop: f64,
+    contig_len: usize,
+) -> bool {
+    let min_multi_orf = if contig_len < 180 { 10 } else { 30 };
+    let min_single_orf = if contig_len < 180 { 15 } else { 60 };
+
+    // Accept if >= 2 distinct family motifs co-occur in the same 3.5 kb locus with ORF support.
+    let mut distinct_motifs: Vec<usize> = Vec::new();
+    for &(_, mi, orf_len) in cluster {
+        if orf_len >= min_multi_orf && !distinct_motifs.contains(&mi) {
+            distinct_motifs.push(mi);
+        }
+    }
+    if distinct_motifs.len() >= 2 {
+        return true;
+    }
+
+    // Otherwise require a single motif hit inside a >= 60 aa stop-free ORF with E <= 1e-3.
+    for &(_, mi, orf_len) in cluster {
+        if orf_len >= min_single_orf {
+            let (mlen, pm) = motif_probs[mi];
+            let e_hit = n_windows * pm * random_orf_prob(p_stop, orf_len, mlen);
+            if e_hit <= 1e-3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_contig_6frame(
     seq: &[u8],
-    pmap: &HashMap<[u8; 5], Vec<(usize, Vec<u8>)>>,
-    hit_positions: &mut [Vec<usize>],
+    pmap: &HashMap<[u8; 5], Vec<(usize, usize, Vec<u8>)>>,
+    hit_positions: &mut [Vec<(usize, usize, usize)>],
 ) {
     let n = seq.len();
     if n < 24 {
@@ -715,8 +1116,8 @@ fn scan_contig_6frame(
             prot.push(translate_codon(seq[i], seq[i + 1], seq[i + 2]));
             i += 3;
         }
-        match_protein_motifs(&prot, pmap, |aa_idx, fi| {
-            hit_positions[fi].push(frame + aa_idx * 3);
+        match_protein_motifs(&prot, pmap, |aa_idx, fi, mi, orf_len| {
+            hit_positions[fi].push((frame + aa_idx * 3, mi, orf_len));
         });
     }
 
@@ -729,19 +1130,19 @@ fn scan_contig_6frame(
             prot.push(aa);
             i -= 3;
         }
-        match_protein_motifs(&prot, pmap, |aa_idx, fi| {
+        match_protein_motifs(&prot, pmap, |aa_idx, fi, mi, orf_len| {
             let bp_pos = n.saturating_sub(frame + aa_idx * 3);
-            hit_positions[fi].push(bp_pos);
+            hit_positions[fi].push((bp_pos, mi, orf_len));
         });
     }
 }
 
 fn match_protein_motifs<F>(
     prot: &[u8],
-    pmap: &HashMap<[u8; 5], Vec<(usize, Vec<u8>)>>,
+    pmap: &HashMap<[u8; 5], Vec<(usize, usize, Vec<u8>)>>,
     mut on_hit: F,
 ) where
-    F: FnMut(usize, usize),
+    F: FnMut(usize, usize, usize, usize),
 {
     if prot.len() < 5 {
         return;
@@ -749,14 +1150,29 @@ fn match_protein_motifs<F>(
     for i in 0..=prot.len() - 5 {
         let key: [u8; 5] = [prot[i], prot[i + 1], prot[i + 2], prot[i + 3], prot[i + 4]];
         if let Some(cands) = pmap.get(&key) {
-            for (fi, motif) in cands {
+            for (fi, mi, motif) in cands {
                 let ml = motif.len();
                 if i + ml <= prot.len() && &prot[i..i + ml] == motif.as_slice() {
-                    on_hit(i, *fi);
+                    let orf_len = stop_free_orf_len(prot, i, ml);
+                    on_hit(i, *fi, *mi, orf_len);
                 }
             }
         }
     }
+}
+
+/// Computes the length (in amino acids) of the uninterrupted stop-codon-free reading frame
+/// containing `prot[pos..pos + mlen]`.
+fn stop_free_orf_len(prot: &[u8], pos: usize, mlen: usize) -> usize {
+    let mut left = pos;
+    while left > 0 && prot[left - 1] != b'*' {
+        left -= 1;
+    }
+    let mut right = (pos + mlen).min(prot.len());
+    while right < prot.len() && prot[right] != b'*' {
+        right += 1;
+    }
+    right.saturating_sub(left)
 }
 
 // Standard eukaryotic genetic code (table 1), indexed by 6-bit codon `(b0<<4)|(b1<<2)|b2` (A=0,C=1,G=2,T=3).

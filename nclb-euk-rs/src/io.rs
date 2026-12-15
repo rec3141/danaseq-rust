@@ -373,6 +373,18 @@ pub fn write_bins_fasta(
     Ok(n_written)
 }
 
+/// Streams `fasta_path` (plain or `.gz`, with no minimum length cutoff) and writes one FASTA file
+/// per bin into `bins_dir` (`<bin_id>.fa`) so every contig present in `contig_to_bin` is preserved.
+pub fn write_bins_fasta_from_file(
+    fasta_path: &Path,
+    bins_dir: &Path,
+    contig_to_bin: &HashMap<String, String>,
+) -> Result<usize, String> {
+    let allowed: HashSet<String> = contig_to_bin.keys().cloned().collect();
+    let (records, _) = read_fasta_filtered(fasta_path, 0, Some(&allowed))?;
+    write_bins_fasta(bins_dir, &records, contig_to_bin)
+}
+
 /// Escapes a string as a JSON literal.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

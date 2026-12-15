@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 
-use crate::fasta::{contig_gc, tnf_cosine_similarity, AssemblyStats, FastaRecord, TnfIndex};
+use crate::fasta::{aa_to_idx, contig_gc, tnf_cosine_similarity, AssemblyStats, FastaRecord, TnfIndex};
 use crate::hmm::{MarkerProfile, TbloutHit};
 use crate::odb::EukOdb;
-use crate::search::{pairwise_aa_identity, MarkerHit};
+use crate::search::{pairwise_aa_identity, MarkerHit, PreparedProfile};
 
 /// BUSCO v5 per-marker status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +131,15 @@ pub fn format_busco_notation(
 }
 
 /// Computes complete-hit minimum aligned length threshold matching BUSCO v5:
-/// `min(0.80 * length_mean, max(length_mean - 2 * length_sigma, length_mean * min_complete_frac))`.
+/// `(length_mean - 2 * sigma).max(0.0)`, substituting `sigma = 1.0` when `length_sigma <= 0.0`.
 #[inline]
 pub fn min_complete_length(marker: &MarkerProfile) -> f32 {
-    let two_sigma = marker.length_mean - 2.0 * marker.length_sigma;
-    let frac_floor = marker.length_mean * marker.min_complete_frac;
-    let upper_cap = marker.length_mean * 0.80;
-    two_sigma.max(frac_floor).min(upper_cap).max(25.0)
+    let sigma = if marker.length_sigma > 0.0 {
+        marker.length_sigma
+    } else {
+        1.0
+    };
+    (marker.length_mean - 2.0 * sigma).max(0.0)
 }
 
 /// Evaluates marker hits against an `EukOdb`, running BUSCO v5 classification and optional
@@ -489,8 +491,14 @@ fn determine_diploid_flag(
     }
 }
 
-/// Converts external `hmmsearch --tblout` hits (paired with optional protein sequences for length
-/// and `--ploidy-check` AA identity) into `MarkerHit` records.
+/// Converts external `hmmsearch --tblout` or `--domtblout` hits (paired with optional protein
+/// sequences for alignment coordinates and `--ploidy-check` AA identity) into `MarkerHit` records.
+///
+/// For `--domtblout` hits, aligned HMM length is the non-overlapping union of domain intervals
+/// `[hmm_from..=hmm_to]`. For coordinate-less `--tblout` hits with `-i` proteins supplied, each
+/// hit protein is aligned against its matched HMM profile to obtain true HMM coverage rather than
+/// full protein length. Without coordinates or protein sequences, aligned length is reported as `0`
+/// instead of fabricating `length_mean`.
 pub fn hits_from_tblout(
     odb: &EukOdb,
     tbl_hits: &[TbloutHit],
@@ -509,8 +517,8 @@ pub fn hits_from_tblout(
         }
     }
 
-    // Best-HMM-per-target assignment
-    let mut best_by_target: HashMap<&str, (usize, f32)> = HashMap::new();
+    // Best-HMM-per-target assignment, preserving all domain intervals for the winning marker.
+    let mut best_marker_by_target: HashMap<&str, (usize, f32)> = HashMap::new();
     for h in tbl_hits {
         let Some(&m_idx) = marker_map.get(h.query_name.as_str()) else {
             continue;
@@ -518,35 +526,122 @@ pub fn hits_from_tblout(
         if h.score < odb.markers[m_idx].score_cutoff {
             continue;
         }
-        let replace = match best_by_target.get(h.target_name.as_str()) {
+        let replace = match best_marker_by_target.get(h.target_name.as_str()) {
             None => true,
-            Some(&(_, prev_sc)) => h.score > prev_sc,
+            Some(&(prev_m, prev_sc)) => {
+                h.score > prev_sc || (h.score == prev_sc && m_idx < prev_m)
+            }
         };
         if replace {
-            best_by_target.insert(h.target_name.as_str(), (m_idx, h.score));
+            best_marker_by_target.insert(h.target_name.as_str(), (m_idx, h.score));
         }
     }
 
-    let mut out = Vec::with_capacity(best_by_target.len());
-    for (tname, (m_idx, score)) in best_by_target {
-        let (pseq, plen) = match prot_map.get(tname) {
-            Some(p) => (p.seq.clone(), p.seq.len()),
-            None => (Vec::new(), odb.markers[m_idx].length_mean.round() as usize),
+    // Collect domain coordinate spans for each `(target, winning_marker)` when present.
+    let mut dom_spans: HashMap<&str, (Vec<(usize, usize)>, usize, usize)> = HashMap::new();
+    for h in tbl_hits {
+        let Some(&m_idx) = marker_map.get(h.query_name.as_str()) else {
+            continue;
         };
-        out.push(MarkerHit {
-            marker_idx: m_idx,
-            seq_id: tname.to_string(),
-            contig_idx: None,
-            gene_start: 1,
-            gene_end: plen,
-            strand: 1,
-            bitscore: score,
-            aligned_len: plen.min(odb.markers[m_idx].length),
-            hmm_from: 1,
-            hmm_to: plen.min(odb.markers[m_idx].length),
-            identity: 0.0,
-            protein_seq: pseq,
-        });
+        let Some(&(win_m, _)) = best_marker_by_target.get(h.target_name.as_str()) else {
+            continue;
+        };
+        if m_idx != win_m {
+            continue;
+        }
+        if let (Some(hf), Some(ht)) = (h.hmm_from, h.hmm_to) {
+            let entry = dom_spans
+                .entry(h.target_name.as_str())
+                .or_insert_with(|| (Vec::new(), usize::MAX, 0usize));
+            entry.0.push((hf, ht));
+            if let (Some(af), Some(at)) = (h.ali_from, h.ali_to) {
+                entry.1 = entry.1.min(af);
+                entry.2 = entry.2.max(at);
+            }
+        }
+    }
+
+    // Lazily prepare only the profiles needed to align coordinate-less `--tblout` hits with `-i`.
+    let mut prof_cache: HashMap<usize, PreparedProfile> = HashMap::new();
+
+    let mut out = Vec::with_capacity(best_marker_by_target.len());
+    for (tname, (m_idx, score)) in best_marker_by_target {
+        let pseq = prot_map
+            .get(tname)
+            .map(|p| p.seq.clone())
+            .unwrap_or_default();
+
+        if let Some((intervals, ali_start, ali_end)) = dom_spans.get_mut(tname) {
+            intervals.sort_unstable();
+            let mut merged_len = 0usize;
+            let mut cur_s = intervals[0].0;
+            let mut cur_e = intervals[0].1;
+            let mut min_h = cur_s;
+            let mut max_h = cur_e;
+            for &(s, e) in &intervals[1..] {
+                min_h = min_h.min(s);
+                max_h = max_h.max(e);
+                if s <= cur_e + 1 {
+                    cur_e = cur_e.max(e);
+                } else {
+                    merged_len += cur_e - cur_s + 1;
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            merged_len += cur_e - cur_s + 1;
+            let g_start = if *ali_start == usize::MAX { 0 } else { *ali_start };
+            let g_end = *ali_end;
+            out.push(MarkerHit {
+                marker_idx: m_idx,
+                seq_id: tname.to_string(),
+                contig_idx: None,
+                gene_start: g_start,
+                gene_end: g_end,
+                strand: 1,
+                bitscore: score,
+                aligned_len: merged_len.min(odb.markers[m_idx].length),
+                hmm_from: min_h,
+                hmm_to: max_h,
+                identity: 0.0,
+                protein_seq: pseq,
+            });
+        } else if !pseq.is_empty() {
+            let prof = prof_cache
+                .entry(m_idx)
+                .or_insert_with(|| PreparedProfile::from_marker(m_idx, &odb.markers[m_idx]));
+            let enc: Vec<u8> = pseq.iter().map(|&b| aa_to_idx(b)).collect();
+            let ali = prof.viterbi_align(&enc);
+            out.push(MarkerHit {
+                marker_idx: m_idx,
+                seq_id: tname.to_string(),
+                contig_idx: None,
+                gene_start: ali.seq_from,
+                gene_end: ali.seq_to,
+                strand: 1,
+                bitscore: score,
+                aligned_len: ali.aligned_len,
+                hmm_from: ali.hmm_from,
+                hmm_to: ali.hmm_to,
+                identity: ali.identity,
+                protein_seq: pseq,
+            });
+        } else {
+            out.push(MarkerHit {
+                marker_idx: m_idx,
+                seq_id: tname.to_string(),
+                contig_idx: None,
+                gene_start: 0,
+                gene_end: 0,
+                strand: 1,
+                bitscore: score,
+                aligned_len: 0,
+                hmm_from: 0,
+                hmm_to: 0,
+                identity: 0.0,
+                protein_seq: Vec::new(),
+            });
+        }
     }
     out.sort_by(|a, b| {
         a.marker_idx

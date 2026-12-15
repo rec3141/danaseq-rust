@@ -16,7 +16,7 @@ use crate::cluster::{
 use crate::features::extract_bin_features;
 use crate::io::{
     json_escape, peak_rss_mb, read_contig2bin, read_euk_ids, read_fasta_filtered,
-    write_bins_fasta, write_contig2bin, DepthMatrix,
+    write_bins_fasta_from_file, write_contig2bin, DepthMatrix,
 };
 use crate::linalg::{fit_diag_gmm, kmeans_pp_weighted, weighted_silhouette};
 
@@ -135,27 +135,21 @@ pub fn run_peel(args: &PeelArgs) -> Result<(), String> {
         }
     }
 
-    // Extract sequence features ONLY for contigs inside candidate bins, freeing raw DNA sequences
-    // immediately unless `--bins-dir` needs them later.
+    // Extract sequence features ONLY for contigs inside candidate bins and free raw sequences immediately.
     let mut sub_rec_order: Vec<usize> = candidate_rec_indices.into_iter().collect();
     sub_rec_order.sort_unstable();
-    let sub_records: Vec<_> = if args.bins_dir.is_some() {
-        sub_rec_order.iter().map(|&i| records[i].clone()).collect()
-    } else {
-        let mut moved = Vec::with_capacity(sub_rec_order.len());
-        for &i in &sub_rec_order {
-            moved.push(std::mem::replace(
-                &mut records[i],
-                crate::io::ContigRecord {
-                    id: String::new(),
-                    seq: Vec::new(),
-                },
-            ));
-        }
-        records.clear();
-        records.shrink_to_fit();
-        moved
-    };
+    let mut sub_records = Vec::with_capacity(sub_rec_order.len());
+    for &i in &sub_rec_order {
+        sub_records.push(std::mem::replace(
+            &mut records[i],
+            crate::io::ContigRecord {
+                id: String::new(),
+                seq: Vec::new(),
+            },
+        ));
+    }
+    records.clear();
+    records.shrink_to_fit();
     let sub_ids: HashSet<String> = sub_records.iter().map(|r| r.id.clone()).collect();
 
     let depth_mat = match &args.depths {
@@ -320,7 +314,7 @@ pub fn run_peel(args: &PeelArgs) -> Result<(), String> {
     write_contig2bin(&args.out, &out_pairs)?;
 
     if let Some(ref bdir) = args.bins_dir {
-        write_bins_fasta(bdir, &records, &final_c2b)?;
+        write_bins_fasta_from_file(&args.fasta, bdir, &final_c2b)?;
     }
 
     let elapsed = t0.elapsed().as_secs_f64();

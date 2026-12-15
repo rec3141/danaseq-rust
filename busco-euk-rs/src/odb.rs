@@ -15,7 +15,8 @@ use crate::hmm::{
 use crate::search::{search_proteins, PreparedOdb};
 use crate::zlib::{compress_gzip_bytes, decompress_gzip_bytes};
 
-const EUKODB_MAGIC: &[u8; 8] = b"EUKODB01";
+const EUKODB_MAGIC_V1: &[u8; 8] = b"EUKODB01";
+const EUKODB_MAGIC_V2: &[u8; 8] = b"EUKODB02";
 
 /// Environment variable checked when `--odb` is not supplied on the command line.
 pub const ENV_BUSCO_EUK_ODB: &str = "BUSCO_EUK_ODB";
@@ -77,7 +78,7 @@ pub fn missing_odb_message() -> String {
     )
 }
 
-/// Serializes an `EukOdb` to `EUKODB01` header + gzipped binary payload.
+/// Serializes an `EukOdb` to `EUKODB02` header + gzipped binary payload with exact f32 weights.
 pub fn serialize_eukodb(odb: &EukOdb) -> io::Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(64 * 1024);
     write_str(&mut payload, &odb.name);
@@ -108,23 +109,58 @@ pub fn serialize_eukodb(odb: &EukOdb) -> io::Result<Vec<u8>> {
         let tr_u8: &[u8] =
             unsafe { std::slice::from_raw_parts(m.trans_q.as_ptr() as *const u8, m.trans_q.len()) };
         payload.extend_from_slice(tr_u8);
+        let em_f32_len = m.length * ALPH_SIZE;
+        if m.em_lod_exact.len() == em_f32_len {
+            for &v in &m.em_lod_exact {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        } else {
+            for &q in &m.em_lod_q {
+                payload.extend_from_slice(&((q as f32) / crate::hmm::QUANT_SCALE).to_le_bytes());
+            }
+        }
+        let tr_f32_len = m.length * 7;
+        if m.trans_exact.len() == tr_f32_len {
+            for &v in &m.trans_exact {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        } else {
+            for &q in &m.trans_q {
+                let v = if q <= -126 {
+                    -1.0e30_f32
+                } else {
+                    (q as f32) / crate::hmm::QUANT_SCALE
+                };
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
     }
 
     let gz = compress_gzip_bytes(&payload, 6)?;
     let mut out = Vec::with_capacity(8 + gz.len());
-    out.extend_from_slice(EUKODB_MAGIC);
+    out.extend_from_slice(EUKODB_MAGIC_V2);
     out.extend_from_slice(&gz);
     Ok(out)
 }
 
-/// Deserializes an `EukOdb` from raw bytes (`EUKODB01` + gzipped payload).
+/// Deserializes an `EukOdb` from raw bytes (`EUKODB01` or `EUKODB02` + gzipped payload).
 pub fn load_eukodb_bytes(raw: &[u8]) -> io::Result<EukOdb> {
-    if raw.len() < 8 || &raw[..8] != EUKODB_MAGIC {
+    if raw.len() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid .eukodb magic header (expected EUKODB01)",
+            "Invalid .eukodb magic header (expected EUKODB01 or EUKODB02)",
         ));
     }
+    let is_v2 = if &raw[..8] == EUKODB_MAGIC_V2 {
+        true
+    } else if &raw[..8] == EUKODB_MAGIC_V1 {
+        false
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid .eukodb magic header (expected EUKODB01 or EUKODB02)",
+        ));
+    };
     let payload = decompress_gzip_bytes(&raw[8..])?;
     let mut pos = 0usize;
     let name = read_str(&payload, &mut pos)?;
@@ -153,6 +189,34 @@ pub fn load_eukodb_bytes(raw: &[u8]) -> io::Result<EukOdb> {
         let tr_bytes = read_bytes(&payload, &mut pos, length * 7)?;
         let trans_q: Vec<i8> = tr_bytes.into_iter().map(|b| b as i8).collect();
 
+        let (em_lod_exact, trans_exact) = if is_v2 {
+            let mut em_ex = Vec::with_capacity(length * ALPH_SIZE);
+            for _ in 0..(length * ALPH_SIZE) {
+                em_ex.push(read_f32(&payload, &mut pos)?);
+            }
+            let mut tr_ex = Vec::with_capacity(length * 7);
+            for _ in 0..(length * 7) {
+                tr_ex.push(read_f32(&payload, &mut pos)?);
+            }
+            (em_ex, tr_ex)
+        } else {
+            let em_ex: Vec<f32> = em_lod_q
+                .iter()
+                .map(|&q| (q as f32) / crate::hmm::QUANT_SCALE)
+                .collect();
+            let tr_ex: Vec<f32> = trans_q
+                .iter()
+                .map(|&q| {
+                    if q <= -126 {
+                        -1.0e30_f32
+                    } else {
+                        (q as f32) / crate::hmm::QUANT_SCALE
+                    }
+                })
+                .collect();
+            (em_ex, tr_ex)
+        };
+
         markers.push(MarkerProfile {
             id,
             name: mname,
@@ -170,6 +234,8 @@ pub fn load_eukodb_bytes(raw: &[u8]) -> io::Result<EukOdb> {
             consensus,
             em_lod_q,
             trans_q,
+            em_lod_exact,
+            trans_exact,
         });
     }
 

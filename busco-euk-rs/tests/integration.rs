@@ -2,18 +2,24 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
-use busco_euk_rs::assess::{evaluate_hits, format_busco_notation, MarkerStatus};
+use busco_euk_rs::assess::{
+    evaluate_hits, format_busco_notation, hits_from_tblout, min_complete_length, MarkerStatus,
+};
 use busco_euk_rs::fasta::{
     compute_assembly_stats, read_fasta, FastaRecord, AA_CHARS, ALPH_SIZE,
 };
-use busco_euk_rs::hmm::{build_profile_from_orthologs, consensus_ascii};
-use busco_euk_rs::odb::{build_odb, BuildOdbConfig, EukOdb};
+use busco_euk_rs::hmm::{
+    build_profile_from_orthologs, consensus_ascii, parse_hmm_reader, parse_hmmer_domtblout_reader,
+    parse_hmmer_tblout_reader, parse_ko_list, parse_lengths_cutoff, parse_scores_cutoff, AA_BG,
+};
+use busco_euk_rs::odb::{build_from_hmms, build_odb, BuildOdbConfig, EukOdb};
 use busco_euk_rs::output::{
     render_busco_svg, write_full_table_tsv, write_summary_json, write_summary_tsv,
 };
 use busco_euk_rs::search::{
-    pairwise_aa_identity, search_genome_spliced, search_proteins, PreparedOdb,
+    pairwise_aa_identity, search_genome_spliced, search_proteins, PreparedOdb, SearchScratch,
 };
 use busco_euk_rs::zlib::compress_gzip_bytes;
 
@@ -556,4 +562,290 @@ fn test_multithreaded_determinism_t1_vs_t2() {
         assert_eq!(a.bitscore.to_bits(), b.bitscore.to_bits());
         assert_eq!(a.aligned_len, b.aligned_len);
     }
+}
+
+/// Generates a minimal valid HMMER3/f ASCII profile whose consensus is `aa_seq` with realistic
+/// transition probabilities (including small m->m negative log-probs that would round to 0 in i8).
+fn make_hmmer3_text(name: &str, acc: &str, aa_seq: &[u8], with_compo: bool) -> String {
+    let m = aa_seq.len();
+    let mut s = String::new();
+    s.push_str("HMMER3/f [3.4 | Aug 2023]\n");
+    s.push_str(&format!("NAME  {}\n", name));
+    s.push_str(&format!("ACC   {}\n", acc));
+    s.push_str("DESC  Synthetic test marker\n");
+    s.push_str(&format!("LENG  {}\n", m));
+    s.push_str("ALPH  amino\n");
+    s.push_str("STATS LOCAL MSV      -10.0  0.70\n");
+    s.push_str("STATS LOCAL VITERBI  -11.0  0.70\n");
+    s.push_str("STATS LOCAL FORWARD   -4.0  0.70\n");
+    s.push_str("HMM          A        C        D        E        F        G        H        I        K        L        M        N        P        Q        R        S        T        V        W        Y\n");
+    s.push_str("            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n");
+    if with_compo {
+        s.push_str("  COMPO");
+        for &bg in &AA_BG {
+            s.push_str(&format!("  {:.5}", -bg.ln()));
+        }
+        s.push('\n');
+    }
+    // Node 0 insert emissions & transitions
+    s.push_str("       ");
+    for &bg in &AA_BG {
+        s.push_str(&format!("  {:.5}", -bg.ln()));
+    }
+    s.push('\n');
+    s.push_str("        0.01500  4.80000  4.80000  0.69315  0.69315  0.00000        *\n");
+
+    for (k, &ch) in aa_seq.iter().enumerate() {
+        let cons_idx = busco_euk_rs::fasta::aa_to_idx(ch) as usize;
+        // Strongly peaked emission at consensus residue (0.70) + 0.30 * background
+        s.push_str(&format!("{:7}", k + 1));
+        for a in 0..ALPH_SIZE {
+            let p = if a == cons_idx {
+                0.70 + 0.30 * AA_BG[a]
+            } else {
+                0.30 * AA_BG[a]
+            };
+            s.push_str(&format!("  {:.5}", -p.ln()));
+        }
+        s.push_str(&format!("  {} {} - - -\n", k + 1, ch as char));
+
+        // Insert emissions (background)
+        s.push_str("       ");
+        for &bg in &AA_BG {
+            s.push_str(&format!("  {:.5}", -bg.ln()));
+        }
+        s.push('\n');
+
+        // Core transitions: m->m = exp(-0.015) ~ 0.9851 (rounds to 0.0 in 0.1-nat i8!)
+        if k + 1 < m {
+            s.push_str("        0.01500  4.90000  4.90000  0.69315  0.69315  0.69315  0.69315\n");
+        } else {
+            s.push_str("        0.00000        *        *  0.69315  0.69315  0.00000        *\n");
+        }
+    }
+    s.push_str("//\n");
+    s
+}
+
+#[test]
+fn test_busco_v5_min_complete_length_and_truncated_fragmented() {
+    let mut rng = Lcg(2026);
+    let seq = rng.aa_seq(300);
+    let hmm_txt = make_hmmer3_text("famA", "famA", &seq, true);
+
+    let tmp = unique_tmp_dir("busco_v5_len");
+    let hmm_p = tmp.join("markers.hmm");
+    let sc_p = tmp.join("scores_cutoff");
+    let len_p = tmp.join("lengths_cutoff");
+    let ko_p = tmp.join("ko_list");
+    fs::write(&hmm_p, &hmm_txt).unwrap();
+    fs::write(&sc_p, "famA\t100.0\n").unwrap();
+    fs::write(&len_p, "famA\t0\t5.0\t300.0\n").unwrap();
+    fs::write(&ko_p, "knum\tthreshold\tscore_type\tprofile_type\tF-measure\tdefinition\nfamA\t200.0\tfull\ttrim\t0.9\tRNA polymerase subunit\n").unwrap();
+
+    let scores = parse_scores_cutoff(&sc_p).unwrap();
+    assert_eq!(scores.get("famA").copied(), Some(100.0));
+    let lengths = parse_lengths_cutoff(&len_p).unwrap();
+    assert_eq!(lengths.get("famA").copied(), Some((300.0, 5.0)));
+    let ko = parse_ko_list(&ko_p).unwrap();
+    assert!(ko.contains_key("famA"));
+
+    let odb = build_from_hmms("test_hmms", &hmm_p, Some(&sc_p), Some(&len_p), Some(&ko_p)).unwrap();
+    assert_eq!(odb.markers.len(), 1);
+    // BUSCO v5 threshold: mean - 2*sigma = 300 - 10 = 290 (no 0.80*mean cap)
+    assert!((min_complete_length(&odb.markers[0]) - 290.0).abs() < 1e-4);
+
+    // sigma = 0 must default to sigma = 1.0 (mean - 2)
+    let mut m_zero_sigma = odb.markers[0].clone();
+    m_zero_sigma.length_sigma = 0.0;
+    assert!((min_complete_length(&m_zero_sigma) - 298.0).abs() < 1e-4);
+
+    // 85% truncated homolog (255/300 aa, zeta = 9 > 2) must be Fragmented under BUSCO v5
+    let prepared = PreparedOdb::from_odb(&odb);
+    let trunc85 = FastaRecord {
+        id: "famA_trunc85".to_string(),
+        desc: String::new(),
+        seq: mutate_aa(&seq[..255], 0.10, &mut rng),
+    };
+    let hits = search_proteins(&prepared, &[trunc85.clone()], 1, true);
+    assert_eq!(hits.len(), 1);
+    let res = evaluate_hits("trunc85", "proteins", &odb, &hits, compute_assembly_stats(&[trunc85], false), None, true, 0.01);
+    assert_eq!(res.n_complete, 0);
+    assert_eq!(res.n_fragmented, 1);
+    assert_eq!(res.rows[0].status, MarkerStatus::Fragmented);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_hmm_parser_no_compo_and_forward_vs_viterbi_indels() {
+    let mut rng = Lcg(555);
+    let seq = rng.aa_seq(240);
+    let hmm_no_compo = make_hmmer3_text("famIndel", "-", &seq, false);
+    let parsed = parse_hmm_reader(hmm_no_compo.as_bytes()).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].length, 240);
+
+    let mp = parsed[0].clone().into_marker_profile(80.0, 240.0, 15.0, "Euk_Core".to_string(), 0.0);
+    assert_eq!(mp.em_lod_exact.len(), 240 * ALPH_SIZE);
+    assert_eq!(mp.trans_exact.len(), 240 * 7);
+    // Exact transition m->m = -0.015 must not be quantized away to 0.0
+    assert!((mp.trans_exact[0] - (-0.015)).abs() < 1e-4);
+
+    let odb = EukOdb {
+        name: "indel_test".to_string(),
+        version: "0.1.0".to_string(),
+        markers: vec![mp],
+    };
+    let prepared = PreparedOdb::from_odb(&odb);
+    let prof = &prepared.profiles[0];
+    let mut scratch = SearchScratch::new(240);
+
+    // Indel-rich diverged homolog: Forward sums over alignment paths and must exceed single-path Viterbi.
+    let mut indel_seq = Vec::new();
+    for (i, &ch) in seq.iter().enumerate() {
+        if i > 0 && i % 10 == 0 {
+            if (i / 10) % 2 == 0 {
+                continue; // deletion
+            } else {
+                indel_seq.push(AA_CHARS[(rng.next_u32() as usize) % ALPH_SIZE]); // insertion
+            }
+        }
+        if (rng.next_u32() % 100) < 35 {
+            indel_seq.push(AA_CHARS[(rng.next_u32() as usize) % ALPH_SIZE]);
+        } else {
+            indel_seq.push(ch);
+        }
+    }
+    let enc: Vec<u8> = indel_seq.iter().map(|&b| busco_euk_rs::fasta::aa_to_idx(b)).collect();
+    let vit = prof.viterbi_score_fast(&enc, &mut scratch);
+    let fwd = prof.forward_score_fast(&enc, &mut scratch);
+    assert!(
+        fwd > vit,
+        "Forward score ({:.2}) should exceed single-path Viterbi ({:.2}) on indel-rich homolog",
+        fwd,
+        vit
+    );
+}
+
+#[test]
+fn test_tblout_fusion_domtblout_and_cli_multi_sample() {
+    let mut rng = Lcg(808);
+    let seq_a = rng.aa_seq(300);
+    let seq_b = rng.aa_seq(300);
+    let seq_c = rng.aa_seq(300);
+
+    let mut combined_hmm = String::new();
+    combined_hmm.push_str(&make_hmmer3_text("famA", "famA", &seq_a, true));
+    combined_hmm.push_str(&make_hmmer3_text("famB", "famB", &seq_b, true));
+    combined_hmm.push_str(&make_hmmer3_text("famC", "famC", &seq_c, true));
+
+    let tmp = unique_tmp_dir("tblout_fixes");
+    let hmm_p = tmp.join("markers.hmm");
+    let sc_p = tmp.join("scores_cutoff");
+    let len_p = tmp.join("lengths_cutoff");
+    fs::write(&hmm_p, &combined_hmm).unwrap();
+    fs::write(&sc_p, "famA\t100.0\nfamB\t100.0\nfamC\t100.0\n").unwrap();
+    fs::write(&len_p, "famA\t0\t10.0\t300.0\nfamB\t0\t10.0\t300.0\nfamC\t0\t10.0\t300.0\n").unwrap();
+
+    let odb = build_from_hmms("t", &hmm_p, Some(&sc_p), Some(&len_p), None).unwrap();
+
+    // 1. Fusion protein: first 110 aa of famA + 320 random aa.
+    let mut fusion_seq = seq_a[..110].to_vec();
+    fusion_seq.extend_from_slice(&rng.aa_seq(320));
+    let fusion_rec = FastaRecord {
+        id: "famA_fusion".to_string(),
+        desc: String::new(),
+        seq: fusion_seq,
+    };
+    let tbl_text = "famA_fusion - famA - 1e-60 250.0 0.0 1e-60 250.0 0.0 1.0 1 0 0 1 1 1 1 -\n";
+    let tbl_hits = parse_hmmer_tblout_reader(tbl_text.as_bytes()).unwrap();
+    assert_eq!(tbl_hits.len(), 1);
+    let hits_fusion = hits_from_tblout(&odb, &tbl_hits, Some(&[fusion_rec.clone()]));
+    assert_eq!(hits_fusion.len(), 1);
+    assert!(
+        hits_fusion[0].aligned_len <= 130,
+        "fusion aligned_len must reflect matched HMM span, got {}",
+        hits_fusion[0].aligned_len
+    );
+    let res_fusion = evaluate_hits("fusion", "tblout", &odb, &hits_fusion, compute_assembly_stats(&[fusion_rec], false), None, true, 0.01);
+    assert_eq!(res_fusion.n_complete, 0);
+    assert_eq!(res_fusion.n_fragmented, 1);
+
+    // 2. Plain tblout without -i must NOT invent length_mean = 300.
+    let hits_no_prot = hits_from_tblout(&odb, &tbl_hits, None);
+    assert_eq!(hits_no_prot[0].aligned_len, 0);
+    assert_eq!(hits_no_prot[0].gene_end, 0);
+
+    // 3. domtblout with two non-overlapping domains covering 1..150 and 151..295 -> 295 aa Complete;
+    //    single partial domain 1..117 -> Fragmented.
+    let dom_text = "\
+prot_full - 300 famA - 300 1e-90 400.0 0.0 1 2 1e-45 1e-45 200.0 0.0 1 150 1 150 1 150 0.99 -\n\
+prot_full - 300 famA - 300 1e-90 400.0 0.0 2 2 1e-45 1e-45 200.0 0.0 151 295 151 295 151 295 0.99 -\n\
+prot_part - 430 famB - 300 1e-40 200.0 0.0 1 1 1e-40 1e-40 200.0 0.0 1 117 1 117 1 117 0.99 -\n";
+    let dom_hits = parse_hmmer_domtblout_reader(dom_text.as_bytes()).unwrap();
+    assert_eq!(dom_hits.len(), 3);
+    // Auto-detection via parse_hmmer_tblout_reader also yields domain coordinates.
+    let auto_hits = parse_hmmer_tblout_reader(dom_text.as_bytes()).unwrap();
+    assert_eq!(auto_hits[0].hmm_to, Some(150));
+
+    let hits_dom = hits_from_tblout(&odb, &dom_hits, None);
+    let res_dom = evaluate_hits("dom", "domtblout", &odb, &hits_dom, Default::default(), None, true, 0.01);
+    assert_eq!(res_dom.n_single, 1);
+    assert_eq!(res_dom.n_fragmented, 1);
+    assert_eq!(res_dom.n_missing, 1);
+
+    // 4. CLI --tblout with three -i inputs must produce 3 separate summary rows, one per sample.
+    let s1 = tmp.join("sampleA.faa");
+    let s2 = tmp.join("sampleB.faa");
+    let s3 = tmp.join("sampleC.faa");
+    fs::write(&s1, format!(">pA\n{}\n", std::str::from_utf8(&seq_a).unwrap())).unwrap();
+    fs::write(&s2, format!(">pB\n{}\n", std::str::from_utf8(&seq_b).unwrap())).unwrap();
+    fs::write(&s3, format!(">pC\n{}\n", std::str::from_utf8(&seq_c).unwrap())).unwrap();
+    let multi_tbl = tmp.join("multi.tbl");
+    fs::write(
+        &multi_tbl,
+        "pA - famA - 1e-90 400.0 0.0 1e-90 400.0 0.0 1.0 1 0 0 1 1 1 1 -\n\
+         pB - famB - 1e-90 400.0 0.0 1e-90 400.0 0.0 1.0 1 0 0 1 1 1 1 -\n\
+         pC - famC - 1e-90 400.0 0.0 1e-90 400.0 0.0 1.0 1 0 0 1 1 1 1 -\n",
+    )
+    .unwrap();
+    let out_dir = tmp.join("cli_multi_out");
+    let status = Command::new(env!("CARGO_BIN_EXE_busco-euk-rs"))
+        .args([
+            "assess",
+            "--tblout",
+            multi_tbl.to_str().unwrap(),
+            "-i",
+            s1.to_str().unwrap(),
+            "-i",
+            s2.to_str().unwrap(),
+            "-i",
+            s3.to_str().unwrap(),
+            "--hmms",
+            hmm_p.to_str().unwrap(),
+            "--scores-cutoff",
+            sc_p.to_str().unwrap(),
+            "--lengths-cutoff",
+            len_p.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "-q",
+        ])
+        .status()
+        .expect("failed to execute busco-euk-rs binary");
+    assert!(status.success());
+
+    let summary = fs::read_to_string(out_dir.join("busco_euk_summary.tsv")).unwrap();
+    let lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(lines.len(), 4, "expected header + 3 sample rows, got:\n{}", summary);
+    assert!(lines[1].starts_with("sampleA\t"));
+    assert!(lines[2].starts_with("sampleB\t"));
+    assert!(lines[3].starts_with("sampleC\t"));
+    for row in &lines[1..4] {
+        // Each sample has exactly 1 of 3 markers Complete (33.33%), 0% Duplicated.
+        assert!(row.contains("\t33.33\t33.33\t0.00\t"), "unexpected row: {}", row);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
 }

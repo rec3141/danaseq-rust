@@ -1,6 +1,7 @@
-//! High-speed Plan-7 Profile HMM search engine (AVX2 striped `u8` MSV prefilter + local Viterbi
-//! with aligned envelope traceback), 6-frame spliced exon-chaining gene recovery for `genome` mode,
-//! optional `metaeuk-rs` external gene-caller integration, and banded Gotoh pairwise AA alignment.
+//! High-speed Plan-7 Profile HMM search engine (AVX2 striped `u8` MSV prefilter + HMMER3-aligned
+//! Plan-7 local Forward scoring + local Viterbi envelope traceback), 6-frame spliced exon-chaining
+//! gene recovery for `genome` mode, optional `metaeuk-rs` external gene-caller integration, and
+//! banded Gotoh pairwise AA alignment.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -109,10 +110,15 @@ impl PreparedProfile {
         let n_alph = ALPH_SIZE + 1;
         let mut em_lod = vec![0.0_f32; n_alph * stride];
 
+        let use_exact_em = m.em_lod_exact.len() == len * ALPH_SIZE;
         let mut max_pos_bits = 0.0_f32;
         for k in 0..len {
             for a in 0..ALPH_SIZE {
-                let nat = (m.em_lod_q[k * ALPH_SIZE + a] as f32) / QUANT_SCALE;
+                let nat = if use_exact_em {
+                    m.em_lod_exact[k * ALPH_SIZE + a]
+                } else {
+                    (m.em_lod_q[k * ALPH_SIZE + a] as f32) / QUANT_SCALE
+                };
                 em_lod[a * stride + (k + 1)] = nat;
                 let bits = nat * INV_LN2;
                 if bits > max_pos_bits {
@@ -139,16 +145,27 @@ impl PreparedProfile {
             }
         };
 
+        let use_exact_tr = m.trans_exact.len() == len * 7;
         for k in 0..len {
             let base = k * 7;
             let node = k + 1;
-            t_mm[node] = unpack_tr(m.trans_q[base]);
-            t_mi[node] = unpack_tr(m.trans_q[base + 1]);
-            t_md[node] = unpack_tr(m.trans_q[base + 2]);
-            t_im[node] = unpack_tr(m.trans_q[base + 3]);
-            t_ii[node] = unpack_tr(m.trans_q[base + 4]);
-            t_dm[node] = unpack_tr(m.trans_q[base + 5]);
-            t_dd[node] = unpack_tr(m.trans_q[base + 6]);
+            if use_exact_tr {
+                t_mm[node] = m.trans_exact[base];
+                t_mi[node] = m.trans_exact[base + 1];
+                t_md[node] = m.trans_exact[base + 2];
+                t_im[node] = m.trans_exact[base + 3];
+                t_ii[node] = m.trans_exact[base + 4];
+                t_dm[node] = m.trans_exact[base + 5];
+                t_dd[node] = m.trans_exact[base + 6];
+            } else {
+                t_mm[node] = unpack_tr(m.trans_q[base]);
+                t_mi[node] = unpack_tr(m.trans_q[base + 1]);
+                t_md[node] = unpack_tr(m.trans_q[base + 2]);
+                t_im[node] = unpack_tr(m.trans_q[base + 3]);
+                t_ii[node] = unpack_tr(m.trans_q[base + 4]);
+                t_dm[node] = unpack_tr(m.trans_q[base + 5]);
+                t_dd[node] = unpack_tr(m.trans_q[base + 6]);
+            }
         }
         // Node M has no outgoing core transitions
         if len >= 1 {
@@ -468,6 +485,114 @@ impl PreparedProfile {
         (bitscore - estimate_composition_bias(seq)).max(0.0)
     }
 
+    /// Computes the HMMER3 Plan-7 local multihit Forward full-sequence bitscore using reusable
+    /// scratch buffers, aligned with `hmmsearch` full-sequence scores used by BUSCO `scores_cutoff`.
+    pub fn forward_score_fast(&self, seq: &[u8], scratch: &mut SearchScratch) -> f32 {
+        let m = self.length;
+        let l = seq.len();
+        if m == 0 || l == 0 {
+            return 0.0;
+        }
+        let stride = m + 1;
+        if scratch.prev_m.len() < stride {
+            scratch.prev_m.resize(stride, NEG_INF);
+            scratch.prev_i.resize(stride, NEG_INF);
+            scratch.prev_d.resize(stride, NEG_INF);
+            scratch.curr_m.resize(stride, NEG_INF);
+            scratch.curr_i.resize(stride, NEG_INF);
+            scratch.curr_d.resize(stride, NEG_INF);
+        }
+        scratch.prev_m[..stride].fill(NEG_INF);
+        scratch.prev_i[..stride].fill(NEG_INF);
+        scratch.prev_d[..stride].fill(NEG_INF);
+
+        let lf = l as f64;
+        let ln_loop = (lf / (lf + 3.0)).ln() as f32;
+        let ln_move = (3.0 / (lf + 3.0)).ln() as f32;
+        let ln_half = -LN2;
+
+        let t_bm = self.t_bm;
+        let t_mm = &self.t_mm;
+        let t_mi = &self.t_mi;
+        let t_md = &self.t_md;
+        let t_im = &self.t_im;
+        let t_ii = &self.t_ii;
+        let t_dm = &self.t_dm;
+        let t_dd = &self.t_dd;
+
+        let mut xn: f32 = 0.0;
+        let mut xb: f32 = ln_move;
+        let mut xj: f32 = NEG_INF;
+        let mut xc: f32 = NEG_INF;
+
+        for &res_raw in seq {
+            let a = (res_raw as usize).min(ALPH_SIZE);
+            let em_row = &self.em_lod[a * stride..(a + 1) * stride];
+            let entry_base = xb + t_bm;
+
+            let pm = &scratch.prev_m[..stride];
+            let pi = &scratch.prev_i[..stride];
+            let pd = &scratch.prev_d[..stride];
+            let cm = &mut scratch.curr_m[..stride];
+            let ci = &mut scratch.curr_i[..stride];
+            let cd = &mut scratch.curr_d[..stride];
+
+            cm[0] = NEG_INF;
+            ci[0] = NEG_INF;
+            cd[0] = NEG_INF;
+
+            let mut xe = NEG_INF;
+            let mut prev_cm = NEG_INF;
+            let mut prev_cd = NEG_INF;
+
+            for k in 1..=m {
+                let km1 = k - 1;
+                let mut s = entry_base;
+                if km1 >= 1 {
+                    s = log_add(s, pm[km1] + t_mm[km1]);
+                    s = log_add(s, pi[km1] + t_im[km1]);
+                    s = log_add(s, pd[km1] + t_dm[km1]);
+                }
+                let m_sc = s + em_row[k];
+                cm[k] = m_sc;
+                xe = log_add(xe, m_sc);
+
+                ci[k] = if k < m {
+                    log_add(pm[k] + t_mi[k], pi[k] + t_ii[k])
+                } else {
+                    NEG_INF
+                };
+                let d_sc = if k >= 2 {
+                    log_add(prev_cm + t_md[km1], prev_cd + t_dd[km1])
+                } else {
+                    NEG_INF
+                };
+                cd[k] = d_sc;
+                prev_cm = m_sc;
+                prev_cd = d_sc;
+            }
+
+            // Local exit includes terminal delete state D_M -> E.
+            xe = log_add(xe, prev_cd);
+            xj = log_add(xj + ln_loop, xe + ln_half);
+            xc = log_add(xc + ln_loop, xe + ln_half);
+            xn += ln_loop;
+            xb = log_add(xn + ln_move, xj + ln_move);
+
+            std::mem::swap(&mut scratch.prev_m, &mut scratch.curr_m);
+            std::mem::swap(&mut scratch.prev_i, &mut scratch.curr_i);
+            std::mem::swap(&mut scratch.prev_d, &mut scratch.curr_d);
+        }
+
+        if xc <= NEG_INF * 0.5 {
+            return 0.0;
+        }
+        let sc_fwd = (xc as f64) + (3.0 / (lf + 3.0)).ln();
+        let null1 = lf * (lf / (lf + 1.0)).ln() + (1.0 / (lf + 1.0)).ln();
+        let bitscore = ((sc_fwd - null1) / std::f64::consts::LN_2) as f32;
+        (bitscore - estimate_composition_bias(seq)).max(0.0)
+    }
+
     /// Runs Plan-7 Local Viterbi (single-hit / multi-segment with envelope span and identity).
     pub fn viterbi_align(&self, seq: &[u8]) -> ViterbiAlignment {
         let m = self.length;
@@ -533,8 +658,9 @@ impl PreparedProfile {
         let mut best_matches = 0u32;
         let mut best_idents = 0u32;
 
-        // Multi-domain J-state accumulation for full-sequence bitscore matching HMMER3
+        // Multi-domain J-state accumulation for local Viterbi envelope traceback
         let t_ej = -LN2; // ln(0.5)
+        let ln_move = (3.0_f32 / (l as f32 + 3.0_f32)).ln();
         let mut xj = NEG_INF;
         let mut xj_s = 0u32;
         let mut xj_h = 0u32;
@@ -546,8 +672,9 @@ impl PreparedProfile {
             let i1 = i0 + 1;
             let a = (res_raw as usize).min(ALPH_SIZE);
             let em_row = &self.em_lod[a * stride..(a + 1) * stride];
-            let use_j = xj > 0.0;
-            let entry_base = if use_j { xj } else { 0.0 } + t_bm;
+            let j_entry = xj + ln_move;
+            let use_j = j_entry > 0.0;
+            let entry_base = if use_j { j_entry } else { 0.0 } + t_bm;
 
             curr_m[0] = NEG_INF;
             curr_i[0] = NEG_INF;
@@ -702,11 +829,7 @@ impl PreparedProfile {
         let bias = estimate_composition_bias(seq);
         let adj_bits = (bitscore - bias).max(0.0);
 
-        let seq_span = if best_seq_to >= best_seq_from && best_seq_from > 0 {
-            best_seq_to - best_seq_from + 1
-        } else {
-            best_matches as usize
-        };
+        let aligned_len = (best_matches as usize).min(self.length);
         let identity = if best_matches > 0 {
             best_idents as f32 / best_matches as f32
         } else {
@@ -719,9 +842,26 @@ impl PreparedProfile {
             hmm_to: best_hmm_to,
             seq_from: best_seq_from,
             seq_to: best_seq_to,
-            aligned_len: seq_span.max(best_matches as usize),
+            aligned_len,
             identity,
         }
+    }
+}
+
+#[inline]
+fn log_add(a: f32, b: f32) -> f32 {
+    if a <= NEG_INF * 0.5 {
+        return b;
+    }
+    if b <= NEG_INF * 0.5 {
+        return a;
+    }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    let diff = lo - hi;
+    if diff < -20.0 {
+        hi
+    } else {
+        hi + diff.exp().ln_1p()
     }
 }
 
@@ -826,41 +966,39 @@ pub fn search_proteins(
                         if msv < prof.msv_min_bits {
                             continue;
                         }
-                        let fast_bits = prof.viterbi_score_fast(seq, &mut scratch);
-                        if fast_bits < prof.score_cutoff {
+                        let fwd_bits = prof.forward_score_fast(seq, &mut scratch);
+                        if fwd_bits < prof.score_cutoff {
                             continue;
                         }
                         let ali = prof.viterbi_align(seq);
-                        if ali.bitscore >= prof.score_cutoff {
-                            let hit = MarkerHit {
-                                marker_idx: prof.index,
-                                seq_id: proteins[i].id.clone(),
-                                contig_idx: None,
-                                gene_start: ali.seq_from,
-                                gene_end: ali.seq_to,
-                                strand: 1,
-                                bitscore: ali.bitscore,
-                                aligned_len: ali.aligned_len,
-                                hmm_from: ali.hmm_from,
-                                hmm_to: ali.hmm_to,
-                                identity: ali.identity,
-                                protein_seq: proteins[i].seq.clone(),
-                            };
-                            if best_hmm_per_protein {
-                                let replace = match &best_for_prot {
-                                    None => true,
-                                    Some(prev) => {
-                                        hit.bitscore > prev.bitscore
-                                            || (hit.bitscore == prev.bitscore
-                                                && hit.marker_idx < prev.marker_idx)
-                                    }
-                                };
-                                if replace {
-                                    best_for_prot = Some(hit);
+                        let hit = MarkerHit {
+                            marker_idx: prof.index,
+                            seq_id: proteins[i].id.clone(),
+                            contig_idx: None,
+                            gene_start: ali.seq_from,
+                            gene_end: ali.seq_to,
+                            strand: 1,
+                            bitscore: fwd_bits,
+                            aligned_len: ali.aligned_len,
+                            hmm_from: ali.hmm_from,
+                            hmm_to: ali.hmm_to,
+                            identity: ali.identity,
+                            protein_seq: proteins[i].seq.clone(),
+                        };
+                        if best_hmm_per_protein {
+                            let replace = match &best_for_prot {
+                                None => true,
+                                Some(prev) => {
+                                    hit.bitscore > prev.bitscore
+                                        || (hit.bitscore == prev.bitscore
+                                            && hit.marker_idx < prev.marker_idx)
                                 }
-                            } else {
-                                local.push(hit);
+                            };
+                            if replace {
+                                best_for_prot = Some(hit);
                             }
+                        } else {
+                            local.push(hit);
                         }
                     }
                     if let Some(h) = best_for_prot {
@@ -996,6 +1134,7 @@ pub fn search_genome_spliced(
                             ci,
                             strand,
                             &mut exons,
+                            &mut scratch,
                         );
                         contig_candidates.extend(chained);
                     }
@@ -1028,6 +1167,7 @@ fn chain_and_stitch_exons(
     contig_idx: usize,
     strand: i8,
     exons: &mut [ExonCandidate],
+    scratch: &mut SearchScratch,
 ) -> Vec<MarkerHit> {
     if exons.is_empty() {
         return Vec::new();
@@ -1107,7 +1247,8 @@ fn chain_and_stitch_exons(
 
         if chain.len() == 1 {
             let ex = &exons[chain[0]];
-            if ex.bitscore >= prof.score_cutoff {
+            let fwd_bits = prof.forward_score_fast(&ex.aa_idx, scratch);
+            if fwd_bits >= prof.score_cutoff {
                 results.push(MarkerHit {
                     marker_idx: prof.index,
                     seq_id: contig.id.clone(),
@@ -1115,7 +1256,7 @@ fn chain_and_stitch_exons(
                     gene_start: ex.start_bp + 1,
                     gene_end: ex.end_bp,
                     strand,
-                    bitscore: ex.bitscore,
+                    bitscore: fwd_bits,
                     aligned_len: ex.aligned_len,
                     hmm_from: ex.hmm_from,
                     hmm_to: ex.hmm_to,
@@ -1127,8 +1268,9 @@ fn chain_and_stitch_exons(
             // Stitch multi-exon protein with canonical GT-AG / GC-AG junction trimming where possible
             let (stitched_idx, stitched_asc, g_start, g_end) =
                 stitch_chain_protein(&contig.seq, strand, exons, &chain);
-            let ali = prof.viterbi_align(&stitched_idx);
-            if ali.bitscore >= prof.score_cutoff {
+            let fwd_bits = prof.forward_score_fast(&stitched_idx, scratch);
+            if fwd_bits >= prof.score_cutoff {
+                let ali = prof.viterbi_align(&stitched_idx);
                 results.push(MarkerHit {
                     marker_idx: prof.index,
                     seq_id: contig.id.clone(),
@@ -1136,7 +1278,7 @@ fn chain_and_stitch_exons(
                     gene_start: g_start + 1,
                     gene_end: g_end,
                     strand,
-                    bitscore: ali.bitscore,
+                    bitscore: fwd_bits,
                     aligned_len: ali.aligned_len,
                     hmm_from: ali.hmm_from,
                     hmm_to: ali.hmm_to,

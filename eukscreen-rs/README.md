@@ -29,6 +29,6 @@ eukscreen-rs --train -i train.fa.gz --labels labels.tsv \
 
 ## Output TSV
 
-`sequence_id	class_fst_stage	prob_prok	prob_euk	prob_org	coding_density	mean_orf_bp	gc`
+`sequence_id	class_fst_stage	prob_prok	prob_euk	prob_org	coding_density	mean_orf_bp	gc	rbs_frac	operon_frac	prok_structure_score`
 
-`class_fst_stage` emits `prokarya`, `eukarya`, or `organelle` for direct compatibility with `danaSeq/mag_analysis/modules/eukaryotic.nf`.
+`class_fst_stage` emits `prokarya`, `eukarya`, `organelle`, or `unknown` (for N-dominated/uninformative contigs) for direct compatibility with `danaSeq/mag_analysis/modules/eukaryotic.nf`.

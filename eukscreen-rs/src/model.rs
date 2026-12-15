@@ -749,6 +749,16 @@ impl EnsembleModel {
         euk_threshold: f64,
         use_structure_gate: bool,
     ) -> Prediction {
+        // Contigs with no or almost no unambiguous A/C/G/T bases cannot be reliably classified.
+        if feat.valid_bases == 0 || feat.valid_bases * 10 < feat.length {
+            return Prediction {
+                prob_prok: 1.0 / 3.0,
+                prob_euk: 1.0 / 3.0,
+                prob_org: 1.0 / 3.0,
+                class_label: ClassLabel::Unknown,
+            };
+        }
+
         let raw_logit = self.predict_non_prok_logit(&feat.values);
         let p_non_prok_raw = sigmoid(raw_logit);
 
@@ -1196,6 +1206,7 @@ mod tests {
             mean_orf_bp: 400.0,
             gc: 0.17,
             length: 80_000,
+            valid_bases: 80_000,
             prok_structure: crate::prok_structure::ProkStructure::default(),
         };
         let mt_pred = model.predict(&mt_feat, None, 0.5);
@@ -1214,10 +1225,20 @@ mod tests {
             mean_orf_bp: 950.0,
             gc: 0.28,
             length: 50_000,
+            valid_bases: 50_000,
             prok_structure: crate::prok_structure::ProkStructure::default(),
         };
         let bac_pred = model.predict(&bac_feat, None, 0.5);
         assert_eq!(bac_pred.class_label, ClassLabel::Prokarya);
         assert!(bac_pred.prob_org < 0.05);
+
+        // All-N gap scaffold must be classified as Unknown rather than Organelle.
+        let tables = crate::features::KmerTables::build();
+        let all_n_feat = crate::features::extract_features(&vec![b'N'; 5000], &tables);
+        assert_eq!(all_n_feat.valid_bases, 0);
+        let all_n_pred = model.predict(&all_n_feat, None, 0.5);
+        assert_eq!(all_n_pred.class_label, ClassLabel::Unknown);
+        assert!(!all_n_pred.class_label.is_non_prok());
+        assert!((all_n_pred.prob_prok + all_n_pred.prob_euk + all_n_pred.prob_org - 1.0).abs() < 1e-6);
     }
 }

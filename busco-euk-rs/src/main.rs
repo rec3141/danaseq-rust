@@ -1,5 +1,6 @@
 //! CLI entry point for `busco-euk-rs`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::time::Instant;
 
 use busco_euk_rs::assess::{evaluate_hits, hits_from_tblout, AssessmentResult};
 use busco_euk_rs::fasta::{compute_assembly_stats, read_fasta, FastaRecord};
-use busco_euk_rs::hmm::parse_hmmer_tblout;
+use busco_euk_rs::hmm::{parse_hmmer_domtblout, parse_hmmer_tblout};
 use busco_euk_rs::odb::{build_from_hmms, build_odb, BuildOdbConfig, EukOdb};
 use busco_euk_rs::output::{
     write_busco_svg, write_full_table_tsv, write_summary_json, write_summary_tsv,
@@ -65,7 +66,8 @@ ASSESS OPTIONS:\n\
       --scores-cutoff <FILE>  BUSCO scores_cutoff file (used with --hmms)\n\
       --lengths-cutoff <FILE> BUSCO lengths_cutoff file (used with --hmms)\n\
       --ko-list <FILE>        KOfam ko_list metadata table (used with --hmms)\n\
-      --tblout <FILE>         Precomputed hmmsearch/hmmscan-rs --tblout hit table\n\
+      --tblout <FILE>         Precomputed hmmsearch/hmmscan-rs --tblout (or --domtblout) table\n\
+      --domtblout <FILE>      Precomputed hmmsearch --domtblout domain hit table\n\
       --metaeuk-bin <PATH>    Optional metaeuk-rs binary for ab initio multi-exon gene calling\n\
       --ploidy-check          Enable diploid-vs-chimera discrimination (default: enabled)\n\
       --no-ploidy-check       Disable diploid-vs-chimera discrimination\n\
@@ -251,6 +253,7 @@ fn run_assess(args: &[String]) -> Result<(), String> {
     let mut lengths_cutoff: Option<PathBuf> = None;
     let mut ko_list: Option<PathBuf> = None;
     let mut tblout_path: Option<PathBuf> = None;
+    let mut domtblout_path: Option<PathBuf> = None;
     let mut metaeuk_bin: Option<PathBuf> = None;
     let mut ploidy_check = true;
     let mut svg_path: Option<PathBuf> = None;
@@ -307,6 +310,12 @@ fn run_assess(args: &[String]) -> Result<(), String> {
                 i += 1;
                 tblout_path = Some(PathBuf::from(args.get(i).ok_or("--tblout requires a path")?));
             }
+            "--domtblout" => {
+                i += 1;
+                domtblout_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--domtblout requires a path")?,
+                ));
+            }
             "--metaeuk-bin" => {
                 i += 1;
                 metaeuk_bin = Some(PathBuf::from(
@@ -339,8 +348,10 @@ fn run_assess(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if inputs.is_empty() && tblout_path.is_none() {
-        return Err("assess requires -i/--input <fasta|dir> (or --tblout <file>)".to_string());
+    if inputs.is_empty() && tblout_path.is_none() && domtblout_path.is_none() {
+        return Err(
+            "assess requires -i/--input <fasta|dir> (or --tblout/--domtblout <file>)".to_string(),
+        );
     }
 
     // Load marker ODB from explicit --odb, --hmms, or BUSCO_EUK_ODB environment variable
@@ -363,35 +374,113 @@ fn run_assess(args: &[String]) -> Result<(), String> {
 
     let mut results: Vec<AssessmentResult> = Vec::new();
 
-    if let Some(tbl_p) = &tblout_path {
-        let t0 = Instant::now();
-        let tbl_hits = parse_hmmer_tblout(tbl_p)
-            .map_err(|e| format!("Failed to parse tblout {}: {}", tbl_p.display(), e))?;
-        let prots_opt = if let Some(first_f) = sample_files.first() {
-            Some(read_fasta(first_f).map_err(|e| format!("Failed to read {}: {}", first_f.display(), e))?)
+    let table_spec = match (&domtblout_path, &tblout_path) {
+        (Some(p), _) => Some((p.as_path(), true)),
+        (None, Some(p)) => Some((p.as_path(), false)),
+        (None, None) => None,
+    };
+
+    if let Some((tbl_p, force_dom)) = table_spec {
+        let tbl_hits = if force_dom {
+            parse_hmmer_domtblout(tbl_p)
+                .map_err(|e| format!("Failed to parse domtblout {}: {}", tbl_p.display(), e))?
         } else {
-            None
+            parse_hmmer_tblout(tbl_p)
+                .map_err(|e| format!("Failed to parse tblout {}: {}", tbl_p.display(), e))?
         };
-        let stats = prots_opt
-            .as_deref()
-            .map(|p| compute_assembly_stats(p, false))
-            .unwrap_or_default();
-        let sample_name = sample_files
-            .first()
-            .map(|p| stem_name(p))
-            .unwrap_or_else(|| stem_name(tbl_p));
-        let hits = hits_from_tblout(&odb, &tbl_hits, prots_opt.as_deref());
-        let res = evaluate_hits(
-            &sample_name,
-            "tblout",
-            &odb,
-            &hits,
-            stats,
-            None,
-            ploidy_check,
-            t0.elapsed().as_secs_f64(),
-        );
-        results.push(res);
+        let has_coords = tbl_hits.iter().all(|h| h.hmm_from.is_some() && h.hmm_to.is_some());
+        let mode_label = if force_dom || (has_coords && !tbl_hits.is_empty()) {
+            "domtblout"
+        } else {
+            "tblout"
+        };
+
+        if sample_files.is_empty() {
+            let t0 = Instant::now();
+            if !has_coords && !tbl_hits.is_empty() {
+                eprintln!(
+                    "[busco-euk-rs] WARNING: --tblout lacks domain coordinates and no -i protein FASTA was supplied; \
+                     aligned lengths are unknown (pass --domtblout or -i <proteins.faa> for accurate Complete vs Fragmented classification)."
+                );
+            }
+            let sample_name = stem_name(tbl_p);
+            let hits = hits_from_tblout(&odb, &tbl_hits, None);
+            let res = evaluate_hits(
+                &sample_name,
+                mode_label,
+                &odb,
+                &hits,
+                Default::default(),
+                None,
+                ploidy_check,
+                t0.elapsed().as_secs_f64(),
+            );
+            results.push(res);
+        } else if sample_files.len() == 1 {
+            let t0 = Instant::now();
+            let sf = &sample_files[0];
+            let prots = read_fasta(sf)
+                .map_err(|e| format!("Failed to read {}: {}", sf.display(), e))?;
+            let stats = compute_assembly_stats(&prots, false);
+            let sample_name = stem_name(sf);
+            let hits = hits_from_tblout(&odb, &tbl_hits, Some(&prots));
+            if !has_coords && hits.iter().any(|h| h.aligned_len == 0) {
+                eprintln!(
+                    "[busco-euk-rs] WARNING: some --tblout targets were not found in {}; \
+                     their aligned lengths could not be determined (use --domtblout for coordinate-complete tables).",
+                    sf.display()
+                );
+            }
+            let res = evaluate_hits(
+                &sample_name,
+                mode_label,
+                &odb,
+                &hits,
+                stats,
+                None,
+                ploidy_check,
+                t0.elapsed().as_secs_f64(),
+            );
+            results.push(res);
+        } else {
+            // Multiple -i samples paired with a shared --tblout/--domtblout: partition hits per sample by target ID.
+            for sf in &sample_files {
+                let t0 = Instant::now();
+                let prots = read_fasta(sf)
+                    .map_err(|e| format!("Failed to read {}: {}", sf.display(), e))?;
+                let id_set: HashSet<&str> = prots.iter().map(|p| p.id.as_str()).collect();
+                let sample_hits: Vec<_> = tbl_hits
+                    .iter()
+                    .filter(|h| id_set.contains(h.target_name.as_str()))
+                    .cloned()
+                    .collect();
+                let stats = compute_assembly_stats(&prots, false);
+                let sample_name = stem_name(sf);
+                let hits = hits_from_tblout(&odb, &sample_hits, Some(&prots));
+                let res = evaluate_hits(
+                    &sample_name,
+                    mode_label,
+                    &odb,
+                    &hits,
+                    stats,
+                    None,
+                    ploidy_check,
+                    t0.elapsed().as_secs_f64(),
+                );
+                if !quiet {
+                    eprintln!(
+                        "[busco-euk-rs] {:28} | {:14} | {} | contam={:.1}% [{}] ({:.2}s)",
+                        res.name,
+                        res.domain_call,
+                        res.busco_notation,
+                        res.est_contamination_pct,
+                        res.diploid_flag,
+                        res.wall_sec
+                    );
+                }
+                results.push(res);
+            }
+        }
     } else {
         for sf in &sample_files {
             let t0 = Instant::now();

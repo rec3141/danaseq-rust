@@ -72,6 +72,7 @@ pub struct ContigFeatures {
     pub mean_orf_bp: f64,
     pub gc: f64,
     pub length: usize,
+    pub valid_bases: usize,
     pub prok_structure: ProkStructure,
 }
 
@@ -605,7 +606,8 @@ pub fn extract_features(seq: &[u8], tables: &KmerTables) -> ContigFeatures {
         }
     }
 
-    let valid_bases = (base_cnt[0] + base_cnt[1] + base_cnt[2] + base_cnt[3]).max(1);
+    let raw_valid_bases = base_cnt[0] + base_cnt[1] + base_cnt[2] + base_cnt[3];
+    let valid_bases = raw_valid_bases.max(1);
     let gc = (base_cnt[1] + base_cnt[2]) as f64 / valid_bases as f64;
     let gc_sum = (base_cnt[1] + base_cnt[2]).max(1) as f64;
     let at_sum = (base_cnt[0] + base_cnt[3]).max(1) as f64;
@@ -1076,6 +1078,7 @@ pub fn extract_features(seq: &[u8], tables: &KmerTables) -> ContigFeatures {
         mean_orf_bp,
         gc,
         length: n,
+        valid_bases: raw_valid_bases as usize,
         prok_structure,
     }
 }

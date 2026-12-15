@@ -65,6 +65,8 @@ QC OPTIONS:
   -b, --bins <PATH>           Optional contig2bin TSV paired with --fasta
   --bins-dir <DIR>            Directory of per-bin FASTA files
   --hits <PATH>               Optional HMMER/DIAMOND/Bakta/2-col marker hits table
+  --max-evalue <FLOAT>        Max E-value for external hits (default: 1e-5)
+  --min-bitscore <FLOAT>      Min bitscore for external hits (default: 30.0)
   --euk-markers <PATH>        Optional custom eukaryotic universal marker TSV (default: embedded 60-family set)
   -o, --out <PATH>            Output QC metrics TSV
   --report <PATH>             Optional JSON QC report
@@ -250,6 +252,16 @@ fn parse_qc(args: &[String]) -> Result<QcArgs, String> {
             }
             "--hits" => {
                 cfg.hits = Some(PathBuf::from(next_val(args, &mut i, flag)?));
+            }
+            "--max-evalue" => {
+                cfg.max_evalue = next_val(args, &mut i, flag)?
+                    .parse()
+                    .map_err(|_| "invalid --max-evalue".to_string())?;
+            }
+            "--min-bitscore" => {
+                cfg.min_bitscore = next_val(args, &mut i, flag)?
+                    .parse()
+                    .map_err(|_| "invalid --min-bitscore".to_string())?;
             }
             "--euk-markers" => {
                 cfg.euk_markers = Some(PathBuf::from(next_val(args, &mut i, flag)?));

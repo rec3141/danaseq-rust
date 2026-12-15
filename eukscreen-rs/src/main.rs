@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use depths::DepthTable;
-use fasta::{read_fasta, write_split_fasta, ClassLabel, Contig};
+use fasta::{read_fasta, write_split_fasta_by_index, ClassLabel, Contig};
 use features::{extract_features, ContigFeatures, KmerTables, NUM_FEATURES, NUM_UNIVERSAL_FEATURES};
 use metrics::{compute_binary_metrics, stratified_group_kfold};
 use model::{sigmoid, EnsembleModel, GbdtModel, MlpModel};
@@ -554,11 +554,12 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
     )
     .map_err(|e| format!("write error: {}", e))?;
 
-    let mut class_map: HashMap<String, ClassLabel> = HashMap::with_capacity(contigs.len());
+    let mut class_map: HashMap<usize, ClassLabel> = HashMap::with_capacity(contigs.len());
     let mut prob_non_prok_map: HashMap<String, f64> = HashMap::new();
     let mut n_prok = 0usize;
     let mut n_euk = 0usize;
     let mut n_org = 0usize;
+    let mut n_unk = 0usize;
     let use_gate = !args.no_structure_gate;
 
     for (c, f) in contigs.iter().zip(feats.iter()) {
@@ -568,7 +569,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
             ClassLabel::Prokarya => n_prok += 1,
             ClassLabel::Eukarya => n_euk += 1,
             ClassLabel::Organelle => n_org += 1,
-            ClassLabel::Unknown => {}
+            ClassLabel::Unknown => n_unk += 1,
         }
         writeln!(
             writer,
@@ -588,7 +589,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
         .map_err(|e| format!("write error: {}", e))?;
 
         if args.split_fasta.is_some() {
-            class_map.insert(c.id.clone(), pred.class_label);
+            class_map.insert(c.record_index, pred.class_label);
         }
         if args.labels.is_some() {
             prob_non_prok_map.insert(c.id.clone(), pred.prob_euk + pred.prob_org);
@@ -597,7 +598,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
     writer.flush().map_err(|e| format!("flush error: {}", e))?;
 
     if let Some(split_dir) = &args.split_fasta {
-        let (sp_prok, sp_euk) = write_split_fasta(input, split_dir, &class_map)?;
+        let (sp_prok, sp_euk) = write_split_fasta_by_index(input, split_dir, &class_map)?;
         eprintln!(
             "[eukscreen] Split FASTA written to {}: prok.fa={} contigs, euk_org.fa={} contigs",
             split_dir.display(),
@@ -626,7 +627,7 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
     }
 
     eprintln!(
-        "[eukscreen] Classified {}/{} contigs (>= {} bp) in {:.3}s (read {:.3}s, feat {:.3}s): prok={} euk={} org={}",
+        "[eukscreen] Classified {}/{} contigs (>= {} bp) in {:.3}s (read {:.3}s, feat {:.3}s): prok={} euk={} org={} unk={}",
         contigs.len(),
         total_seen,
         args.min_len,
@@ -635,7 +636,8 @@ fn run_predict(args: &CliArgs) -> Result<(), String> {
         t_feat,
         n_prok,
         n_euk,
-        n_org
+        n_org,
+        n_unk
     );
     Ok(())
 }
@@ -862,10 +864,10 @@ mod tests {
             bac_seq.extend_from_slice(b"TAA");
         }
         let contigs = vec![
-            Contig { id: "c_bac".to_string(), seq: bac_seq.clone() },
-            Contig { id: "c_yeast".to_string(), seq: make_compact_yeast_contig() },
-            Contig { id: "c_alga".to_string(), seq: make_spliced_algal_contig() },
-            Contig { id: "c_bac2".to_string(), seq: bac_seq },
+            Contig { id: "c_bac".to_string(), seq: bac_seq.clone(), record_index: 0 },
+            Contig { id: "c_yeast".to_string(), seq: make_compact_yeast_contig(), record_index: 1 },
+            Contig { id: "c_alga".to_string(), seq: make_spliced_algal_contig(), record_index: 2 },
+            Contig { id: "c_bac2".to_string(), seq: bac_seq, record_index: 3 },
         ];
         let f1 = extract_all_features(&contigs, 1);
         let f2 = extract_all_features(&contigs, 2);

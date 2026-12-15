@@ -52,6 +52,10 @@ pub struct MarkerProfile {
     pub em_lod_q: Vec<i8>,
     /// Core transitions quantized to `i8` (`M * 7`, node-major: mm, mi, md, im, ii, dm, dd).
     pub trans_q: Vec<i8>,
+    /// Exact match log-odds `ln(e_M[k][a] / bg[a])` in nats (`M * 20`, node-major).
+    pub em_lod_exact: Vec<f32>,
+    /// Exact core log-transitions in nats (`M * 7`, node-major; `-1e30` for zero probability).
+    pub trans_exact: Vec<f32>,
 }
 
 /// Raw parsed HMMER3 model before quantization.
@@ -85,15 +89,18 @@ impl RawHmm {
         let m = self.length;
         let mut em_lod_q = vec![0i8; m * ALPH_SIZE];
         let mut trans_q = vec![0i8; m * 7];
+        let mut em_lod_exact = vec![0.0f32; m * ALPH_SIZE];
+        let mut trans_exact = vec![-1.0e30_f32; m * 7];
         let mut cons = Vec::with_capacity(m);
 
         for k in 0..m {
             let mut best_a = 0u8;
             let mut best_lod = -1e9f64;
             for a in 0..ALPH_SIZE {
-                let p = self.mat_emit[k][a].max(1e-12);
+                let p = self.mat_emit[k][a].max(1e-30);
                 let lod = (p / AA_BG[a]).ln();
                 em_lod_q[k * ALPH_SIZE + a] = quantize_nat(lod as f32);
+                em_lod_exact[k * ALPH_SIZE + a] = lod as f32;
                 if lod > best_lod {
                     best_lod = lod;
                     best_a = a as u8;
@@ -106,8 +113,10 @@ impl RawHmm {
             }
             for t in 0..7 {
                 let tp = self.trans[k][t];
-                let ln_t = if tp <= 0.0 { -12.7f32 } else { (tp.ln()) as f32 };
-                trans_q[k * 7 + t] = quantize_nat(ln_t);
+                let ln_t_exact = if tp <= 0.0 { -1.0e30_f32 } else { tp.ln() as f32 };
+                let ln_t_q = if tp <= 0.0 { -12.7f32 } else { ln_t_exact };
+                trans_q[k * 7 + t] = quantize_nat(ln_t_q);
+                trans_exact[k * 7 + t] = ln_t_exact;
             }
         }
 
@@ -134,6 +143,8 @@ impl RawHmm {
             consensus: cons,
             em_lod_q,
             trans_q,
+            em_lod_exact,
+            trans_exact,
         }
     }
 }
@@ -384,18 +395,33 @@ pub fn parse_ko_list(path: &Path) -> io::Result<HashMap<String, (f32, String)>> 
     Ok(map)
 }
 
-/// A parsed HMMER3 `--tblout` hit record.
+/// A parsed HMMER3 `--tblout` or `--domtblout` hit record.
 #[derive(Debug, Clone)]
 pub struct TbloutHit {
     pub target_name: String,
     pub query_name: String,
     pub evalue: f64,
     pub score: f32,
+    pub hmm_from: Option<usize>,
+    pub hmm_to: Option<usize>,
+    pub ali_from: Option<usize>,
+    pub ali_to: Option<usize>,
 }
 
-/// Parses an external `hmmsearch --tblout` (or `hmmscan-rs --tblout`) hit table.
+/// Parses an external `hmmsearch --tblout` or `--domtblout` hit table (auto-detecting format).
 pub fn parse_hmmer_tblout(path: &Path) -> io::Result<Vec<TbloutHit>> {
     let reader = BufReader::new(open_maybe_gzip(path)?);
+    parse_hmmer_tblout_reader(reader)
+}
+
+/// Parses an external `hmmsearch --domtblout` domain hit table.
+pub fn parse_hmmer_domtblout(path: &Path) -> io::Result<Vec<TbloutHit>> {
+    let reader = BufReader::new(open_maybe_gzip(path)?);
+    parse_hmmer_domtblout_reader(reader)
+}
+
+/// Parses HMMER3 `--tblout` or `--domtblout` lines from any `BufRead`.
+pub fn parse_hmmer_tblout_reader<R: BufRead>(reader: R) -> io::Result<Vec<TbloutHit>> {
     let mut hits = Vec::new();
     for line in reader.lines() {
         let line = line?;
@@ -404,18 +430,72 @@ pub fn parse_hmmer_tblout(path: &Path) -> io::Result<Vec<TbloutHit>> {
             continue;
         }
         let p: Vec<&str> = t.split_whitespace().collect();
-        if p.len() >= 6 {
+        if let Some(dom) = try_parse_domtblout_cols(&p) {
+            hits.push(dom);
+        } else if p.len() >= 6 {
             if let (Ok(eval), Ok(sc)) = (p[4].parse::<f64>(), p[5].parse::<f32>()) {
                 hits.push(TbloutHit {
                     target_name: p[0].to_string(),
                     query_name: p[2].to_string(),
                     evalue: eval,
                     score: sc,
+                    hmm_from: None,
+                    hmm_to: None,
+                    ali_from: None,
+                    ali_to: None,
                 });
             }
         }
     }
     Ok(hits)
+}
+
+/// Parses HMMER3 `--domtblout` lines from any `BufRead`.
+pub fn parse_hmmer_domtblout_reader<R: BufRead>(reader: R) -> io::Result<Vec<TbloutHit>> {
+    let mut hits = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let p: Vec<&str> = t.split_whitespace().collect();
+        if let Some(dom) = try_parse_domtblout_cols(&p) {
+            hits.push(dom);
+        }
+    }
+    Ok(hits)
+}
+
+fn try_parse_domtblout_cols(p: &[&str]) -> Option<TbloutHit> {
+    if p.len() < 21 {
+        return None;
+    }
+    // HMMER3 domtblout columns:
+    // 0:target 1:tacc 2:tlen 3:query 4:qacc 5:qlen 6:full_eval 7:full_score 8:full_bias
+    // 9:# 10:of 11:c-Evalue 12:i-Evalue 13:dom_score 14:dom_bias
+    // 15:hmm_from 16:hmm_to 17:ali_from 18:ali_to 19:env_from 20:env_to
+    let _tlen: usize = p[2].parse().ok()?;
+    let _qlen: usize = p[5].parse().ok()?;
+    let eval: f64 = p[6].parse().ok()?;
+    let score: f32 = p[7].parse().ok()?;
+    let hmm_from: usize = p[15].parse().ok()?;
+    let hmm_to: usize = p[16].parse().ok()?;
+    let ali_from: usize = p[17].parse().ok()?;
+    let ali_to: usize = p[18].parse().ok()?;
+    if hmm_from == 0 || hmm_to < hmm_from || ali_from == 0 || ali_to < ali_from {
+        return None;
+    }
+    Some(TbloutHit {
+        target_name: p[0].to_string(),
+        query_name: p[3].to_string(),
+        evalue: eval,
+        score,
+        hmm_from: Some(hmm_from),
+        hmm_to: Some(hmm_to),
+        ali_from: Some(ali_from),
+        ali_to: Some(ali_to),
+    })
 }
 
 /// Infers a clean eukaryotic functional category label from a marker description.
@@ -530,17 +610,28 @@ pub fn build_profile_from_orthologs(
     const LN2_HALF: f64 = 0.34657359;
     let mut em_lod_q = vec![0i8; m * ALPH_SIZE];
     let mut trans_q = vec![0i8; m * 7];
+    let mut em_lod_exact = vec![0.0f32; m * ALPH_SIZE];
+    let mut trans_exact = vec![-1.0e30_f32; m * 7];
     let mut consensus = Vec::with_capacity(m);
 
     // Default Plan-7 transitions for conserved single-copy orthologs
+    let default_tr_f = [
+        -0.025f32, // m->m (~0.975)
+        -4.4f32,   // m->i (~0.012)
+        -4.4f32,   // m->d (~0.012)
+        -0.7f32,   // i->m (~0.50)
+        -0.7f32,   // i->i (~0.50)
+        -0.7f32,   // d->m (~0.50)
+        -0.7f32,   // d->d (~0.50)
+    ];
     let default_tr = [
-        quantize_nat(-0.025), // m->m (~0.975)
-        quantize_nat(-4.4),   // m->i (~0.012)
-        quantize_nat(-4.4),   // m->d (~0.012)
-        quantize_nat(-0.7),   // i->m (~0.50)
-        quantize_nat(-0.7),   // i->i (~0.50)
-        quantize_nat(-0.7),   // d->m (~0.50)
-        quantize_nat(-0.7),   // d->d (~0.50)
+        quantize_nat(default_tr_f[0]),
+        quantize_nat(default_tr_f[1]),
+        quantize_nat(default_tr_f[2]),
+        quantize_nat(default_tr_f[3]),
+        quantize_nat(default_tr_f[4]),
+        quantize_nat(default_tr_f[5]),
+        quantize_nat(default_tr_f[6]),
     ];
 
     let mut self_bits = 0.0f64;
@@ -565,6 +656,7 @@ pub fn build_profile_from_orthologs(
             };
             let lod = (p_est.max(1e-6) / AA_BG[a]).ln();
             em_lod_q[k * ALPH_SIZE + a] = quantize_nat(lod as f32);
+            em_lod_exact[k * ALPH_SIZE + a] = lod as f32;
             if lod > best_lod {
                 best_lod = lod;
                 best_a = a as u8;
@@ -573,6 +665,7 @@ pub fn build_profile_from_orthologs(
         consensus.push(best_a);
         self_bits += best_lod / std::f64::consts::LN_2;
         trans_q[k * 7..(k + 1) * 7].copy_from_slice(&default_tr);
+        trans_exact[k * 7..(k + 1) * 7].copy_from_slice(&default_tr_f);
     }
 
     let mean_len = seqs.iter().map(|s| s.len() as f32).sum::<f32>() / (seqs.len() as f32);
@@ -604,5 +697,7 @@ pub fn build_profile_from_orthologs(
         consensus,
         em_lod_q,
         trans_q,
+        em_lod_exact,
+        trans_exact,
     }
 }

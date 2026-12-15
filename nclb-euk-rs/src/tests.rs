@@ -383,10 +383,16 @@ fn test_qc_builtin60_and_external_hits_modes() {
             _ => b"GCT",
         }
     };
-    // Embed unique first motifs from families 0..12 spaced > 4000 bp apart.
+    // Embed unique first motifs from families 0..12 inside 80-aa stop-free coding frames spaced > 4000 bp apart.
+    let sense_codons: [&[u8; 3]; 8] = [b"GCT", b"GAT", b"GAA", b"GGT", b"ATC", b"CTG", b"CCG", b"GTT"];
     for fi in 0..12 {
         let motif = cat[fi].motifs[0].as_bytes();
-        let offset = 1500 + fi * 4500;
+        let orf_start = 1400 + fi * 4500;
+        for c in 0..80 {
+            let cod = sense_codons[(c + fi) % sense_codons.len()];
+            base_rec.seq[orf_start + c * 3..orf_start + c * 3 + 3].copy_from_slice(cod);
+        }
+        let offset = orf_start + 30 * 3;
         for (k, &aa) in motif.iter().enumerate() {
             let cod = aa_to_codon(aa);
             base_rec.seq[offset + k * 3..offset + k * 3 + 3].copy_from_slice(cod);
@@ -520,6 +526,153 @@ fn test_deterministic_bin_repeatability() {
         fs::read_to_string(&out1).unwrap(),
         fs::read_to_string(&out2).unwrap()
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_qc_shared_pfam_gene_ids_metaeuk_and_evalue_filter() {
+    let cat = builtin_euk60_catalog();
+    let dir = temp_test_dir("qc_edge_hits");
+    let mut rng = Rng64::new(707);
+
+    // Contigs covering underscore-free (hifiasm, Canu), MEGAHIT, and SPAdes names.
+    let ctgs = vec![
+        synth_euk_contig("s1.ctg000001l", 2000, 0.45, 0.9, &mut rng),
+        synth_euk_contig("tig00000002", 2000, 0.45, 0.9, &mut rng),
+        synth_euk_contig("k141_3", 2000, 0.45, 0.9, &mut rng),
+        synth_euk_contig("NODE_4_length_2000_cov_3.1", 2000, 0.45, 0.9, &mut rng),
+    ];
+
+    // 1. Shared Pfam PF00125.24 across 4 distinct histone genes -> 4 found, 0 duplicated.
+    let pfam_path = dir.join("pfam_hist.tsv");
+    fs::write(
+        &pfam_path,
+        "k141_3_1\tPF00125.24\nk141_3_2\tPF00125.24\nk141_3_3\tPF00125.24\nk141_3_4\tPF00125.24\n",
+    )
+    .unwrap();
+    let pfam_hits = parse_external_hits(&pfam_path, &cat).unwrap();
+    let row_hist = score_bin_qc("hist4", &ctgs, &cat, Some(&pfam_hits), "external_hits", 1);
+    assert_eq!(row_hist.markers_found, 4);
+    assert_eq!(row_hist.markers_dup, 0);
+    assert!((row_hist.completeness_pct - (4.0 / 60.0 * 100.0)).abs() < 0.05);
+    assert!((row_hist.contamination_pct - 0.0).abs() < 1e-6);
+
+    // 5th histone gene with PF00125.24 -> 4 found, 1 duplicated (1.67% contamination).
+    let pfam5_path = dir.join("pfam_hist5.tsv");
+    fs::write(
+        &pfam5_path,
+        "k141_3_1\tPF00125.24\nk141_3_2\tPF00125.24\nk141_3_3\tPF00125.24\nk141_3_4\tPF00125.24\nk141_3_5\tPF00125.24\n",
+    )
+    .unwrap();
+    let pfam5_hits = parse_external_hits(&pfam5_path, &cat).unwrap();
+    let row_hist5 = score_bin_qc("hist5", &ctgs, &cat, Some(&pfam5_hits), "external_hits", 1);
+    assert_eq!(row_hist5.markers_found, 4);
+    assert_eq!(row_hist5.markers_dup, 1);
+    assert!((row_hist5.contamination_pct - (1.0 / 60.0 * 100.0)).abs() < 0.05);
+
+    // 2. Underscore-free Prodigal gene IDs + MetaEuk pipe header + KOG accessions.
+    let ids_path = dir.join("mixed_ids.tsv");
+    fs::write(
+        &ids_path,
+        "s1.ctg000001l_1\tRPL3\n\
+         tig00000002_7\tKOG0889\n\
+         k141_3_2\tEF1A\n\
+         NODE_4_length_2000_cov_3.1_1\tPCNA\n\
+         ref123|s1.ctg000001l|+|250|1e-40|1|100|300\tPF00623.22\n",
+    )
+    .unwrap();
+    let id_hits = parse_external_hits(&ids_path, &cat).unwrap();
+    let row_ids = score_bin_qc("mixed", &ctgs, &cat, Some(&id_hits), "external_hits", 1);
+    assert_eq!(row_ids.markers_found, 5);
+    assert_eq!(row_ids.markers_dup, 0);
+
+    // 3. E-value and bitscore filtering on HMMER tblout and BLAST m8 rejects weak hits.
+    let weak_tbl = dir.join("weak.tbl");
+    fs::write(
+        &weak_tbl,
+        "s1.ctg000001l_1 - RPL3 KOG0831 1e-80 300.0 0.0 1e-80 300.0 0.0 1.0 1 0 0 1 1 1 1 -\n\
+         tig00000002_2   - RPL3 KOG0831 5.0   2.1   0.0 5.0   2.1   0.0 1.0 1 0 0 1 1 1 1 -\n\
+         k141_3_9        - RPS3 KOG0889 1e-7  15.0  0.0 1e-7  15.0  0.0 1.0 1 0 0 1 1 1 1 -\n",
+    )
+    .unwrap();
+    let weak_hits = parse_external_hits(&weak_tbl, &cat).unwrap();
+    let row_weak = score_bin_qc("weak", &ctgs, &cat, Some(&weak_hits), "external_hits", 1);
+    assert_eq!(row_weak.markers_found, 1);
+    assert_eq!(row_weak.markers_dup, 0);
+    assert_eq!(row_weak.contamination_pct, 0.0);
+
+    let blast_m8 = dir.join("blast.m8");
+    fs::write(
+        &blast_m8,
+        "s1.ctg000001l_1\tRPL3\t95.0\t200\t10\t0\t1\t200\t1\t200\t1e-60\t220.0\n\
+         tig00000002_2\tRPL3\t30.0\t40\t28\t1\t1\t40\t1\t40\t2.5\t18.0\n",
+    )
+    .unwrap();
+    let blast_hits = parse_external_hits(&blast_m8, &cat).unwrap();
+    let row_blast = score_bin_qc("blast", &ctgs, &cat, Some(&blast_hits), "external_hits", 1);
+    assert_eq!(row_blast.markers_found, 1);
+    assert_eq!(row_blast.markers_dup, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_qc_builtin_motif_random_5mb_low_false_positives() {
+    let cat = builtin_euk60_catalog();
+    for (seed, gc) in [(801u64, 0.30), (802, 0.45), (803, 0.65)] {
+        let mut rng = Rng64::new(seed);
+        let recs: Vec<ContigRecord> = (0..100)
+            .map(|i| synth_euk_contig(&format!("r{i}"), 50_000, gc, 1.0, &mut rng))
+            .collect();
+        let row = score_bin_qc("rnd", &recs, &cat, None, "builtin_60", 2);
+        assert!(
+            row.markers_found <= 1,
+            "expected <= 1 spurious family on random 5 Mb DNA at GC={:.2}, got {}",
+            gc,
+            row.markers_found
+        );
+    }
+}
+
+#[test]
+fn test_peel_bins_dir_preserves_short_contigs_matching_tsv() {
+    let dir = temp_test_dir("peel_short_ctg");
+    let mut rng = Rng64::new(909);
+    let mut recs = Vec::new();
+    let mut c2b = Vec::new();
+    for i in 0..10 {
+        let cid = format!("z_{i}");
+        recs.push(synth_euk_contig(&cid, 2500, 0.45, 1.0, &mut rng));
+        c2b.push(format!("{cid}\tbinZ"));
+    }
+    // Include an 800 bp contig shorter than default --min-contig-len (1000).
+    recs.push(synth_euk_contig("Z_short", 800, 0.45, 1.0, &mut rng));
+    c2b.push("Z_short\tbinZ".to_string());
+
+    let fa = dir.join("asm.fa");
+    let bins_in = dir.join("in.tsv");
+    let bins_out = dir.join("out.tsv");
+    let bins_dir = dir.join("peel_bins");
+    write_fasta(&fa, &recs);
+    fs::write(&bins_in, c2b.join("\n") + "\n").unwrap();
+
+    run_peel(&PeelArgs {
+        fasta: fa,
+        bins: bins_in,
+        out: bins_out.clone(),
+        bins_dir: Some(bins_dir.clone()),
+        min_contig_len: 1000,
+        threads: 2,
+        ..PeelArgs::default()
+    })
+    .unwrap();
+
+    let out_pairs = read_contig2bin(&bins_out).unwrap();
+    assert_eq!(out_pairs.len(), 11);
+    let (bin_recs, _) = read_fasta_filtered(&bins_dir.join("binZ.fa"), 0, None).unwrap();
+    assert_eq!(bin_recs.len(), 11);
+    assert!(bin_recs.iter().any(|r| r.id == "Z_short" && r.seq.len() == 800));
 
     let _ = fs::remove_dir_all(&dir);
 }
