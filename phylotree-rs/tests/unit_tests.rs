@@ -468,3 +468,220 @@ fn dual_dna_and_protein_genome_sketching_recovers_clades() {
     assert!(is_monophyletic_clade(&tree, &["A1", "A2"]));
     assert!(is_monophyletic_clade(&tree, &["B1", "B2"]));
 }
+
+#[test]
+fn bootstrap_replicates_are_independent_and_seed_stable() {
+    // 16-taxon ultrametric tree with short internal branches and 120 DNA sites so several clades
+    // have genuinely intermediate bootstrap support (0.2..0.85), making seed instability obvious.
+    let truth = make_ultrametric_truth();
+    let (names, seqs) = simulate_msa_on_tree(&truth, 120, true, 202601);
+    let aln = Alignment::from_raw(names, seqs, Alphabet::Dna, 1.0).unwrap();
+    let dm = aln.distance_matrix(DistanceModel::JukesCantor, 1);
+    let ref_tree = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+
+    let collect_supports = |tree: &Tree| -> Vec<f64> {
+        let mut s = Vec::new();
+        for (u, node) in tree.nodes.iter().enumerate() {
+            for e in &node.neighbors {
+                if u < e.to && !tree.is_leaf(u) && !tree.is_leaf(e.to) {
+                    s.push(e.support.unwrap_or(0.0));
+                }
+            }
+        }
+        s
+    };
+
+    let n_seeds = 6usize;
+    let n_reps = 120usize;
+    let mut per_seed: Vec<Vec<f64>> = Vec::with_capacity(n_seeds);
+    for seed in 1..=(n_seeds as u64) {
+        let mut t = ref_tree.clone();
+        run_bootstrap(
+            &aln,
+            &mut t,
+            DistanceModel::JukesCantor,
+            BuildMethod::BioNj,
+            false,
+            n_reps,
+            2,
+            seed * 101 + 7,
+        )
+        .unwrap();
+        per_seed.push(collect_supports(&t));
+    }
+
+    let n_edges = per_seed[0].len();
+    assert!(n_edges >= 10, "expected >= 10 internal edges, got {}", n_edges);
+
+    let mut sds: Vec<f64> = Vec::with_capacity(n_edges);
+    let mut intermediate_nodes = 0usize;
+    for e_idx in 0..n_edges {
+        let vals: Vec<f64> = per_seed.iter().map(|v| v[e_idx]).collect();
+        let mean = vals.iter().sum::<f64>() / (n_seeds as f64);
+        if mean > 0.15 && mean < 0.85 {
+            intermediate_nodes += 1;
+        }
+        let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / ((n_seeds - 1) as f64);
+        sds.push(var.sqrt());
+    }
+    assert!(
+        intermediate_nodes >= 2,
+        "test alignment should have intermediate-support clades to exercise bootstrap variance"
+    );
+
+    sds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_sd = sds[sds.len() / 2];
+    let max_sd = *sds.last().unwrap();
+    // Binomial SD at B=120 is at most 0.5/sqrt(120) = 0.0456; sliding-window bug yields median SD ~0.27.
+    assert!(
+        median_sd < 0.075,
+        "bootstrap median across-seed SD too high ({:.4}); replicates are not independent",
+        median_sd
+    );
+    assert!(
+        max_sd < 0.14,
+        "bootstrap max across-seed SD too high ({:.4})",
+        max_sd
+    );
+}
+
+#[test]
+fn square_tsv_header_alignment_and_mismatch_rejection() {
+    let truth = make_non_ultrametric_truth();
+    let dm = truth.patristic_matrix();
+    let n = dm.n();
+
+    let dir = std::env::temp_dir().join(format!(
+        "phylotree_rs_test_header_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Write square TSV with rows in reversed order relative to the header.
+    let mut rev_tsv = String::from("taxon");
+    for name in &dm.names {
+        rev_tsv.push('\t');
+        rev_tsv.push_str(name);
+    }
+    rev_tsv.push('\n');
+    for i in (0..n).rev() {
+        rev_tsv.push_str(&dm.names[i]);
+        for j in 0..n {
+            rev_tsv.push_str(&format!("\t{:.8}", dm.get(i, j)));
+        }
+        rev_tsv.push('\n');
+    }
+    let rev_path = dir.join("rev.dist.tsv");
+    std::fs::write(&rev_path, &rev_tsv).unwrap();
+
+    let loaded = DistanceMatrix::read_auto(&rev_path).unwrap();
+    assert_eq!(loaded.names, dm.names);
+    for i in 0..n {
+        for j in 0..n {
+            assert!(
+                (loaded.get(i, j) - dm.get(i, j)).abs() < 1e-7,
+                "mismatch at ({}, {}): got {}, expected {}",
+                i,
+                j,
+                loaded.get(i, j),
+                dm.get(i, j)
+            );
+        }
+    }
+    let t_orig = Tree::build_distance_tree(&dm, BuildMethod::BioNj);
+    let t_rev = Tree::build_distance_tree(&loaded, BuildMethod::BioNj);
+    let rf = robinson_foulds(&t_orig, &t_rev).unwrap();
+    assert_eq!(rf.rf_distance, 0);
+
+    // Mismatched row label not present in header must return Err.
+    let bad_path = dir.join("bad.dist.tsv");
+    std::fs::write(&bad_path, "taxon\tA\tB\tC\nA\t0\t0.1\t0.2\nX\t0.1\t0\t0.3\nC\t0.2\t0.3\t0\n")
+        .unwrap();
+    assert!(DistanceMatrix::read_auto(&bad_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn protein_wag_and_scoredist_and_genome_mash_calibration() {
+    // 1. Exact Whelan & Goldman (2001) WAG ML distance matches phangorn::dist.ml(model="WAG").
+    let s1 = b"ARNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV".to_vec();
+    let s2 = b"ARNDCQEGHILKMFPSTWYVSKNEEQEGHVLKIFPSTWYI".to_vec();
+    let aln_pair = Alignment::from_raw(
+        vec!["A".to_string(), "B".to_string()],
+        vec![s1, s2],
+        Alphabet::Protein,
+        1.0,
+    )
+    .unwrap();
+    let dm_wag_pair = aln_pair.distance_matrix(DistanceModel::Wag, 1);
+    let wag_d = dm_wag_pair.get(0, 1);
+    let expected_wag = 0.20297501_f64;
+    assert!(
+        (wag_d - expected_wag).abs() < 1e-4,
+        "WAG ML distance mismatch: got {:.8}, expected {:.8}",
+        wag_d,
+        expected_wag
+    );
+
+    // 2. BLOSUM62 Scoredist includes the 1.337 Sonnhammer & Hollich calibration factor
+    // (uncalibrated -ln(frac) on this pair is ~0.1024; with 1.337 calibration it is ~0.1369).
+    let dm_blo_pair = aln_pair.distance_matrix(DistanceModel::Blosum, 1);
+    let blo_d = dm_blo_pair.get(0, 1);
+    assert!(
+        (blo_d - 0.1369).abs() < 0.005,
+        "BLOSUM62 Scoredist should apply the 1.337 calibration factor (~0.1369), got {:.4}",
+        blo_d
+    );
+
+    // 3. Verify from-genomes distance matches nucleotide substitution rate at close divergence (~0.02).
+    let mut rng = Rng::new(98765);
+    let bases = b"ACGT";
+    let genome_len = 150_000usize;
+    let mut g0 = Vec::with_capacity(genome_len);
+    for _ in 0..genome_len {
+        g0.push(bases[(rng.next_u64() as usize) % 4]);
+    }
+    let mut g1 = g0.clone();
+    for b in &mut g1 {
+        if rng.next_f64() < 0.02 {
+            let mut nb = bases[(rng.next_u64() as usize) % 4];
+            while nb == *b {
+                nb = bases[(rng.next_u64() as usize) % 4];
+            }
+            *b = nb;
+        }
+    }
+    let cfg = GenomeConfig {
+        dna_k: 21,
+        dna_scale: 100,
+        aa_k: 12,
+        aa_scale: 25,
+        min_orf_aa: 60,
+        threads: 1,
+    };
+    let make_sk = |name: &str, seq: &[u8]| -> GenomeSketch {
+        let mut dna = Vec::new();
+        let mut aa = Vec::new();
+        let mut buf = Vec::new();
+        sketch_contig(seq, &cfg, &mut dna, &mut aa, &mut buf);
+        dna.sort_unstable();
+        dna.dedup();
+        aa.sort_unstable();
+        aa.dedup();
+        GenomeSketch {
+            name: name.to_string(),
+            bp: seq.len() as u64,
+            dna_hashes: dna,
+            aa_hashes: aa,
+        }
+    };
+    let gdm = pairwise_genome_distances(&[make_sk("G0", &g0), make_sk("G1", &g1)], &cfg);
+    let d01 = gdm.get(0, 1);
+    assert!(
+        (0.015..=0.026).contains(&d01),
+        "from-genomes distance at 2% substitution should be ~0.020, got {:.4}",
+        d01
+    );
+}

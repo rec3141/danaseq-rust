@@ -19,23 +19,27 @@ pub struct AlphaSampleResult {
     pub simpson_1_minus_d: f64,
     pub inv_simpson: f64,
     pub pielou_evenness: Option<f64>,
-    pub chao1: f64,
-    pub chao1_var: f64,
-    pub chao1_ci_low: f64,
-    pub chao1_ci_high: f64,
-    pub ace: f64,
+    pub chao1: Option<f64>,
+    pub chao1_var: Option<f64>,
+    pub chao1_ci_low: Option<f64>,
+    pub chao1_ci_high: Option<f64>,
+    pub ace: Option<f64>,
     pub fisher_alpha: Option<f64>,
     pub berger_parker: f64,
     pub goods_coverage: Option<f64>,
     pub singletons_f1: usize,
     pub doubletons_f2: usize,
+    pub is_integer_counts: bool,
 }
 
 /// Compute all alpha-diversity metrics for a single abundance vector.
+/// Count-only estimators (`chao1`, `ace`, `fisher_alpha`, `goods_coverage`) are computed only when
+/// all positive values are integer-valued within `1e-6`, and returned as `None` otherwise.
 pub fn compute_alpha_sample(sample_name: &str, counts: &[f64]) -> AlphaSampleResult {
     let mut s_obs = 0usize;
     let mut n_total = 0.0_f64;
     let mut max_val = 0.0_f64;
+    let mut is_integer_counts = true;
 
     // Frequency-of-frequencies up to k = 10 for Chao1, ACE, and Good's coverage.
     let mut freq = [0usize; 11];
@@ -48,11 +52,16 @@ pub fn compute_alpha_sample(sample_name: &str, counts: &[f64]) -> AlphaSampleRes
             if raw > max_val {
                 max_val = raw;
             }
-            let rounded = raw.round() as u64;
-            if (1..=10).contains(&rounded) {
-                freq[rounded as usize] += 1;
-            } else if rounded > 10 {
-                s_abund += 1;
+            let r = raw.round();
+            if (raw - r).abs() > 1e-6 {
+                is_integer_counts = false;
+            } else {
+                let rounded = r as u64;
+                if (1..=10).contains(&rounded) {
+                    freq[rounded as usize] += 1;
+                } else if rounded > 10 {
+                    s_abund += 1;
+                }
             }
         }
     }
@@ -68,16 +77,17 @@ pub fn compute_alpha_sample(sample_name: &str, counts: &[f64]) -> AlphaSampleRes
             simpson_1_minus_d: 0.0,
             inv_simpson: 0.0,
             pielou_evenness: None,
-            chao1: 0.0,
-            chao1_var: 0.0,
-            chao1_ci_low: 0.0,
-            chao1_ci_high: 0.0,
-            ace: 0.0,
+            chao1: Some(0.0),
+            chao1_var: Some(0.0),
+            chao1_ci_low: Some(0.0),
+            chao1_ci_high: Some(0.0),
+            ace: Some(0.0),
             fisher_alpha: None,
             berger_parker: 0.0,
             goods_coverage: None,
             singletons_f1: 0,
             doubletons_f2: 0,
+            is_integer_counts: true,
         };
     }
 
@@ -106,13 +116,29 @@ pub fn compute_alpha_sample(sample_name: &str, counts: &[f64]) -> AlphaSampleRes
         None
     };
 
-    let f1 = freq[1];
-    let f2 = freq[2];
-    let (chao1, chao1_var, chao1_ci_low, chao1_ci_high) = compute_chao1(s_obs, f1, f2);
-    let ace = compute_ace(s_obs, s_abund, &freq, chao1);
-    let fisher_alpha = solve_fisher_alpha(s_obs as f64, n_total);
     let berger_parker = max_val * inv_n;
-    let goods_coverage = Some((1.0 - (f1 as f64) * inv_n).clamp(0.0, 1.0));
+    let (chao1, chao1_var, chao1_ci_low, chao1_ci_high, ace, fisher_alpha, goods_coverage, f1, f2) =
+        if is_integer_counts {
+            let f1 = freq[1];
+            let f2 = freq[2];
+            let (c1, c1_var, c1_lo, c1_hi) = compute_chao1(s_obs, f1, f2);
+            let ace_v = compute_ace(s_obs, s_abund, &freq, c1);
+            let fa = solve_fisher_alpha(s_obs as f64, n_total);
+            let gc = Some((1.0 - (f1 as f64) * inv_n).clamp(0.0, 1.0));
+            (
+                Some(c1),
+                Some(c1_var),
+                Some(c1_lo),
+                Some(c1_hi),
+                Some(ace_v),
+                fa,
+                gc,
+                f1,
+                f2,
+            )
+        } else {
+            (None, None, None, None, None, None, None, 0, 0)
+        };
 
     AlphaSampleResult {
         sample: sample_name.to_string(),
@@ -134,6 +160,7 @@ pub fn compute_alpha_sample(sample_name: &str, counts: &[f64]) -> AlphaSampleRes
         goods_coverage,
         singletons_f1: f1,
         doubletons_f2: f2,
+        is_integer_counts,
     }
 }
 
@@ -149,7 +176,7 @@ fn compute_chao1(s_obs: usize, f1: usize, f2: usize) -> (f64, f64, f64, f64) {
         sf + (f1f * (f1f - 1.0)) / (2.0 * (f2f + 1.0))
     };
 
-    let var = if f1 <= 1 {
+    let var = if f1 == 0 {
         0.0
     } else if f2 > 0 {
         let d = f2f + 1.0;
@@ -169,10 +196,12 @@ fn compute_chao1(s_obs: usize, f1: usize, f2: usize) -> (f64, f64, f64, f64) {
     };
 
     let t = chao1 - sf;
+    let z = 1.959963984540054_f64;
     let (ci_low, ci_high) = if t > 0.0 && var > 0.0 {
-        let z = 1.959963984540054_f64;
         let c = (z * (1.0 + var / (t * t)).ln().sqrt()).exp();
         (sf + t / c, sf + t * c)
+    } else if var > 0.0 {
+        (sf, sf + z * var.sqrt())
     } else {
         (sf, sf)
     };
@@ -313,7 +342,7 @@ pub fn write_alpha_tsv<P: AsRef<Path>>(path: P, results: &[AlphaSampleResult]) -
     for r in results {
         writeln!(
             w,
-            "{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{}\t{}\t{}",
+            "{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}",
             r.sample,
             r.observed_richness,
             r.total_counts,
@@ -323,11 +352,11 @@ pub fn write_alpha_tsv<P: AsRef<Path>>(path: P, results: &[AlphaSampleResult]) -
             r.simpson_1_minus_d,
             r.inv_simpson,
             tsv_opt_f64(r.pielou_evenness),
-            r.chao1,
-            r.chao1_var,
-            r.chao1_ci_low,
-            r.chao1_ci_high,
-            r.ace,
+            tsv_opt_f64(r.chao1),
+            tsv_opt_f64(r.chao1_var),
+            tsv_opt_f64(r.chao1_ci_low),
+            tsv_opt_f64(r.chao1_ci_high),
+            tsv_opt_f64(r.ace),
             tsv_opt_f64(r.fisher_alpha),
             r.berger_parker,
             tsv_opt_f64(r.goods_coverage),
@@ -382,11 +411,11 @@ pub fn write_alpha_json<P: AsRef<Path>>(
             json_f64(r.simpson_1_minus_d),
             json_f64(r.inv_simpson),
             r.pielou_evenness.map(json_f64).unwrap_or_else(|| "null".to_string()),
-            json_f64(r.chao1),
-            json_f64(r.chao1_var),
-            json_f64(r.chao1_ci_low),
-            json_f64(r.chao1_ci_high),
-            json_f64(r.ace),
+            r.chao1.map(json_f64).unwrap_or_else(|| "null".to_string()),
+            r.chao1_var.map(json_f64).unwrap_or_else(|| "null".to_string()),
+            r.chao1_ci_low.map(json_f64).unwrap_or_else(|| "null".to_string()),
+            r.chao1_ci_high.map(json_f64).unwrap_or_else(|| "null".to_string()),
+            r.ace.map(json_f64).unwrap_or_else(|| "null".to_string()),
             r.fisher_alpha.map(json_f64).unwrap_or_else(|| "null".to_string()),
             json_f64(r.berger_parker),
             r.goods_coverage.map(json_f64).unwrap_or_else(|| "null".to_string()),

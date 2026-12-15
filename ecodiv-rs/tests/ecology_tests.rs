@@ -10,7 +10,7 @@ use ecodiv_rs::io::{
     open_writer, CountTable, DistanceMatrix, KrakenCountMode, TableLoadOptions,
 };
 use ecodiv_rs::math::{
-    sample_binomial, sample_hypergeometric, symmetric_eigen, Rng,
+    mann_whitney_u, sample_binomial, sample_hypergeometric, symmetric_eigen, Rng,
 };
 use ecodiv_rs::pcoa::{compute_biplot_loadings, run_pcoa, write_pcoa_json, PcoaCorrection};
 use ecodiv_rs::permanova::{run_permanova, write_permanova_json, BetadisperCenter};
@@ -61,13 +61,13 @@ fn test_alpha_hand_calculated() {
     assert!((r.simpson_1_minus_d - exp_simp).abs() < 1e-12);
     assert!((r.inv_simpson - exp_inv_simp).abs() < 1e-12);
     assert!((r.pielou_evenness.unwrap() - exp_pielou).abs() < 1e-12);
-    assert!((r.chao1 - exp_chao1).abs() < 1e-12);
-    assert!((r.chao1_var - exp_var).abs() < 1e-12);
-    assert!(r.chao1_ci_low >= 6.0 && r.chao1_ci_low < r.chao1);
-    assert!(r.chao1_ci_high > r.chao1);
+    assert!((r.chao1.unwrap() - exp_chao1).abs() < 1e-12);
+    assert!((r.chao1_var.unwrap() - exp_var).abs() < 1e-12);
+    assert!(r.chao1_ci_low.unwrap() >= 6.0 && r.chao1_ci_low.unwrap() < r.chao1.unwrap());
+    assert!(r.chao1_ci_high.unwrap() > r.chao1.unwrap());
     assert!((r.berger_parker - 0.5).abs() < 1e-12);
     assert!((r.goods_coverage.unwrap() - exp_goods).abs() < 1e-12);
-    assert!(r.ace >= 6.0);
+    assert!(r.ace.unwrap() >= 6.0);
 
     // Fisher's alpha must satisfy S = alpha * ln(1 + N / alpha).
     let fa = r.fisher_alpha.expect("fisher alpha should exist for 0 < S < N");
@@ -647,7 +647,7 @@ fn test_thread_determinism_t1_vs_t2() {
     let a2 = compute_alpha_table(&table, 2);
     for i in 0..ns {
         assert_eq!(a1[i].shannon_ln.to_bits(), a2[i].shannon_ln.to_bits());
-        assert_eq!(a1[i].chao1.to_bits(), a2[i].chao1.to_bits());
+        assert_eq!(a1[i].chao1.unwrap().to_bits(), a2[i].chao1.unwrap().to_bits());
     }
 
     // Rarefy (curves + subsampled matrix)
@@ -752,4 +752,122 @@ fn test_two_group_indicator_mann_whitney() {
     assert!((row_a.indval - 1.0).abs() < 1e-12 && row_a.indval_padj < 0.01 && row_a.clr_padj < 0.01);
     assert!((row_b.indval - 1.0).abs() < 1e-12 && row_b.indval_padj < 0.01 && row_b.clr_padj < 0.01);
     assert!(row_f.indval_padj > 0.2);
+}
+
+#[test]
+fn test_multiplicative_zero_replacement_default_delta() {
+    // Sample A lacks t3/t4; B has them at high abundance; C has them at abundance 1.
+    // Under default Martin-Fernandez multiplicative replacement (delta = 1/D^2), d(A, C) < d(A, B)
+    // and d(A, B) is strictly positive (never collapsed to 0).
+    let table = CountTable {
+        taxa: vec!["t1".into(), "t2".into(), "t3".into(), "t4".into(), "t5".into(), "t6".into()],
+        samples: vec!["A".into(), "B".into(), "C".into()],
+        data: vec![
+            100.0, 50.0, 0.0, 0.0, 25.0, 25.0,
+            100.0, 50.0, 100.0, 100.0, 25.0, 25.0,
+            100.0, 50.0, 1.0, 1.0, 25.0, 25.0,
+        ],
+    };
+    let dm = compute_beta_matrix(
+        &table,
+        &BetaConfig {
+            metric: BetaMetric::Aitchison,
+            zero_method: ZeroMethod::Multiplicative,
+            ..Default::default()
+        },
+    );
+    let dab = dm.get(0, 1);
+    let dac = dm.get(0, 2);
+    assert!(dab > 3.0, "d(A, B) must be large, got {dab}");
+    assert!(dac < dab, "d(A, C) ({dac}) must be smaller than d(A, B) ({dab})");
+}
+
+#[test]
+fn test_distance_matrix_from_tsv_aligns_reordered_rows_and_rejects_mismatch() {
+    let dir = temp_test_dir("dist_row_labels");
+    let orig = DistanceMatrix {
+        samples: vec!["S1".into(), "S2".into(), "S3".into(), "S4".into()],
+        values: vec![
+            0.0, 0.1, 0.6, 0.8,
+            0.1, 0.0, 0.5, 0.7,
+            0.6, 0.5, 0.0, 0.2,
+            0.8, 0.7, 0.2, 0.0,
+        ],
+    };
+    // Write with rows reversed relative to the header.
+    let rev_path = dir.join("rev.tsv");
+    let mut txt = String::from("sample\tS1\tS2\tS3\tS4\n");
+    for i in (0..4).rev() {
+        txt.push_str(&orig.samples[i]);
+        for j in 0..4 {
+            txt.push_str(&format!("\t{:.6}", orig.get(i, j)));
+        }
+        txt.push('\n');
+    }
+    fs::write(&rev_path, &txt).unwrap();
+
+    let loaded = DistanceMatrix::from_tsv(&rev_path).unwrap();
+    assert_eq!(loaded.samples, orig.samples);
+    for i in 0..4 {
+        for j in 0..4 {
+            assert!((loaded.get(i, j) - orig.get(i, j)).abs() < 1e-12);
+        }
+    }
+
+    // Row label missing from header must return Err.
+    let bad_path = dir.join("bad.tsv");
+    fs::write(&bad_path, "sample\tS1\tS2\nS1\t0.0\t0.3\nUNKNOWN\t0.3\t0.0\n").unwrap();
+    assert!(DistanceMatrix::from_tsv(&bad_path).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_alpha_non_integer_and_chao1_f1_eq_1_and_negative_rejection() {
+    // 1. Relative-abundance input: proportion indices computed, count-only estimators are None.
+    let rel = vec![0.4, 0.3, 0.15, 0.08, 0.05, 0.02];
+    let r_rel = compute_alpha_sample("rel", &rel);
+    assert!(!r_rel.is_integer_counts);
+    assert_eq!(r_rel.observed_richness, 6);
+    assert!(r_rel.shannon_ln > 1.0);
+    assert!(r_rel.chao1.is_none());
+    assert!(r_rel.chao1_var.is_none());
+    assert!(r_rel.ace.is_none());
+    assert!(r_rel.fisher_alpha.is_none());
+    assert!(r_rel.goods_coverage.is_none());
+
+    // 2. Integer counts with f1 = 1, f2 = 1: Chao1 variance = 1/(4*(1+1)^2) = 0.0625 and non-collapsed CI.
+    let cnt = vec![10.0, 5.0, 2.0, 1.0];
+    let r_cnt = compute_alpha_sample("cnt", &cnt);
+    assert!(r_cnt.is_integer_counts);
+    assert_eq!(r_cnt.singletons_f1, 1);
+    assert_eq!(r_cnt.doubletons_f2, 1);
+    assert!((r_cnt.chao1.unwrap() - 4.0).abs() < 1e-12);
+    assert!((r_cnt.chao1_var.unwrap() - 0.0625).abs() < 1e-12);
+    assert!(r_cnt.chao1_ci_high.unwrap() > r_cnt.chao1_ci_low.unwrap());
+
+    // 3. Negative abundance in input table is rejected instead of silently clamped to 0.
+    let dir = temp_test_dir("neg_abund");
+    let p = dir.join("neg.tsv");
+    fs::write(&p, "taxon\tS1\tS2\nT1\t10\t-2.5\n").unwrap();
+    assert!(CountTable::from_delimited(&p, &TableLoadOptions::default()).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mann_whitney_exact_small_sample_pvalues() {
+    // 3 vs 3 completely separated: exact two-sided p = 2 / C(6,3) = 0.100 (normal approx gave 0.081).
+    let vals_3v3 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let grp_3v3 = [0, 0, 0, 1, 1, 1];
+    let (u3, p3) = mann_whitney_u(&vals_3v3, &grp_3v3);
+    assert!((u3 - 9.0).abs() < 1e-12);
+    assert!((p3 - 0.10).abs() < 1e-12, "3v3 exact p must be 0.10, got {p3}");
+
+    // 6 vs 6 with U = 10: exact two-sided p = 2 * pwilcox(10, 6, 6) = 0.24025974...
+    let vals_6v6 = [1.0, 3.0, 4.0, 7.0, 8.0, 12.0, 2.0, 5.0, 6.0, 9.0, 10.0, 11.0];
+    let grp_6v6 = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
+    let (_, p6) = mann_whitney_u(&vals_6v6, &grp_6v6);
+    // Count U1 explicitly: rank sum of group 1 = 2+5+6+9+10+11 = 43 -> U1 = 43 - 21 = 22 (sym 36-22 = 14)
+    // Verify against exact C(12,6) = 924: 2 * pwilcox(14, 6, 6) = 2 * 272 / 924 = 0.58874458874...
+    assert!((p6 - 544.0 / 924.0).abs() < 1e-12, "6v6 exact p mismatch: got {p6}");
 }

@@ -115,13 +115,14 @@ fn extract_selected_kmers(seq: &[u8], out: &mut Vec<(u64, u32)>, uid: u32, m_mur
 }
 
 /// Generates sorted, deduplicated candidate `(center, member)` pairs from a subset of unique sequences.
+/// Each k-mer group star-connects all members to the longest sequence (`lowest uid`) in O(group_len),
+/// bounding total emitted pairs to O(N * (m_murphy + m_exact)) regardless of allele family size.
 fn build_linclust_candidates(
     active_uids: &[u32],
     uniq_seqs: &[&[u8]],
     min_cov: f64,
     m_murphy: usize,
     m_exact: usize,
-    max_group_size: usize,
 ) -> Vec<(u32, u32)> {
     let mut kmer_entries: Vec<(u64, u32)> =
         Vec::with_capacity(active_uids.len() * (m_murphy + m_exact));
@@ -140,7 +141,7 @@ fn build_linclust_candidates(
             j += 1;
         }
         let group_len = j - i;
-        if group_len >= 2 && group_len <= max_group_size {
+        if group_len >= 2 {
             let center = kmer_entries[i].1;
             let center_len = uniq_seqs[center as usize].len() as f64;
             for k in (i + 1)..j {
@@ -323,7 +324,7 @@ pub fn cluster_proteins(
 
     // Round 1: Linclust over all unique sequences.
     let all_uids: Vec<u32> = (0..n_uniq as u32).collect();
-    let cand1 = build_linclust_candidates(&all_uids, &uniq_seqs, min_cov, 24, 18, 512);
+    let cand1 = build_linclust_candidates(&all_uids, &uniq_seqs, min_cov, 24, 18);
     total_checked += cand1.len();
     let edges1 = verify_candidates_parallel(&cand1, &uniq_seqs, min_ident, min_cov, threads);
     total_verified += edges1.len();
@@ -356,7 +357,7 @@ pub fn cluster_proteins(
     reps.sort_unstable();
 
     if reps.len() >= 2 {
-        let cand2 = build_linclust_candidates(&reps, &uniq_seqs, min_cov, 36, 28, 512);
+        let cand2 = build_linclust_candidates(&reps, &uniq_seqs, min_cov, 36, 28);
         total_checked += cand2.len();
         let edges2 = verify_candidates_parallel(&cand2, &uniq_seqs, min_ident, min_cov, threads);
         total_verified += edges2.len();

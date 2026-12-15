@@ -219,13 +219,14 @@ pub fn write_pangenome_svg(path: &Path, p: &SvgReportParams<'_>) -> io::Result<(
     let status_cap = if p.openness.status == "open" { "Open" } else { "Closed" };
     writeln!(
         w,
-        "  <text x=\"42\" y=\"57\" class=\"subtitle\">{} genomes &#8226; {} total gene families (Core: {} &#8226; Soft-core: {} &#8226; Shell: {} &#8226; Cloud: {}) &#8226; Heaps&#39; &#947; = {:.3} ({}) &#8226; Paralogs split: {}</text>",
+        "  <text x=\"42\" y=\"57\" class=\"subtitle\">{} genomes &#8226; {} total gene families (Core: {} &#8226; Soft-core: {} &#8226; Shell: {} &#8226; Cloud: {}) &#8226; Heaps&#39; &#945; = {:.2}, &#947; = {:.3} ({}) &#8226; Paralogs split: {}</text>",
         n_genomes,
         p.tiers.total,
         p.tiers.core,
         p.tiers.soft_core,
         p.tiers.shell,
         p.tiers.cloud,
+        p.openness.heaps_alpha,
         p.openness.heaps_gamma,
         status_cap,
         p.paralog_clusters_split

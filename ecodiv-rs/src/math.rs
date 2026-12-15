@@ -410,7 +410,45 @@ pub fn kruskal_wallis(values: &[f64], groups: &[usize], n_groups: usize) -> (f64
     (h, p)
 }
 
-/// Two-sample Mann-Whitney U test (group 0 vs group 1) with tie-corrected normal approximation.
+/// Exact two-sided Mann-Whitney U p-value for tie-free samples via inversion-count DP.
+fn exact_mann_whitney_two_sided_p(n0: usize, n1: usize, u_int: usize) -> f64 {
+    let (a, b) = if n1 <= n0 { (n0, n1) } else { (n1, n0) };
+    let max_u = a * b;
+    let u_min = u_int.min(max_u.saturating_sub(u_int));
+    let n = a + b;
+    let width = u_min + 1;
+    let mut dp = vec![0.0_f64; (b + 1) * width];
+    dp[0] = 1.0;
+
+    for pos in 0..n {
+        let j_hi = (pos + 1).min(b);
+        for j in (1..=j_hi).rev() {
+            let shift = pos + 1 - j;
+            if shift <= u_min {
+                let prev_row = (j - 1) * width;
+                let cur_row = j * width;
+                for s in 0..=(u_min - shift) {
+                    dp[cur_row + s + shift] += dp[prev_row + s];
+                }
+            }
+        }
+    }
+
+    let tail: f64 = dp[b * width..(b + 1) * width].iter().sum();
+    let mut total = 1.0_f64;
+    for i in 1..=b {
+        total = total * ((n - b + i) as f64) / (i as f64);
+    }
+    if total <= 0.0 {
+        1.0
+    } else {
+        (2.0 * tail / total).min(1.0)
+    }
+}
+
+/// Two-sample Mann-Whitney U test (group 0 vs group 1).
+/// Uses the exact null distribution when tie-free and `n0 * n1 <= 900`, and a tie-corrected
+/// continuity-adjusted normal approximation otherwise.
 /// Returns `(U1, two_sided_p)`.
 pub fn mann_whitney_u(values: &[f64], groups: &[usize]) -> (f64, f64) {
     let n = values.len();
@@ -437,6 +475,12 @@ pub fn mann_whitney_u(values: &[f64], groups: &[usize]) -> (f64, f64) {
     let n1f = n1 as f64;
     let nf = (n0 + n1) as f64;
     let u1 = r1 - 0.5 * n1f * (n1f + 1.0);
+
+    if tie_sum == 0.0 && n0 * n1 <= 900 {
+        let u_int = u1.round().clamp(0.0, (n0 * n1) as f64) as usize;
+        return (u1, exact_mann_whitney_two_sided_p(n0, n1, u_int));
+    }
+
     let mu = 0.5 * n0f * n1f;
     let tie_adj = if nf > 1.0 {
         tie_sum / (nf * (nf - 1.0))

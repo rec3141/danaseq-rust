@@ -964,4 +964,268 @@ mod tests {
         assert_eq!(msa[2].len(), cols);
         assert!(msa[2].iter().all(|&c| c == b'-'));
     }
+
+    #[test]
+    fn test_split_paralogs_scales_past_256_genomes() {
+        // 300 genomes sharing a 7-gene syntenic operon, with an ectopic copy of gene 3 in genome 0.
+        let n_genomes = 300usize;
+        let operon: Vec<Vec<u8>> = (0..7)
+            .map(|i| synth_protein(21000 + i, 90).into_bytes())
+            .collect();
+        let mut genomes = Vec::with_capacity(n_genomes);
+        let mut genes = Vec::with_capacity(n_genomes * 7 + 1);
+        for g in 0..n_genomes {
+            let mut ctg_gids = Vec::with_capacity(8);
+            for i in 0..7 {
+                let gid = genes.len();
+                genes.push(io::Gene {
+                    global_id: gid,
+                    genome_id: g,
+                    contig_id: "ctg1".to_string(),
+                    contig_gene_idx: i,
+                    start: i * 400 + 1,
+                    end: i * 400 + 270,
+                    strand: 1,
+                    locus_tag: format!("g{}_gene{}", g, i),
+                    gene_name: format!("gene{}", i),
+                    product: String::new(),
+                    aa: operon[i].clone(),
+                });
+                ctg_gids.push(gid);
+            }
+            let mut contigs = vec![("ctg1".to_string(), ctg_gids)];
+            if g == 0 {
+                // Ectopic copy of gene 3 on a separate contig with no shared flanks.
+                let gid = genes.len();
+                genes.push(io::Gene {
+                    global_id: gid,
+                    genome_id: g,
+                    contig_id: "ctg2".to_string(),
+                    contig_gene_idx: 0,
+                    start: 1,
+                    end: 270,
+                    strand: 1,
+                    locus_tag: "g0_ectopic3".to_string(),
+                    gene_name: "gene3".to_string(),
+                    product: String::new(),
+                    aa: operon[3].clone(),
+                });
+                contigs.push(("ctg2".to_string(), vec![gid]));
+            }
+            genomes.push(io::Genome {
+                id: g,
+                name: format!("G{:03}", g),
+                source_path: PathBuf::new(),
+                genes: Vec::new(),
+                contigs,
+            });
+        }
+
+        let cl_out = cluster_proteins(&genes, 0.90, 0.80, 2);
+        assert_eq!(cl_out.clusters.len(), 7);
+
+        let split = split_paralogs_by_synteny(&genomes, &genes, &cl_out.clusters, &cl_out.gene_to_cluster);
+        assert_eq!(split.paralog_clusters_detected, 1);
+        assert_eq!(split.paralog_clusters_split, 1);
+        assert_eq!(split.subclusters_created, 2);
+        assert_eq!(split.clusters.len(), 8);
+
+        let (_, tiers) = build_cluster_rows(&genomes, &genes, &split.clusters, 0.99);
+        assert_eq!(tiers.core, 7);
+        assert_eq!(tiers.cloud, 1);
+        assert_eq!(tiers.total, 8);
+
+        // Also test >256 distinct flank profiles sharing only one conserved neighbor (exercises hub/chain Phase 2).
+        let n_div = 280usize;
+        let anchor_aa = synth_protein(22000, 90).into_bytes();
+        let target_aa = synth_protein(22001, 90).into_bytes();
+        let mut d_genomes = Vec::with_capacity(n_div);
+        let mut d_genes = Vec::with_capacity(n_div * 3 + 1);
+        for g in 0..n_div {
+            let uniq_aa = synth_protein(23000 + g, 90).into_bytes();
+            let mut ctg1 = Vec::with_capacity(3);
+            for (pos, (aa, tag)) in [
+                (anchor_aa.clone(), "anc"),
+                (target_aa.clone(), "tgt"),
+                (uniq_aa, "unq"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let gid = d_genes.len();
+                d_genes.push(io::Gene {
+                    global_id: gid,
+                    genome_id: g,
+                    contig_id: "c1".to_string(),
+                    contig_gene_idx: pos,
+                    start: pos * 400 + 1,
+                    end: pos * 400 + 270,
+                    strand: 1,
+                    locus_tag: format!("d{}_{}", g, tag),
+                    gene_name: String::new(),
+                    product: String::new(),
+                    aa,
+                });
+                ctg1.push(gid);
+            }
+            let mut contigs = vec![("c1".to_string(), ctg1)];
+            if g == 0 {
+                let gid = d_genes.len();
+                d_genes.push(io::Gene {
+                    global_id: gid,
+                    genome_id: g,
+                    contig_id: "c2".to_string(),
+                    contig_gene_idx: 0,
+                    start: 1,
+                    end: 270,
+                    strand: 1,
+                    locus_tag: "d0_ectopic".to_string(),
+                    gene_name: String::new(),
+                    product: String::new(),
+                    aa: target_aa.clone(),
+                });
+                contigs.push(("c2".to_string(), vec![gid]));
+            }
+            d_genomes.push(io::Genome {
+                id: g,
+                name: format!("D{:03}", g),
+                source_path: PathBuf::new(),
+                genes: Vec::new(),
+                contigs,
+            });
+        }
+        let d_cl = cluster_proteins(&d_genes, 0.90, 0.80, 2);
+        let d_split = split_paralogs_by_synteny(&d_genomes, &d_genes, &d_cl.clusters, &d_cl.gene_to_cluster);
+        assert_eq!(d_split.paralog_clusters_split, 1);
+        assert_eq!(d_split.subclusters_created, 2);
+        let (_, d_tiers) = build_cluster_rows(&d_genomes, &d_genes, &d_split.clusters, 0.99);
+        assert_eq!(d_tiers.core, 2);
+    }
+
+    #[test]
+    fn test_linclust_clusters_2000_distinct_alleles_without_fragmentation() {
+        // 2000 distinct alleles (2 substitutions each, ~99.3% identity) of one 300-aa protein
+        // must cluster into a single core family without dropping k-mer groups > 512.
+        let parent = synth_protein(25000, 300);
+        let aa_chars = b"ACDEFGHIKLMNPQRSTVWY";
+        let n_alleles = 2000usize;
+        let mut genes = Vec::with_capacity(n_alleles);
+        for g in 0..n_alleles {
+            let mut bytes = parent.as_bytes().to_vec();
+            let p1 = (g * 7 + 3) % 300;
+            let p2 = (g * 13 + 17) % 300;
+            for p in [p1, p2] {
+                let cur = bytes[p];
+                let idx = aa_chars.iter().position(|&c| c == cur).unwrap_or(0);
+                bytes[p] = aa_chars[(idx + 1 + (g % 19)) % 20];
+            }
+            genes.push(io::Gene {
+                global_id: g,
+                genome_id: g,
+                contig_id: "ctg1".to_string(),
+                contig_gene_idx: 0,
+                start: 1,
+                end: 900,
+                strand: 1,
+                locus_tag: format!("a{:04}_1", g),
+                gene_name: String::new(),
+                product: String::new(),
+                aa: bytes,
+            });
+        }
+
+        let cl = cluster_proteins(&genes, 0.95, 0.80, 2);
+        assert_eq!(
+            cl.clusters.len(),
+            1,
+            "2000 alleles at >99% identity must form 1 cluster, got {}",
+            cl.clusters.len()
+        );
+        assert_eq!(cl.clusters[0].members.len(), n_alleles);
+    }
+
+    #[test]
+    fn test_closed_pangenome_with_finite_accessory_pool() {
+        // 20 genomes with 40 core genes + a finite pool of 20 accessory genes present at p = 0.5.
+        // Pan-genome saturates near 60 genes well before n = 20; Tettelin/micropan alpha > 1 -> closed.
+        let n_genomes = 20usize;
+        let core_genes: Vec<Vec<u8>> = (0..40)
+            .map(|i| synth_protein(30000 + i, 80).into_bytes())
+            .collect();
+        let acc_pool: Vec<Vec<u8>> = (0..20)
+            .map(|i| synth_protein(31000 + i, 80).into_bytes())
+            .collect();
+
+        let mut genomes = Vec::with_capacity(n_genomes);
+        let mut genes = Vec::new();
+        let mut state: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_bit = || -> bool {
+            state = state.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            ((z ^ (z >> 31)) & 1) == 1
+        };
+
+        for g in 0..n_genomes {
+            let mut ctg = Vec::new();
+            for (i, aa) in core_genes.iter().enumerate() {
+                let gid = genes.len();
+                genes.push(io::Gene {
+                    global_id: gid,
+                    genome_id: g,
+                    contig_id: "c1".to_string(),
+                    contig_gene_idx: ctg.len(),
+                    start: i * 300 + 1,
+                    end: i * 300 + 240,
+                    strand: 1,
+                    locus_tag: format!("g{}_c{}", g, i),
+                    gene_name: String::new(),
+                    product: String::new(),
+                    aa: aa.clone(),
+                });
+                ctg.push(gid);
+            }
+            for (i, aa) in acc_pool.iter().enumerate() {
+                if next_bit() {
+                    let gid = genes.len();
+                    genes.push(io::Gene {
+                        global_id: gid,
+                        genome_id: g,
+                        contig_id: "c1".to_string(),
+                        contig_gene_idx: ctg.len(),
+                        start: (40 + i) * 300 + 1,
+                        end: (40 + i) * 300 + 240,
+                        strand: 1,
+                        locus_tag: format!("g{}_a{}", g, i),
+                        gene_name: String::new(),
+                        product: String::new(),
+                        aa: aa.clone(),
+                    });
+                    ctg.push(gid);
+                }
+            }
+            genomes.push(io::Genome {
+                id: g,
+                name: format!("C{:02}", g),
+                source_path: PathBuf::new(),
+                genes: Vec::new(),
+                contigs: vec![("c1".to_string(), ctg)],
+            });
+        }
+
+        let cl = cluster_proteins(&genes, 0.95, 0.80, 2);
+        let (rows, _) = build_cluster_rows(&genomes, &genes, &cl.clusters, 0.99);
+        let openness = compute_rarefaction_and_openness(n_genomes, &rows, 200, 42);
+        assert!(
+            openness.heaps_alpha > 1.0,
+            "finite accessory pool should yield heaps_alpha > 1.0, got {:.4}",
+            openness.heaps_alpha
+        );
+        assert_eq!(
+            openness.status, "closed",
+            "finite accessory pool must be classified as closed (alpha={:.4})",
+            openness.heaps_alpha
+        );
+    }
 }

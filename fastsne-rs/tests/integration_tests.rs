@@ -3,7 +3,8 @@ use std::fs;
 use std::io::Write;
 
 use fastsne_rs::features::{
-    append_depths, compute_windows, load_fasta_features, load_matrix_tsv, FastaConfig, KmerTable,
+    append_depths, append_depths_with_stats, compute_windows, load_fasta_features, load_matrix_tsv,
+    FastaConfig, KmerTable,
     Transform,
 };
 use fastsne_rs::knn::{build_knn, Metric};
@@ -421,6 +422,21 @@ fn test_randomized_pca_matrix_depths_and_umap_ab() {
     let added = append_depths(&mut ds, &dep_path, 1.0).unwrap();
     assert_eq!(added, 1);
     assert_eq!(ds.n_dims, 3);
+
+    // Zero matched contigs must return an explicit error instead of silently zero-filling.
+    let bad_dep = tmp_dir.join("unmatched_depths.txt");
+    fs::write(&bad_dep, "contig\tdepth\nk141_1\t10.0\nk141_2\t20.0\n").unwrap();
+    let mut ds_unmatched = load_matrix_tsv(&mat_path, Transform::None).unwrap();
+    assert!(append_depths_with_stats(&mut ds_unmatched, &bad_dep, 1.0).is_err());
+
+    // Partial match succeeds and reports exact matched_rows vs total_rows.
+    let part_dep = tmp_dir.join("partial_depths.txt");
+    fs::write(&part_dep, "contig\tdepth\nc1\t10.0\nc2\t50.0\n").unwrap();
+    let mut ds_partial = load_matrix_tsv(&mat_path, Transform::None).unwrap();
+    let stats = append_depths_with_stats(&mut ds_partial, &part_dep, 1.0).unwrap();
+    assert_eq!(stats.columns_added, 1);
+    assert_eq!(stats.matched_rows, 2);
+    assert_eq!(stats.total_rows, 3);
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

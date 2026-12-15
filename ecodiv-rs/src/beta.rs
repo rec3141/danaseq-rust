@@ -85,7 +85,8 @@ impl Default for BetaConfig {
     fn default() -> Self {
         Self {
             metric: BetaMetric::BrayCurtis,
-            pseudocount: 0.5,
+            // 0.0 selects the zero-method default (0.5 count pseudocount or 1/D^2 multiplicative delta).
+            pseudocount: 0.0,
             zero_method: ZeroMethod::Pseudocount,
             threads: 1,
         }
@@ -120,10 +121,10 @@ pub fn compute_clr_matrix(
     if nt == 0 || ns == 0 {
         return clr;
     }
-    let pc = if pseudocount > 0.0 && pseudocount.is_finite() {
-        pseudocount
+    let explicit_pc = if pseudocount > 0.0 && pseudocount.is_finite() {
+        Some(pseudocount)
     } else {
-        0.5
+        None
     };
     let inv_nt = 1.0 / (nt as f64);
 
@@ -132,6 +133,7 @@ pub fn compute_clr_matrix(
         let dst = &mut clr[s * nt..(s + 1) * nt];
         match zero_method {
             ZeroMethod::Pseudocount => {
+                let pc = explicit_pc.unwrap_or(0.5);
                 let mut mean_ln = 0.0_f64;
                 for t in 0..nt {
                     let lv = (src[t].max(0.0) + pc).ln();
@@ -170,9 +172,12 @@ pub fn compute_clr_matrix(
                 } else if n_zeros == nt {
                     continue;
                 } else {
-                    // Martin-Fernandez (2003) multiplicative zero replacement.
+                    // Martin-Fernandez (2003) multiplicative zero replacement on proportions.
+                    // Defaults to delta = 1 / D^2 (matching scikit-bio) unless a positive proportion delta is given.
+                    let default_delta = 1.0 / ((nt as f64) * (nt as f64));
+                    let raw_delta = explicit_pc.unwrap_or(default_delta);
                     let max_delta = 0.5 / (n_zeros as f64);
-                    let delta = pc.min(max_delta).max(1e-12);
+                    let delta = raw_delta.min(max_delta).max(1e-12);
                     let scale = 1.0 - (n_zeros as f64) * delta;
                     let ln_delta = delta.ln();
                     let mut mean_ln = 0.0_f64;

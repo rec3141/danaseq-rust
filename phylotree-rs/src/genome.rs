@@ -538,6 +538,10 @@ fn count_pairwise_intersections(sets: &[&[u64]]) -> Vec<u32> {
 }
 
 /// Computes the dual DNA Mash + 6-frame reduced-alphabet protein AAI pairwise distance matrix.
+///
+/// Distance units are Mash nucleotide substitutions per site at close divergence (`d_dna <= 0.15`),
+/// smoothly transitioning across `0.15..0.25` into 6-frame Murphy-10 protein AAI distance at deep
+/// divergence where canonical DNA k-mers saturate.
 pub fn pairwise_genome_distances(sketches: &[GenomeSketch], cfg: &GenomeConfig) -> DistanceMatrix {
     let n = sketches.len();
     let names: Vec<String> = sketches.iter().map(|s| s.name.clone()).collect();
@@ -582,17 +586,21 @@ pub fn pairwise_genome_distances(sketches: &[GenomeSketch], cfg: &GenomeConfig) 
                 (-(pseudo.ln()) / aa_k).clamp(0.0, MAX_DIST)
             };
 
-            // 2. Canonical DNA 21-mer Mash distance (high resolution for intra-species & close genera).
+            // 2. Canonical DNA k-mer Mash distance (substitutions per nucleotide site).
+            // Use Mash directly at close divergence and transition smoothly to AAI as DNA k-mers saturate.
             let d_combined = if idna >= 3.0 && sa_dna > 0.0 && sb_dna > 0.0 {
                 let union = (sa_dna + sb_dna - idna).max(1.0);
                 let jaccard = (idna / union).clamp(1e-12, 1.0);
                 let mash_term = (2.0 * jaccard) / (1.0 + jaccard);
                 let d_dna = (-(mash_term.ln()) / dna_k).clamp(0.0, MAX_DIST);
                 if d_dna < 0.25 {
-                    let w = idna / (idna + 25.0);
-                    w * (0.5 * d_dna + 0.5 * d_aai) + (1.0 - w) * d_aai
+                    let fade = ((0.25 - d_dna) / 0.10).clamp(0.0, 1.0);
+                    let conf = idna / (idna + 10.0);
+                    let w_dna = fade * conf;
+                    let d_deep = d_aai.max(d_dna);
+                    w_dna * d_dna + (1.0 - w_dna) * d_deep
                 } else {
-                    d_aai
+                    d_aai.max(d_dna)
                 }
             } else {
                 d_aai

@@ -552,17 +552,40 @@ fn push_matrix_row(
     }
 }
 
+/// Summary of a depth-table join onto a `FeatureDataset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthJoinStats {
+    pub columns_added: usize,
+    pub matched_rows: usize,
+    pub total_rows: usize,
+}
+
 /// Joins JGI `depths.txt` or 2-column `contig_id\tdepth` values onto `FeatureDataset`.
 ///
 /// Depth columns are transformed with `ln(depth + 1)`, standardized to zero mean and unit
 /// variance, and scaled by `depth_weight` times the mean per-column std of existing features.
+/// Returns an error when zero items match the depth table, and warns on stderr on partial matches.
 pub fn append_depths<P: AsRef<Path>>(
     ds: &mut FeatureDataset,
     path: P,
     depth_weight: f64,
 ) -> Result<usize, String> {
+    Ok(append_depths_with_stats(ds, path, depth_weight)?.columns_added)
+}
+
+/// Joins JGI `depths.txt` or 2-column `contig_id\tdepth` values onto `FeatureDataset`, returning
+/// both the number of appended depth columns and row-match statistics.
+pub fn append_depths_with_stats<P: AsRef<Path>>(
+    ds: &mut FeatureDataset,
+    path: P,
+    depth_weight: f64,
+) -> Result<DepthJoinStats, String> {
     if ds.n_rows == 0 {
-        return Ok(0);
+        return Ok(DepthJoinStats {
+            columns_added: 0,
+            matched_rows: 0,
+            total_rows: 0,
+        });
     }
     let reader = open_maybe_gz(path.as_ref())
         .map_err(|e| format!("failed to open depths '{}': {e}", path.as_ref().display()))?;
@@ -639,12 +662,30 @@ pub fn append_depths<P: AsRef<Path>>(
 
     // Gather log1p depths per item.
     let mut depth_mat = vec![0.0f64; n * n_depth_cols];
+    let mut matched_rows = 0usize;
     for (i, item) in ds.items.iter().enumerate() {
         if let Some(vals) = map.get(&item.contig_id).or_else(|| map.get(&item.id)) {
+            matched_rows += 1;
             for (c, &v) in vals.iter().enumerate() {
                 depth_mat[i * n_depth_cols + c] = (v.max(0.0) + 1.0).ln();
             }
         }
+    }
+    if n > 0 && matched_rows == 0 {
+        return Err(format!(
+            "depths file '{}' matched 0 of {} items (check contig/item IDs)",
+            path.as_ref().display(),
+            n
+        ));
+    }
+    if matched_rows < n {
+        eprintln!(
+            "[fastsne-rs] warning: depths file '{}' matched {}/{} items ({} unmatched item(s) zero-filled)",
+            path.as_ref().display(),
+            matched_rows,
+            n,
+            n - matched_rows
+        );
     }
 
     // Standardize each depth column.
@@ -678,7 +719,11 @@ pub fn append_depths<P: AsRef<Path>>(
     }
     ds.data = new_data;
     ds.n_dims = new_d;
-    Ok(n_depth_cols)
+    Ok(DepthJoinStats {
+        columns_added: n_depth_cols,
+        matched_rows,
+        total_rows: n,
+    })
 }
 
 fn parse_depth_line(cols: &[&str], depth_cols: &[usize], map: &mut HashMap<String, Vec<f64>>) {

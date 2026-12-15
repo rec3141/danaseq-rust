@@ -223,7 +223,7 @@ fn cmd_from_msa(args: &[String]) -> Result<(), String> {
                      \t--dist-out <FILE>       Output pairwise distance TSV\n\
                      \t--stats <FILE>          Output tree_stats.json\n\
                      \t--alphabet <auto|dna|aa> Sequence alphabet (default: auto)\n\
-                     \t--model <MODEL>         auto|poisson|jc|k2p|blosum|wag|p-dist (default: auto)\n\
+                     \t--model <MODEL>         auto|poisson|jc|k2p|blosum|wag|p-dist (default: auto; blosum=Scoredist, wag=WAG ML)\n\
                      \t--max-gap <FLOAT>       Max gap fraction per column (default: 0.5)\n\
                      \t--method <bionj|nj>     Distance tree algorithm (default: bionj)\n\
                      \t--no-nni                Disable BME-NNI branch-swap optimization\n\
@@ -410,7 +410,7 @@ fn cmd_from_genomes(args: &[String]) -> Result<(), String> {
                      \t--assembly <FILE>       Pooled assembly FASTA[.gz] (used with --bins-tsv)\n\
                      \t--bins-tsv <FILE>       Contig-to-bin TSV (used with --assembly)\n\
                      \t-o, --out <FILE>        Output Newick (.nwk) path\n\
-                     \t--dist-out <FILE>       Output pairwise distance TSV\n\
+                     \t--dist-out <FILE>       Output pairwise distance TSV (Mash nt subs/site <0.15, transitioning to Murphy-10 AAI)\n\
                      \t--stats <FILE>          Output tree_stats.json\n\
                      \t--dna-k <INT>           Canonical DNA k-mer length (default: 21)\n\
                      \t--dna-scale <INT>       DNA FracMinHash scale factor (default: 1000)\n\

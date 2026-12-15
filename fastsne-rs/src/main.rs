@@ -6,8 +6,8 @@ use std::process;
 use std::time::Instant;
 
 use fastsne_rs::features::{
-    append_depths, load_fasta_features, load_matrix_tsv, write_embedding_tsv, FastaConfig,
-    Transform,
+    append_depths_with_stats, load_fasta_features, load_matrix_tsv, write_embedding_tsv,
+    FastaConfig, Transform,
 };
 use fastsne_rs::knn::{build_knn, Metric};
 use fastsne_rs::pca::{init_pca_2d, randomized_pca};
@@ -344,9 +344,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
     }
 
     if let Some(ref depth_path) = cli.depths {
-        let added = append_depths(&mut dataset, depth_path, cli.depth_weight)?;
+        let stats = append_depths_with_stats(&mut dataset, depth_path, cli.depth_weight)?;
         eprintln!(
-            "[fastsne-rs] joined {added} depth column(s) from {}",
+            "[fastsne-rs] joined {} depth column(s) ({}/{} items matched) from {}",
+            stats.columns_added,
+            stats.matched_rows,
+            stats.total_rows,
             depth_path.display()
         );
     }

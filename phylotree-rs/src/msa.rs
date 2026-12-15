@@ -1,5 +1,5 @@
 //! Aligned protein/DNA MSA reader, gap filtering, evolutionary distance models
-//! (Poisson, Jukes-Cantor, Kimura-2P, BLOSUM62, reversible BLOSUM-WAG ML),
+//! (Poisson, Jukes-Cantor, Kimura-2P, BLOSUM62 Scoredist, Whelan & Goldman WAG ML),
 //! and multithreaded Felsenstein bootstrap support.
 
 use crate::io::{for_each_fasta_record, DistanceMatrix};
@@ -135,15 +135,69 @@ pub const BLOSUM62: [[i8; 20]; 20] = [
     [ 0, -3, -3, -3, -1, -2, -2, -3, -3,  3,  1, -2,  1, -1, -2, -2,  0, -3, -1,  4], // V
 ];
 
-/// Empirical equilibrium amino acid frequencies (WAG / UniProt) in order `ARNDCQEGHILKMFPSTWYV`.
+/// Empirical equilibrium amino acid frequencies (Whelan & Goldman 2001 WAG) in order `ARNDCQEGHILKMFPSTWYV`.
 const AA_PI: [f64; 20] = [
     0.086628, 0.043972, 0.039089, 0.057045, 0.019308,
     0.036728, 0.058059, 0.083252, 0.024431, 0.048466,
     0.086209, 0.062029, 0.019503, 0.038432, 0.045763,
-    0.069518, 0.061013, 0.014386, 0.035274, 0.070895,
+    0.069518, 0.061013, 0.014386, 0.035274, 0.070896,
 ];
 
-/// Precomputed eigendecomposition of the reversible BLOSUM-WAG continuous-time Markov rate matrix.
+/// Published Whelan & Goldman (2001) WAG symmetric exchangeability matrix (lower triangle, row-major
+/// for `i = 1..20`, `j = 0..i`) in order `ARNDCQEGHILKMFPSTWYV`.
+const WAG_LOWER: [f64; 190] = [
+    // R
+    0.551571,
+    // N
+    0.509848, 0.635346,
+    // D
+    0.738998, 0.147304, 5.429420,
+    // C
+    1.027040, 0.528191, 0.265256, 0.030295,
+    // Q
+    0.908598, 3.035500, 1.543640, 0.616783, 0.098818,
+    // E
+    1.582850, 0.439157, 0.947198, 6.174160, 0.021352, 5.469470,
+    // G
+    1.416720, 0.584665, 1.125560, 0.865584, 0.306674, 0.330052, 0.567717,
+    // H
+    0.316954, 2.137150, 3.956290, 0.930676, 0.248972, 4.294110, 0.570025, 0.249410,
+    // I
+    0.193335, 0.186979, 0.554236, 0.039437, 0.170135, 0.113917, 0.127395, 0.030450, 0.138190,
+    // L
+    0.397915, 0.497671, 0.131528, 0.084805, 0.384287, 0.869489, 0.154263, 0.061304, 0.499462,
+    3.170970,
+    // K
+    0.906265, 5.351420, 3.012010, 0.479855, 0.074034, 3.894900, 2.584430, 0.373558, 0.890432,
+    0.323832, 0.257555,
+    // M
+    0.893496, 0.683162, 0.198221, 0.103754, 0.390482, 1.545260, 0.315124, 0.174100, 0.404141,
+    4.257460, 4.854020, 0.934276,
+    // F
+    0.210494, 0.102711, 0.096162, 0.046730, 0.398020, 0.099921, 0.081134, 0.049931, 0.679371,
+    1.059470, 2.115170, 0.088836, 1.190630,
+    // P
+    1.438550, 0.679489, 0.195081, 0.423984, 0.109404, 0.933372, 0.682355, 0.243570, 0.696198,
+    0.099929, 0.415844, 0.556896, 0.171329, 0.161444,
+    // S
+    3.370790, 1.224190, 3.974230, 1.071760, 1.407660, 1.028870, 0.704939, 1.341820, 0.740169,
+    0.319440, 0.344739, 0.967130, 0.493905, 0.545931, 1.613280,
+    // T
+    2.121110, 0.554413, 2.030060, 0.374866, 0.512984, 0.857928, 0.822765, 0.225833, 0.473307,
+    1.458160, 0.326622, 1.386980, 1.516120, 0.171903, 0.795384, 4.378020,
+    // W
+    0.113133, 1.163920, 0.071917, 0.129767, 0.717070, 0.215737, 0.156557, 0.336983, 0.262569,
+    0.212483, 0.665309, 0.137505, 0.515706, 1.529640, 0.139405, 0.523742, 0.110864,
+    // Y
+    0.240735, 0.381533, 1.086000, 0.325711, 0.543833, 0.227710, 0.196303, 0.103604, 3.873440,
+    0.420170, 0.398618, 0.133264, 0.428437, 6.454280, 0.216046, 0.786993, 0.291148, 2.485390,
+    // V
+    2.006010, 0.251849, 0.196246, 0.152335, 1.002140, 0.301281, 0.588731, 0.187247, 0.118358,
+    7.821300, 1.800340, 0.305434, 2.058450, 0.649892, 0.314887, 0.232739, 1.388230, 0.365369,
+    0.314730,
+];
+
+/// Precomputed eigendecomposition of the reversible Whelan & Goldman (2001) WAG rate matrix.
 pub struct WagModel {
     pi: [f64; 20],
     sqrt_pi: [f64; 20],
@@ -154,7 +208,7 @@ pub struct WagModel {
 }
 
 impl WagModel {
-    /// Constructs and eigendecomposes the unit-rate reversible BLOSUM-WAG substitution model.
+    /// Constructs and eigendecomposes the unit-rate reversible WAG substitution model.
     pub fn new() -> Self {
         let sum_pi: f64 = AA_PI.iter().sum();
         let mut pi = [0.0f64; 20];
@@ -174,16 +228,26 @@ impl WagModel {
             }
         }
 
-        // Build reversible rate matrix Q_ij = s_ij * pi_j with s_ij = exp((ln 2 / 2) * BLOSUM62[i][j]).
-        let lambda = 0.5 * std::f64::consts::LN_2;
+        // Unpack symmetric WAG exchangeability matrix S.
+        let mut s_mat = [[0.0f64; 20]; 20];
+        let mut idx = 0usize;
+        for i in 1..20 {
+            for j in 0..i {
+                let v = WAG_LOWER[idx];
+                s_mat[i][j] = v;
+                s_mat[j][i] = v;
+                idx += 1;
+            }
+        }
+
+        // Build reversible rate matrix Q_ij = S_ij * pi_j.
         let mut q = [[0.0f64; 20]; 20];
         let mut mean_rate = 0.0;
         for i in 0..20 {
             let mut row_off = 0.0;
             for j in 0..20 {
                 if i != j {
-                    let s_ij = (lambda * BLOSUM62[i][j] as f64).exp();
-                    let rate = s_ij * pi[j];
+                    let rate = s_mat[i][j] * pi[j];
                     q[i][j] = rate;
                     row_off += rate;
                 }
@@ -293,7 +357,7 @@ impl WagModel {
             }
         }
 
-        for _ in 0..10 {
+        for _ in 0..25 {
             let (p, dp, d2p) = self.transition_derivs(t);
             let mut g1 = 0.0;
             let mut g2 = 0.0;
@@ -304,7 +368,7 @@ impl WagModel {
                 g1 += c * r1;
                 g2 += c * r2;
             }
-            if g1.abs() < 1e-7 {
+            if g1.abs() < 1e-8 {
                 break;
             }
             let step = if g2 < -1e-9 {
@@ -315,7 +379,7 @@ impl WagModel {
             };
             let clamped_step = step.clamp(-0.5, 0.5);
             let next_t = (t + clamped_step).clamp(1e-6, 5.0);
-            if (next_t - t).abs() < 1e-7 {
+            if (next_t - t).abs() < 1e-8 {
                 t = next_t;
                 break;
             }
@@ -334,7 +398,7 @@ fn jacobi_eigen_20(mat: &[[f64; 20]; 20]) -> ([f64; 20], [[f64; 20]; 20]) {
         v[i][i] = 1.0;
     }
 
-    for _ in 0..100 {
+    for _ in 0..4000 {
         let mut max_off = 0.0;
         let mut p = 0usize;
         let mut q = 1usize;
@@ -694,7 +758,9 @@ fn pair_distance(
             if frac <= 1e-6 {
                 MAX_DIST
             } else {
-                (-frac.ln()).clamp(0.0, MAX_DIST)
+                // Sonnhammer & Hollich (2005) Scoredist calibration factor (1.337) converts
+                // normalized BLOSUM62 log-similarity into substitutions per site.
+                (-1.337 * frac.ln()).clamp(0.0, MAX_DIST)
             }
         }
         DistanceModel::Wag => {
@@ -802,17 +868,24 @@ fn compute_weighted_distances(
 struct SplitMix64(u64);
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
+    #[inline]
+    fn mix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Derives an independent stream state for replicate `stream` from `seed` via avalanche mixing,
+    /// avoiding linear Weyl-step overlap between consecutive replicates.
+    fn derive(seed: u64, stream: u64) -> Self {
+        let s = Self::mix64(stream.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        Self(Self::mix64(seed ^ s))
     }
 
     #[inline]
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        Self::mix64(self.0)
     }
 
     #[inline]
@@ -885,9 +958,7 @@ pub fn run_bootstrap(
                     if rep >= replicates {
                         break;
                     }
-                    let mut rng = SplitMix64::new(
-                        seed.wrapping_add((rep as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                    );
+                    let mut rng = SplitMix64::derive(seed, rep as u64);
                     col_counts.fill(0);
                     for _ in 0..n_cols {
                         let c = rng.gen_range(n_cols);

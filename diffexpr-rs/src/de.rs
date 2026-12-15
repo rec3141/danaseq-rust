@@ -563,7 +563,8 @@ pub fn estimate_size_factors(counts: &[f64], n_genes: usize, n_samples: usize) -
         }
     }
 
-    // Fallback (`poscounts`) when fewer than 10 genes are all-positive.
+    // Fallback (`poscounts`) when fewer than 10 genes are all-positive:
+    // matches DESeq2 `geoMeanNZ` by dividing sum of positive log-counts by `n_samples`.
     if log_gms.len() < 10 {
         log_gms.clear();
         for g in 0..n_genes {
@@ -576,8 +577,8 @@ pub fn estimate_size_factors(counts: &[f64], n_genes: usize, n_samples: usize) -
                     n_pos += 1;
                 }
             }
-            if n_pos >= 2 {
-                log_gms.push((g, sum_ln / (n_pos as f64)));
+            if n_pos >= 1 {
+                log_gms.push((g, sum_ln * inv_n));
             }
         }
     }
@@ -2987,5 +2988,58 @@ mod tests {
         assert_eq!(mat.row(1), &[200.0, 190.0, 205.0, 195.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sparse_size_factors_match_deseq2_poscounts() {
+        // Sparse count matrix where every gene has at least one zero (including a single-positive gene).
+        let n_samples = 6usize;
+        let counts: Vec<f64> = vec![
+            0.0, 10.0, 20.0,  7.0, 15.0, 10.0,
+            5.0,  0.0, 22.0,  8.0, 16.0, 11.0,
+            6.0, 12.0,  0.0,  9.0, 18.0, 12.0,
+            4.0,  9.0, 19.0,  0.0, 14.0,  9.0,
+            7.0, 14.0, 28.0, 10.0,  0.0, 14.0,
+            5.0, 10.0, 21.0,  7.0, 15.0,  0.0,
+            0.0,  0.0, 40.0,  0.0,  0.0,  0.0, // single positive sample
+            0.0,  0.0,  0.0,  0.0,  0.0,  0.0, // all zero
+        ];
+        let n_genes = counts.len() / n_samples;
+        let sf = estimate_size_factors(&counts, n_genes, n_samples);
+
+        // Reference DESeq2 `poscounts` formula: geoMeanNZ(row) = exp(sum(log(x[x>0])) / n_samples).
+        let mut ref_lgm = Vec::new();
+        for g in 0..n_genes {
+            let row = &counts[g * n_samples..(g + 1) * n_samples];
+            let pos: Vec<f64> = row.iter().copied().filter(|&x| x > 0.0).collect();
+            if !pos.is_empty() {
+                let lgm = pos.iter().map(|x| x.ln()).sum::<f64>() / (n_samples as f64);
+                ref_lgm.push((g, lgm));
+            }
+        }
+        let mut ref_sf = vec![1.0; n_samples];
+        for s in 0..n_samples {
+            let mut r: Vec<f64> = ref_lgm
+                .iter()
+                .filter_map(|&(g, lgm)| {
+                    let k = counts[g * n_samples + s];
+                    if k > 0.0 { Some(k.ln() - lgm) } else { None }
+                })
+                .collect();
+            ref_sf[s] = median_in_place(&mut r).exp();
+        }
+        let scale = (-ref_sf.iter().map(|v| v.ln()).sum::<f64>() / (n_samples as f64)).exp();
+        for v in &mut ref_sf {
+            *v *= scale;
+        }
+
+        for s in 0..n_samples {
+            assert!(
+                (sf[s] - ref_sf[s]).abs() < 1e-12,
+                "sample {s}: got {:.12}, expected {:.12}",
+                sf[s],
+                ref_sf[s]
+            );
+        }
     }
 }

@@ -413,6 +413,7 @@ impl CountTable {
         let mut row_values: Vec<Vec<f64>> = Vec::new();
         let mut line = String::new();
         let n_sel = selected_cols.len();
+        let mut coerced_missing: usize = 0;
 
         loop {
             line.clear();
@@ -429,7 +430,8 @@ impl CountTable {
                 continue;
             }
             let row_id = fields[0].trim().trim_matches('"');
-            if opts.drop_unmapped && row_id.eq_ignore_ascii_case("unmapped") {
+            let is_unmapped = row_id.eq_ignore_ascii_case("unmapped");
+            if opts.drop_unmapped && is_unmapped {
                 continue;
             }
             let mut vals = Vec::with_capacity(n_sel);
@@ -440,12 +442,23 @@ impl CountTable {
                     || raw.eq_ignore_ascii_case("na")
                     || raw.eq_ignore_ascii_case("nan")
                 {
+                    if !is_unmapped {
+                        coerced_missing += 1;
+                    }
                     0.0
                 } else {
                     match raw.parse::<f64>() {
                         Ok(x) if x.is_finite() => {
+                            if x < 0.0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "negative abundance '{raw}' at row '{row_id}' column {col_idx}"
+                                    ),
+                                ));
+                            }
                             any_numeric = true;
-                            x.max(0.0)
+                            x
                         }
                         _ => {
                             return Err(io::Error::new(
@@ -457,11 +470,16 @@ impl CountTable {
                 };
                 vals.push(v);
             }
-            if row_id.eq_ignore_ascii_case("unmapped") && !any_numeric {
+            if is_unmapped && !any_numeric {
                 continue;
             }
             row_names.push(row_id.to_string());
             row_values.push(vals);
+        }
+        if coerced_missing > 0 {
+            eprintln!(
+                "[ecodiv-rs] warning: coerced {coerced_missing} missing/NA abundance cell(s) to 0.0"
+            );
         }
 
         let col_names: Vec<String> = selected_cols.into_iter().map(|(_, s)| s).collect();
@@ -828,28 +846,56 @@ impl DistanceMatrix {
         self.values[j * n + i] = v;
     }
 
-    /// Read a square distance matrix from TSV (plain or `.gz`).
+    /// Read a square distance matrix from TSV (plain or `.gz`), aligning rows to header sample names.
     pub fn from_tsv<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let mut reader = open_reader(path)?;
-        let mut header = String::new();
+        let mut raw_lines: Vec<String> = Vec::new();
+        let mut line = String::new();
         loop {
-            header.clear();
-            if reader.read_line(&mut header)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "empty distance matrix",
-                ));
-            }
-            if !header.trim().is_empty() {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
                 break;
             }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if !trimmed.is_empty() {
+                raw_lines.push(trimmed.to_string());
+            }
         }
-        let cols: Vec<String> = header
-            .trim_end_matches(&['\r', '\n'][..])
+        if raw_lines.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty distance matrix",
+            ));
+        }
+
+        let header_fields: Vec<String> = raw_lines[0]
             .split('\t')
-            .skip(1)
             .map(|s| s.trim().trim_matches('"').to_string())
             .collect();
+        let data_lines = &raw_lines[1..];
+        let n_rows = data_lines.len();
+        if n_rows == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "distance matrix has no data rows",
+            ));
+        }
+
+        // Support standard `sample\tS1\t...` (n+1 header fields) and cornerless `S1\t...` (n header fields).
+        let cols: Vec<String> = if header_fields.len() == n_rows + 1 {
+            header_fields[1..].to_vec()
+        } else if header_fields.len() == n_rows {
+            header_fields
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "non-square distance matrix: header has {} column(s), found {} data row(s)",
+                    header_fields.len(),
+                    n_rows
+                ),
+            ));
+        };
         let n = cols.len();
         if n == 0 {
             return Err(io::Error::new(
@@ -858,31 +904,43 @@ impl DistanceMatrix {
             ));
         }
 
-        let mut values = vec![0.0_f64; n * n];
-        let mut row_idx = 0usize;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-            if trimmed.is_empty() {
-                continue;
-            }
-            if row_idx >= n {
+        let mut col_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (j, name) in cols.iter().enumerate() {
+            if col_idx.insert(name.as_str(), j).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "distance matrix has more rows than columns",
+                    format!("duplicate column label '{name}' in distance matrix header"),
                 ));
             }
-            let fields: Vec<&str> = trimmed.split('\t').collect();
+        }
+
+        let mut values = vec![0.0_f64; n * n];
+        let mut seen_row = vec![false; n];
+        for (row_num, row_line) in data_lines.iter().enumerate() {
+            let fields: Vec<&str> = row_line.split('\t').collect();
             if fields.len() < n + 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("row {row_idx} in distance matrix has fewer than {n} values"),
+                    format!("row {row_num} in distance matrix has fewer than {n} values"),
                 ));
             }
+            let row_label = fields[0].trim().trim_matches('"');
+            let r = *col_idx.get(row_label).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "distance matrix row label '{row_label}' at row {} is not present in header",
+                        row_num + 1
+                    ),
+                )
+            })?;
+            if seen_row[r] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate row label '{row_label}' in distance matrix"),
+                ));
+            }
+            seen_row[r] = true;
             for j in 0..n {
                 let v = fields[j + 1]
                     .trim()
@@ -893,16 +951,10 @@ impl DistanceMatrix {
                             format!("invalid float '{}' in distance matrix", fields[j + 1]),
                         )
                     })?;
-                values[row_idx * n + j] = v;
+                values[r * n + j] = v;
             }
-            row_idx += 1;
         }
-        if row_idx != n {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("non-square distance matrix: expected {n} rows, found {row_idx}"),
-            ));
-        }
+
         // Enforce exact symmetry and zero diagonal.
         for i in 0..n {
             values[i * n + i] = 0.0;

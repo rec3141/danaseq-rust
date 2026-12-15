@@ -604,6 +604,75 @@ impl DistanceMatrix {
         if n < 2 {
             return Err("distance matrix requires at least 2 taxa".to_string());
         }
+
+        if has_header {
+            // Support both `taxon\tA\tB\t...` (n+1 header fields) and cornerless `A\tB\t...` (n header fields).
+            let col_names: Vec<String> = if first_cols.len() == n + 1 {
+                first_cols[1..].iter().map(|s| s.to_string()).collect()
+            } else if first_cols.len() == n {
+                first_cols.iter().map(|s| s.to_string()).collect()
+            } else {
+                return Err(format!(
+                    "square TSV header has {} column(s), expected {} or {} for {} data rows",
+                    first_cols.len(),
+                    n,
+                    n + 1,
+                    n
+                ));
+            };
+
+            let mut col_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+            for (j, cname) in col_names.iter().enumerate() {
+                if col_idx.insert(cname.as_str(), j).is_some() {
+                    return Err(format!(
+                        "duplicate column label '{}' in square TSV distance matrix header",
+                        cname
+                    ));
+                }
+            }
+
+            let mut seen_row = vec![false; n];
+            let mut data = vec![0.0f64; n * n];
+            for (i, line) in data_lines.iter().enumerate() {
+                let cols: Vec<&str> = line.split('\t').map(|s| s.trim()).collect();
+                if cols.len() < n + 1 {
+                    return Err(format!(
+                        "row {} has {} columns, expected {} (name + {} distances)",
+                        i + 1,
+                        cols.len(),
+                        n + 1,
+                        n
+                    ));
+                }
+                let rname = cols[0];
+                let r_idx = *col_idx.get(rname).ok_or_else(|| {
+                    format!(
+                        "row label '{}' at row {} is not present in distance matrix header",
+                        rname,
+                        i + 1
+                    )
+                })?;
+                if seen_row[r_idx] {
+                    return Err(format!(
+                        "duplicate row label '{}' in square TSV distance matrix",
+                        rname
+                    ));
+                }
+                seen_row[r_idx] = true;
+                for j in 0..n {
+                    data[r_idx * n + j] = cols[j + 1].parse::<f64>().map_err(|_| {
+                        format!(
+                            "invalid float '{}' at row '{}' col '{}'",
+                            cols[j + 1], rname, col_names[j]
+                        )
+                    })?;
+                }
+            }
+            let mut dm = Self::from_data(col_names, data)?;
+            dm.symmetrize();
+            return Ok(dm);
+        }
+
         let mut names = Vec::with_capacity(n);
         let mut data = vec![0.0f64; n * n];
         for (i, line) in data_lines.iter().enumerate() {

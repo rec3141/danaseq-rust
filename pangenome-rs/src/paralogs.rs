@@ -3,7 +3,7 @@
 //! flanking synteny neighborhood on each contig and splits distinct paralogous loci into
 //! single-copy orthologous clusters (`gene_1`, `gene_2`, ...).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cluster::{deduplicate_cluster_name, GeneCluster};
 use crate::io::{Gene, Genome};
@@ -243,6 +243,8 @@ fn split_single_paralog_cluster(
     gene_to_cluster: &[usize],
 ) -> Vec<Vec<usize>> {
     const MIN_SYNTENY_SIM: f64 = 0.25;
+    const FULL_PAIR_LIMIT: usize = 256;
+    const HUB_ANCHORS: usize = 32;
 
     let m = cl.members.len();
     let mut profiles: Vec<FlankProfile> = Vec::with_capacity(m);
@@ -257,26 +259,139 @@ fn split_single_paralog_cluster(
         ));
     }
 
-    // Build inverted index `flank_cluster -> local indices` to enumerate candidate syntenic pairs cleanly.
-    let mut flank_to_locals: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Phase 1: Pre-merge members that share an identical non-empty flank profile across distinct
+    // genomes in O(m) time (mutual synteny similarity is 1.0).
+    let mut comp_of: Vec<usize> = vec![usize::MAX; m];
+    let mut comp_members: Vec<Vec<usize>> = Vec::new();
+    let mut comp_genomes: Vec<HashSet<usize>> = Vec::new();
+    let mut comp_rep_local: Vec<usize> = Vec::new();
+
+    let mut exact_buckets: BTreeMap<&[(usize, u32)], Vec<usize>> = BTreeMap::new();
+    let mut empty_locals: Vec<usize> = Vec::new();
     for (local_i, prof) in profiles.iter().enumerate() {
-        for &(nb_cid, _) in &prof.neighbors {
-            flank_to_locals.entry(nb_cid).or_default().push(local_i);
+        if prof.total_weight == 0 {
+            empty_locals.push(local_i);
+        } else {
+            exact_buckets
+                .entry(prof.neighbors.as_slice())
+                .or_default()
+                .push(local_i);
+        }
+    }
+
+    for (_, locals) in exact_buckets {
+        if locals.len() == 1 {
+            let li = locals[0];
+            let cid = comp_members.len();
+            comp_of[li] = cid;
+            comp_members.push(vec![li]);
+            let mut gs = HashSet::with_capacity(1);
+            gs.insert(genes[cl.members[li]].genome_id);
+            comp_genomes.push(gs);
+            comp_rep_local.push(li);
+            continue;
+        }
+
+        // Count AA sequence frequencies within this identical-flank bucket so tandem duplicates
+        // place the consensus copy in the primary orthologous layer.
+        let mut aa_freq: HashMap<&[u8], usize> = HashMap::new();
+        let mut by_genome: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &li in &locals {
+            let g = &genes[cl.members[li]];
+            *aa_freq.entry(g.aa.as_slice()).or_insert(0) += 1;
+            by_genome.entry(g.genome_id).or_default().push(li);
+        }
+
+        let mut max_layers = 0usize;
+        for copies in by_genome.values_mut() {
+            if copies.len() > 1 {
+                copies.sort_by(|&a, &b| {
+                    let ga = &genes[cl.members[a]];
+                    let gb = &genes[cl.members[b]];
+                    let fa = aa_freq.get(ga.aa.as_slice()).copied().unwrap_or(0);
+                    let fb = aa_freq.get(gb.aa.as_slice()).copied().unwrap_or(0);
+                    fb.cmp(&fa)
+                        .then_with(|| gb.aa.len().cmp(&ga.aa.len()))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            if copies.len() > max_layers {
+                max_layers = copies.len();
+            }
+        }
+
+        let base_cid = comp_members.len();
+        for _ in 0..max_layers {
+            comp_members.push(Vec::new());
+            comp_genomes.push(HashSet::new());
+            comp_rep_local.push(usize::MAX);
+        }
+        for (genome_id, copies) in by_genome {
+            for (layer, li) in copies.into_iter().enumerate() {
+                let cid = base_cid + layer;
+                comp_of[li] = cid;
+                comp_members[cid].push(li);
+                comp_genomes[cid].insert(genome_id);
+                if comp_rep_local[cid] == usize::MAX || li < comp_rep_local[cid] {
+                    comp_rep_local[cid] = li;
+                }
+            }
+        }
+    }
+
+    for li in empty_locals {
+        let cid = comp_members.len();
+        comp_of[li] = cid;
+        comp_members.push(vec![li]);
+        let mut gs = HashSet::with_capacity(1);
+        gs.insert(genes[cl.members[li]].genome_id);
+        comp_genomes.push(gs);
+        comp_rep_local.push(li);
+    }
+
+    // Phase 2: Build inverted index `flank_cluster -> component IDs` across pre-merged components.
+    let mut flank_to_comps: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (cid, &rep_li) in comp_rep_local.iter().enumerate() {
+        for &(nb_cid, _) in &profiles[rep_li].neighbors {
+            flank_to_comps.entry(nb_cid).or_default().push(cid);
         }
     }
 
     let mut cand_pairs: Vec<(usize, usize)> = Vec::new();
-    for locals in flank_to_locals.values() {
-        if locals.len() < 2 || locals.len() > 256 {
+    for mut comps in flank_to_comps.into_values() {
+        if comps.len() < 2 {
             continue;
         }
-        for i in 0..locals.len() {
-            let a = locals[i];
-            let ga = genes[cl.members[a]].genome_id;
-            for j in (i + 1)..locals.len() {
-                let b = locals[j];
-                if ga != genes[cl.members[b]].genome_id {
-                    let pair = if a < b { (a, b) } else { (b, a) };
+        if comps.len() <= FULL_PAIR_LIMIT {
+            for i in 0..comps.len() {
+                let ca = comps[i];
+                for j in (i + 1)..comps.len() {
+                    let cb = comps[j];
+                    let pair = if ca < cb { (ca, cb) } else { (cb, ca) };
+                    cand_pairs.push(pair);
+                }
+            }
+        } else {
+            // For large posting lists, connect every component to top-size hub anchors and
+            // its sorted-list neighbors so large cohorts scale linearly without dropping flanks.
+            comps.sort_by(|&a, &b| {
+                comp_members[b]
+                    .len()
+                    .cmp(&comp_members[a].len())
+                    .then_with(|| a.cmp(&b))
+            });
+            let n_hubs = HUB_ANCHORS.min(comps.len());
+            for i in 0..comps.len() {
+                let ca = comps[i];
+                for &cb in comps.iter().take(n_hubs) {
+                    if ca != cb {
+                        let pair = if ca < cb { (ca, cb) } else { (cb, ca) };
+                        cand_pairs.push(pair);
+                    }
+                }
+                if i + 1 < comps.len() {
+                    let cb = comps[i + 1];
+                    let pair = if ca < cb { (ca, cb) } else { (cb, ca) };
                     cand_pairs.push(pair);
                 }
             }
@@ -285,13 +400,15 @@ fn split_single_paralog_cluster(
     cand_pairs.sort_unstable();
     cand_pairs.dedup();
 
-    // Score syntenic edges and sort descending by similarity.
+    // Score syntenic edges between distinct components and sort descending by similarity.
     let mut scored_edges: Vec<(f64, bool, usize, usize)> = Vec::with_capacity(cand_pairs.len());
-    for (a, b) in cand_pairs {
-        let sim = profiles[a].similarity(&profiles[b]);
+    for (ca, cb) in cand_pairs {
+        let rep_a = comp_rep_local[ca];
+        let rep_b = comp_rep_local[cb];
+        let sim = profiles[rep_a].similarity(&profiles[rep_b]);
         if sim >= MIN_SYNTENY_SIM {
-            let exact_aa = genes[cl.members[a]].aa == genes[cl.members[b]].aa;
-            scored_edges.push((sim, exact_aa, a, b));
+            let exact_aa = genes[cl.members[rep_a]].aa == genes[cl.members[rep_b]].aa;
+            scored_edges.push((sim, exact_aa, ca, cb));
         }
     }
     scored_edges.sort_by(|x, y| {
@@ -303,19 +420,9 @@ fn split_single_paralog_cluster(
     });
 
     // Constrained agglomerative merging: merge sub-clusters only when genome sets are disjoint.
-    let mut comp_of: Vec<usize> = (0..m).collect();
-    let mut comp_members: Vec<Vec<usize>> = (0..m).map(|i| vec![i]).collect();
-    let mut comp_genomes: Vec<HashSet<usize>> = (0..m)
-        .map(|i| {
-            let mut s = HashSet::with_capacity(4);
-            s.insert(genes[cl.members[i]].genome_id);
-            s
-        })
-        .collect();
-
-    for &(_sim, _exact, a, b) in &scored_edges {
-        let ca = comp_of[a];
-        let cb = comp_of[b];
+    for &(_sim, _exact, init_a, init_b) in &scored_edges {
+        let ca = comp_of[comp_rep_local[init_a]];
+        let cb = comp_of[comp_rep_local[init_b]];
         if ca == cb {
             continue;
         }

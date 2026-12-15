@@ -222,6 +222,13 @@ USAGE:
 
     let table = inp.load_table().map_err(|e| e.to_string())?;
     let results = compute_alpha_table(&table, inp.threads);
+    let non_int_samples = results.iter().filter(|r| !r.is_integer_counts).count();
+    if non_int_samples > 0 {
+        eprintln!(
+            "[ecodiv-rs] warning: {non_int_samples}/{} sample(s) contain non-integer abundances; count-only estimators (chao1, ace, fisher_alpha, goods_coverage) reported as NA",
+            results.len()
+        );
+    }
 
     if let Some(ref p) = out {
         write_alpha_tsv(p, &results).map_err(|e| e.to_string())?;
@@ -229,7 +236,7 @@ USAGE:
         println!("sample\tobserved_richness\ttotal_counts\tshannon_ln\tshannon_log2\teffective_species\tsimpson_1_minus_d\tinv_simpson\tpielou_evenness\tchao1\tchao1_var\tchao1_ci_low\tchao1_ci_high\tace\tfisher_alpha\tberger_parker\tgoods_coverage\tf1\tf2");
         for r in &results {
             println!(
-                "{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{}\t{}\t{}",
+                "{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}",
                 r.sample,
                 r.observed_richness,
                 r.total_counts,
@@ -239,11 +246,11 @@ USAGE:
                 r.simpson_1_minus_d,
                 r.inv_simpson,
                 ecodiv_rs::io::tsv_opt_f64(r.pielou_evenness),
-                r.chao1,
-                r.chao1_var,
-                r.chao1_ci_low,
-                r.chao1_ci_high,
-                r.ace,
+                ecodiv_rs::io::tsv_opt_f64(r.chao1),
+                ecodiv_rs::io::tsv_opt_f64(r.chao1_var),
+                ecodiv_rs::io::tsv_opt_f64(r.chao1_ci_low),
+                ecodiv_rs::io::tsv_opt_f64(r.chao1_ci_high),
+                ecodiv_rs::io::tsv_opt_f64(r.ace),
                 ecodiv_rs::io::tsv_opt_f64(r.fisher_alpha),
                 r.berger_parker,
                 ecodiv_rs::io::tsv_opt_f64(r.goods_coverage),
@@ -415,7 +422,7 @@ OPTIONS:
 fn cmd_beta(args: &[String]) -> Result<(), String> {
     let mut inp = InputArgs::new();
     let mut metric = BetaMetric::BrayCurtis;
-    let mut pseudocount = 0.5_f64;
+    let mut pseudocount = 0.0_f64;
     let mut zero_method = ZeroMethod::Pseudocount;
     let mut out: Option<PathBuf> = None;
     let mut long_out: Option<PathBuf> = None;
@@ -433,7 +440,7 @@ USAGE:
 
 OPTIONS:
   -m, --metric <NAME>              bray|jaccard|ruzicka|aitchison|jsd|js-div|hellinger|cosine|morisita-horn|euclidean [default: bray]
-  --pseudocount <FLOAT>            Pseudocount / replacement delta for Aitchison CLR [default: 0.5]
+  --pseudocount <FLOAT>            Pseudocount / replacement delta for Aitchison CLR [default: 0.5 or 1/D^2]
   --zero-method <MODE>             pseudocount|multiplicative [default: pseudocount]
   -o, --out <MATRIX.TSV>           Write square symmetric distance matrix TSV
   --long <PAIRS.TSV>               Write long upper-triangle pairwise TSV
@@ -528,7 +535,7 @@ fn cmd_pcoa(args: &[String]) -> Result<(), String> {
     let mut dist_path: Option<PathBuf> = None;
     let mut abund_path: Option<PathBuf> = None;
     let mut metric = BetaMetric::BrayCurtis;
-    let mut pseudocount = 0.5_f64;
+    let mut pseudocount = 0.0_f64;
     let mut zero_method = ZeroMethod::Pseudocount;
     let mut axes: usize = 10;
     let mut correction = PcoaCorrection::None;
@@ -555,7 +562,7 @@ USAGE:
 OPTIONS:
   --dist <DIST.TSV>                Precomputed square distance matrix TSV
   -m, --metric <NAME>              Beta metric when computing from abundance table [default: bray]
-  --pseudocount <FLOAT>            Pseudocount for Aitchison CLR [default: 0.5]
+  --pseudocount <FLOAT>            Pseudocount for Aitchison CLR [default: 0.5 or 1/D^2]
   --zero-method <MODE>             pseudocount|multiplicative [default: pseudocount]
   --axes <INT>                     Number of PCoA axes to emit [default: 10]
   --correction <none|lingoes|cailliez>  Negative-eigenvalue correction [default: none]
@@ -746,7 +753,7 @@ fn cmd_permanova(args: &[String]) -> Result<(), String> {
     let mut inp = InputArgs::new();
     let mut dist_path: Option<PathBuf> = None;
     let mut metric = BetaMetric::BrayCurtis;
-    let mut pseudocount = 0.5_f64;
+    let mut pseudocount = 0.0_f64;
     let mut zero_method = ZeroMethod::Pseudocount;
     let mut metadata_path: Option<PathBuf> = None;
     let mut sample_col: Option<String> = None;
@@ -937,7 +944,7 @@ fn cmd_indicator(args: &[String]) -> Result<(), String> {
     let mut group_col: Option<String> = None;
     let mut perms: usize = 999;
     let mut seed: u64 = 42;
-    let mut pseudocount: f64 = 0.5;
+    let mut pseudocount: f64 = 0.0;
     let mut zero_method = ZeroMethod::Pseudocount;
     let mut out: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
@@ -958,7 +965,7 @@ OPTIONS:
   --group-col <COL>                Grouping column in metadata (required)
   --perms <INT>                    Number of permutations for IndVal p-values [default: 999]
   --seed <INT>                     Deterministic PRNG seed [default: 42]
-  --pseudocount <FLOAT>            Pseudocount for CLR differential abundance [default: 0.5]
+  --pseudocount <FLOAT>            Pseudocount for CLR differential abundance [default: 0.5 or 1/D^2]
   --zero-method <MODE>             pseudocount|multiplicative [default: pseudocount]
   -o, --out <INDICATOR.TSV>        Write full indicator + CLR test TSV
   --json <SUMMARY.JSON>            Write summary JSON"

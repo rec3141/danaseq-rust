@@ -28,6 +28,7 @@ pub struct MarkerSummary {
     pub name: String,
     pub path: PathBuf,
     pub num_genomes: usize,
+    pub dropped_duplicates: usize,
     pub raw_aligned_len: usize,
     pub trimmed_len: usize,
     pub sp_initial: f64,
@@ -76,28 +77,39 @@ fn marker_name_from_path(path: &Path) -> String {
 
 fn extract_genome_id(seq_id: &str, delim: Option<&str>) -> String {
     if let Some(d) = delim {
-        if let Some((prefix, _)) = seq_id.split_once(d) {
-            return prefix.to_string();
+        if !d.is_empty() {
+            if let Some((prefix, _)) = seq_id.rsplit_once(d) {
+                if !prefix.is_empty() {
+                    return prefix.to_string();
+                }
+            }
         }
     }
     seq_id.to_string()
 }
 
 /// Deduplicates multiple copies of the same marker within one genome by retaining the longest copy.
-fn deduplicate_by_genome(records: Vec<FastaRecord>, delim: Option<&str>) -> Vec<FastaRecord> {
+/// Returns `(deduplicated_records, dropped_duplicate_count)`.
+fn deduplicate_by_genome(records: Vec<FastaRecord>, delim: Option<&str>) -> (Vec<FastaRecord>, usize) {
     let mut best: BTreeMap<String, FastaRecord> = BTreeMap::new();
+    let mut dropped = 0usize;
     for mut rec in records {
         let gid = extract_genome_id(&rec.id, delim);
         rec.id = gid.clone();
         rec.header = gid.clone();
         match best.get(&gid) {
-            Some(prev) if prev.seq.len() >= rec.seq.len() => {}
-            _ => {
+            Some(prev) => {
+                dropped += 1;
+                if rec.seq.len() > prev.seq.len() {
+                    best.insert(gid, rec);
+                }
+            }
+            None => {
                 best.insert(gid, rec);
             }
         }
     }
-    best.into_values().collect()
+    (best.into_values().collect(), dropped)
 }
 
 struct AlignedMarker {
@@ -187,6 +199,12 @@ pub fn run_concat(markers_dir: &Path, cfg: &ConcatConfig) -> io::Result<ConcatOu
     let mut aligned_markers: Vec<AlignedMarker> = Vec::with_capacity(n_files);
     for slot in results {
         let m = slot.expect("missing marker result")?;
+        if m.summary.dropped_duplicates > 0 {
+            eprintln!(
+                "[msa-rs] warning: marker '{}' deduplicated {} duplicate sequence(s) sharing a genome ID (kept longest copy per genome)",
+                m.summary.name, m.summary.dropped_duplicates
+            );
+        }
         if m.summary.trimmed_len > 0 {
             aligned_markers.push(m);
         }
@@ -248,7 +266,7 @@ fn align_single_marker(
 ) -> io::Result<AlignedMarker> {
     let t0 = Instant::now();
     let raw_records = read_fasta(path)?;
-    let records = deduplicate_by_genome(raw_records, id_delim);
+    let (records, dropped_duplicates) = deduplicate_by_genome(raw_records, id_delim);
     let name = marker_name_from_path(path);
 
     if records.is_empty() {
@@ -257,6 +275,7 @@ fn align_single_marker(
                 name,
                 path: path.to_path_buf(),
                 num_genomes: 0,
+                dropped_duplicates,
                 raw_aligned_len: 0,
                 trimmed_len: 0,
                 sp_initial: 0.0,
@@ -278,6 +297,7 @@ fn align_single_marker(
         name,
         path: path.to_path_buf(),
         num_genomes: records.len(),
+        dropped_duplicates,
         raw_aligned_len: out.pre_trim_len,
         trimmed_len: out.post_trim_len,
         sp_initial: out.refine_stats.initial_sp,

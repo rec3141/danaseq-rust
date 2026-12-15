@@ -331,8 +331,8 @@ pub fn compute_rarefaction_and_openness(
     }
 
     let (heaps_kappa, heaps_gamma, heaps_r2) = fit_heaps_law(&curve);
-    let heaps_alpha = 1.0 - heaps_gamma;
-    let status = if heaps_gamma > 0.02 { "open" } else { "closed" };
+    let (heaps_alpha, is_open) = fit_heaps_alpha(&curve, heaps_gamma);
+    let status = if is_open { "open" } else { "closed" };
     let (tettelin_omega, tettelin_theta, tettelin_tau, tettelin_r2) = fit_tettelin_core(&curve);
 
     OpennessFit {
@@ -412,6 +412,70 @@ fn fit_heaps_law(curve: &[RarefactionPoint]) -> (f64, f64, f64) {
     };
 
     (kappa, gamma, r2)
+}
+
+/// Fits Tettelin (2008) / `micropan` incremental Heaps' law `new_genes_mean(n) = k * n^(-alpha)`
+/// over `n = 2..=N` via profile nonlinear least squares.
+/// Returns `(alpha, is_open)` where `alpha <= 1.0` with positive new-gene discovery is open and
+/// `alpha > 1.0` (or zero new genes discovered for `n >= 2`) is closed.
+fn fit_heaps_alpha(curve: &[RarefactionPoint], fallback_gamma: f64) -> (f64, bool) {
+    if curve.len() < 2 {
+        return (1.0 - fallback_gamma, false);
+    }
+    let ns: Vec<f64> = curve.iter().skip(1).map(|p| p.n as f64).collect();
+    let ys: Vec<f64> = curve.iter().skip(1).map(|p| p.new_genes_mean).collect();
+
+    if ys.iter().all(|&y| y <= 1e-12) {
+        return (10.0, false);
+    }
+    if ns.len() < 2 {
+        let alpha = (1.0 - fallback_gamma).max(0.0);
+        return (alpha, alpha <= 1.0 && ys[0] > 1e-12);
+    }
+
+    let eval_sse = |alpha: f64| -> f64 {
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (&n, &y) in ns.iter().zip(ys.iter()) {
+            let f = n.powf(-alpha);
+            num += f * y;
+            den += f * f;
+        }
+        let k = if den > 1e-30 { (num / den).max(0.0) } else { 0.0 };
+        let mut sse = 0.0;
+        for (&n, &y) in ns.iter().zip(ys.iter()) {
+            let err = y - k * n.powf(-alpha);
+            sse += err * err;
+        }
+        sse
+    };
+
+    // Coarse grid search over alpha in [0.0, 10.0], followed by golden-section refinement.
+    let mut best_alpha = 0.0_f64;
+    let mut best_sse = f64::INFINITY;
+    for step in 0..=200 {
+        let a = (step as f64) * 0.05;
+        let sse = eval_sse(a);
+        if sse < best_sse {
+            best_sse = sse;
+            best_alpha = a;
+        }
+    }
+
+    let mut lo = (best_alpha - 0.1).max(0.0);
+    let mut hi = (best_alpha + 0.1).min(10.0);
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..50 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        if eval_sse(m1) < eval_sse(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let alpha = 0.5 * (lo + hi);
+    (alpha, alpha <= 1.0)
 }
 
 /// Fits Tettelin core-genome decay `N_core(n) = omega + theta * exp(-n / tau)` via profile least squares.

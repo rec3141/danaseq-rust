@@ -711,6 +711,61 @@ ACDEFGHIKLMNPQ---VWYACDEF
         .filter(|&b| b != b'-')
         .collect();
     assert_eq!(g1_m2, b"ACDEFGHIKLMNPQRSTVWYACDEF");
+    assert_eq!(out.markers[1].dropped_duplicates, 1);
+}
+
+#[test]
+fn concat_id_delim_splits_at_last_delimiter_preserving_prodigal_ids() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "msa_rs_test_rsplit_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Prodigal-style IDs contain underscores inside the genome accession (`GCF_000001.1_12`).
+    let m1 = "\
+>GCF_000001.1_12
+MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV
+>GCF_000002.1_7
+MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRK
+>GCF_000003.1_3
+MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRD
+";
+    let m2 = "\
+>GCF_000001.1_99
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY
+>GCF_000002.1_44
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWF
+>GCF_000003.1_18
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWA
+";
+    fs::write(tmp_dir.join("m1.faa"), m1).unwrap();
+    fs::write(tmp_dir.join("m2.faa"), m2).unwrap();
+
+    let cfg = ConcatConfig {
+        align_cfg: AlignConfig {
+            alphabet: Some(Alphabet::Protein),
+            mode: AlignMode::Iterative,
+            refine_iters: 1,
+            threads: 1,
+            ..AlignConfig::default()
+        },
+        trim_gap: 0.5,
+        min_markers: 1,
+        id_delim: Some("_".to_string()),
+    };
+
+    let out = run_concat(&tmp_dir, &cfg).unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(
+        out.genome_ids,
+        vec!["GCF_000001.1", "GCF_000002.1", "GCF_000003.1"]
+    );
+    assert_eq!(out.markers[0].dropped_duplicates, 0);
+    assert_eq!(out.markers[1].dropped_duplicates, 0);
+    assert_eq!(out.total_missing_cells, 0);
 }
 
 #[test]
