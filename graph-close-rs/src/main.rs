@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
@@ -71,6 +71,97 @@ fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_output_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let target = if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = fs::read_link(&abs) {
+                if link_target.is_absolute() {
+                    link_target
+                } else {
+                    abs.parent()
+                        .map(|p| p.join(&link_target))
+                        .unwrap_or(link_target)
+                }
+            } else {
+                abs
+            }
+        } else {
+            abs
+        }
+    } else {
+        abs
+    };
+    if let Ok(canon) = fs::canonicalize(&target) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    let normalized = normalize_lexical(&target);
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    resolve_output_path(a) == resolve_output_path(b)
 }
 
 fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -141,6 +232,20 @@ fn run_close(args: &[String]) -> Result<(), String> {
 
     let gfa_path = gfa_path.ok_or("close requires --gfa <path>")?;
     let out_dir = out_dir.ok_or("close requires --out-dir <dir>")?;
+    if let Some(ref jp) = json_path {
+        for primary in [
+            out_dir.join("closed_replicons.fa"),
+            out_dir.join("closure_report.tsv"),
+        ] {
+            if paths_overlap(jp, &primary) {
+                return Err(format!(
+                    "--json '{}' overlaps primary output '{}'",
+                    jp.display(),
+                    primary.display()
+                ));
+            }
+        }
+    }
 
     let t0 = Instant::now();
     let graph = GfaGraph::from_file(&gfa_path).map_err(|e| format!("failed to parse GFA: {e}"))?;
@@ -314,6 +419,20 @@ fn run_detangle(args: &[String]) -> Result<(), String> {
     let gfa_path = gfa_path.ok_or("detangle requires --gfa <path>")?;
     let bins_path = bins_path.ok_or("detangle requires --bins <path>")?;
     let out_dir = out_dir.ok_or("detangle requires --out-dir <dir>")?;
+    if let Some(ref jp) = json_path {
+        for primary in [
+            out_dir.join("detangled_bins.tsv"),
+            out_dir.join("detangle_report.tsv"),
+        ] {
+            if paths_overlap(jp, &primary) {
+                return Err(format!(
+                    "--json '{}' overlaps primary output '{}'",
+                    jp.display(),
+                    primary.display()
+                ));
+            }
+        }
+    }
 
     let t0 = Instant::now();
     let graph = GfaGraph::from_file(&gfa_path).map_err(|e| format!("failed to parse GFA: {e}"))?;

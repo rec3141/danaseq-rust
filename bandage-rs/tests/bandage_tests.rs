@@ -774,3 +774,152 @@ fn test_duplicate_segments_rejected_and_softmask_case_preserved() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_reduce_rejects_overlapping_gfa_and_fasta_outputs() {
+    let dir = temp_dir("reduce_overlap_out");
+    let gfa_path = dir.join("cycle.gfa");
+    fs::write(
+        &gfa_path,
+        "H\tVN:Z:1.0\nS\tn0\tACGTACGT\nL\tn0\t+\tn0\t+\t0M\n",
+    )
+    .unwrap();
+    let graph = GfaGraph::from_file(&gfa_path).unwrap();
+
+    let collision = dir.join("collision.gfa");
+    let alias = dir.join(".").join("collision.gfa");
+    let kept = vec![true];
+
+    let lib_res = write_reduced_gfa(&graph, &kept, 1, &collision, Some(&alias));
+    assert!(lib_res.is_err(), "library write_reduced_gfa must reject overlapping outputs");
+    assert!(
+        !collision.exists(),
+        "overlapping outputs must be rejected before creating files"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_bandage-rs");
+    let cli_res = Command::new(bin)
+        .args([
+            "reduce",
+            gfa_path.to_str().unwrap(),
+            collision.to_str().unwrap(),
+            "--fasta",
+            collision.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_res.status.success(), "CLI reduce must reject overlapping outputs");
+    assert!(!collision.exists(), "CLI must not create file on overlapping outputs");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ambiguous_walk_names_and_unresolved_walk_rejection() {
+    let dir = temp_dir("walk_ambiguity_and_unresolved");
+    let rep_ab = dir.join("repeated_ab.gfa");
+    let rep_ba = dir.join("repeated_ba.gfa");
+    fs::write(
+        &rep_ab,
+        concat!(
+            "H\tVN:Z:1.1\n",
+            "S\ta\tACGT\n",
+            "S\tb\tTGCA\n",
+            "W\talpha\t0\tx\t*\t*\t>a\n",
+            "W\tbeta\t0\tx\t*\t*\t>b\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &rep_ba,
+        concat!(
+            "H\tVN:Z:1.1\n",
+            "S\ta\tACGT\n",
+            "S\tb\tTGCA\n",
+            "W\tbeta\t0\tx\t*\t*\t>b\n",
+            "W\talpha\t0\tx\t*\t*\t>a\n",
+        ),
+    )
+    .unwrap();
+
+    for path in [&rep_ab, &rep_ba] {
+        let g = GfaGraph::from_file(path).unwrap();
+        assert!(g.is_ambiguous_name("x"));
+        assert!(g.resolve_name("x").is_empty());
+        assert_eq!(g.resolve_name("alpha#0#x"), vec![g.seg_index["a"]]);
+        assert_eq!(g.resolve_name("beta#0#x"), vec![g.seg_index["b"]]);
+
+        let cfg_amb = ReduceConfig {
+            scope: String::new(),
+            seed_names: vec!["x".to_string()],
+            bin_id: None,
+            distance: 0,
+            min_component_bp: 0,
+        };
+        let err = select_subgraph_checked(&g, &cfg_amb, None).unwrap_err();
+        assert!(
+            err.contains("ambiguous"),
+            "expected ambiguous walk error, got: {err}"
+        );
+
+        let cfg_qual = ReduceConfig {
+            scope: String::new(),
+            seed_names: vec!["alpha#0#x".to_string()],
+            bin_id: None,
+            distance: 0,
+            min_component_bp: 0,
+        };
+        let (kept, seeds) = select_subgraph_checked(&g, &cfg_qual, None).unwrap();
+        assert_eq!(seeds, 1);
+        assert!(kept[g.seg_index["a"]]);
+        assert!(!kept[g.seg_index["b"]]);
+    }
+
+    // Walk containing an absent segment must be rejected as a whole and never emitted.
+    let invalid_path = dir.join("invalid_walk.gfa");
+    fs::write(
+        &invalid_path,
+        "H\tVN:Z:1.1\nS\ta\tACGT\nW\talpha\t0\tx\t*\t*\t>a>missing\n",
+    )
+    .unwrap();
+    let g_inv = GfaGraph::from_file(&invalid_path).unwrap();
+    assert!(g_inv.walks.is_empty());
+    assert!(g_inv.resolve_name("x").is_empty());
+
+    let bin = env!("CARGO_BIN_EXE_bandage-rs");
+    let invalid_out = dir.join("invalid_out.gfa");
+    let res = Command::new(bin)
+        .args([
+            "reduce",
+            invalid_path.to_str().unwrap(),
+            invalid_out.to_str().unwrap(),
+            "--nodes",
+            "x",
+            "--distance",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res.status.success(), "unresolved walk seed must fail");
+    assert!(!invalid_out.exists());
+
+    // Reducing around valid segment `a` must not emit the dangling walk `>a>missing`.
+    let clean_out = dir.join("clean_out.gfa");
+    let res2 = Command::new(bin)
+        .args([
+            "reduce",
+            invalid_path.to_str().unwrap(),
+            clean_out.to_str().unwrap(),
+            "--nodes",
+            "a",
+            "--distance",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(res2.status.success());
+    let emitted = fs::read_to_string(&clean_out).unwrap();
+    assert!(!emitted.contains("missing"), "dangling walk leaked:\n{emitted}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

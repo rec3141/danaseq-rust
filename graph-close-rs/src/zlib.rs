@@ -113,16 +113,13 @@ impl RawInflater {
         Ok(Self { strm })
     }
 
-    /// Inflates a raw DEFLATE slice into `dst`, validating `expected_len` when non-zero.
+    /// Inflates a raw DEFLATE slice into `dst`, validating that the output matches `expected_len`.
     pub fn inflate_raw(
         &mut self,
         src: &[u8],
         expected_len: usize,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::new(
@@ -163,10 +160,34 @@ impl RawInflater {
         }
 
         dst.truncate(start_len + written);
-        if expected_len != 0 && written != expected_len {
+        if written != expected_len {
+            dst.truncate(start_len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("BGZF size mismatch: expected {expected_len}, got {written}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Inflates a BGZF block into `dst` and verifies its uncompressed length and CRC32 checksum.
+    fn inflate_bgzf_block(&mut self, blk: &RawBgzfBlock, dst: &mut Vec<u8>) -> io::Result<()> {
+        let start_len = dst.len();
+        self.inflate_raw(&blk.cdata, blk.isize_val, dst)?;
+        let inflated = &dst[start_len..];
+        let actual_crc = if inflated.is_empty() {
+            0u32
+        } else {
+            unsafe { crc32(0, inflated.as_ptr(), inflated.len() as c_uint) as u32 }
+        };
+        if actual_crc != blk.expected_crc32 {
+            dst.truncate(start_len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected 0x{:08x}, got 0x{:08x}",
+                    blk.expected_crc32, actual_crc
+                ),
             ));
         }
         Ok(())
@@ -357,6 +378,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 
 struct RawBgzfBlock {
     cdata: Vec<u8>,
+    expected_crc32: u32,
     isize_val: usize,
 }
 
@@ -411,24 +433,36 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
     let mut body = vec![0u8; remaining];
     reader.read_exact(&mut body)?;
 
+    let trailer_start = body.len() - 8;
     let mut payload_start = 0usize;
     if (flg & 0x08) != 0 {
-        while payload_start < body.len().saturating_sub(8) && body[payload_start] != 0 {
+        while payload_start < trailer_start && body[payload_start] != 0 {
             payload_start += 1;
         }
-        payload_start = (payload_start + 1).min(body.len().saturating_sub(8));
+        payload_start += 1;
     }
     if (flg & 0x10) != 0 {
-        while payload_start < body.len().saturating_sub(8) && body[payload_start] != 0 {
+        while payload_start < trailer_start && body[payload_start] != 0 {
             payload_start += 1;
         }
-        payload_start = (payload_start + 1).min(body.len().saturating_sub(8));
+        payload_start += 1;
     }
     if (flg & 0x02) != 0 {
-        payload_start = (payload_start + 2).min(body.len().saturating_sub(8));
+        payload_start += 2;
+    }
+    if payload_start > trailer_start {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed BGZF optional headers",
+        ));
     }
 
-    let trailer_start = body.len() - 8;
+    let expected_crc32 = u32::from_le_bytes([
+        body[trailer_start],
+        body[trailer_start + 1],
+        body[trailer_start + 2],
+        body[trailer_start + 3],
+    ]);
     let isize_val = u32::from_le_bytes([
         body[trailer_start + 4],
         body[trailer_start + 5],
@@ -437,7 +471,11 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
     ]) as usize;
 
     let cdata = body[payload_start..trailer_start].to_vec();
-    Ok(Some(RawBgzfBlock { cdata, isize_val }))
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        expected_crc32,
+        isize_val,
+    }))
 }
 
 /// Sequential or parallel BGZF stream reader used for BAM parsing.
@@ -496,16 +534,14 @@ impl BgzipReader {
                 };
                 while let Ok((seq, blk)) = w_rx.recv() {
                     let mut out = Vec::with_capacity(blk.isize_val.max(64));
-                    let res = inflater
-                        .inflate_raw(&blk.cdata, blk.isize_val, &mut out)
-                        .map(|()| out);
+                    let res = inflater.inflate_bgzf_block(&blk, &mut out).map(|()| out);
                     if out_clone.send((seq, res)).is_err() {
                         break;
                     }
                 }
             }));
         }
-        drop(out_tx);
+        let reader_err_tx = out_tx;
 
         handles.push(thread::spawn(move || {
             let mut reader = BufReader::with_capacity(262_144, file);
@@ -520,7 +556,10 @@ impl BgzipReader {
                         seq += 1;
                     }
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(e) => {
+                        let _ = reader_err_tx.send((seq, Err(e)));
+                        break;
+                    }
                 }
             }
         }));
@@ -550,11 +589,7 @@ impl BgzipReader {
                             return Ok(false);
                         }
                         Some(blk) => {
-                            if blk.isize_val == 0 {
-                                // Skip empty BGZF EOF blocks; keep reading if concatenated.
-                                continue;
-                            }
-                            inflater.inflate_raw(&blk.cdata, blk.isize_val, &mut self.buf)?;
+                            inflater.inflate_bgzf_block(&blk, &mut self.buf)?;
                             if !self.buf.is_empty() {
                                 return Ok(true);
                             }

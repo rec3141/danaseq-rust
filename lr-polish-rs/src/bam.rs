@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::zlib::{open_bam_stream, SingleBgzfReader};
@@ -93,21 +93,78 @@ impl AlignRecord {
     }
 }
 
-/// Minimal BAI index storing the earliest BGZF virtual offset per reference sequence.
+/// Indexed BGZF virtual offset span `[min_voffset, max_end_voffset)` for one reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaiRefRange {
+    pub min_voffset: u64,
+    pub max_end_voffset: u64,
+}
+
+/// Minimal BAI index storing the virtual offset span per reference sequence.
 pub struct BaiIndex {
+    pub ref_ranges: Vec<Option<BaiRefRange>>,
     pub ref_min_voffset: Vec<Option<u64>>,
 }
 
 impl BaiIndex {
     /// Loads a `.bai` index file (`<bam>.bai`) if it exists and parses cleanly.
     pub fn load_for_bam(bam_path: &Path) -> Option<Self> {
-        let mut bai_os = bam_path.as_os_str().to_os_string();
-        bai_os.push(".bai");
-        let bai_path = Path::new(&bai_os);
+        let bai_path = Self::bai_path_for_bam(bam_path);
         if !bai_path.exists() {
             return None;
         }
-        Self::parse(bai_path).ok()
+        Self::parse(&bai_path).ok()
+    }
+
+    /// Loads and validates `<bam>.bai` against the BAM header reference count and file size.
+    ///
+    /// Returns `None` when no `.bai` file exists; returns `Some(Err(..))` when a `.bai` file
+    /// exists but is malformed or incompatible with the BAM file.
+    pub fn load_for_bam_checked(
+        bam_path: &Path,
+        expected_n_ref: usize,
+        bam_file_len: u64,
+    ) -> Option<io::Result<Self>> {
+        let bai_path = Self::bai_path_for_bam(bam_path);
+        if !bai_path.exists() {
+            return None;
+        }
+        let bai = match Self::parse(&bai_path) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if bai.ref_ranges.len() != expected_n_ref {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BAI reference count ({}) disagrees with BAM header ({})",
+                    bai.ref_ranges.len(),
+                    expected_n_ref
+                ),
+            )));
+        }
+        for (ref_id, range_opt) in bai.ref_ranges.iter().enumerate() {
+            if let Some(range) = range_opt {
+                let min_coff = range.min_voffset >> 16;
+                let max_coff = range.max_end_voffset >> 16;
+                if min_coff >= bam_file_len || max_coff > bam_file_len {
+                    return Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "BAI virtual offset range for ref {} exceeds BAM file length {}",
+                            ref_id, bam_file_len
+                        ),
+                    )));
+                }
+            }
+        }
+        Some(Ok(bai))
+    }
+
+    fn bai_path_for_bam(bam_path: &Path) -> std::path::PathBuf {
+        let mut bai_os = bam_path.as_os_str().to_os_string();
+        bai_os.push(".bai");
+        std::path::PathBuf::from(bai_os)
     }
 
     fn parse(path: &Path) -> io::Result<Self> {
@@ -121,40 +178,92 @@ impl BaiIndex {
             ));
         }
         let n_ref = read_u32_le(&mut r)? as usize;
+        let mut ref_ranges = vec![None; n_ref];
         let mut ref_min_voffset = vec![None; n_ref];
 
-        for slot in &mut ref_min_voffset {
+        for ref_idx in 0..n_ref {
             let n_bin = read_u32_le(&mut r)? as usize;
-            let mut min_voff: Option<u64> = None;
+            let mut min_chunk_beg: Option<u64> = None;
+            let mut max_chunk_end: Option<u64> = None;
             for _ in 0..n_bin {
                 let bin_id = read_u32_le(&mut r)?;
                 let n_chunk = read_u32_le(&mut r)? as usize;
                 for _ in 0..n_chunk {
                     let beg = read_u64_le(&mut r)?;
-                    let _end = read_u64_le(&mut r)?;
+                    let end = read_u64_le(&mut r)?;
                     // Pseudo-bin 37450 stores mapped/unmapped counts, not BGZF chunks.
                     if bin_id != 37450 {
-                        min_voff = Some(match min_voff {
+                        if beg >= end {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid BAI chunk range for ref {}: {} >= {}", ref_idx, beg, end),
+                            ));
+                        }
+                        min_chunk_beg = Some(match min_chunk_beg {
                             Some(cur) => cur.min(beg),
                             None => beg,
+                        });
+                        max_chunk_end = Some(match max_chunk_end {
+                            Some(cur) => cur.max(end),
+                            None => end,
                         });
                     }
                 }
             }
             let n_intv = read_u32_le(&mut r)? as usize;
+            let mut min_ioff: Option<u64> = None;
             for _ in 0..n_intv {
                 let ioff = read_u64_le(&mut r)?;
                 if ioff != 0 {
-                    min_voff = Some(match min_voff {
+                    min_ioff = Some(match min_ioff {
                         Some(cur) => cur.min(ioff),
                         None => ioff,
                     });
                 }
             }
-            *slot = min_voff;
+            match (min_chunk_beg, max_chunk_end) {
+                (Some(cbeg), Some(cend)) => {
+                    let min_voffset = min_ioff.map_or(cbeg, |ioff| cbeg.min(ioff));
+                    if min_voffset >= cend {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid BAI offset span for ref {}", ref_idx),
+                        ));
+                    }
+                    ref_ranges[ref_idx] = Some(BaiRefRange {
+                        min_voffset,
+                        max_end_voffset: cend,
+                    });
+                    ref_min_voffset[ref_idx] = Some(min_voffset);
+                }
+                _ if min_ioff.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "BAI linear index present without binning chunks for ref {}",
+                            ref_idx
+                        ),
+                    ));
+                }
+                _ => {}
+            }
         }
 
-        Ok(Self { ref_min_voffset })
+        let mut prev_end = 0u64;
+        for range in ref_ranges.iter().flatten() {
+            if range.min_voffset < prev_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BAI reference offset ranges overlap or are out of order",
+                ));
+            }
+            prev_end = range.max_end_voffset;
+        }
+
+        Ok(Self {
+            ref_ranges,
+            ref_min_voffset,
+        })
     }
 }
 
@@ -302,20 +411,41 @@ pub enum ReadRecordStatus {
     Eof,
 }
 
+enum BamStream {
+    Boxed(Box<dyn Read>),
+    IndexedBgzf(SingleBgzfReader),
+}
+
+impl Read for BamStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            BamStream::Boxed(r) => r.read(buf),
+            BamStream::IndexedBgzf(r) => r.read(buf),
+        }
+    }
+}
+
 /// Streaming binary BAM record reader.
 pub struct BamReader {
-    stream: Box<dyn Read>,
+    stream: BamStream,
     pub header: AlignHeader,
+    pub seekable: bool,
+    pub file_len: Option<u64>,
     raw_buf: Vec<u8>,
 }
 
 impl BamReader {
     pub fn open(path: &Path, threads: usize) -> io::Result<Self> {
-        let mut stream = open_bam_stream(path, threads)?;
+        let meta = std::fs::metadata(path).ok();
+        let seekable = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+        let file_len = meta.filter(|m| m.is_file()).map(|m| m.len());
+        let mut stream = BamStream::Boxed(open_bam_stream(path, threads)?);
         let header = read_bam_header(&mut stream)?;
         Ok(Self {
             stream,
             header,
+            seekable,
+            file_len,
             raw_buf: Vec::with_capacity(65536),
         })
     }
@@ -328,11 +458,25 @@ impl BamReader {
     ) -> io::Result<Self> {
         let mut bgzf = SingleBgzfReader::open(path)?;
         bgzf.seek_virtual(voffset)?;
+        let file_len = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
         Ok(Self {
-            stream: Box::new(bgzf),
+            stream: BamStream::IndexedBgzf(bgzf),
             header,
+            seekable: true,
+            file_len,
             raw_buf: Vec::with_capacity(65536),
         })
+    }
+
+    /// Returns the BGZF virtual offset of the next unread byte for indexed readers.
+    pub fn current_voffset(&self) -> Option<u64> {
+        match &self.stream {
+            BamStream::IndexedBgzf(bgzf) => Some(bgzf.current_voffset()),
+            BamStream::Boxed(_) => None,
+        }
     }
 
     /// Reads the next record; only decodes CIGAR/SEQ/QUAL when it passes flag, MAPQ, and target filters.
@@ -465,13 +609,17 @@ impl BamReader {
 pub struct SamReader {
     reader: BufReader<File>,
     pub header: AlignHeader,
+    pub seekable: bool,
     pending_line: Option<String>,
     line_buf: String,
 }
 
 impl SamReader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
+        let mut file = File::open(path)?;
+        let seekable = file.metadata().map(|m| m.is_file()).unwrap_or(false)
+            && file.seek(SeekFrom::Current(0)).is_ok();
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut refs = Vec::new();
         let mut name_to_id = HashMap::new();
         let mut coordinate_sorted = false;
@@ -518,6 +666,7 @@ impl SamReader {
                 name_to_id,
                 coordinate_sorted,
             },
+            seekable,
             pending_line,
             line_buf: String::with_capacity(4096),
         })

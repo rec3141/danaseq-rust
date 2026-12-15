@@ -89,8 +89,10 @@ pub struct GfaGraph {
     pub undir_adj: Vec<Vec<usize>>,
     pub paths: Vec<PathRecord>,
     pub walks: Vec<WalkRecord>,
-    /// Maps GFA `P` or `W` names to their constituent segment indices.
+    /// Maps unambiguous GFA `P` or `W` names to their constituent segment indices.
     pub path_to_segs: HashMap<String, Vec<usize>>,
+    /// Path or walk lookup names that matched multiple distinct `P`/`W` records.
+    pub ambiguous_path_names: HashSet<String>,
 }
 
 #[inline]
@@ -127,7 +129,9 @@ impl GfaGraph {
             raw_line: String,
         }
         struct PendingWalk {
-            name: String,
+            bare_name: Option<String>,
+            qualified_name: String,
+            interval_name: Option<String>,
             walk_field: String,
             raw_line: String,
         }
@@ -335,18 +339,32 @@ impl GfaGraph {
                     let mut fields = trimmed.split('\t');
                     let _rec = fields.next();
                     let sample = fields.next().unwrap_or("");
-                    let hap = fields.next().unwrap_or("");
+                    let hap = fields.next().unwrap_or("0");
                     let seq_id = fields.next().unwrap_or("");
-                    let _start = fields.next();
-                    let _end = fields.next();
+                    let start = fields.next().unwrap_or("");
+                    let end = fields.next().unwrap_or("");
                     let walk_field = fields.next().unwrap_or("").to_string();
-                    let name = if !seq_id.is_empty() && seq_id != "*" {
-                        seq_id.to_string()
+                    let (bare_name, qualified_name) = if !seq_id.is_empty() && seq_id != "*" {
+                        (
+                            Some(seq_id.to_string()),
+                            format!("{sample}#{hap}#{seq_id}"),
+                        )
                     } else {
-                        format!("{sample}#{hap}")
+                        (None, format!("{sample}#{hap}"))
+                    };
+                    let interval_name = if !start.is_empty()
+                        && start != "*"
+                        && !end.is_empty()
+                        && end != "*"
+                    {
+                        Some(format!("{qualified_name}:{start}-{end}"))
+                    } else {
+                        None
                     };
                     pending_walks.push(PendingWalk {
-                        name,
+                        bare_name,
+                        qualified_name,
+                        interval_name,
                         walk_field,
                         raw_line: trimmed,
                     });
@@ -429,21 +447,41 @@ impl GfaGraph {
             adj.dedup();
         }
 
-        let mut paths = Vec::with_capacity(pending_paths.len());
-        let mut path_to_segs: HashMap<String, Vec<usize>> = HashMap::new();
+        struct ValidPathEntry {
+            name: String,
+            steps: Vec<(usize, bool)>,
+            seg_ids: Vec<usize>,
+            raw_line: String,
+        }
+        struct ValidWalkEntry {
+            bare_name: Option<String>,
+            qualified_name: String,
+            interval_name: Option<String>,
+            steps: Vec<(usize, bool)>,
+            seg_ids: Vec<usize>,
+            raw_line: String,
+        }
+
+        let mut valid_paths = Vec::with_capacity(pending_paths.len());
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
         for pp in pending_paths {
             let mut steps = Vec::new();
             let mut seg_ids = Vec::new();
             let mut all_resolved = true;
             for tok in pp.segs_field.split(',') {
+                let tok = tok.trim();
                 if tok.len() < 2 {
-                    continue;
+                    all_resolved = false;
+                    break;
                 }
                 let last = tok.as_bytes()[tok.len() - 1];
                 let orient = match last {
                     b'+' => true,
                     b'-' => false,
-                    _ => continue,
+                    _ => {
+                        all_resolved = false;
+                        break;
+                    }
                 };
                 let sid = &tok[..tok.len() - 1];
                 if let Some(&idx) = seg_index.get(sid) {
@@ -451,22 +489,25 @@ impl GfaGraph {
                     seg_ids.push(idx);
                 } else {
                     all_resolved = false;
+                    break;
                 }
             }
             if all_resolved && !steps.is_empty() {
-                path_to_segs.insert(pp.name.clone(), seg_ids);
-                paths.push(PathRecord {
+                *key_counts.entry(pp.name.clone()).or_insert(0) += 1;
+                valid_paths.push(ValidPathEntry {
                     name: pp.name,
                     steps,
+                    seg_ids,
                     raw_line: pp.raw_line,
                 });
             }
         }
 
-        let mut walks = Vec::with_capacity(pending_walks.len());
+        let mut valid_walks = Vec::with_capacity(pending_walks.len());
         for pw in pending_walks {
             let mut steps = Vec::new();
             let mut seg_ids = Vec::new();
+            let mut all_resolved = true;
             let bytes = pw.walk_field.as_bytes();
             let mut i = 0usize;
             while i < bytes.len() {
@@ -474,8 +515,8 @@ impl GfaGraph {
                     b'>' => true,
                     b'<' => false,
                     _ => {
-                        i += 1;
-                        continue;
+                        all_resolved = false;
+                        break;
                     }
                 };
                 i += 1;
@@ -484,19 +525,98 @@ impl GfaGraph {
                     i += 1;
                 }
                 let sid = &pw.walk_field[start..i];
+                if sid.is_empty() {
+                    all_resolved = false;
+                    break;
+                }
                 if let Some(&idx) = seg_index.get(sid) {
                     steps.push((idx, orient));
                     seg_ids.push(idx);
+                } else {
+                    all_resolved = false;
+                    break;
                 }
             }
-            if !steps.is_empty() {
-                path_to_segs.entry(pw.name.clone()).or_insert(seg_ids);
-                walks.push(WalkRecord {
-                    name: pw.name,
+            if all_resolved && !steps.is_empty() {
+                let mut seen_keys: Vec<&str> = Vec::with_capacity(3);
+                if let Some(ref b) = pw.bare_name {
+                    seen_keys.push(b.as_str());
+                }
+                if !seen_keys.contains(&pw.qualified_name.as_str()) {
+                    seen_keys.push(pw.qualified_name.as_str());
+                }
+                if let Some(ref iv) = pw.interval_name {
+                    if !seen_keys.contains(&iv.as_str()) {
+                        seen_keys.push(iv.as_str());
+                    }
+                }
+                for k in seen_keys {
+                    *key_counts.entry(k.to_string()).or_insert(0) += 1;
+                }
+                valid_walks.push(ValidWalkEntry {
+                    bare_name: pw.bare_name,
+                    qualified_name: pw.qualified_name,
+                    interval_name: pw.interval_name,
                     steps,
+                    seg_ids,
                     raw_line: pw.raw_line,
                 });
             }
+        }
+
+        let mut ambiguous_path_names: HashSet<String> = HashSet::new();
+        for (k, &cnt) in &key_counts {
+            if cnt > 1 {
+                ambiguous_path_names.insert(k.clone());
+            }
+        }
+
+        let mut paths = Vec::with_capacity(valid_paths.len());
+        let mut path_to_segs: HashMap<String, Vec<usize>> = HashMap::new();
+        for vp in valid_paths {
+            if key_counts.get(&vp.name).copied() == Some(1) {
+                path_to_segs.insert(vp.name.clone(), vp.seg_ids);
+            }
+            paths.push(PathRecord {
+                name: vp.name,
+                steps: vp.steps,
+                raw_line: vp.raw_line,
+            });
+        }
+
+        let mut walks = Vec::with_capacity(valid_walks.len());
+        for vw in valid_walks {
+            if let Some(ref b) = vw.bare_name {
+                if key_counts.get(b).copied() == Some(1) {
+                    path_to_segs.insert(b.clone(), vw.seg_ids.clone());
+                }
+            }
+            if key_counts.get(&vw.qualified_name).copied() == Some(1) {
+                path_to_segs.insert(vw.qualified_name.clone(), vw.seg_ids.clone());
+            }
+            if let Some(ref iv) = vw.interval_name {
+                if key_counts.get(iv).copied() == Some(1) {
+                    path_to_segs.insert(iv.clone(), vw.seg_ids.clone());
+                }
+            }
+            let display_name = if let Some(ref b) = vw.bare_name {
+                if key_counts.get(b).copied() == Some(1) {
+                    b.clone()
+                } else if key_counts.get(&vw.qualified_name).copied() == Some(1) {
+                    vw.qualified_name
+                } else {
+                    vw.interval_name.unwrap_or(vw.qualified_name)
+                }
+            } else if key_counts.get(&vw.qualified_name).copied() == Some(1) {
+                vw.qualified_name
+            } else {
+                vw.interval_name.unwrap_or(vw.qualified_name)
+            };
+            walks.push(WalkRecord {
+                name: display_name,
+                steps: vw.steps,
+                raw_line: vw.raw_line,
+            });
         }
 
         Ok(Self {
@@ -510,6 +630,7 @@ impl GfaGraph {
             paths,
             walks,
             path_to_segs,
+            ambiguous_path_names,
         })
     }
 
@@ -559,7 +680,12 @@ impl GfaGraph {
         }
     }
 
-    /// Resolves a node or GFA path/walk name into one or more segment indices.
+    /// Returns `true` when `name` matches multiple distinct `P`/`W` records.
+    pub fn is_ambiguous_name(&self, name: &str) -> bool {
+        self.ambiguous_path_names.contains(name)
+    }
+
+    /// Resolves a node or unambiguous GFA path/walk name into one or more segment indices.
     pub fn resolve_name(&self, name: &str) -> Vec<usize> {
         if let Some(&idx) = self.seg_index.get(name) {
             return vec![idx];

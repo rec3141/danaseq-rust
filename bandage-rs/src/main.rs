@@ -12,7 +12,9 @@ use bandage_rs::info::{analyze_graph, format_info_json, format_info_text, write_
 use bandage_rs::querypaths::{
     format_hits_json, load_fasta, search_queries, write_hits_tsv, QueryConfig,
 };
-use bandage_rs::reduce::{select_subgraph_checked, write_reduced_gfa, ReduceConfig};
+use bandage_rs::reduce::{
+    paths_overlap, select_subgraph_checked, write_reduced_gfa, ReduceConfig,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -89,6 +91,15 @@ fn run_info(args: &[String]) {
     }
 
     let gfa_path = gfa_path.unwrap_or_else(|| die("missing <graph.gfa[.gz]>"));
+    if let (Some(ref tsv), Some(ref jp)) = (&components_tsv, &json_out) {
+        if paths_overlap(tsv, jp) {
+            die(&format!(
+                "--components-tsv '{}' and --json '{}' refer to the same file",
+                tsv.display(),
+                jp.display()
+            ));
+        }
+    }
     let graph = GfaGraph::from_file_opts(&gfa_path, false)
         .unwrap_or_else(|e| die(&format!("failed to read {}: {e}", gfa_path.display())));
     let info = analyze_graph(&graph, threads);
@@ -196,6 +207,15 @@ OPTIONS:
 
     let gfa_path = gfa_path.unwrap_or_else(|| die("missing <graph.gfa[.gz]>"));
     let out_path = out_path.unwrap_or_else(|| die("missing <out.gfa> (or --out <out.gfa>)"));
+    if let Some(ref fa_path) = fasta_out {
+        if paths_overlap(&out_path, fa_path) {
+            die(&format!(
+                "output GFA '{}' and --fasta '{}' refer to the same file",
+                out_path.display(),
+                fa_path.display()
+            ));
+        }
+    }
     let graph = GfaGraph::from_file(&gfa_path)
         .unwrap_or_else(|e| die(&format!("failed to read {}: {e}", gfa_path.display())));
 
@@ -323,6 +343,15 @@ OPTIONS:
 
     let gfa_path = gfa_path.unwrap_or_else(|| die("missing <graph.gfa[.gz]>"));
     let query_path = query_path.unwrap_or_else(|| die("missing -q <queries.fa[.gz]>"));
+    if let (Some(ref outp), Some(ref jp)) = (&out_path, &json_path) {
+        if paths_overlap(outp, jp) {
+            die(&format!(
+                "--out '{}' and --json '{}' refer to the same file",
+                outp.display(),
+                jp.display()
+            ));
+        }
+    }
 
     let graph = GfaGraph::from_file(&gfa_path)
         .unwrap_or_else(|e| die(&format!("failed to read {}: {e}", gfa_path.display())));

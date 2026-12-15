@@ -111,16 +111,13 @@ impl RawInflater {
         Ok(Self { strm })
     }
 
-    /// Inflates a raw DEFLATE slice into `dst`, appending `expected_len` bytes when non-zero.
+    /// Inflates a raw DEFLATE slice into `dst`, validating that the output matches `expected_len`.
     pub fn inflate_raw(
         &mut self,
         src: &[u8],
         expected_len: usize,
         dst: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if expected_len == 0 && src.len() <= 2 {
-            return Ok(());
-        }
         let rc = unsafe { inflateReset(&mut *self.strm) };
         if rc != Z_OK {
             return Err(io::Error::new(
@@ -161,12 +158,36 @@ impl RawInflater {
         }
 
         dst.truncate(start_len + written);
-        if expected_len != 0 && written != expected_len {
+        if written != expected_len {
+            dst.truncate(start_len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "BGZF inflated size mismatch: expected {}, got {}",
                     expected_len, written
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Inflates a BGZF block into `dst` and verifies its uncompressed length and CRC32 checksum.
+    fn inflate_bgzf_block(&mut self, blk: &RawBgzfBlock, dst: &mut Vec<u8>) -> io::Result<()> {
+        let start_len = dst.len();
+        self.inflate_raw(&blk.cdata, blk.isize_val, dst)?;
+        let inflated = &dst[start_len..];
+        let actual_crc = if inflated.is_empty() {
+            0u32
+        } else {
+            unsafe { crc32(0, inflated.as_ptr(), inflated.len() as c_uint) as u32 }
+        };
+        if actual_crc != blk.expected_crc32 {
+            dst.truncate(start_len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BGZF CRC32 mismatch: expected 0x{:08x}, got 0x{:08x}",
+                    blk.expected_crc32, actual_crc
                 ),
             ));
         }
@@ -252,10 +273,12 @@ fn write_bgzf_block(chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// A raw compressed BGZF block ready for raw-DEFLATE inflation.
+/// A raw compressed BGZF block ready for raw-DEFLATE inflation and checksum verification.
 struct RawBgzfBlock {
     cdata: Vec<u8>,
+    expected_crc32: u32,
     isize_val: usize,
+    block_len: u64,
 }
 
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
@@ -356,6 +379,12 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
         ));
     }
 
+    let expected_crc32 = u32::from_le_bytes([
+        body[payload_end],
+        body[payload_end + 1],
+        body[payload_end + 2],
+        body[payload_end + 3],
+    ]);
     let isize_val = u32::from_le_bytes([
         body[body.len() - 4],
         body[body.len() - 3],
@@ -364,7 +393,12 @@ fn read_next_bgzf_block<R: Read>(reader: &mut R) -> io::Result<Option<RawBgzfBlo
     ]) as usize;
 
     let cdata = body[payload_start..payload_end].to_vec();
-    Ok(Some(RawBgzfBlock { cdata, isize_val }))
+    Ok(Some(RawBgzfBlock {
+        cdata,
+        expected_crc32,
+        isize_val,
+        block_len: total_block_len as u64,
+    }))
 }
 
 /// Single-threaded BGZF reader supporting direct virtual-offset seeking.
@@ -373,6 +407,8 @@ pub struct SingleBgzfReader {
     inflater: RawInflater,
     buf: Vec<u8>,
     pos: usize,
+    block_coffset: u64,
+    next_coffset: u64,
     eof: bool,
 }
 
@@ -384,8 +420,19 @@ impl SingleBgzfReader {
             inflater: RawInflater::new()?,
             buf: Vec::with_capacity(65536),
             pos: 0,
+            block_coffset: 0,
+            next_coffset: 0,
             eof: false,
         })
+    }
+
+    /// Returns the BGZF virtual offset of the next unread byte.
+    pub fn current_voffset(&self) -> u64 {
+        if self.pos < self.buf.len() {
+            (self.block_coffset << 16) | (self.pos as u64)
+        } else {
+            self.next_coffset << 16
+        }
     }
 
     /// Seeks to a BGZF virtual file offset (`(coffset << 16) | uoffset`).
@@ -393,10 +440,21 @@ impl SingleBgzfReader {
         let coffset = voffset >> 16;
         let uoffset = (voffset & 0xFFFF) as usize;
         self.file.seek(SeekFrom::Start(coffset))?;
+        self.block_coffset = coffset;
+        self.next_coffset = coffset;
         self.buf.clear();
         self.pos = 0;
         self.eof = false;
         self.fill_next_block()?;
+        if self.eof {
+            if uoffset != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BGZF virtual offset points past end of stream",
+                ));
+            }
+            return Ok(());
+        }
         if uoffset > self.buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -411,18 +469,17 @@ impl SingleBgzfReader {
         loop {
             self.buf.clear();
             self.pos = 0;
+            let start_coff = self.next_coffset;
             match read_next_bgzf_block(&mut self.file)? {
                 None => {
+                    self.block_coffset = start_coff;
                     self.eof = true;
                     return Ok(());
                 }
                 Some(blk) => {
-                    if blk.isize_val == 0 {
-                        // Skip empty BGZF blocks (including EOF markers between concatenated members).
-                        continue;
-                    }
-                    self.inflater
-                        .inflate_raw(&blk.cdata, blk.isize_val, &mut self.buf)?;
+                    self.block_coffset = start_coff;
+                    self.next_coffset = start_coff.saturating_add(blk.block_len);
+                    self.inflater.inflate_bgzf_block(&blk, &mut self.buf)?;
                     if !self.buf.is_empty() {
                         return Ok(());
                     }
@@ -489,11 +546,9 @@ impl ParallelBgzfReader {
                 };
                 for (seq, blk) in rx {
                     let mut buf = Vec::with_capacity(blk.isize_val);
-                    if blk.isize_val > 0 {
-                        if let Err(e) = inflater.inflate_raw(&blk.cdata, blk.isize_val, &mut buf) {
-                            let _ = otx.send(Err(e));
-                            return;
-                        }
+                    if let Err(e) = inflater.inflate_bgzf_block(&blk, &mut buf) {
+                        let _ = otx.send(Err(e));
+                        return;
                     }
                     if otx.send(Ok((seq, buf))).is_err() {
                         return;

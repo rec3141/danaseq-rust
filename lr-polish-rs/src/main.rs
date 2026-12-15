@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 
 use lr_polish_rs::fasta::{read_fasta, write_fasta};
@@ -44,6 +44,97 @@ struct CliArgs {
     output: PathBuf,
     stats: Option<PathBuf>,
     cfg: PolishConfig,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_output_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let target = if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = fs::read_link(&abs) {
+                if link_target.is_absolute() {
+                    link_target
+                } else {
+                    abs.parent()
+                        .map(|p| p.join(&link_target))
+                        .unwrap_or(link_target)
+                }
+            } else {
+                abs
+            }
+        } else {
+            abs
+        }
+    } else {
+        abs
+    };
+    if let Ok(canon) = fs::canonicalize(&target) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    let normalized = normalize_lexical(&target);
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    resolve_output_path(a) == resolve_output_path(b)
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -180,6 +271,15 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     if bam.is_none() && sam.is_none() {
         return Err("missing required alignment input (--bam or --sam)".to_string());
+    }
+    if let Some(ref stats_path) = stats {
+        if paths_overlap(&output, stats_path) {
+            return Err(format!(
+                "-o/--output '{}' and --stats '{}' refer to the same file",
+                output.display(),
+                stats_path.display()
+            ));
+        }
     }
 
     Ok(CliArgs {

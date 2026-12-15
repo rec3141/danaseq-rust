@@ -694,6 +694,23 @@ pub fn detangle_bins(
     }
 }
 
+/// Encodes a bin name into a collision-free, filesystem-safe filename stem using
+/// reversible percent-encoding for bytes outside `[A-Za-z0-9_-]` (and leading `.`).
+pub fn encode_subgraph_stem(bin: &str) -> String {
+    if bin.is_empty() {
+        return "%empty".to_string();
+    }
+    let mut out = String::with_capacity(bin.len());
+    for (i, &b) in bin.as_bytes().iter().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || (b == b'.' && i > 0) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 /// Writes `detangled_bins.tsv`, `detangle_report.tsv`, and optional neighborhood subgraphs.
 pub fn write_detangle_outputs<P: AsRef<Path>>(
     out_dir: P,
@@ -755,14 +772,25 @@ pub fn write_detangle_outputs<P: AsRef<Path>>(
 
     if cfg.write_subgraphs {
         let sg_dir = out_dir.as_ref().join("subgraphs");
-        fs::create_dir_all(&sg_dir)?;
+        let mut planned: Vec<(String, &BinTopologyReport)> =
+            Vec::with_capacity(result.reports.len());
+        let mut seen_files: HashSet<String> = HashSet::with_capacity(result.reports.len());
         for r in &result.reports {
-            let safe_name: String = r
-                .bin
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
-                .collect();
-            let sg_path = sg_dir.join(format!("{safe_name}.gfa"));
+            let fname = format!("{}.gfa", encode_subgraph_stem(&r.bin));
+            if !seen_files.insert(fname.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "subgraph filename collision for bin '{}' (-> '{}')",
+                        r.bin, fname
+                    ),
+                ));
+            }
+            planned.push((fname, r));
+        }
+        fs::create_dir_all(&sg_dir)?;
+        for (fname, r) in planned {
+            let sg_path = sg_dir.join(fname);
             let mut w = BufWriter::with_capacity(65_536, File::create(sg_path)?);
             writeln!(w, "H\tVN:Z:1.0")?;
             for &sid in &r.neighborhood_segs {
@@ -779,26 +807,22 @@ pub fn write_detangle_outputs<P: AsRef<Path>>(
                 writeln!(w)?;
             }
             for &sid in &r.neighborhood_segs {
-                for orient in [Orient::Plus, Orient::Minus] {
-                    let u = OrientedSeg::new(sid, orient);
-                    for e in graph.out_edges(u) {
-                        if r.neighborhood_segs.contains(&e.to.id)
-                            && (u, e.to) <= (e.to.rev(), u.rev())
-                        {
-                            write!(
-                                w,
-                                "L\t{}\t{}\t{}\t{}\t{}M",
-                                graph.segments[u.id].name,
-                                u.orient.as_char(),
-                                graph.segments[e.to.id].name,
-                                e.to.orient.as_char(),
-                                e.ov_from
-                            )?;
-                            if let Some(rc) = e.gfa_rc {
-                                write!(w, "\tRC:i:{rc}")?;
-                            }
-                            writeln!(w)?;
+                for &link_idx in &graph.raw_links_by_from[sid] {
+                    let link = &graph.raw_links[link_idx];
+                    if r.neighborhood_segs.contains(&link.to.id) {
+                        write!(
+                            w,
+                            "L\t{}\t{}\t{}\t{}\t{}",
+                            graph.segments[link.from.id].name,
+                            link.from.orient.as_char(),
+                            graph.segments[link.to.id].name,
+                            link.to.orient.as_char(),
+                            link.cigar
+                        )?;
+                        for tag in &link.raw_tags {
+                            write!(w, "\t{tag}")?;
                         }
+                        writeln!(w)?;
                     }
                 }
             }

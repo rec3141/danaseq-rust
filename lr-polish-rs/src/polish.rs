@@ -758,13 +758,28 @@ pub fn polish_assembly(
             let (target_mask, ref_to_draft, target_refs) = build_target_map(&header, drafts);
 
             if !target_refs.is_empty() {
-                // Use BAI seeking when coordinate-sorted and the earliest target contig is not at ref 0.
-                let use_bai = header.coordinate_sorted
-                    && target_refs[0] > 0
-                    && BaiIndex::load_for_bam(path).is_some();
+                let bai_opt = if reader.seekable && header.coordinate_sorted && target_refs[0] > 0 {
+                    match BaiIndex::load_for_bam_checked(
+                        path,
+                        header.refs.len(),
+                        reader.file_len.unwrap_or(0),
+                    ) {
+                        Some(Ok(bai)) => Some(bai),
+                        Some(Err(e)) => {
+                            eprintln!(
+                                "[lr-polish-rs] warning: ignoring incompatible BAI index for {}: {}; streaming BAM",
+                                path.display(),
+                                e
+                            );
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
 
-                let outcome = if use_bai {
-                    let bai = BaiIndex::load_for_bam(path).unwrap();
+                let outcome = if let Some(bai) = bai_opt {
                     drop(reader);
                     run_bai_indexed_bam(
                         path,
@@ -780,7 +795,7 @@ pub fn polish_assembly(
                         &mut reads_accepted,
                         &mut reads_filtered,
                     )?
-                } else if header.coordinate_sorted {
+                } else if header.coordinate_sorted && reader.seekable {
                     run_sorted_stream(
                         |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
                         &target_mask,
@@ -793,12 +808,18 @@ pub fn polish_assembly(
                         &mut reads_filtered,
                     )?
                 } else {
+                    let warn_label = if header.coordinate_sorted {
+                        Some("BAM")
+                    } else {
+                        None
+                    };
                     run_unsorted_stream(
                         |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
                         &target_mask,
                         &ref_to_draft,
                         drafts,
                         cfg,
+                        warn_label,
                         &mut polished,
                         &mut contig_stats,
                         &mut reads_accepted,
@@ -824,6 +845,7 @@ pub fn polish_assembly(
                         &ref_to_draft,
                         drafts,
                         cfg,
+                        None,
                         &mut polished,
                         &mut contig_stats,
                         &mut reads_accepted,
@@ -838,7 +860,7 @@ pub fn polish_assembly(
             let (target_mask, ref_to_draft, target_refs) = build_target_map(&header, drafts);
 
             if !target_refs.is_empty() {
-                let outcome = if header.coordinate_sorted {
+                let outcome = if header.coordinate_sorted && reader.seekable {
                     run_sorted_stream(
                         |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
                         &target_mask,
@@ -851,12 +873,20 @@ pub fn polish_assembly(
                         &mut reads_filtered,
                     )?
                 } else {
+                    // Non-seekable streams cannot be replayed after early window flushes, so
+                    // accumulate in one pass without discarding reads.
+                    let warn_label = if header.coordinate_sorted {
+                        Some("SAM")
+                    } else {
+                        None
+                    };
                     run_unsorted_stream(
                         |min_mapq, mask, rec| reader.read_next(min_mapq, mask, rec),
                         &target_mask,
                         &ref_to_draft,
                         drafts,
                         cfg,
+                        warn_label,
                         &mut polished,
                         &mut contig_stats,
                         &mut reads_accepted,
@@ -882,6 +912,7 @@ pub fn polish_assembly(
                         &ref_to_draft,
                         drafts,
                         cfg,
+                        None,
                         &mut polished,
                         &mut contig_stats,
                         &mut reads_accepted,
@@ -997,7 +1028,7 @@ fn run_bai_indexed_bam(
     let mut norm_ops = Vec::with_capacity(512);
 
     for &ref_id in target_refs {
-        let Some(voff) = bai.ref_min_voffset.get(ref_id).copied().flatten() else {
+        let Some(range) = bai.ref_ranges.get(ref_id).copied().flatten() else {
             continue;
         };
         let Some(d_idx) = ref_to_draft[ref_id] else {
@@ -1011,38 +1042,121 @@ fn run_bai_indexed_bam(
             cfg.window,
         );
 
-        let mut reader = BamReader::open_at_voffset(path, header.clone(), voff)?;
+        let mut reader = BamReader::open_at_voffset(path, header.clone(), range.min_voffset)?;
+        let mut seen_target_ref = false;
+        let mut seen_unplaced = false;
+        let mut seen_higher_ref = false;
         let mut last_pos: Option<usize> = None;
         loop {
+            let rec_voff = reader.current_voffset().unwrap_or(u64::MAX);
             match reader.read_next(cfg.min_mapq, target_mask, &mut rec)? {
                 ReadRecordStatus::Eof => break,
                 ReadRecordStatus::Filtered { ref_id: r_id, pos } => {
-                    if r_id < 0 || (r_id as usize) > ref_id {
+                    if r_id < 0 {
+                        if rec_voff < range.max_end_voffset {
+                            seen_unplaced = true;
+                            continue;
+                        }
                         break;
                     }
-                    if r_id as usize == ref_id {
-                        if pos >= 0 {
-                            let p = pos as usize;
-                            if let Some(prev_p) = last_pos {
-                                if p < prev_p {
-                                    return Ok(StreamOutcome::OutOfOrder(format!(
-                                        "ref {} pos {} < {}",
-                                        ref_id, p, prev_p
-                                    )));
-                                }
-                            }
-                            last_pos = Some(p);
+                    let r = r_id as usize;
+                    if r < ref_id {
+                        if seen_target_ref || seen_unplaced || seen_higher_ref {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "ref {} after ref {} inside BAI range",
+                                r, ref_id
+                            )));
                         }
-                        *reads_filtered += 1;
+                        continue;
                     }
+                    if r > ref_id {
+                        if seen_unplaced {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "mapped ref {} after unplaced record inside BAI range",
+                                r
+                            )));
+                        }
+                        if rec_voff < range.max_end_voffset {
+                            seen_higher_ref = true;
+                            continue;
+                        }
+                        break;
+                    }
+                    if seen_unplaced {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "mapped ref {} after unplaced record inside BAI range",
+                            ref_id
+                        )));
+                    }
+                    if seen_higher_ref {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "ref {} interleaved after higher reference inside BAI range",
+                            ref_id
+                        )));
+                    }
+                    if rec_voff >= range.max_end_voffset {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "record for ref {} extends past BAI chunk end",
+                            ref_id
+                        )));
+                    }
+                    seen_target_ref = true;
+                    if pos >= 0 {
+                        let p = pos as usize;
+                        if let Some(prev_p) = last_pos {
+                            if p < prev_p {
+                                return Ok(StreamOutcome::OutOfOrder(format!(
+                                    "ref {} pos {} < {}",
+                                    ref_id, p, prev_p
+                                )));
+                            }
+                        }
+                        last_pos = Some(p);
+                    }
+                    *reads_filtered += 1;
                 }
                 ReadRecordStatus::Record => {
                     if rec.ref_id < ref_id {
+                        if seen_target_ref || seen_unplaced || seen_higher_ref {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "ref {} after ref {} inside BAI range",
+                                rec.ref_id, ref_id
+                            )));
+                        }
                         continue;
                     }
                     if rec.ref_id > ref_id {
+                        if seen_unplaced {
+                            return Ok(StreamOutcome::OutOfOrder(format!(
+                                "mapped ref {} after unplaced record inside BAI range",
+                                rec.ref_id
+                            )));
+                        }
+                        if rec_voff < range.max_end_voffset {
+                            seen_higher_ref = true;
+                            continue;
+                        }
                         break;
                     }
+                    if seen_unplaced {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "mapped ref {} after unplaced record inside BAI range",
+                            ref_id
+                        )));
+                    }
+                    if seen_higher_ref {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "ref {} interleaved after higher reference inside BAI range",
+                            ref_id
+                        )));
+                    }
+                    if rec_voff >= range.max_end_voffset {
+                        return Ok(StreamOutcome::OutOfOrder(format!(
+                            "record for ref {} extends past BAI chunk end",
+                            ref_id
+                        )));
+                    }
+                    seen_target_ref = true;
                     if let Some(prev_p) = last_pos {
                         if rec.pos < prev_p {
                             return Ok(StreamOutcome::OutOfOrder(format!(
@@ -1061,6 +1175,13 @@ fn run_bai_indexed_bam(
                     acc.add_read(&rec, &norm_ops, draft_seq, cfg);
                 }
             }
+        }
+
+        if !seen_target_ref {
+            return Ok(StreamOutcome::OutOfOrder(format!(
+                "BAI index range for ref {} contained no records for that reference",
+                ref_id
+            )));
         }
 
         let (pseq, st) = acc.finish(draft_seq, cfg);
@@ -1207,6 +1328,7 @@ fn run_unsorted_stream<F>(
     ref_to_draft: &[Option<usize>],
     drafts: &[Contig],
     cfg: &PolishConfig,
+    warn_order_label: Option<&str>,
     polished: &mut [Contig],
     contig_stats: &mut [ContigStats],
     reads_accepted: &mut u64,
@@ -1218,17 +1340,82 @@ where
     let mut rec = AlignRecord::default();
     let mut norm_ops = Vec::with_capacity(512);
     let mut accs: HashMap<usize, ContigAccumulator> = HashMap::new();
+    let mut last_coord: Option<(usize, usize)> = None;
+    let mut seen_unmapped_no_coord = false;
+    let mut warned_order = false;
 
     loop {
         match next_fn(cfg.min_mapq, target_mask, &mut rec)? {
             ReadRecordStatus::Eof => break,
-            ReadRecordStatus::Filtered { ref_id, .. } => {
-                if ref_id >= 0 && (ref_id as usize) < target_mask.len() && target_mask[ref_id as usize]
-                {
-                    *reads_filtered += 1;
+            ReadRecordStatus::Filtered { ref_id, pos } => {
+                if ref_id >= 0 {
+                    let r = ref_id as usize;
+                    if r < target_mask.len() && target_mask[r] {
+                        *reads_filtered += 1;
+                    }
+                    if let Some(label) = warn_order_label {
+                        if !warned_order {
+                            let detail = if seen_unmapped_no_coord {
+                                Some(format!("mapped ref {} after unmapped record", r))
+                            } else if let Some((prev_r, prev_p)) = last_coord {
+                                if r < prev_r {
+                                    Some(format!("ref {} after ref {}", r, prev_r))
+                                } else if r == prev_r && pos >= 0 && (pos as usize) < prev_p {
+                                    Some(format!("ref {} pos {} < {}", r, pos, prev_p))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(d) = detail {
+                                eprintln!(
+                                    "[lr-polish-rs] warning: {} header declares SO:coordinate on non-seekable stream but records are out of order ({}); continuing single-pass unsorted accumulation",
+                                    label, d
+                                );
+                                warned_order = true;
+                            }
+                        }
+                        let next_p = if pos >= 0 {
+                            pos as usize
+                        } else {
+                            last_coord
+                                .filter(|&(prev_r, _)| prev_r == r)
+                                .map_or(0, |(_, prev_p)| prev_p)
+                        };
+                        last_coord = Some((r, next_p));
+                    }
+                } else {
+                    seen_unmapped_no_coord = true;
                 }
             }
             ReadRecordStatus::Record => {
+                if let Some(label) = warn_order_label {
+                    if !warned_order {
+                        let detail = if seen_unmapped_no_coord {
+                            Some(format!("mapped ref {} after unmapped record", rec.ref_id))
+                        } else if let Some((prev_r, prev_p)) = last_coord {
+                            if rec.ref_id < prev_r || (rec.ref_id == prev_r && rec.pos < prev_p) {
+                                Some(format!(
+                                    "ref {} pos {} after ref {} pos {}",
+                                    rec.ref_id, rec.pos, prev_r, prev_p
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(d) = detail {
+                            eprintln!(
+                                "[lr-polish-rs] warning: {} header declares SO:coordinate on non-seekable stream but records are out of order ({}); continuing single-pass unsorted accumulation",
+                                label, d
+                            );
+                            warned_order = true;
+                        }
+                    }
+                    last_coord = Some((rec.ref_id, rec.pos));
+                }
                 *reads_accepted += 1;
                 let Some(d_idx) = ref_to_draft[rec.ref_id] else {
                     continue;

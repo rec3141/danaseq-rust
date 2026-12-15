@@ -948,3 +948,139 @@ fn test_gfa_sequence_length_takes_precedence_over_mismatched_ln_tag() {
     assert_eq!(reps[0].sequence.len(), 4_000);
     assert_eq!(reps[0].sequence, seq);
 }
+
+#[test]
+fn test_detangle_subgraph_filenames_do_not_collide() {
+    let dir = temp_test_dir("subgraph_no_collision");
+    let gfa_txt = "H\tVN:Z:1.0\nS\ta\tACGT\nS\tb\tTGCA\n";
+    let graph = GfaGraph::from_reader(gfa_txt.as_bytes()).unwrap();
+    let mut bins = BTreeMap::new();
+    bins.insert("bin+1".to_string(), vec!["a".to_string()]);
+    bins.insert("bin_1".to_string(), vec!["b".to_string()]);
+
+    let cfg = DetangleConfig {
+        write_subgraphs: true,
+        ..Default::default()
+    };
+    let result = detangle_bins(&graph, &bins, &vec![None; 2], &HashMap::new(), &cfg);
+    assert_eq!(result.reports.len(), 2);
+    write_detangle_outputs(&dir, &graph, &result, &cfg).unwrap();
+
+    let sg_plus = dir.join("subgraphs/bin%2B1.gfa");
+    let sg_under = dir.join("subgraphs/bin_1.gfa");
+    assert!(sg_plus.exists(), "expected distinct subgraph for bin+1");
+    assert!(sg_under.exists(), "expected distinct subgraph for bin_1");
+
+    let g_plus = GfaGraph::from_file(&sg_plus).unwrap();
+    let g_under = GfaGraph::from_file(&sg_under).unwrap();
+    assert_eq!(g_plus.segments.len(), 1);
+    assert_eq!(g_plus.segments[0].name, "a");
+    assert_eq!(g_under.segments.len(), 1);
+    assert_eq!(g_under.segments[0].name, "b");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_detangle_subgraph_preserves_gapped_link_cigar_geometry() {
+    use graph_close_rs::gfa::{Orient, OrientedSeg};
+
+    let dir = temp_test_dir("subgraph_link_cigar");
+    let gfa_txt = "H\tVN:Z:1.0\nS\ta\tACGT\nS\tb\tCGTA\nL\ta\t+\tb\t+\t1M1I\tRC:i:7\n";
+    let graph = GfaGraph::from_reader(gfa_txt.as_bytes()).unwrap();
+    let mut bins = BTreeMap::new();
+    bins.insert("binA".to_string(), vec!["a".to_string(), "b".to_string()]);
+
+    let cfg = DetangleConfig {
+        write_subgraphs: true,
+        ..Default::default()
+    };
+    let result = detangle_bins(&graph, &bins, &vec![None; 2], &HashMap::new(), &cfg);
+    write_detangle_outputs(&dir, &graph, &result, &cfg).unwrap();
+
+    let sg_path = dir.join("subgraphs/binA.gfa");
+    let text = fs::read_to_string(&sg_path).unwrap();
+    assert!(
+        text.contains("L\ta\t+\tb\t+\t1M1I\tRC:i:7"),
+        "subgraph must preserve exact CIGAR and tags, got:\n{text}"
+    );
+    let reparsed = GfaGraph::from_file(&sg_path).unwrap();
+    let a = reparsed.seg_by_name["a"];
+    let b = reparsed.seg_by_name["b"];
+    let fwd = reparsed
+        .find_link(OrientedSeg::new(a, Orient::Plus), OrientedSeg::new(b, Orient::Plus))
+        .expect("forward link must exist");
+    assert_eq!((fwd.ov_from, fwd.ov_to), (1, 2));
+    assert_eq!(fwd.gfa_rc, Some(7));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ambiguous_walk_names_are_rejected_and_qualified_names_resolve_order_independently() {
+    let gfa_ab = concat!(
+        "H\tVN:Z:1.1\n",
+        "S\ta\tACGT\n",
+        "S\tb\tTGCA\n",
+        "W\talpha\t0\tx\t*\t*\t>a\n",
+        "W\tbeta\t0\tx\t*\t*\t>b\n",
+    );
+    let gfa_ba = concat!(
+        "H\tVN:Z:1.1\n",
+        "S\ta\tACGT\n",
+        "S\tb\tTGCA\n",
+        "W\tbeta\t0\tx\t*\t*\t>b\n",
+        "W\talpha\t0\tx\t*\t*\t>a\n",
+    );
+
+    for gfa_txt in [gfa_ab, gfa_ba] {
+        let g = GfaGraph::from_reader(gfa_txt.as_bytes()).unwrap();
+        assert!(g.is_ambiguous_path_name("x"));
+        assert!(!g.path_by_name.contains_key("x"));
+        assert!(g.resolve_name_to_segments("x").is_empty());
+        assert_eq!(
+            g.resolve_name_to_segments("alpha#0#x"),
+            vec![g.seg_by_name["a"]]
+        );
+        assert_eq!(
+            g.resolve_name_to_segments("beta#0#x"),
+            vec![g.seg_by_name["b"]]
+        );
+    }
+}
+
+#[test]
+fn test_bgzip_reader_rejects_corrupted_crc32_single_and_multi_thread() {
+    use graph_close_rs::zlib::BgzipReader;
+    use std::io::Read;
+
+    let dir = temp_test_dir("bgzf_bad_crc");
+    let bam_bytes = build_test_bam(
+        &[("c1", 100)],
+        &[(0, 0, 0, 60, "r1", vec![(0, 10)])],
+    );
+    let bsize = u16::from_le_bytes([bam_bytes[16], bam_bytes[17]]) as usize;
+    let block0_len = bsize + 1;
+    let mut bad_crc = bam_bytes.clone();
+    bad_crc[block0_len - 8] ^= 0x01;
+
+    let bad_path = dir.join("badcrc.bam");
+    fs::write(&bad_path, &bad_crc).unwrap();
+
+    for threads in [1usize, 2usize] {
+        let mut reader = BgzipReader::open(&bad_path, threads).unwrap();
+        let mut buf = Vec::new();
+        let res = reader.read_to_end(&mut buf);
+        assert!(
+            res.is_err(),
+            "BgzipReader (threads={threads}) must reject corrupted CRC32"
+        );
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("CRC32"),
+            "expected CRC32 mismatch error, got: {msg}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

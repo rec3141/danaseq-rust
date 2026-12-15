@@ -1,6 +1,6 @@
 //! Bidirected GFA v1.0/v1.1 assembly graph parser, path index, and exact CIGAR overlap trimmer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
@@ -120,6 +120,16 @@ pub struct LinkEdge {
     pub gfa_rc: Option<u64>,
 }
 
+/// Original oriented GFA `L` record preserving exact CIGAR overlap geometry and tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawLink {
+    pub from: OrientedSeg,
+    pub to: OrientedSeg,
+    pub cigar: String,
+    pub gfa_rc: Option<u64>,
+    pub raw_tags: Vec<String>,
+}
+
 /// A single segment placement along a GFA `P` or `W` path.
 #[derive(Debug, Clone, Copy)]
 pub struct PathStep {
@@ -151,10 +161,16 @@ pub struct GfaGraph {
     pub in_adj: Vec<Vec<OrientedSeg>>,
     pub paths: Vec<GfaPath>,
     pub path_by_name: HashMap<String, usize>,
+    /// Lookup names that matched multiple distinct `P`/`W` records and are therefore ambiguous.
+    pub ambiguous_path_names: HashSet<String>,
     /// Maps each `seg_id` to the indices of `P`/`W` paths that traverse it.
     pub seg_to_paths: Vec<Vec<usize>>,
     /// Number of raw `L` lines parsed from the input GFA.
     pub raw_link_lines: usize,
+    /// Resolved input `L` records preserving original orientation, CIGAR overlap, and tags.
+    pub raw_links: Vec<RawLink>,
+    /// Indices into `raw_links` grouped by `link.from.id`.
+    pub raw_links_by_from: Vec<Vec<usize>>,
 }
 
 /// Reverse complement of a DNA sequence supporting IUPAC ambiguity codes.
@@ -263,11 +279,29 @@ impl GfaGraph {
 
     /// Parses a GFA v1.0/v1.1 stream from any buffered reader.
     pub fn from_reader<R: BufRead>(reader: R) -> io::Result<Self> {
+        struct PendingLink {
+            from_name: String,
+            from_or: Orient,
+            to_name: String,
+            to_or: Orient,
+            cigar: String,
+            ov_from: usize,
+            ov_to: usize,
+            rc_opt: Option<u64>,
+            raw_tags: Vec<String>,
+        }
+        struct PendingPath {
+            bare_name: Option<String>,
+            qualified_name: String,
+            interval_name: Option<String>,
+            steps: Vec<(String, Orient)>,
+            ovs: Vec<usize>,
+            syntax_valid: bool,
+        }
         let mut segments: Vec<Segment> = Vec::new();
         let mut seg_by_name: HashMap<String, usize> = HashMap::new();
-        let mut raw_links: Vec<(String, Orient, String, Orient, usize, usize, Option<u64>)> =
-            Vec::new();
-        let mut raw_paths: Vec<(String, Vec<(String, Orient)>, Vec<usize>)> = Vec::new();
+        let mut raw_links: Vec<PendingLink> = Vec::new();
+        let mut raw_paths: Vec<PendingPath> = Vec::new();
 
         for line_res in reader.lines() {
             let line = line_res?;
@@ -403,10 +437,14 @@ impl GfaGraph {
                         Some(o) => o,
                         None => continue,
                     };
-                    let cigar = fields.next().unwrap_or("0M");
-                    let (ov_from, ov_to) = parse_gfa_cigar(cigar);
+                    let cigar = fields.next().unwrap_or("0M").to_string();
+                    let (ov_from, ov_to) = parse_gfa_cigar(&cigar);
                     let mut rc_opt: Option<u64> = None;
+                    let mut raw_tags = Vec::new();
                     for tok in fields {
+                        if tok.is_empty() {
+                            continue;
+                        }
                         if let Some(rest) = tok
                             .strip_prefix("RC:i:")
                             .or_else(|| tok.strip_prefix("rc:i:"))
@@ -417,8 +455,19 @@ impl GfaGraph {
                                 rc_opt = Some(v);
                             }
                         }
+                        raw_tags.push(tok.to_string());
                     }
-                    raw_links.push((from_name, from_or, to_name, to_or, ov_from, ov_to, rc_opt));
+                    raw_links.push(PendingLink {
+                        from_name,
+                        from_or,
+                        to_name,
+                        to_or,
+                        cigar,
+                        ov_from,
+                        ov_to,
+                        rc_opt,
+                        raw_tags,
+                    });
                 }
                 "P" => {
                     let pname = match fields.next() {
@@ -431,14 +480,19 @@ impl GfaGraph {
                     };
                     let ovs_str = fields.next().unwrap_or("*");
                     let mut parsed_steps = Vec::new();
+                    let mut syntax_valid = true;
                     for item in segs_str.split(',') {
                         let item = item.trim();
                         if item.len() < 2 {
-                            continue;
+                            syntax_valid = false;
+                            break;
                         }
                         let last = item.as_bytes()[item.len() - 1];
                         if let Some(o) = Orient::from_char(last) {
                             parsed_steps.push((item[..item.len() - 1].to_string(), o));
+                        } else {
+                            syntax_valid = false;
+                            break;
                         }
                     }
                     let mut parsed_ovs = Vec::new();
@@ -448,8 +502,15 @@ impl GfaGraph {
                             parsed_ovs.push(ov_to);
                         }
                     }
-                    if !parsed_steps.is_empty() {
-                        raw_paths.push((pname, parsed_steps, parsed_ovs));
+                    if syntax_valid && !parsed_steps.is_empty() {
+                        raw_paths.push(PendingPath {
+                            bare_name: Some(pname.clone()),
+                            qualified_name: pname,
+                            interval_name: None,
+                            steps: parsed_steps,
+                            ovs: parsed_ovs,
+                            syntax_valid: true,
+                        });
                     }
                 }
                 "W" => {
@@ -457,18 +518,31 @@ impl GfaGraph {
                     let sample = fields.next().unwrap_or("");
                     let hap = fields.next().unwrap_or("0");
                     let seq_id = fields.next().unwrap_or("");
-                    let _start = fields.next();
-                    let _end = fields.next();
+                    let start = fields.next().unwrap_or("");
+                    let end = fields.next().unwrap_or("");
                     let walk = match fields.next() {
                         Some(w) => w,
                         None => continue,
                     };
-                    let pname = if !seq_id.is_empty() && seq_id != "*" {
-                        seq_id.to_string()
+                    let (bare_name, qualified_name) = if !seq_id.is_empty() && seq_id != "*" {
+                        (
+                            Some(seq_id.to_string()),
+                            format!("{sample}#{hap}#{seq_id}"),
+                        )
                     } else {
-                        format!("{sample}#{hap}")
+                        (None, format!("{sample}#{hap}"))
+                    };
+                    let interval_name = if !start.is_empty()
+                        && start != "*"
+                        && !end.is_empty()
+                        && end != "*"
+                    {
+                        Some(format!("{qualified_name}:{start}-{end}"))
+                    } else {
+                        None
                     };
                     let mut parsed_steps = Vec::new();
+                    let mut syntax_valid = true;
                     let bytes = walk.as_bytes();
                     let mut i = 0usize;
                     while i < bytes.len() {
@@ -476,21 +550,30 @@ impl GfaGraph {
                             b'>' => Orient::Plus,
                             b'<' => Orient::Minus,
                             _ => {
-                                i += 1;
-                                continue;
+                                syntax_valid = false;
+                                break;
                             }
                         };
                         i += 1;
-                        let start = i;
+                        let seg_start = i;
                         while i < bytes.len() && bytes[i] != b'>' && bytes[i] != b'<' {
                             i += 1;
                         }
-                        if i > start {
-                            parsed_steps.push((walk[start..i].to_string(), orient));
+                        if i == seg_start {
+                            syntax_valid = false;
+                            break;
                         }
+                        parsed_steps.push((walk[seg_start..i].to_string(), orient));
                     }
-                    if !parsed_steps.is_empty() {
-                        raw_paths.push((pname, parsed_steps, Vec::new()));
+                    if syntax_valid && !parsed_steps.is_empty() {
+                        raw_paths.push(PendingPath {
+                            bare_name,
+                            qualified_name,
+                            interval_name,
+                            steps: parsed_steps,
+                            ovs: Vec::new(),
+                            syntax_valid: true,
+                        });
                     }
                 }
                 _ => {}
@@ -535,24 +618,36 @@ impl GfaGraph {
             }
         };
 
-        for (from_name, from_or, to_name, to_or, ov_from, ov_to, rc_opt) in raw_links {
-            let Some(&u_id) = seg_by_name.get(&from_name) else {
+        let mut resolved_raw_links: Vec<RawLink> = Vec::with_capacity(raw_links.len());
+        let mut raw_links_by_from: Vec<Vec<usize>> = vec![Vec::new(); segments.len()];
+
+        for pl in raw_links {
+            let Some(&u_id) = seg_by_name.get(&pl.from_name) else {
                 continue;
             };
-            let Some(&v_id) = seg_by_name.get(&to_name) else {
+            let Some(&v_id) = seg_by_name.get(&pl.to_name) else {
                 continue;
             };
-            let u = OrientedSeg::new(u_id, from_or);
-            let v = OrientedSeg::new(v_id, to_or);
-            add_directed(&mut out_adj, &mut in_adj, u, v, ov_from, ov_to, rc_opt);
+            let u = OrientedSeg::new(u_id, pl.from_or);
+            let v = OrientedSeg::new(v_id, pl.to_or);
+            let link_idx = resolved_raw_links.len();
+            resolved_raw_links.push(RawLink {
+                from: u,
+                to: v,
+                cigar: pl.cigar,
+                gfa_rc: pl.rc_opt,
+                raw_tags: pl.raw_tags,
+            });
+            raw_links_by_from[u_id].push(link_idx);
+            add_directed(&mut out_adj, &mut in_adj, u, v, pl.ov_from, pl.ov_to, pl.rc_opt);
             add_directed(
                 &mut out_adj,
                 &mut in_adj,
                 v.rev(),
                 u.rev(),
-                ov_to,
-                ov_from,
-                rc_opt,
+                pl.ov_to,
+                pl.ov_from,
+                pl.rc_opt,
             );
         }
 
@@ -564,17 +659,27 @@ impl GfaGraph {
             list.dedup();
         }
 
-        let mut paths: Vec<GfaPath> = Vec::with_capacity(raw_paths.len());
-        let mut path_by_name: HashMap<String, usize> = HashMap::with_capacity(raw_paths.len());
-        let mut seg_to_paths: Vec<Vec<usize>> = vec![Vec::new(); segments.len()];
+        struct ValidPath {
+            bare_name: Option<String>,
+            qualified_name: String,
+            interval_name: Option<String>,
+            steps: Vec<PathStep>,
+            total_len: usize,
+        }
 
-        for (pname, raw_steps, raw_ovs) in raw_paths {
-            let mut steps = Vec::with_capacity(raw_steps.len());
+        let mut valid_paths: Vec<ValidPath> = Vec::with_capacity(raw_paths.len());
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+
+        for pp in raw_paths {
+            if !pp.syntax_valid {
+                continue;
+            }
+            let mut steps = Vec::with_capacity(pp.steps.len());
             let mut offset = 0usize;
             let mut prev_seg: Option<OrientedSeg> = None;
             let mut all_valid = true;
 
-            for (idx, (sname, orient)) in raw_steps.iter().enumerate() {
+            for (idx, (sname, orient)) in pp.steps.iter().enumerate() {
                 let Some(&sid) = seg_by_name.get(sname) else {
                     all_valid = false;
                     break;
@@ -583,8 +688,8 @@ impl GfaGraph {
                 let slen = segments[sid].len;
                 let left_ov = if idx == 0 {
                     0
-                } else if idx - 1 < raw_ovs.len() {
-                    raw_ovs[idx - 1]
+                } else if idx - 1 < pp.ovs.len() {
+                    pp.ovs[idx - 1]
                 } else if let Some(prev) = prev_seg {
                     out_adj[prev.node_idx()]
                         .iter()
@@ -609,20 +714,80 @@ impl GfaGraph {
             }
 
             if all_valid && !steps.is_empty() {
-                let pid = paths.len();
-                for st in &steps {
-                    let entry = &mut seg_to_paths[st.seg.id];
-                    if entry.last().copied() != Some(pid) && !entry.contains(&pid) {
-                        entry.push(pid);
+                let mut seen_keys: Vec<&str> = Vec::with_capacity(3);
+                if let Some(ref b) = pp.bare_name {
+                    seen_keys.push(b.as_str());
+                }
+                if !seen_keys.contains(&pp.qualified_name.as_str()) {
+                    seen_keys.push(pp.qualified_name.as_str());
+                }
+                if let Some(ref iv) = pp.interval_name {
+                    if !seen_keys.contains(&iv.as_str()) {
+                        seen_keys.push(iv.as_str());
                     }
                 }
-                path_by_name.insert(pname.clone(), pid);
-                paths.push(GfaPath {
-                    name: pname,
+                for k in seen_keys {
+                    *key_counts.entry(k.to_string()).or_insert(0) += 1;
+                }
+                valid_paths.push(ValidPath {
+                    bare_name: pp.bare_name,
+                    qualified_name: pp.qualified_name,
+                    interval_name: pp.interval_name,
                     steps,
                     total_len: offset,
                 });
             }
+        }
+
+        let mut paths: Vec<GfaPath> = Vec::with_capacity(valid_paths.len());
+        let mut path_by_name: HashMap<String, usize> = HashMap::with_capacity(valid_paths.len());
+        let mut ambiguous_path_names: HashSet<String> = HashSet::new();
+        for (k, &cnt) in &key_counts {
+            if cnt > 1 {
+                ambiguous_path_names.insert(k.clone());
+            }
+        }
+        let mut seg_to_paths: Vec<Vec<usize>> = vec![Vec::new(); segments.len()];
+
+        for vp in valid_paths {
+            let pid = paths.len();
+            for st in &vp.steps {
+                let entry = &mut seg_to_paths[st.seg.id];
+                if entry.last().copied() != Some(pid) && !entry.contains(&pid) {
+                    entry.push(pid);
+                }
+            }
+            if let Some(ref b) = vp.bare_name {
+                if key_counts.get(b).copied() == Some(1) {
+                    path_by_name.insert(b.clone(), pid);
+                }
+            }
+            if key_counts.get(&vp.qualified_name).copied() == Some(1) {
+                path_by_name.insert(vp.qualified_name.clone(), pid);
+            }
+            if let Some(ref iv) = vp.interval_name {
+                if key_counts.get(iv).copied() == Some(1) {
+                    path_by_name.insert(iv.clone(), pid);
+                }
+            }
+            let display_name = if let Some(ref b) = vp.bare_name {
+                if key_counts.get(b).copied() == Some(1) {
+                    b.clone()
+                } else if key_counts.get(&vp.qualified_name).copied() == Some(1) {
+                    vp.qualified_name
+                } else {
+                    vp.interval_name.unwrap_or(vp.qualified_name)
+                }
+            } else if key_counts.get(&vp.qualified_name).copied() == Some(1) {
+                vp.qualified_name
+            } else {
+                vp.interval_name.unwrap_or(vp.qualified_name)
+            };
+            paths.push(GfaPath {
+                name: display_name,
+                steps: vp.steps,
+                total_len: vp.total_len,
+            });
         }
 
         Ok(Self {
@@ -632,8 +797,11 @@ impl GfaGraph {
             in_adj,
             paths,
             path_by_name,
+            ambiguous_path_names,
             seg_to_paths,
             raw_link_lines,
+            raw_links: resolved_raw_links,
+            raw_links_by_from,
         })
     }
 
@@ -753,7 +921,12 @@ impl GfaGraph {
         out
     }
 
-    /// Resolves a segment or `P`/`W`-path name to its constituent segment IDs.
+    /// Returns `true` when `name` matches multiple distinct `P`/`W` records.
+    pub fn is_ambiguous_path_name(&self, name: &str) -> bool {
+        self.ambiguous_path_names.contains(name)
+    }
+
+    /// Resolves a segment or unambiguous `P`/`W`-path name to its constituent segment IDs.
     pub fn resolve_name_to_segments(&self, name: &str) -> Vec<usize> {
         if let Some(&sid) = self.seg_by_name.get(name) {
             return vec![sid];

@@ -653,3 +653,257 @@ fn test_bai_indexed_bam_and_reads_filtered_parity() {
     assert_eq!(st_bai.reads_accepted, st_ssam.reads_accepted);
     assert_eq!(st_bai.reads_accepted, st_usam.reads_accepted);
 }
+
+#[test]
+fn test_nonseekable_piped_sam_out_of_order_preserves_reads() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let draft_path = temp_path("pipe_draft.fa");
+    let sam_path = temp_path("pipe_input.sam");
+    let file_out = temp_path("pipe_file_out.fa");
+    let file_stats = temp_path("pipe_file_stats.json");
+    let pipe_out = temp_path("pipe_stdin_out.fa");
+    let pipe_stats = temp_path("pipe_stdin_stats.json");
+
+    fs::write(&draft_path, ">x\nAAAAA\n").unwrap();
+    let sam_text = concat!(
+        "@HD\tVN:1.6\tSO:coordinate\n",
+        "@SQ\tSN:x\tLN:5\n",
+        "r1\t0\tx\t2\t60\t4M\t*\t0\t0\tCCCC\tIIII\n",
+        "r2\t0\tx\t1\t60\t5M\t*\t0\t0\tACCCC\tIIIII\n",
+    );
+    fs::write(&sam_path, sam_text).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lr-polish-rs");
+
+    let status_file = Command::new(bin)
+        .args([
+            "--draft",
+            draft_path.to_str().unwrap(),
+            "--sam",
+            sam_path.to_str().unwrap(),
+            "--min-cov",
+            "2",
+            "-o",
+            file_out.to_str().unwrap(),
+            "--stats",
+            file_stats.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lr-polish-rs on regular SAM");
+    assert!(
+        status_file.status.success(),
+        "regular file run failed: {}",
+        String::from_utf8_lossy(&status_file.stderr)
+    );
+
+    let mut child = Command::new(bin)
+        .args([
+            "--draft",
+            draft_path.to_str().unwrap(),
+            "--sam",
+            "/dev/stdin",
+            "--min-cov",
+            "2",
+            "-o",
+            pipe_out.to_str().unwrap(),
+            "--stats",
+            pipe_stats.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lr-polish-rs with piped SAM");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sam_text.as_bytes())
+        .unwrap();
+    let out_pipe = child.wait_with_output().unwrap();
+    assert!(
+        out_pipe.status.success(),
+        "piped SAM run failed: {}",
+        String::from_utf8_lossy(&out_pipe.stderr)
+    );
+
+    let file_fa = fs::read_to_string(&file_out).unwrap();
+    let pipe_fa = fs::read_to_string(&pipe_out).unwrap();
+    let file_js = fs::read_to_string(&file_stats).unwrap();
+    let pipe_js = fs::read_to_string(&pipe_stats).unwrap();
+
+    assert_eq!(pipe_fa, file_fa);
+    assert!(
+        pipe_js.contains("\"reads_accepted\": 2"),
+        "expected 2 accepted reads from piped SAM, got: {pipe_js}"
+    );
+    assert!(file_js.contains("\"reads_accepted\": 2"));
+
+    let _ = fs::remove_file(&draft_path);
+    let _ = fs::remove_file(&sam_path);
+    let _ = fs::remove_file(&file_out);
+    let _ = fs::remove_file(&file_stats);
+    let _ = fs::remove_file(&pipe_out);
+    let _ = fs::remove_file(&pipe_stats);
+}
+
+#[test]
+fn test_indexed_bam_detects_interleaved_unplaced_and_mismatched_bai() {
+    let mut raw_interleaved = Vec::new();
+    raw_interleaved.extend_from_slice(b"BAM\x01");
+    let hdr = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:y\tLN:5\n@SQ\tSN:x\tLN:5\n";
+    raw_interleaved.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+    raw_interleaved.extend_from_slice(hdr.as_bytes());
+    raw_interleaved.extend_from_slice(&2u32.to_le_bytes());
+    for name in ["y", "x"] {
+        raw_interleaved.extend_from_slice(&((name.len() + 1) as u32).to_le_bytes());
+        raw_interleaved.extend_from_slice(name.as_bytes());
+        raw_interleaved.push(0);
+        raw_interleaved.extend_from_slice(&5u32.to_le_bytes());
+    }
+    let first_rec_off = raw_interleaved.len() as u64;
+    append_bam_record(&mut raw_interleaved, "r0", 1, 0, 60, 0, "5M", b"CCCCC", None);
+    append_bam_record(&mut raw_interleaved, "un", -1, -1, 0, 4, "*", b"AAAAA", None);
+    append_bam_record(&mut raw_interleaved, "r1", 1, 0, 60, 0, "5M", b"CCCCC", None);
+    let end_interleaved = raw_interleaved.len() as u64;
+    let interleaved_bam_bytes = compress_bgzf(&raw_interleaved).unwrap();
+
+    let mut raw_sorted = Vec::new();
+    raw_sorted.extend_from_slice(&raw_interleaved[..first_rec_off as usize]);
+    append_bam_record(&mut raw_sorted, "s0", 1, 0, 60, 0, "5M", b"CCCCC", None);
+    append_bam_record(&mut raw_sorted, "s1", 1, 0, 60, 0, "5M", b"CCCCC", None);
+    let sorted_bam_bytes = compress_bgzf(&raw_sorted).unwrap();
+
+    let indexed_bam = temp_path("interleaved_indexed.bam");
+    let indexed_bai = PathBuf::from(format!("{}.bai", indexed_bam.display()));
+    let short_bam = temp_path("sorted_short_bai.bam");
+    let short_bai = PathBuf::from(format!("{}.bai", short_bam.display()));
+
+    fs::write(&indexed_bam, &interleaved_bam_bytes).unwrap();
+    fs::write(
+        &indexed_bai,
+        build_bai_bytes(&[None, Some((first_rec_off, end_interleaved))]),
+    )
+    .unwrap();
+    fs::write(&short_bam, &sorted_bam_bytes).unwrap();
+    // Incompatible 1-reference BAI for a 2-reference BAM.
+    fs::write(&short_bai, build_bai_bytes(&[None])).unwrap();
+
+    let drafts = vec![Contig {
+        name: "x".to_string(),
+        desc: None,
+        seq: b"AAAAA".to_vec(),
+    }];
+    let cfg = PolishConfig {
+        mode: PolishMode::Pileup,
+        min_cov: 2,
+        threads: 1,
+        ..Default::default()
+    };
+
+    let (pol_idx, st_idx) = polish_assembly(&drafts, AlignInput::Bam(&indexed_bam), &cfg).unwrap();
+    let (pol_short, st_short) =
+        polish_assembly(&drafts, AlignInput::Bam(&short_bam), &cfg).unwrap();
+
+    let _ = fs::remove_file(&indexed_bam);
+    let _ = fs::remove_file(&indexed_bai);
+    let _ = fs::remove_file(&short_bam);
+    let _ = fs::remove_file(&short_bai);
+
+    assert_eq!(st_idx.reads_accepted, 2);
+    assert_eq!(pol_idx[0].seq, b"CCCCC");
+    assert_eq!(st_short.reads_accepted, 2);
+    assert_eq!(pol_short[0].seq, b"CCCCC");
+}
+
+#[test]
+fn test_cli_rejects_overlapping_output_and_stats_before_creating_files() {
+    use std::process::Command;
+
+    let draft_path = temp_path("overlap_draft.fa");
+    let sam_path = temp_path("overlap_input.sam");
+    let collision_path = temp_path("overlap_collision.fa");
+    let _ = fs::remove_file(&collision_path);
+
+    fs::write(&draft_path, ">x\nAAAAA\n").unwrap();
+    fs::write(
+        &sam_path,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:x\tLN:5\nr1\t0\tx\t1\t60\t5M\t*\t0\t0\tCCCCC\tIIIII\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_lr-polish-rs");
+    let parent = collision_path.parent().unwrap();
+    let fname = collision_path.file_name().unwrap().to_str().unwrap();
+    let alias = parent.join(".").join(fname);
+
+    let out = Command::new(bin)
+        .args([
+            "--draft",
+            draft_path.to_str().unwrap(),
+            "--sam",
+            sam_path.to_str().unwrap(),
+            "-o",
+            collision_path.to_str().unwrap(),
+            "--stats",
+            alias.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lr-polish-rs with overlapping outputs");
+
+    assert!(!out.status.success(), "overlapping outputs must fail");
+    assert!(
+        !collision_path.exists(),
+        "overlapping outputs must be rejected before creating files"
+    );
+
+    let _ = fs::remove_file(&draft_path);
+    let _ = fs::remove_file(&sam_path);
+    let _ = fs::remove_file(&collision_path);
+}
+
+#[test]
+fn test_bgzf_readers_reject_corrupted_crc32_single_and_multi_thread() {
+    let bam_bytes = lr_polish_rs::bam::encode_bam_bytes(
+        &[("x", 5)],
+        true,
+        &[("r1", 0, 0, 60, 0, "5M", b"CCCCC", None)],
+    )
+    .unwrap();
+
+    // Flip one bit in the first BGZF block's CRC32 trailer (8 bytes before end of block 0).
+    let bsize = u16::from_le_bytes([bam_bytes[16], bam_bytes[17]]) as usize;
+    let block0_len = bsize + 1;
+    let mut bad_crc_bam = bam_bytes.clone();
+    bad_crc_bam[block0_len - 8] ^= 0x01;
+
+    let bad_path = temp_path("bad_crc.bam");
+    fs::write(&bad_path, &bad_crc_bam).unwrap();
+
+    let drafts = vec![Contig {
+        name: "x".to_string(),
+        desc: None,
+        seq: b"AAAAA".to_vec(),
+    }];
+
+    for threads in [1usize, 2usize] {
+        let cfg = PolishConfig {
+            threads,
+            ..Default::default()
+        };
+        let res = polish_assembly(&drafts, AlignInput::Bam(&bad_path), &cfg);
+        assert!(
+            res.is_err(),
+            "BGZF reader with threads={threads} must reject corrupted CRC32"
+        );
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("CRC32"),
+            "expected CRC32 mismatch error, got: {msg}"
+        );
+    }
+
+    let _ = fs::remove_file(&bad_path);
+}
