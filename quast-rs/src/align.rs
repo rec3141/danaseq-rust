@@ -13,6 +13,7 @@ pub struct AlignParams {
     pub min_identity: f64,
     pub extensive_mis_size: usize,
     pub local_mis_size: usize,
+    pub circular: bool,
     pub threads: usize,
 }
 

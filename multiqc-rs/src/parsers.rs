@@ -121,8 +121,52 @@ pub fn scan_paths(
     }
 
     report.mge = mge_by_sample.into_values().collect();
+    deduplicate_fastqc_entries(&mut report.fastqc);
     report.sort_deterministic();
     report
+}
+
+/// Deduplicates sibling `fastqc_data.txt` and `fastqc_summary.json` emitted for the same sample
+/// inside one `<stem>_fastqc/` directory, preferring the richer JSON summary.
+fn deduplicate_fastqc_entries(entries: &mut Vec<FastqcEntry>) {
+    if entries.len() <= 1 {
+        return;
+    }
+    let mut by_key: BTreeMap<(String, String), FastqcEntry> = BTreeMap::new();
+    for entry in entries.drain(..) {
+        let parent_key = Path::new(&entry.source_file)
+            .parent()
+            .map(|p| {
+                std::fs::canonicalize(p)
+                    .unwrap_or_else(|_| p.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        let key = (parent_key, entry.sample.clone());
+        match by_key.get_mut(&key) {
+            None => {
+                by_key.insert(key, entry);
+            }
+            Some(existing) => {
+                let existing_is_json = existing.source_file.to_ascii_lowercase().ends_with(".json")
+                    || existing.q30_pct.is_some();
+                let new_is_json = entry.source_file.to_ascii_lowercase().ends_with(".json")
+                    || entry.q30_pct.is_some();
+                if new_is_json && !existing_is_json {
+                    let fallback_pbq = existing.per_base_mean_q.clone();
+                    let mut merged = entry;
+                    if merged.per_base_mean_q.is_empty() {
+                        merged.per_base_mean_q = fallback_pbq;
+                    }
+                    *existing = merged;
+                } else if existing.per_base_mean_q.is_empty() && !entry.per_base_mean_q.is_empty() {
+                    existing.per_base_mean_q = entry.per_base_mean_q;
+                }
+            }
+        }
+    }
+    *entries = by_key.into_values().collect();
 }
 
 /// Derives a readable sample label from a file path when the file does not embed one.
@@ -388,13 +432,21 @@ fn looks_like_kegg_module_col(col: &str) -> bool {
 fn looks_like_kraken_report(lines: &[String]) -> bool {
     let mut valid_rows = 0usize;
     let mut has_root_or_domain_or_unclass = false;
+    let mut expected_cols: Option<usize> = None;
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 6 {
+        if cols.len() != 6 && cols.len() != 8 {
             return false;
+        }
+        if let Some(exp) = expected_cols {
+            if cols.len() != exp {
+                return false;
+            }
+        } else {
+            expected_cols = Some(cols.len());
         }
         let pct_ok = cols[0]
             .trim()
@@ -403,10 +455,17 @@ fn looks_like_kraken_report(lines: &[String]) -> bool {
             .unwrap_or(false);
         let clade_ok = cols[1].trim().parse::<u64>().is_ok();
         let direct_ok = cols[2].trim().parse::<u64>().is_ok();
-        let rank = cols[3].trim();
+        let (rank_idx, taxid_idx, extra_ok) = if cols.len() == 8 {
+            let m_tot = cols[3].trim().parse::<u64>().is_ok();
+            let m_dist = cols[4].trim().parse::<u64>().is_ok();
+            (5usize, 6usize, m_tot && m_dist)
+        } else {
+            (3usize, 4usize, true)
+        };
+        let rank = cols[rank_idx].trim();
         let rank_ok = is_valid_kraken_rank(rank);
-        let taxid_ok = cols[4].trim().parse::<u64>().is_ok();
-        if !(pct_ok && clade_ok && direct_ok && rank_ok && taxid_ok) {
+        let taxid_ok = cols[taxid_idx].trim().parse::<u64>().is_ok();
+        if !(pct_ok && clade_ok && direct_ok && extra_ok && rank_ok && taxid_ok) {
             return false;
         }
         if matches!(rank, "U" | "R" | "D" | "K" | "P") {
@@ -524,6 +583,45 @@ fn parse_fastqc_json(val: &JsonValue, path: &Path) -> Result<FastqcEntry, String
     })
 }
 
+fn parse_fastqc_range(token: &str) -> Option<(u64, u64)> {
+    let t = token.trim();
+    if let Some((a, b)) = t.split_once('-') {
+        let lo = a.trim().parse::<u64>().ok()?;
+        let hi = b.trim().parse::<u64>().ok()?;
+        Some((lo, hi.max(lo)))
+    } else {
+        let v = t.parse::<u64>().ok()?;
+        Some((v, v))
+    }
+}
+
+/// Average base overlap of `[1..=L]` with `[b_lo..=b_hi]` for `L` uniformly distributed in `[l_lo..=l_hi]`.
+fn expected_bin_base_overlap(b_lo: u64, b_hi: u64, l_lo: u64, l_hi: u64) -> f64 {
+    if l_hi < b_lo {
+        return 0.0;
+    }
+    let width = (b_hi - b_lo + 1) as f64;
+    if l_lo >= b_hi {
+        return width;
+    }
+    let span = (l_hi - l_lo + 1) as f64;
+    let mut sum = 0.0f64;
+    let ramp_lo = l_lo.max(b_lo);
+    let ramp_hi = l_hi.min(b_hi);
+    if ramp_lo <= ramp_hi {
+        let n_ramp = (ramp_hi - ramp_lo + 1) as f64;
+        let first = (ramp_lo - b_lo + 1) as f64;
+        let last = (ramp_hi - b_lo + 1) as f64;
+        sum += 0.5 * n_ramp * (first + last);
+    }
+    if l_hi > b_hi {
+        let full_lo = l_lo.max(b_hi + 1);
+        let n_full = (l_hi - full_lo + 1) as f64;
+        sum += n_full * width;
+    }
+    sum / span
+}
+
 fn parse_fastqc_data(path: &Path) -> Result<FastqcEntry, String> {
     let reader = open_text_reader(path)
         .map_err(|e| format!("{}: open failed: {e}", path.display()))?;
@@ -536,6 +634,8 @@ fn parse_fastqc_data(path: &Path) -> Result<FastqcEntry, String> {
     let mut poor_quality = 0u64;
     let mut module_statuses = BTreeMap::new();
     let mut per_base_mean_q = Vec::new();
+    let mut per_base_bins: Vec<(u64, u64, f64)> = Vec::new();
+    let mut length_bins: Vec<(u64, u64, f64)> = Vec::new();
     let mut current_module = String::new();
 
     for line_res in reader.lines() {
@@ -576,16 +676,56 @@ fn parse_fastqc_data(path: &Path) -> Result<FastqcEntry, String> {
             }
         } else if current_module == "Per base sequence quality" {
             let mut cols = line.split('\t');
-            let _base = cols.next();
+            let base_tok = cols.next().unwrap_or("");
             if let Some(mean_s) = cols.next() {
                 if let Ok(q) = mean_s.trim().parse::<f64>() {
                     per_base_mean_q.push(q);
+                    if let Some((lo, hi)) = parse_fastqc_range(base_tok) {
+                        per_base_bins.push((lo, hi, q));
+                    }
+                }
+            }
+        } else if current_module == "Sequence Length Distribution" {
+            let mut cols = line.split('\t');
+            let len_tok = cols.next().unwrap_or("");
+            if let Some(cnt_s) = cols.next() {
+                if let (Some((lo, hi)), Ok(cnt)) =
+                    (parse_fastqc_range(len_tok), cnt_s.trim().parse::<f64>())
+                {
+                    if cnt > 0.0 {
+                        length_bins.push((lo, hi, cnt));
+                    }
                 }
             }
         }
     }
 
-    let mean_q = if !per_base_mean_q.is_empty() {
+    let mean_q = if !per_base_bins.is_empty() && !length_bins.is_empty() {
+        let mut w_sum = 0.0f64;
+        let mut q_sum = 0.0f64;
+        for &(b_lo, b_hi, q) in &per_base_bins {
+            let mut bases_in_bin = 0.0f64;
+            for &(l_lo, l_hi, cnt) in &length_bins {
+                bases_in_bin += cnt * expected_bin_base_overlap(b_lo, b_hi, l_lo, l_hi);
+            }
+            w_sum += bases_in_bin;
+            q_sum += bases_in_bin * q;
+        }
+        if w_sum > 0.0 {
+            Some(q_sum / w_sum)
+        } else {
+            Some(per_base_mean_q.iter().sum::<f64>() / per_base_mean_q.len() as f64)
+        }
+    } else if !per_base_bins.is_empty() {
+        let mut w_sum = 0.0f64;
+        let mut q_sum = 0.0f64;
+        for &(b_lo, b_hi, q) in &per_base_bins {
+            let w = (b_hi - b_lo + 1) as f64;
+            w_sum += w;
+            q_sum += w * q;
+        }
+        Some(q_sum / w_sum)
+    } else if !per_base_mean_q.is_empty() {
         Some(per_base_mean_q.iter().sum::<f64>() / per_base_mean_q.len() as f64)
     } else {
         None
@@ -1020,29 +1160,42 @@ fn parse_assembly_stats(path: &Path) -> Result<Vec<AssemblyStatsEntry>, String> 
             .unwrap_or(&base_fn)
             .to_string();
 
-        // BBTools statswrapper reports L50 in bp (classic N50) and N50 as contig count in some versions;
-        // detect which column holds bp vs count by comparing against scaf_max.
+        // BBTools statswrapper format=3 (and dedupe-rs) puts contig count (L50) in `*_N50`
+        // and length in bp (N50) in `*_L50`. Use classic orientation only when `*_N50` exceeds
+        // scaffold/contig count and `*_L50` fits within the count.
+        let n_scaffolds = get_u64("n_scaffolds");
+        let n_contigs = get_u64("n_contigs");
         let raw_n50 = get_u64("scaf_N50");
         let raw_l50 = get_u64("scaf_L50");
         let scaf_max = get_u64("scaf_max");
-        let (scaf_n50, scaf_l50) = if scaf_max > 0 && raw_n50 > scaf_max && raw_l50 <= scaf_max {
-            (raw_l50, raw_n50)
+        let (scaf_n50, scaf_l50) =
+            if n_scaffolds > 0 && raw_n50 > n_scaffolds && raw_l50 <= n_scaffolds {
+                (raw_n50, raw_l50)
+            } else {
+                (raw_l50, raw_n50)
+            };
+        let raw_ctg_n50 = get_u64("ctg_N50");
+        let raw_ctg_l50 = get_u64("ctg_L50");
+        let ctg_n50 = if n_contigs > 0 && raw_ctg_n50 > n_contigs && raw_ctg_l50 <= n_contigs {
+            raw_ctg_n50
+        } else if idx("ctg_L50").is_some() {
+            raw_ctg_l50
         } else {
-            (raw_n50, raw_l50)
+            raw_ctg_n50
         };
 
         out.push(AssemblyStatsEntry {
             sample,
             source_file: path.display().to_string(),
             filename: base_fn,
-            n_scaffolds: get_u64("n_scaffolds"),
-            n_contigs: get_u64("n_contigs"),
+            n_scaffolds,
+            n_contigs,
             scaf_bp: get_u64("scaf_bp"),
             contig_bp: get_u64("contig_bp"),
             gap_pct: get_f64("gap_pct"),
             scaf_n50,
             scaf_l50,
-            ctg_n50: get_u64("ctg_N50"),
+            ctg_n50,
             scaf_max,
             n_gt50k: get_u64("scaf_n_gt50K"),
             gc_avg: get_f64("gc_avg"),
@@ -1444,15 +1597,20 @@ fn parse_kraken_report(path: &Path) -> Result<KrakenReport, String> {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 6 {
+        if cols.len() != 6 && cols.len() != 8 {
             continue;
         }
+        let (rank_idx, taxid_idx, name_idx) = if cols.len() == 8 {
+            (5usize, 6usize, 7usize)
+        } else {
+            (3usize, 4usize, 5usize)
+        };
         let pct: f64 = cols[0].trim().parse().unwrap_or(0.0);
         let clade_reads: u64 = cols[1].trim().parse().unwrap_or(0);
         let direct_reads: u64 = cols[2].trim().parse().unwrap_or(0);
-        let rank_code = cols[3].trim().to_string();
-        let taxid: u64 = cols[4].trim().parse().unwrap_or(0);
-        let raw_name = cols[5];
+        let rank_code = cols[rank_idx].trim().to_string();
+        let taxid: u64 = cols[taxid_idx].trim().parse().unwrap_or(0);
+        let raw_name = cols[name_idx];
         let indent_spaces = raw_name.bytes().take_while(|&b| b == b' ').count();
         let indent = indent_spaces / 2;
         let name = raw_name.trim().to_string();

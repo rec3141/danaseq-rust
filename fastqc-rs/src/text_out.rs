@@ -5,16 +5,32 @@ use std::fmt::Write as FmtWrite;
 use crate::adapters::ADAPTERS;
 use crate::stats::{FastqcReport, ModuleStatus};
 
-/// Format human-readable base count matching FastQC 0.12 (`bp`, `kbp`, `Mbp`, `Gbp`).
+/// Format human-readable base count matching FastQC 0.12 (`BasicStats.formatLength`).
 pub fn format_total_bases(bases: u64) -> String {
-    if bases >= 1_000_000_000 {
-        format!("{:.1} Gbp", (bases as f64) / 1e9)
+    let (divisor, suffix) = if bases >= 1_000_000_000 {
+        (1_000_000_000u64, "Gbp")
     } else if bases >= 1_000_000 {
-        format!("{:.1} Mbp", (bases as f64) / 1e6)
+        (1_000_000u64, "Mbp")
     } else if bases >= 1_000 {
-        format!("{:.1} kbp", (bases as f64) / 1e3)
+        (1_000u64, "kbp")
     } else {
-        format!("{bases} bp")
+        return format!("{bases} bp");
+    };
+    let tenths = bases / (divisor / 10);
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole} {suffix}")
+    } else {
+        format!("{whole}.{frac} {suffix}")
+    }
+}
+
+fn format_fastqc_count(val: f64) -> String {
+    if (val - val.round()).abs() < 1e-12 {
+        format!("{:.1}", val.round())
+    } else {
+        format!("{val}")
     }
 }
 
@@ -128,7 +144,7 @@ pub fn format_fastqc_data(r: &FastqcReport) -> String {
     );
     s.push_str("#GC Content\tCount\n");
     for (gc, &cnt) in r.per_seq_gc.observed.iter().enumerate() {
-        let _ = writeln!(s, "{gc}\t{cnt}.0");
+        let _ = writeln!(s, "{gc}\t{}", format_fastqc_count(cnt));
     }
     s.push_str(">>END_MODULE\n");
 
@@ -147,7 +163,7 @@ pub fn format_fastqc_data(r: &FastqcReport) -> String {
         r.length_dist.status.as_str()
     );
     s.push_str("#Length\tCount\n");
-    for &(len, cnt) in &r.length_dist.rows {
+    for (len, cnt) in &r.length_dist.rows {
         let _ = writeln!(s, "{len}\t{cnt}.0");
     }
     s.push_str(">>END_MODULE\n");
@@ -163,13 +179,9 @@ pub fn format_fastqc_data(r: &FastqcReport) -> String {
         "#Total Deduplicated Percentage\t{:.6}",
         r.duplication.total_deduplicated_pct
     );
-    s.push_str("#Duplication Level\tPercentage of deduplicated\tPercentage of total\n");
+    s.push_str("#Duplication Level\tPercentage of total\n");
     for row in &r.duplication.bins {
-        let _ = writeln!(
-            s,
-            "{}\t{:.6}\t{:.6}",
-            row.label, row.pct_dedup, row.pct_total
-        );
+        let _ = writeln!(s, "{}\t{:.6}", row.label, row.pct_total);
     }
     s.push_str(">>END_MODULE\n");
 

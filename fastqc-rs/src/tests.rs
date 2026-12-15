@@ -7,11 +7,16 @@ use crate::adapters::{identify_contaminant, match_adapter_12mer, ADAPTERS};
 use crate::fastq::{FastqReader, FastqRef};
 use crate::html::render_html_report;
 use crate::stats::{
-    build_gc_distribution, compute_hist_quartiles, fastqc_corrected_count, parse_illumina_tile,
-    ModuleStatus, QcAccumulator, PHRED_BINS,
+    build_gc_distribution, compute_gc_claimed, compute_hist_quartiles, fastqc_corrected_count,
+    make_base_groups, parse_illumina_tile, GroupingMode, ModuleStatus, QcAccumulator, PHRED_BINS,
 };
-use crate::text_out::{format_fastqc_data, format_summary_json, format_summary_txt};
-use crate::{analyze_interleaved_file, analyze_single_file, derive_stem, write_report_outputs};
+use crate::text_out::{
+    format_fastqc_data, format_summary_json, format_summary_txt, format_total_bases,
+};
+use crate::{
+    analyze_interleaved_file, analyze_single_file, analyze_single_file_with_grouping, derive_stem,
+    write_report_outputs,
+};
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -26,7 +31,7 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn test_per_base_quartile_math() {
-    // Even count: [10, 20, 30, 40] -> mean=25, median=25, q10=10, q25=10, q75=30, q90=40.
+    // FastQC floor percentile ranks: [10, 20, 30, 40] -> mean=25, median=20 (rank 2), q10=10, q25=10, q75=30, q90=30.
     let mut hist = [0u64; PHRED_BINS];
     hist[10] = 1;
     hist[20] = 1;
@@ -35,11 +40,11 @@ fn test_per_base_quartile_math() {
     let q = compute_hist_quartiles(&hist);
     assert_eq!(q.count, 4);
     assert!((q.mean - 25.0).abs() < 1e-9);
-    assert!((q.median - 25.0).abs() < 1e-9);
+    assert_eq!(q.median, 20.0);
     assert_eq!(q.p10, 10.0);
     assert_eq!(q.lower_quartile, 10.0);
     assert_eq!(q.upper_quartile, 30.0);
-    assert_eq!(q.p90, 40.0);
+    assert_eq!(q.p90, 30.0);
 
     // Odd skewed distribution: 100 reads -> 10@Q5, 15@Q20, 50@Q35, 25@Q40.
     let mut h2 = [0u64; PHRED_BINS];
@@ -60,15 +65,22 @@ fn test_per_base_quartile_math() {
     assert!(q2.lower_quartile <= q2.median);
     assert!(q2.median <= q2.upper_quartile);
     assert!(q2.upper_quartile <= q2.p90);
+
+    // Floor rank check on 2999 reads: 25% rank = floor(2999 * 25 / 100) = 749 -> Q18.
+    let mut h3 = [0u64; PHRED_BINS];
+    h3[18] = 749;
+    h3[19] = 2250;
+    let q3 = compute_hist_quartiles(&h3);
+    assert_eq!(q3.lower_quartile, 18.0);
 }
 
 #[test]
 fn test_gc_theoretical_curve_pass_and_fail() {
     // Unimodal Gaussian centered at 50% GC with SD=6 -> PASS.
-    let mut normal_hist = [0u64; 101];
+    let mut normal_hist = [0.0f64; 101];
     for gc in 0..=100 {
         let z = (gc as f64 - 50.0) / 6.0;
-        normal_hist[gc] = (10_000.0 * (-0.5 * z * z).exp()).round() as u64;
+        normal_hist[gc] = (10_000.0 * (-0.5 * z * z).exp()).round();
     }
     let gc_pass = build_gc_distribution(&normal_hist);
     assert_eq!(gc_pass.mode, 50);
@@ -77,9 +89,9 @@ fn test_gc_theoretical_curve_pass_and_fail() {
     assert_eq!(gc_pass.status, ModuleStatus::Pass);
 
     // Strongly bimodal GC (50% reads at 25% GC, 50% reads at 75% GC) -> FAIL (>30% deviation).
-    let mut bimodal_hist = [0u64; 101];
-    bimodal_hist[25] = 5000;
-    bimodal_hist[75] = 5000;
+    let mut bimodal_hist = [0.0f64; 101];
+    bimodal_hist[25] = 5000.0;
+    bimodal_hist[75] = 5000.0;
     let gc_fail = build_gc_distribution(&bimodal_hist);
     assert!(gc_fail.deviation_pct > 30.0);
     assert_eq!(gc_fail.status, ModuleStatus::Fail);
@@ -513,4 +525,164 @@ fn test_phred64_auto_detection() {
     assert_eq!(rep.basic_stats.encoding, "Illumina 1.5");
     assert!((rep.basic_stats.mean_q - 40.0).abs() < 1e-6);
     assert_eq!(rep.per_base_quality.status, ModuleStatus::Pass);
+}
+
+#[test]
+fn test_gc_model_random_short_reads_pass_and_exact_claim_counts() {
+    // Verify binary-search claim counts match brute-force sweep on L=2000.
+    let claimed_fast = compute_gc_claimed(2000);
+    let mut claimed_ref = [0u32; 101];
+    for c in 0..=2000usize {
+        let lo = (((c as f64 - 0.5).max(0.0) * 100.0) / 2000.0).round() as usize;
+        let hi = (((c as f64 + 0.5).min(2000.0) * 100.0) / 2000.0).round() as usize;
+        for p in lo..=hi {
+            claimed_ref[p] += 1;
+        }
+    }
+    assert_eq!(claimed_fast, claimed_ref);
+
+    // 5000 uniform random ACGT reads of length 75 bp and 36 bp must both PASS GC content.
+    for read_len in [75usize, 36usize] {
+        let mut acc = QcAccumulator::new(format!("rand_{read_len}.fq"));
+        let qual = vec![b'I'; read_len];
+        let mut state: u64 = 0x1234_5678_9abc_def0 ^ (read_len as u64);
+        for _ in 0..5000 {
+            let mut seq = Vec::with_capacity(read_len);
+            for _ in 0..read_len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seq.push(b"ACGT"[((state >> 32) & 3) as usize]);
+            }
+            acc.process_record(FastqRef {
+                header: b"@r",
+                seq: &seq,
+                qual: &qual,
+            });
+        }
+        let rep = acc.finalize();
+        assert_eq!(
+            rep.per_seq_gc.status,
+            ModuleStatus::Pass,
+            "len={read_len} gave {:?} with deviation={:.2}%",
+            rep.per_seq_gc.status,
+            rep.per_seq_gc.deviation_pct
+        );
+        assert!(
+            rep.per_seq_gc.deviation_pct < 15.0,
+            "len={read_len} deviation={:.2}%",
+            rep.per_seq_gc.deviation_pct
+        );
+    }
+}
+
+#[test]
+fn test_per_seq_quality_truncation_and_inclusive_thresholds() {
+    // All Q27 -> WARN (mode <= 27).
+    let mut acc_q27 = QcAccumulator::new("q27.fq");
+    let seq = [b'A'; 50];
+    let q27 = [33 + 27; 50];
+    for _ in 0..100 {
+        acc_q27.process_record(FastqRef { header: b"@r", seq: &seq, qual: &q27 });
+    }
+    let rep_q27 = acc_q27.finalize();
+    assert_eq!(rep_q27.per_seq_quality.mode, 27);
+    assert_eq!(rep_q27.per_seq_quality.status, ModuleStatus::Warn);
+
+    // All Q20 -> FAIL (mode <= 20).
+    let mut acc_q20 = QcAccumulator::new("q20.fq");
+    let q20 = [33 + 20; 50];
+    for _ in 0..100 {
+        acc_q20.process_record(FastqRef { header: b"@r", seq: &seq, qual: &q20 });
+    }
+    let rep_q20 = acc_q20.finalize();
+    assert_eq!(rep_q20.per_seq_quality.mode, 20);
+    assert_eq!(rep_q20.per_seq_quality.status, ModuleStatus::Fail);
+
+    // Fractional mean 27.8 truncates to bin 27 (not rounded to 28) -> WARN.
+    let mut acc_trunc = QcAccumulator::new("trunc.fq");
+    let mut q_mix = [33 + 28; 50];
+    for b in &mut q_mix[..10] {
+        *b = 33 + 27; // mean = (10*27 + 40*28) / 50 = 27.8 -> floor 27
+    }
+    for _ in 0..50 {
+        acc_trunc.process_record(FastqRef { header: b"@r", seq: &seq, qual: &q_mix });
+    }
+    let rep_trunc = acc_trunc.finalize();
+    assert_eq!(rep_trunc.per_seq_quality.mode, 27);
+    assert_eq!(rep_trunc.per_seq_quality.status, ModuleStatus::Warn);
+}
+
+#[test]
+fn test_base_grouping_long_reads_and_nogroup() {
+    // FastQC linear base groups for 300 kb read must have < 75 groups.
+    let g300k = make_base_groups(300_000, GroupingMode::Linear);
+    assert!(g300k.len() < 75, "expected <75 groups, got {}", g300k.len());
+    assert_eq!(g300k[0].label(), "1");
+    assert_eq!(g300k[8].label(), "9");
+    assert_eq!(g300k[9].label(), "10-4999");
+    assert_eq!(g300k.last().unwrap().upper, 300_000);
+
+    // Run on a synthetic long-read FASTQ (one 120 kb read + 20 reads of 2 kb).
+    let dir = make_temp_dir("long_read_grouping");
+    let fq = dir.join("long.fq");
+    let mut payload = String::new();
+    let long_seq = "ACGT".repeat(30_000); // 120,000 bp
+    let long_qual = "I".repeat(120_000);
+    payload.push_str("@long0\n");
+    payload.push_str(&long_seq);
+    payload.push_str("\n+\n");
+    payload.push_str(&long_qual);
+    payload.push('\n');
+    let short_seq = "ACGT".repeat(500); // 2,000 bp
+    let short_qual = "I".repeat(2_000);
+    for i in 0..20 {
+        payload.push_str(&format!("@short{i}\n{short_seq}\n+\n{short_qual}\n"));
+    }
+    fs::write(&fq, payload).unwrap();
+
+    let rep_grouped = analyze_single_file_with_grouping(&fq, None, GroupingMode::Linear).unwrap();
+    assert!(rep_grouped.per_base_quality.rows.len() < 75);
+    assert!(rep_grouped.per_base_content.rows.len() < 75);
+    assert!(rep_grouped.per_base_n.rows.len() < 75);
+    assert!(rep_grouped.adapter_content.rows.len() < 75);
+    assert!(rep_grouped.length_dist.rows.len() <= 55);
+    let data_txt = format_fastqc_data(&rep_grouped);
+    let html_str = render_html_report(&rep_grouped);
+    assert!(data_txt.len() < 64 * 1024, "grouped fastqc_data.txt too large: {}", data_txt.len());
+    assert!(html_str.len() < 128 * 1024, "grouped HTML too large: {}", html_str.len());
+
+    // Ungrouped mode on 100 bp reads emits 100 per-base rows, whereas grouped mode emits <= 74.
+    let fq100 = dir.join("len100.fq");
+    let seq100 = "ACGT".repeat(25);
+    let qual100 = "I".repeat(100);
+    fs::write(&fq100, format!("@r1\n{seq100}\n+\n{qual100}\n")).unwrap();
+    let rep_g = analyze_single_file_with_grouping(&fq100, None, GroupingMode::Linear).unwrap();
+    let rep_u = analyze_single_file_with_grouping(&fq100, None, GroupingMode::Ungrouped).unwrap();
+    assert_eq!(rep_u.per_base_quality.rows.len(), 100);
+    assert!(rep_g.per_base_quality.rows.len() < 75);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fastqc_012_formatting_spec_parity() {
+    // Total Bases truncation without trailing .0.
+    assert_eq!(format_total_bases(80), "80 bp");
+    assert_eq!(format_total_bases(240_000), "240 kbp");
+    assert_eq!(format_total_bases(434_789), "434.7 kbp");
+    assert_eq!(format_total_bases(1_050_000), "1 Mbp");
+    assert_eq!(format_total_bases(2_390_000_000), "2.3 Gbp");
+
+    // %GC truncation: 54.84% (5484 GC out of 10000) -> integer 54 (not rounded 55).
+    let mut acc = QcAccumulator::new("gc_trunc.fq");
+    let mut seq = vec![b'G'; 5484];
+    seq.extend(vec![b'A'; 4516]);
+    let qual = vec![b'I'; 10_000];
+    acc.process_record(FastqRef { header: b"@r", seq: &seq, qual: &qual });
+    let rep = acc.finalize();
+    assert_eq!(rep.basic_stats.gc_pct_rounded, 54);
+    let txt = format_fastqc_data(&rep);
+    assert!(txt.contains("%GC\t54\n"));
+    // FastQC 0.12.1 two-column duplication header.
+    assert!(txt.contains("#Duplication Level\tPercentage of total\n"));
+    assert!(!txt.contains("Percentage of deduplicated"));
 }

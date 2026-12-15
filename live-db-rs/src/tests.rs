@@ -219,6 +219,7 @@ fn test_idempotent_incremental_chunk_ingestion() {
         no_sqlite: false,
         force_reparse: false,
         watch_secs: None,
+        min_file_age_secs: 0,
     };
 
     // Pass 1: ingest chunk 0
@@ -309,6 +310,7 @@ fn test_mapping_protein_hmm_and_join_integrity() {
         no_sqlite: false,
         force_reparse: false,
         watch_secs: None,
+        min_file_age_secs: 0,
     };
     run_ingest(&cfg).unwrap();
 
@@ -367,6 +369,7 @@ fn test_multi_barcode_merge_runs_and_viz_export_rfc8259() {
         no_sqlite: false,
         force_reparse: false,
         watch_secs: None,
+        min_file_age_secs: 0,
     };
     let istats = run_ingest(&icfg).unwrap();
     assert_eq!(istats.barcodes, 3);
@@ -567,6 +570,7 @@ fn test_kraken_formats_and_prokka_annotations() {
         no_sqlite: true,
         force_reparse: false,
         watch_secs: None,
+        min_file_age_secs: 0,
     };
     let st = run_ingest(&cfg).unwrap();
     assert_eq!(st.annot_rows, 2);
@@ -612,6 +616,7 @@ fn test_legacy_hmm_faa_count_and_strict_merge_filter() {
         no_sqlite: false,
         force_reparse: false,
         watch_secs: None,
+        min_file_age_secs: 0,
     };
     run_ingest(&icfg).unwrap();
 
@@ -682,6 +687,7 @@ fn test_gzip_input_transparent_parsing() {
                 no_sqlite: false,
                 force_reparse: false,
                 watch_secs: None,
+                min_file_age_secs: 0,
             };
             let res = run_ingest(&cfg).unwrap();
             assert_eq!(res.mapping_rows, 1);
@@ -689,5 +695,211 @@ fn test_gzip_input_transparent_parsing() {
             assert_eq!(db.query_i64("SELECT COUNT(*) FROM mapping").unwrap(), 1);
         }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_split_pass_chunk_counts_lengths_before_gff_mapping_flags_and_file_settle() {
+    let dir = temp_dir("regressions_4a");
+
+    // 1. Split-pass mapping ingest + SAM unmapped/secondary/supplementary & PAF tp:A:S filtering.
+    let bc_a = dir.join("FC1").join("barcodeA");
+    let bc_b = dir.join("FC1").join("barcodeB");
+    let mut ref_a_sam = String::from("@HD\tVN:1.6\n");
+    for i in 0..10 {
+        ref_a_sam.push_str(&format!("r{i}\t0\tchr1\t{}\t60\t100M\tNM:i:1\tAS:i:190\n", i * 100 + 1));
+    }
+    // Add unmapped (flag 4), secondary (flag 256), and supplementary (flag 2048) records.
+    ref_a_sam.push_str("r_unmap\t4\t*\t0\t0\t*\n");
+    ref_a_sam.push_str("r_sec\t256\tchr1\t50\t10\t100M\tNM:i:20\n");
+    ref_a_sam.push_str("r_supp\t2048\tchr1\t50\t10\t100M\tNM:i:20\n");
+
+    let mut ref_b_paf = String::new();
+    for i in 0..6 {
+        ref_b_paf.push_str(&format!(
+            "p{i}\t1000\t0\t1000\t+\tctg1\t50000\t{}\t{}\t990\t1000\t60\ttp:A:P\tde:f:0.01\n",
+            i * 1000,
+            (i + 1) * 1000
+        ));
+    }
+    // Add secondary PAF alignment (tp:A:S).
+    ref_b_paf.push_str("p_sec\t1000\t0\t1000\t+\tctg1\t50000\t0\t1000\t700\t1000\t0\ttp:A:S\tde:f:0.30\n");
+
+    // Barcode A: both files ingested in one pass (with read lengths so viz-export includes the sample).
+    write_file(&bc_a.join("tetra/chunk1.lengths"), "r0\t1000\t15.0\n");
+    write_file(&bc_a.join("map/chunk1/refA.sam"), &ref_a_sam);
+    write_file(&bc_a.join("map/chunk1/refB.paf"), &ref_b_paf);
+    let cfg_a = IngestConfig {
+        input: bc_a.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 2,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    };
+    run_ingest(&cfg_a).unwrap();
+
+    // Barcode B: refA ingested first, then refB in a second pass.
+    write_file(&bc_b.join("map/chunk1/refA.sam"), &ref_a_sam);
+    let cfg_b = IngestConfig {
+        input: bc_b.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 2,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    };
+    run_ingest(&cfg_b).unwrap();
+    write_file(&bc_b.join("map/chunk1/refB.paf"), &ref_b_paf);
+    run_ingest(&cfg_b).unwrap();
+
+    let db_a = SqliteDb::open_readonly(bc_a.join("dana.sqlite")).unwrap();
+    let db_b = SqliteDb::open_readonly(bc_b.join("dana.sqlite")).unwrap();
+    assert_eq!(db_a.query_i64("SELECT COUNT(*) FROM mapping").unwrap(), 16);
+    assert_eq!(db_b.query_i64("SELECT COUNT(*) FROM mapping").unwrap(), 16);
+    assert_eq!(db_a.query_i64("SELECT n_mappings FROM chunks WHERE chunk_id='chunk1'").unwrap(), 16);
+    assert_eq!(db_b.query_i64("SELECT n_mappings FROM chunks WHERE chunk_id='chunk1'").unwrap(), 16);
+    drop(db_a);
+    drop(db_b);
+
+    // Verify viz-export reports exact 10 hits & 99.0% mean identity for refA.
+    let viz_dir = dir.join("viz_a");
+    run_viz_export(&VizExportConfig {
+        input: bc_a.clone(),
+        output_dir: viz_dir.clone(),
+        db_name: "dana.sqlite".to_string(),
+        metadata_path: None,
+        sketch_distances_path: None,
+        mapping_refs_dir: None,
+        threads: 2,
+    })
+    .unwrap();
+    let map_json = parse_json(&fs::read_to_string(viz_dir.join("mapping.json")).unwrap()).unwrap();
+    let ref_a_obj = map_json.get("references").unwrap().get("refA").unwrap();
+    assert_eq!(ref_a_obj.get("total_hits").unwrap().as_i64(), Some(10));
+    let sample_st = ref_a_obj
+        .get("payload")
+        .unwrap()
+        .get("stats")
+        .unwrap()
+        .get("FC1:barcodeA")
+        .unwrap();
+    let mean_id = match sample_st.get("mean_identity").unwrap() {
+        crate::json::JsonVal::Float(v) => *v,
+        crate::json::JsonVal::Int(v) => *v as f64,
+        other => panic!("unexpected mean_identity: {:?}", other),
+    };
+    assert!((mean_id - 99.0).abs() < 0.05, "got mean_id={mean_id}");
+
+    // 2. `.lengths` arriving before Prokka/Bakta must NOT double-count reads or bases.
+    let bc_c = dir.join("FC2").join("barcodeC");
+    let bc_d = dir.join("FC2").join("barcodeD");
+    let lengths_txt = "u1\t1000\t15.0\nu2\t2000\t14.0\nu3\t1500\t13.0\n";
+    let prokka_tsv = "locus_tag\tftype\tlength_bp\tgene\tEC_number\tCOG\tproduct\nP1\tCDS\t600\tdnaA\t\t\tinit\n";
+    let prokka_gff = "##gff-version 3\n\
+        ##sequence-region c1 1 1000\n\
+        c1\tProdigal\tCDS\t1\t600\t.\t+\t0\tlocus_tag=P1\n\
+        ##sequence-region c2 1 2000\n\
+        ##sequence-region c3 1 1500\n";
+
+    // C: single pass.
+    write_file(&bc_c.join("tetra/chunk1.lengths"), lengths_txt);
+    write_file(&bc_c.join("prokka/chunk1/chunk1.tsv"), prokka_tsv);
+    write_file(&bc_c.join("prokka/chunk1/chunk1.gff"), prokka_gff);
+    run_ingest(&IngestConfig {
+        input: bc_c.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    })
+    .unwrap();
+
+    // D: lengths ingested in pass 1, prokka in pass 2.
+    write_file(&bc_d.join("tetra/chunk1.lengths"), lengths_txt);
+    let cfg_d = IngestConfig {
+        input: bc_d.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    };
+    run_ingest(&cfg_d).unwrap();
+    write_file(&bc_d.join("prokka/chunk1/chunk1.tsv"), prokka_tsv);
+    write_file(&bc_d.join("prokka/chunk1/chunk1.gff"), prokka_gff);
+    run_ingest(&cfg_d).unwrap();
+
+    let db_c = SqliteDb::open_readonly(bc_c.join("dana.sqlite")).unwrap();
+    let db_d = SqliteDb::open_readonly(bc_d.join("dana.sqlite")).unwrap();
+    assert_eq!(db_c.query_i64("SELECT COUNT(*) FROM stats").unwrap(), 3);
+    assert_eq!(db_d.query_i64("SELECT COUNT(*) FROM stats").unwrap(), 3);
+    assert_eq!(db_c.query_i64("SELECT SUM(length) FROM stats").unwrap(), 4500);
+    assert_eq!(db_d.query_i64("SELECT SUM(length) FROM stats").unwrap(), 4500);
+    drop(db_c);
+    drop(db_d);
+
+    let merge_d = dir.join("merge_d");
+    run_merge_runs(&MergeRunsConfig {
+        inputs: vec![bc_d.clone()],
+        output_dir: merge_d.clone(),
+        db_name: "dana.sqlite".to_string(),
+        ranks: vec!["G".into()],
+        threads: 1,
+        filter_mode: "none".to_string(),
+        min_reads: 0,
+        min_rpm: 0.0,
+        min_prevalence: 0.0,
+        filter_contaminants: false,
+        merged_db: None,
+    })
+    .unwrap();
+    let mj = parse_json(&fs::read_to_string(merge_d.join("merged_abundance.json")).unwrap()).unwrap();
+    assert_eq!(mj.get("total_reads").unwrap().as_i64(), Some(3));
+
+    // 3. Unsettled freshly written files are deferred under min_file_age_secs and temp files ignored.
+    let bc_e = dir.join("FC3").join("barcodeE");
+    write_file(&bc_e.join("tetra/chunk1.lengths"), lengths_txt);
+    write_file(&bc_e.join("tetra/chunk2.lengths.tmp"), lengths_txt);
+    let st_fresh = run_ingest(&IngestConfig {
+        input: bc_e.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 60,
+    })
+    .unwrap();
+    assert_eq!(st_fresh.files_imported, 0);
+    let db_e = SqliteDb::open_readonly(bc_e.join("dana.sqlite")).unwrap();
+    assert_eq!(db_e.query_i64("SELECT COUNT(*) FROM import_log").unwrap(), 0);
+    drop(db_e);
+
+    // Once settled (min_file_age_secs = 0), real file imports while .tmp remains ignored.
+    let st_settled = run_ingest(&IngestConfig {
+        input: bc_e.clone(),
+        db_name: "dana.sqlite".to_string(),
+        threads: 1,
+        snapshot_dir: None,
+        no_sqlite: false,
+        force_reparse: false,
+        watch_secs: None,
+        min_file_age_secs: 0,
+    })
+    .unwrap();
+    assert_eq!(st_settled.files_imported, 1);
+    assert_eq!(st_settled.length_rows, 3);
+
     let _ = fs::remove_dir_all(&dir);
 }

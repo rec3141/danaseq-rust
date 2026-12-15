@@ -631,20 +631,21 @@ pub fn parse_mapping_file(path: &Path, reference: &str) -> Result<Vec<MappingRow
             if f.len() < 12 {
                 continue;
             }
-            let qname = f[0].to_string();
-            let flag = if f[4] == "-" { 16 } else { 0 };
-            let rname = f[5].to_string();
-            let pos = f[7].parse::<i64>().unwrap_or(0) + 1;
-            let matches = f[9].parse::<f64>().unwrap_or(0.0);
+            let rname = f[5];
             let block_len = f[10].parse::<i64>().unwrap_or(0);
-            let mapq = f[11].parse::<i64>().unwrap_or(0);
-
+            if rname == "*" || block_len <= 0 {
+                continue;
+            }
+            let mut is_secondary = false;
             let mut nm = None;
             let mut as_score = None;
             let mut de = None;
             let mut cigar = String::new();
             for tag in &f[12..] {
-                if let Some(v) = tag.strip_prefix("NM:i:") {
+                if *tag == "tp:A:S" {
+                    is_secondary = true;
+                    break;
+                } else if let Some(v) = tag.strip_prefix("NM:i:") {
                     nm = v.parse::<i64>().ok();
                 } else if let Some(v) = tag.strip_prefix("AS:i:") {
                     as_score = v.parse::<i64>().ok();
@@ -654,6 +655,15 @@ pub fn parse_mapping_file(path: &Path, reference: &str) -> Result<Vec<MappingRow
                     cigar = v.to_string();
                 }
             }
+            if is_secondary {
+                continue;
+            }
+            let qname = f[0].to_string();
+            let flag = if f[4] == "-" { 16 } else { 0 };
+            let rname = rname.to_string();
+            let pos = f[7].parse::<i64>().unwrap_or(0) + 1;
+            let matches = f[9].parse::<f64>().unwrap_or(0.0);
+            let mapq = f[11].parse::<i64>().unwrap_or(0);
             let aligned_len = if !cigar.is_empty() {
                 cigar_aligned_len(&cigar)
             } else {
@@ -687,6 +697,10 @@ pub fn parse_mapping_file(path: &Path, reference: &str) -> Result<Vec<MappingRow
             let Ok(flag) = f[1].parse::<i64>() else {
                 continue;
             };
+            // Skip unmapped (0x4), secondary (0x100), and supplementary (0x800) SAM alignments.
+            if (flag & 0x904) != 0 || f[2] == "*" {
+                continue;
+            }
             let Ok(pos) = f[3].parse::<i64>() else {
                 continue;
             };

@@ -335,7 +335,7 @@ fn query_sample_bundle(disc: &DiscoveredDb) -> Result<SampleBundle, String> {
         ) {
             if let Ok(true) = st.step_row() {
                 let n = st.col_i64(0);
-                if sb.read_count == 0 && n > 0 {
+                if n > sb.read_count {
                     sb.read_count = n;
                     sb.total_bases = st.col_i64(1);
                     sb.avg_length = (st.col_f64(2) * 10.0).round() / 10.0;
@@ -527,11 +527,11 @@ fn query_sample_bundle(disc: &DiscoveredDb) -> Result<SampleBundle, String> {
         }
     }
 
-    // 5. Reference mappings
+    // 5. Reference mappings (primary mapped alignments only; exclude unmapped/secondary/supplementary)
     if db.table_exists("mapping") {
         if let Ok(mut st) = db.prepare(
             "SELECT reference, qname, COALESCE(identity_pct, 0.0), COALESCE(mapq, 0), rname, pos \
-             FROM mapping WHERE reference IS NOT NULL",
+             FROM mapping WHERE reference IS NOT NULL AND (flag IS NULL OR (flag & 2308) = 0)",
         ) {
             while let Ok(true) = st.step_row() {
                 sb.mappings.push(MappingHitLight {

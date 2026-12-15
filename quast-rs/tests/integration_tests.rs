@@ -653,3 +653,100 @@ fn test_cli_multi_assembly_and_transposed_report() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_circular_reference_origin_span_forward_and_rc() {
+    let dir = make_temp_dir("circular_origin");
+    let ref_seq = gen_dna(100_000, 4242);
+    let ref_path = dir.join("ref2.fa");
+    write_fasta(&ref_path, &[("chr1", &ref_seq)]);
+
+    // Rotate 100 kb circular chromosome by 40 kb (forward and reverse complement).
+    let mut rotated_fwd = Vec::with_capacity(100_000);
+    rotated_fwd.extend_from_slice(&ref_seq[40_000..100_000]);
+    rotated_fwd.extend_from_slice(&ref_seq[0..40_000]);
+    let rotated_rc = revcomp(&rotated_fwd);
+
+    let asm_fwd = dir.join("asm_fwd.fa");
+    let asm_rc = dir.join("asm_rc.fa");
+    write_fasta(&asm_fwd, &[("rot_fwd", &rotated_fwd)]);
+    write_fasta(&asm_rc, &[("rot_rc", &rotated_rc)]);
+
+    // Default prokaryotic (circular) mode: 0 misassemblies, NGA50 = 100,000, Largest alignment = 100,000.
+    for (asm_path, lbl) in [(&asm_fwd, "fwd"), (&asm_rc, "rc")] {
+        let mut cfg = Config::default();
+        cfg.assemblies = vec![asm_path.clone()];
+        cfg.labels = vec![lbl.into()];
+        cfg.references = vec![ref_path.clone()];
+        cfg.output_dir = dir.join(format!("out_{lbl}"));
+        let (results, _) = run_pipeline(&cfg).expect("circular pipeline");
+        let ev = results[0].ref_eval.as_ref().unwrap();
+        assert_eq!(ev.extensive_misassemblies, 0, "{lbl}: events={:?}", ev.events);
+        assert_eq!(ev.relocations, 0, "{lbl}");
+        assert_eq!(ev.misassembled_contigs, 0, "{lbl}");
+        assert_eq!(ev.largest_alignment, 100_000, "{lbl}");
+        assert_eq!(ev.nga50, 100_000, "{lbl}");
+    }
+
+    // Linear (--eukaryote / --linear) mode still counts the origin break as a relocation.
+    let mut cfg_lin = Config::default();
+    cfg_lin.assemblies = vec![asm_fwd];
+    cfg_lin.labels = vec!["linear".into()];
+    cfg_lin.references = vec![ref_path];
+    cfg_lin.circular = false;
+    cfg_lin.output_dir = dir.join("out_lin");
+    let (res_lin, _) = run_pipeline(&cfg_lin).expect("linear pipeline");
+    let ev_lin = res_lin[0].ref_eval.as_ref().unwrap();
+    assert_eq!(ev_lin.relocations, 1);
+    assert_eq!(ev_lin.largest_alignment, 60_000);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_default_min_identity_95_single_ref_vs_90_metaquast() {
+    let dir = make_temp_dir("min_identity_default");
+    let ref_seq = gen_dna(20_000, 5151);
+    let ref2_seq = gen_dna(20_000, 6262);
+    let ref_path = dir.join("ref.fa");
+    write_fasta(&ref_path, &[("chr1", &ref_seq)]);
+
+    // Introduce 7% SNPs (93% identity) while preserving 15-mer minimizer seeds:
+    // mutate 7 bases in every 100-bp window -> rejected at QUAST default 95.0%, accepted at metaQUAST 90.0%.
+    let mut ctg_93 = ref_seq.clone();
+    for block_start in (100..ctg_93.len().saturating_sub(100)).step_by(100) {
+        for off in 0..7 {
+            ctg_93[block_start + off * 2] = mutate_base(ctg_93[block_start + off * 2]);
+        }
+    }
+    let asm_path = dir.join("asm93.fa");
+    write_fasta(&asm_path, &[("ctg93", &ctg_93)]);
+
+    // Single-reference default (95%): 93%-identity contig is unaligned.
+    let mut cfg_single = Config::default();
+    assert!((cfg_single.min_identity - 95.0).abs() < 1e-9);
+    cfg_single.assemblies = vec![asm_path.clone()];
+    cfg_single.labels = vec!["single".into()];
+    cfg_single.references = vec![ref_path];
+    cfg_single.output_dir = dir.join("out_single");
+    let (res_s, _) = run_pipeline(&cfg_single).expect("single ref 95%");
+    let ev_s = res_s[0].ref_eval.as_ref().unwrap();
+    assert_eq!(ev_s.fully_unaligned_contigs, 1);
+
+    // Multi-species metaQUAST default (90%): 93%-identity contig aligns.
+    let refs_dir = dir.join("refs");
+    fs::create_dir_all(&refs_dir).unwrap();
+    write_fasta(&refs_dir.join("SpA.fa"), &[("chrA", &ref_seq)]);
+    write_fasta(&refs_dir.join("SpB.fa"), &[("chrB", &ref2_seq)]);
+    let mut cfg_meta = Config::default();
+    cfg_meta.assemblies = vec![asm_path];
+    cfg_meta.labels = vec!["meta".into()];
+    cfg_meta.refs_dir = Some(refs_dir);
+    cfg_meta.output_dir = dir.join("out_meta");
+    let (res_m, _) = run_pipeline(&cfg_meta).expect("metaquast 90%");
+    let ev_m = res_m[0].ref_eval.as_ref().unwrap();
+    assert_eq!(ev_m.fully_unaligned_contigs, 0);
+    assert!(ev_m.total_aligned_length > 18_000);
+
+    let _ = fs::remove_dir_all(&dir);
+}

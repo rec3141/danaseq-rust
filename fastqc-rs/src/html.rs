@@ -460,7 +460,7 @@ fn svg_per_base_quality(r: &FastqcReport) -> String {
 
 fn svg_per_tile_quality(r: &FastqcReport) -> String {
     let tids = &r.per_tile_quality.tile_ids;
-    let max_pos = r.basic_stats.max_length.max(1);
+    let n_groups = r.per_tile_quality.base_labels.len().max(1);
     if tids.is_empty() {
         return String::new();
     }
@@ -470,7 +470,7 @@ fn svg_per_tile_quality(r: &FastqcReport) -> String {
     let (pl, pr, pt, pb) = (64.0, 20.0, 18.0, 38.0);
     let h = pt + ch + pb;
     let cw = w - pl - pr;
-    let col_w = cw / max_pos as f64;
+    let col_w = cw / n_groups as f64;
 
     let mut tile_to_row = std::collections::HashMap::with_capacity(tids.len());
     for (idx, &tid) in tids.iter().enumerate() {
@@ -489,7 +489,7 @@ fn svg_per_tile_quality(r: &FastqcReport) -> String {
 
     for row in &r.per_tile_quality.rows {
         if let Some(&ri) = tile_to_row.get(&row.tile) {
-            let x = pl + ((row.base - 1) as f64) * col_w;
+            let x = pl + (row.group_idx as f64) * col_w;
             let y = pt + (ri as f64) * row_h;
             let color = tile_delta_color(row.delta);
             let _ = write!(
@@ -637,7 +637,8 @@ fn svg_per_base_content(r: &FastqcReport) -> String {
     let _ = writeln!(s, "<polyline fill=\"none\" stroke=\"#2563eb\" stroke-width=\"1.8\" points=\"{pc}\"/>");
     let _ = writeln!(s, "<polyline fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.8\" points=\"{pg}\"/>");
     let _ = writeln!(s, "<polyline fill=\"none\" stroke=\"#dc2626\" stroke-width=\"1.8\" points=\"{pt_s}\"/>");
-    draw_x_pos_ticks(&mut s, pl, pt + ch + 16.0, cw, rows.len());
+    let labels: Vec<&str> = rows.iter().map(|r| r.base.as_str()).collect();
+    draw_x_labels(&mut s, pl, pt + ch + 16.0, cw, &labels);
     // Legend
     let _ = writeln!(
         s,
@@ -666,7 +667,7 @@ fn svg_per_seq_gc(r: &FastqcReport) -> String {
     let theo = &r.per_seq_gc.theoretical;
     let max_v = obs
         .iter()
-        .map(|&v| v as f64)
+        .copied()
         .chain(theo.iter().copied())
         .fold(1.0f64, f64::max);
 
@@ -683,7 +684,7 @@ fn svg_per_seq_gc(r: &FastqcReport) -> String {
     let mut theo_pts = String::new();
     for gc in 0..=100 {
         let x = x_of(gc);
-        let _ = write!(obs_pts, "{x:.1},{:.1} ", y_of(obs[gc] as f64));
+        let _ = write!(obs_pts, "{x:.1},{:.1} ", y_of(obs[gc]));
         let _ = write!(theo_pts, "{x:.1},{:.1} ", y_of(theo[gc]));
     }
 
@@ -772,7 +773,8 @@ fn svg_per_base_n(r: &FastqcReport) -> String {
         s,
         "<polyline fill=\"none\" stroke=\"#dc2626\" stroke-width=\"2.0\" points=\"{pts}\"/>"
     );
-    draw_x_pos_ticks(&mut s, pl, pt + ch + 16.0, cw, rows.len());
+    let labels: Vec<&str> = rows.iter().map(|r| r.base.as_str()).collect();
+    draw_x_labels(&mut s, pl, pt + ch + 16.0, cw, &labels);
     let _ = writeln!(
         s,
         "<rect x=\"{pl}\" y=\"{pt}\" width=\"{cw}\" height=\"{ch}\" fill=\"none\" stroke=\"#64748b\"/>"
@@ -797,7 +799,7 @@ fn svg_length_dist(r: &FastqcReport) -> String {
     let (pl, pr, pt, pb) = (68.0, 20.0, 20.0, 44.0);
     let cw = w - pl - pr;
     let ch = h - pt - pb;
-    let max_c = rows.iter().map(|&(_, c)| c).max().unwrap_or(1).max(1) as f64;
+    let max_c = rows.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1) as f64;
 
     let mut s = String::with_capacity(4096);
     let _ = writeln!(
@@ -809,15 +811,15 @@ fn svg_length_dist(r: &FastqcReport) -> String {
     let step = cw / (rows.len().max(1) as f64);
     let bar_w = (step * 0.72).clamp(2.0, 36.0);
     let tick_every = (rows.len() / 12).max(1);
-    for (i, &(len, cnt)) in rows.iter().enumerate() {
+    for (i, (len, cnt)) in rows.iter().enumerate() {
         let cx = pl + (i as f64 + 0.5) * step;
-        let bh = ch * (cnt as f64 / max_c);
+        let bh = ch * (*cnt as f64 / max_c);
         let y = pt + ch - bh;
         let _ = writeln!(
             s,
             "<rect x=\"{:.1}\" y=\"{y:.1}\" width=\"{bar_w:.1}\" height=\"{bh:.1}\" fill=\"#2563eb\" rx=\"1\"><title>Length {len} bp: {} reads</title></rect>",
             cx - bar_w * 0.5,
-            format_commas(cnt)
+            format_commas(*cnt)
         );
         if i == 0 || i % tick_every == 0 || i + 1 == rows.len() {
             let _ = writeln!(
@@ -966,7 +968,8 @@ fn svg_adapter_content(r: &FastqcReport) -> String {
         );
     }
 
-    draw_x_pos_ticks(&mut s, pl, pt + ch + 16.0, cw, rows.len());
+    let labels: Vec<&str> = rows.iter().map(|r| r.position.as_str()).collect();
+    draw_x_labels(&mut s, pl, pt + ch + 16.0, cw, &labels);
     let _ = writeln!(
         s,
         "<rect x=\"{pl}\" y=\"{pt}\" width=\"{cw}\" height=\"{ch}\" fill=\"none\" stroke=\"#64748b\"/>"
@@ -1027,7 +1030,8 @@ fn draw_y_grid_counts(s: &mut String, pl: f64, pt: f64, cw: f64, ch: f64, max_c:
     }
 }
 
-fn draw_x_pos_ticks(s: &mut String, pl: f64, y: f64, cw: f64, len: usize) {
+fn draw_x_labels(s: &mut String, pl: f64, y: f64, cw: f64, labels: &[&str]) {
+    let len = labels.len();
     if len == 0 {
         return;
     }
@@ -1039,7 +1043,7 @@ fn draw_x_pos_ticks(s: &mut String, pl: f64, y: f64, cw: f64, len: usize) {
         let _ = writeln!(
             s,
             "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#475569\">{}</text>",
-            i + 1
+            labels[i]
         );
         i += step;
     }
@@ -1047,7 +1051,8 @@ fn draw_x_pos_ticks(s: &mut String, pl: f64, y: f64, cw: f64, len: usize) {
         let x = pl + cw;
         let _ = writeln!(
             s,
-            "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#475569\">{len}</text>"
+            "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#475569\">{}</text>",
+            labels[len - 1]
         );
     }
 }

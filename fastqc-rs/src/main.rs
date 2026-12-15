@@ -20,7 +20,7 @@ use std::time::Instant;
 use fastq::{for_each_record_in_chunk, FastqReader};
 use gzip::AutoSource;
 use html::render_html_report;
-use stats::{FastqcReport, QcAccumulator};
+use stats::{FastqcReport, GroupingMode, QcAccumulator};
 use text_out::{
     format_combined_json, format_fastqc_data, format_summary_json, format_summary_txt,
 };
@@ -37,6 +37,7 @@ struct CliConfig {
     json_out: Option<PathBuf>,
     extract: bool,
     write_zip: bool,
+    grouping: GroupingMode,
     max_reads: Option<u64>,
     quiet: bool,
 }
@@ -57,6 +58,9 @@ fn print_help() {
                --extract          Also write extracted <stem>_fastqc/ directory [default]\n\
                --noextract        Emit only <stem>_fastqc.html and <stem>_fastqc.zip (FastQC --noextract)\n\
                --no-zip           Skip writing <stem>_fastqc.zip archive\n\
+               --nogroup          Disable grouping of bases for reads >50 bp (one row per base)\n\
+               --expgroup         Use exponential base grouping instead of linear grouping\n\
+               --nano             Nanopore compatibility flag (linear base grouping active by default)\n\
                --max-reads <N>    Stop after N reads (or N pairs with --interleaved)\n\
            -q, --quiet            Suppress progress messages on stderr\n\
            -h, --help             Print this help message\n\
@@ -74,6 +78,7 @@ fn parse_args() -> Result<CliConfig, String> {
         json_out: None,
         extract: true,
         write_zip: true,
+        grouping: GroupingMode::Linear,
         max_reads: None,
         quiet: false,
     };
@@ -120,8 +125,10 @@ fn parse_args() -> Result<CliConfig, String> {
                 );
             }
             "-q" | "--quiet" => cfg.quiet = true,
-            // Ignore harmless FastQC compatibility flags if passed from legacy scripts.
-            "--nogroup" | "--casava" | "--nano" | "--nofilter" => {}
+            "--nogroup" => cfg.grouping = GroupingMode::Ungrouped,
+            "--expgroup" => cfg.grouping = GroupingMode::Exponential,
+            "--nano" => cfg.grouping = GroupingMode::Linear,
+            "--casava" | "--nofilter" => {}
             s if s.starts_with('-') && s != "-" => {
                 return Err(format!("unknown option: {s}"));
             }
@@ -161,8 +168,18 @@ pub fn derive_stem(path: &Path) -> String {
     }
 }
 
-/// Analyze a single FASTQ stream (plain or gzipped) in one pass.
+/// Analyze a single FASTQ stream (plain or gzipped) in one pass using default linear grouping.
+#[allow(dead_code)]
 pub fn analyze_single_file(path: &Path, max_reads: Option<u64>) -> io::Result<FastqcReport> {
+    analyze_single_file_with_grouping(path, max_reads, GroupingMode::Linear)
+}
+
+/// Analyze a single FASTQ stream (plain or gzipped) in one pass with explicit base grouping mode.
+pub fn analyze_single_file_with_grouping(
+    path: &Path,
+    max_reads: Option<u64>,
+    grouping: GroupingMode,
+) -> io::Result<FastqcReport> {
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -170,7 +187,7 @@ pub fn analyze_single_file(path: &Path, max_reads: Option<u64>) -> io::Result<Fa
         .to_string();
     let src = AutoSource::open(path)?;
     let mut reader = FastqReader::new(src);
-    let mut acc = QcAccumulator::new(fname);
+    let mut acc = QcAccumulator::with_grouping(fname, grouping);
     let mut n = 0u64;
     while let Some(rec) = reader.next_record()? {
         acc.process_record(rec);
@@ -184,8 +201,8 @@ pub fn analyze_single_file(path: &Path, max_reads: Option<u64>) -> io::Result<Fa
     Ok(acc.finalize())
 }
 
-/// Analyze an interleaved paired-end FASTQ stream in a single pass, emitting separate R1 and R2 reports.
-/// When `threads >= 2`, overlaps gzip decompression with QC computation via a bounded channel.
+/// Analyze an interleaved paired-end FASTQ stream in a single pass using default linear grouping.
+#[allow(dead_code)]
 pub fn analyze_interleaved_file(
     path: &Path,
     r1_name: String,
@@ -193,11 +210,31 @@ pub fn analyze_interleaved_file(
     threads: usize,
     max_pairs: Option<u64>,
 ) -> io::Result<(FastqcReport, FastqcReport)> {
+    analyze_interleaved_file_with_grouping(
+        path,
+        r1_name,
+        r2_name,
+        threads,
+        max_pairs,
+        GroupingMode::Linear,
+    )
+}
+
+/// Analyze an interleaved paired-end FASTQ stream in a single pass, emitting separate R1 and R2 reports.
+/// When `threads >= 2`, overlaps gzip decompression with QC computation via a bounded channel.
+pub fn analyze_interleaved_file_with_grouping(
+    path: &Path,
+    r1_name: String,
+    r2_name: String,
+    threads: usize,
+    max_pairs: Option<u64>,
+    grouping: GroupingMode,
+) -> io::Result<(FastqcReport, FastqcReport)> {
     if threads <= 1 {
         let src = AutoSource::open(path)?;
         let mut reader = FastqReader::new(src);
-        let mut acc1 = QcAccumulator::new(r1_name);
-        let mut acc2 = QcAccumulator::new(r2_name);
+        let mut acc1 = QcAccumulator::with_grouping(r1_name, grouping);
+        let mut acc2 = QcAccumulator::with_grouping(r2_name, grouping);
         let mut pairs = 0u64;
         while let Some(r1) = reader.next_record()? {
             acc1.process_record(r1);
@@ -263,8 +300,8 @@ pub fn analyze_interleaved_file(
             Ok(())
         });
 
-        let mut acc1 = QcAccumulator::new(r1_name);
-        let mut acc2 = QcAccumulator::new(r2_name);
+        let mut acc1 = QcAccumulator::with_grouping(r1_name, grouping);
+        let mut acc2 = QcAccumulator::with_grouping(r2_name, grouping);
         let mut worker_err: Option<io::Error> = None;
 
         for chunk in rx {
@@ -358,7 +395,14 @@ fn main() {
             };
             let r1_fname = format!("{r1_stem}.fq.gz");
             let r2_fname = format!("{r2_stem}.fq.gz");
-            match analyze_interleaved_file(input, r1_fname, r2_fname, cfg.threads, cfg.max_reads) {
+            match analyze_interleaved_file_with_grouping(
+                input,
+                r1_fname,
+                r2_fname,
+                cfg.threads,
+                cfg.max_reads,
+                cfg.grouping,
+            ) {
                 Ok((rep1, rep2)) => {
                     if let Err(e) = write_report_outputs(
                         &cfg.outdir,
@@ -396,7 +440,7 @@ fn main() {
                 Some(p) => format!("{p}.{base_stem}"),
                 None => base_stem,
             };
-            match analyze_single_file(input, cfg.max_reads) {
+            match analyze_single_file_with_grouping(input, cfg.max_reads, cfg.grouping) {
                 Ok(rep) => {
                     if let Err(e) = write_report_outputs(
                         &cfg.outdir,
@@ -438,7 +482,12 @@ fn main() {
                         Some(p) => format!("{p}.{base_stem}"),
                         None => base_stem,
                     };
-                    let res = analyze_single_file(input, cfg.max_reads).and_then(|rep| {
+                    let res = analyze_single_file_with_grouping(
+                        input,
+                        cfg.max_reads,
+                        cfg.grouping,
+                    )
+                    .and_then(|rep| {
                         write_report_outputs(&cfg.outdir, &stem, &rep, cfg.extract, cfg.write_zip)?;
                         Ok((stem, rep))
                     });

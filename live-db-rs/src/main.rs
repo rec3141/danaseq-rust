@@ -32,7 +32,7 @@ fn usage() {
          \tlive-db-rs viz-export --input <dir> --output <dir> [OPTIONS]\n\n\
          SUBCOMMANDS:\n\
          \tingest      Ingest per-chunk Kraken2/SendSketch/Mapping/Protein/Tetramer/Bakta/Prokka outputs into SQLite WAL\n\
-         \t            Options: --db-name <dana.sqlite> --threads <N> --snapshot-dir <dir> --no-sqlite --force-reparse --watch <secs>\n\
+         \t            Options: --db-name <dana.sqlite> --threads <N> --snapshot-dir <dir> --no-sqlite --force-reparse --watch <secs> --min-file-age <secs>\n\
          \tmerge-runs  Aggregate barcode x taxon matrices (reads/bases/rel%/RPM/meanQ/meanLen/LCA) + optional merged SQLite DB\n\
          \t            Options: --input <dir> (repeatable) --output <dir> --db-name <dana.sqlite> --ranks <P,C,O,F,G,S>\n\
          \t                     --filter-mode <none|standard|strict> --min-reads <N> --min-rpm <F> --min-prevalence <F>\n\
@@ -60,6 +60,7 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let mut no_sqlite = false;
     let mut force_reparse = false;
     let mut watch_secs: Option<u64> = None;
+    let mut min_file_age_secs: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -83,6 +84,13 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --watch")?,
                 );
             }
+            "--min-file-age" => {
+                min_file_age_secs = Some(
+                    next_arg(args, &mut i, "--min-file-age")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --min-file-age")?,
+                );
+            }
             "-h" | "--help" => {
                 usage();
                 return Ok(());
@@ -96,6 +104,13 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     }
 
     let input = input.ok_or_else(|| "ingest requires <barcode_or_run_dir> or --input".to_string())?;
+    let effective_min_age = min_file_age_secs.unwrap_or_else(|| {
+        if matches!(watch_secs, Some(s) if s > 0) {
+            2
+        } else {
+            0
+        }
+    });
     let cfg = IngestConfig {
         input,
         db_name,
@@ -104,6 +119,7 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
         no_sqlite,
         force_reparse,
         watch_secs,
+        min_file_age_secs: effective_min_age,
     };
     run_ingest(&cfg)?;
     Ok(())

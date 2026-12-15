@@ -250,7 +250,8 @@ pub fn evaluate_assembly(
         for pair in ca.blocks.windows(2) {
             let a = &pair[0];
             let b = &pair[1];
-            let (kind_opt, r_gap, q_gap, incon) = classify_pair(a, b, params, is_meta);
+            let ref_len = index.refs[a.ref_id as usize].len as usize;
+            let (kind_opt, r_gap, q_gap, incon) = classify_pair(a, b, ref_len, params, is_meta);
 
             let mut break_segment = false;
             if let Some(kind) = kind_opt {
@@ -504,6 +505,7 @@ pub fn evaluate_assembly(
 fn classify_pair(
     a: &AlignmentBlock,
     b: &AlignmentBlock,
+    ref_len: usize,
     params: AlignParams,
     is_meta: bool,
 ) -> (Option<MisassemblyKind>, i64, i64, i64) {
@@ -527,15 +529,32 @@ fn classify_pair(
     } else {
         (a.r_start as i64) - (b.r_end as i64)
     };
-    let incon = (r_gap - q_gap).abs();
+    let mut best_r_gap = r_gap;
+    let mut incon = (r_gap - q_gap).abs();
+
+    // In circular (prokaryotic) mode, a contig spanning the origin of a cyclic reference
+    // shifts `r_gap` by `-ref_len` on both strands.
+    if params.circular
+        && ref_len > 0
+        && r_gap < 0
+        && q_gap.abs() <= params.extensive_mis_size as i64
+    {
+        let r_gap_circ = r_gap + (ref_len as i64);
+        let incon_circ = (r_gap_circ - q_gap).abs();
+        if incon_circ < incon && incon_circ <= params.extensive_mis_size as i64 {
+            best_r_gap = r_gap_circ;
+            incon = incon_circ;
+        }
+    }
+
     let incon_u = incon as usize;
 
     if incon_u > params.extensive_mis_size {
-        (Some(MisassemblyKind::Relocation), r_gap, q_gap, incon)
+        (Some(MisassemblyKind::Relocation), best_r_gap, q_gap, incon)
     } else if incon_u > params.local_mis_size {
-        (Some(MisassemblyKind::LocalMisassembly), r_gap, q_gap, incon)
+        (Some(MisassemblyKind::LocalMisassembly), best_r_gap, q_gap, incon)
     } else {
-        (None, r_gap, q_gap, incon)
+        (None, best_r_gap, q_gap, incon)
     }
 }
 

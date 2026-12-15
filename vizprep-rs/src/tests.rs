@@ -296,14 +296,21 @@ fn test_pca_and_tsne_determinism_and_cluster_separation() {
         "clusters not separated on PC1: {mean_c0} vs {mean_c1}"
     );
 
-    // Determinism of Barnes-Hut 2D t-SNE (same seed -> bitwise identical coordinates).
-    let (t1, _) = compute_tsne(&clr_flat, n, d, 8.0, 60, 0.5, 42, 2);
+    // Determinism of Barnes-Hut 2D t-SNE (same seed -> bitwise identical coordinates across thread counts).
+    let (t1, _) = compute_tsne(&clr_flat, n, d, 8.0, 60, 0.5, 42, 1);
     let (t2, _) = compute_tsne(&clr_flat, n, d, 8.0, 60, 0.5, 42, 2);
+    let (t4, _) = compute_tsne(&clr_flat, n, d, 8.0, 60, 0.5, 42, 4);
     assert_eq!(t1.len(), n);
-    for (a, b) in t1.iter().zip(t2.iter()) {
-        assert_eq!(a.0, b.0);
-        assert_eq!(a.1, b.1);
-        assert!(a.0.is_finite() && a.1.is_finite());
+    for i in 0..n {
+        assert_eq!(t1[i].0.to_bits(), t2[i].0.to_bits(), "t1 vs t2 x mismatch at {i}");
+        assert_eq!(t1[i].1.to_bits(), t2[i].1.to_bits(), "t1 vs t2 y mismatch at {i}");
+        assert_eq!(t1[i].0.to_bits(), t4[i].0.to_bits(), "t1 vs t4 x mismatch at {i}");
+        assert_eq!(t1[i].1.to_bits(), t4[i].1.to_bits(), "t1 vs t4 y mismatch at {i}");
+        assert!(t1[i].0.is_finite() && t1[i].1.is_finite());
+    }
+    // Verify PCA scores are also bitwise identical across threads.
+    for (a, b) in s1.iter().zip(s2.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "PCA not bitwise deterministic across threads");
     }
 }
 

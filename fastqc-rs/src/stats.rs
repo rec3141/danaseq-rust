@@ -1,6 +1,6 @@
 //! Single-pass streaming QC accumulator implementing all 11 standard FastQC modules.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::adapters::{identify_contaminant, match_adapter_12mer, ADAPTER_K, KMER_MASK, NUM_ADAPTERS};
@@ -12,6 +12,224 @@ pub const DUP_TRACK_LIMIT: usize = 100_000;
 const MAX_TILES: usize = 1000;
 const BLOOM_WORDS: usize = 32_768; // 256 KiB = 2,097,152 bits
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
+/// Exact per-position tracking limit (0-based positions `0..9999`, 1-based `1..=9999`).
+/// Every FastQC linear/exponential base group boundary at `>= 10_000` is a multiple of 100 bp.
+const EXACT_POS_LIMIT: usize = 9_999;
+const COARSE_BUCKET_WIDTH: usize = 100;
+const LEN_HIST_DIRECT_LIMIT: usize = 4_096;
+
+/// Base-position grouping mode matching FastQC (`BaseGroup`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupingMode {
+    /// FastQC default: ungrouped up to 75 bp, then <=74 linear intervals.
+    Linear,
+    /// FastQC `--expgroup`: exponential base intervals.
+    Exponential,
+    /// FastQC `--nogroup`: one row per base position and per length.
+    Ungrouped,
+}
+
+/// 1-based inclusive base-position group `[lower, upper]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseGroup {
+    pub lower: usize,
+    pub upper: usize,
+}
+
+impl BaseGroup {
+    pub fn label(&self) -> String {
+        if self.lower == self.upper {
+            self.lower.to_string()
+        } else {
+            format!("{}-{}", self.lower, self.upper)
+        }
+    }
+}
+
+fn get_linear_interval(max_len: usize) -> usize {
+    let base_values = [2usize, 5, 10];
+    let mut multiplier = 1usize;
+    loop {
+        for &b in &base_values {
+            let interval = b.saturating_mul(multiplier);
+            let mut how_many = 9 + (max_len.saturating_sub(9)) / interval;
+            if (max_len.saturating_sub(9)) % interval != 0 {
+                how_many += 1;
+            }
+            if how_many < 75 {
+                return interval;
+            }
+        }
+        multiplier = multiplier.saturating_mul(10);
+        if multiplier >= 100_000_000 {
+            return (max_len / 60).max(100);
+        }
+    }
+}
+
+/// Generate FastQC-compatible 1-based base-position groups for `1..=max_len`.
+pub fn make_base_groups(max_len: usize, mode: GroupingMode) -> Vec<BaseGroup> {
+    if max_len == 0 {
+        return Vec::new();
+    }
+    match mode {
+        GroupingMode::Ungrouped => (1..=max_len)
+            .map(|p| BaseGroup { lower: p, upper: p })
+            .collect(),
+        GroupingMode::Exponential => {
+            let mut groups = Vec::new();
+            let mut start = 1usize;
+            let mut interval = 1usize;
+            while start <= max_len {
+                let end = (start + interval - 1).min(max_len);
+                groups.push(BaseGroup { lower: start, upper: end });
+                start += interval;
+                if start == 10 && max_len > 75 {
+                    interval = 5;
+                }
+                if start == 50 && max_len > 200 {
+                    interval = 10;
+                }
+                if start == 100 && max_len > 300 {
+                    interval = 50;
+                }
+                if start == 500 && max_len > 1000 {
+                    interval = 100;
+                }
+                if start == 1000 && max_len > 2000 {
+                    interval = 500;
+                }
+            }
+            groups
+        }
+        GroupingMode::Linear => {
+            if max_len <= 75 {
+                return (1..=max_len)
+                    .map(|p| BaseGroup { lower: p, upper: p })
+                    .collect();
+            }
+            let interval = get_linear_interval(max_len);
+            let mut groups = Vec::with_capacity(75);
+            let mut start = 1usize;
+            while start <= max_len {
+                let mut end = start + interval - 1;
+                if start < 10 {
+                    end = start;
+                }
+                if start == 10 && interval > 10 {
+                    end = interval - 1;
+                }
+                if end > max_len {
+                    end = max_len;
+                }
+                groups.push(BaseGroup { lower: start, upper: end });
+                if start < 10 {
+                    start += 1;
+                } else if start == 10 && interval > 10 {
+                    start = interval;
+                } else {
+                    start += interval;
+                }
+            }
+            groups
+        }
+    }
+}
+
+/// Compute FastQC `SequenceLengthDistribution.getSizeDistribution(min_len, max_len)` -> `(start, step)`.
+fn get_length_size_distribution(min_len: usize, max_len: usize, ungrouped: bool) -> (usize, usize) {
+    if ungrouped {
+        return (min_len, 1);
+    }
+    let span = max_len.saturating_sub(min_len);
+    let mut base = 1usize;
+    let divisions = [1usize, 2, 5];
+    let interval = loop {
+        let mut found = None;
+        for &d in &divisions {
+            let tester = base.saturating_mul(d);
+            if span / tester <= 50 {
+                found = Some(tester);
+                break;
+            }
+        }
+        if let Some(iv) = found {
+            break iv;
+        }
+        base = base.saturating_mul(10);
+    };
+    let start = (min_len / interval) * interval;
+    (start, interval)
+}
+
+/// Truncate sequence length for GC modeling following FastQC `PerSequenceGCContent.truncateSequence`.
+#[inline]
+fn gc_truncated_len(len: usize) -> usize {
+    if len > 1000 {
+        (len / 1000) * 1000
+    } else if len > 100 {
+        (len / 100) * 100
+    } else {
+        len
+    }
+}
+
+#[inline]
+fn gc_pct_bounds(read_len: usize, gc_count: usize) -> (usize, usize) {
+    let l = read_len as f64;
+    let min_gc = ((gc_count as f64) - 0.5).clamp(0.0, l);
+    let max_gc = ((gc_count as f64) + 0.5).clamp(0.0, l);
+    let lo = ((min_gc * 100.0) / l).round() as usize;
+    let hi = ((max_gc * 100.0) / l).round() as usize;
+    (lo.min(100), hi.min(100))
+}
+
+/// Compute how many discrete GC counts `0..=read_len` claim each integer percentage bin `0..=100`
+/// under FastQC's `GCModel`.
+pub fn compute_gc_claimed(read_len: usize) -> [u32; 101] {
+    let mut claimed = [0u32; 101];
+    if read_len == 0 {
+        return claimed;
+    }
+    if read_len <= 1000 {
+        for c in 0..=read_len {
+            let (lo, hi) = gc_pct_bounds(read_len, c);
+            for p in lo..=hi {
+                claimed[p] += 1;
+            }
+        }
+        return claimed;
+    }
+    // For large read lengths, both `lo(c)` and `hi(c)` are non-decreasing in `c`,
+    // so the set of `c in 0..=read_len` claiming percentage `p` is a contiguous range.
+    for p in 0..=100 {
+        // First `c` with `hi(c) >= p`.
+        let mut lo_b = 0usize;
+        let mut hi_b = read_len + 1;
+        while lo_b < hi_b {
+            let mid = lo_b + (hi_b - lo_b) / 2;
+            if gc_pct_bounds(read_len, mid).1 >= p {
+                hi_b = mid;
+            } else {
+                lo_b = mid + 1;
+            }
+        }
+        let first_c = lo_b;
+        // First `c` with `lo(c) > p`.
+        let mut lo_e = first_c;
+        let mut hi_e = read_len + 1;
+        while lo_e < hi_e {
+            let mid = lo_e + (hi_e - lo_e) / 2;
+            if gc_pct_bounds(read_len, mid).0 > p {
+                hi_e = mid;
+            } else {
+                lo_e = mid + 1;
+            }
+        }
+        claimed[p] = (lo_e - first_c) as u32;
+    }
+    claimed
+}
 
 /// Lookup table mapping ASCII base byte -> 0=A, 1=C, 2=G, 3=T, 4=N/other.
 const BASE_LUT: [u8; 256] = {
@@ -141,9 +359,10 @@ impl ModuleStatus {
     }
 }
 
-/// Streaming single-pass QC accumulator with `O(1)` memory per cycle and zero read buffering.
+/// Streaming single-pass QC accumulator with bounded memory on long reads and zero read buffering.
 pub struct QcAccumulator {
     filename: String,
+    grouping: GroupingMode,
     total_reads: u64,
     total_bases: u64,
     poor_quality_reads: u64,
@@ -153,9 +372,13 @@ pub struct QcAccumulator {
     raw_qual_min: u8,
     raw_qual_max: u8,
 
-    // Per-cycle quality histograms `[u64; 94]` and base counts `[A, C, G, T, N]`.
+    // Exact per-cycle quality histograms `[u64; 94]` and base counts `[A, C, G, T, N]`.
+    // When grouping is active, covers 1-based positions `1..=9999` (`0..9999` 0-based);
+    // positions `>= 10_000` (0-based `>= 9999`) are aggregated into 100-bp coarse buckets.
     pos_qual: Vec<[u64; PHRED_BINS]>,
     pos_bases: Vec<[u64; 5]>,
+    coarse_qual: Vec<[u64; PHRED_BINS]>,
+    coarse_bases: Vec<[u64; 5]>,
 
     // Per-tile quality tracking (active only on native Illumina >=6-colon headers).
     tiles_disabled: bool,
@@ -166,8 +389,10 @@ pub struct QcAccumulator {
 
     // Per-sequence histograms.
     seq_qual_hist: [u64; PHRED_BINS],
-    seq_gc_hist: [u64; 101],
+    seq_gc_hist: [f64; 101],
+    gc_claim_cache: HashMap<usize, [u32; 101]>,
     len_hist: Vec<u64>,
+    len_hist_large: BTreeMap<usize, u64>,
 
     // First 100k unique 50 bp prefixes for Sequence Duplication Levels and Overrepresented Sequences.
     dup_map: FxHashMap<PrefixKey, u64>,
@@ -177,12 +402,19 @@ pub struct QcAccumulator {
 
     // First-occurrence positions for each of the 6 standard 12-mer adapters.
     adapter_first_hits: [Vec<u64>; NUM_ADAPTERS],
+    coarse_adapter_hits: [Vec<u64>; NUM_ADAPTERS],
 }
 
 impl QcAccumulator {
+    #[allow(dead_code)]
     pub fn new(filename: impl Into<String>) -> Self {
+        Self::with_grouping(filename, GroupingMode::Linear)
+    }
+
+    pub fn with_grouping(filename: impl Into<String>, grouping: GroupingMode) -> Self {
         Self {
             filename: filename.into(),
+            grouping,
             total_reads: 0,
             total_bases: 0,
             poor_quality_reads: 0,
@@ -193,33 +425,71 @@ impl QcAccumulator {
             raw_qual_max: 0,
             pos_qual: Vec::with_capacity(256),
             pos_bases: Vec::with_capacity(256),
+            coarse_qual: Vec::new(),
+            coarse_bases: Vec::new(),
             tiles_disabled: false,
             tile_index: HashMap::new(),
             tiles: Vec::new(),
             last_tile_id: u32::MAX,
             last_tile_idx: usize::MAX,
             seq_qual_hist: [0u64; PHRED_BINS],
-            seq_gc_hist: [0u64; 101],
+            seq_gc_hist: [0.0f64; 101],
+            gc_claim_cache: HashMap::new(),
             len_hist: Vec::with_capacity(256),
+            len_hist_large: BTreeMap::new(),
             dup_map: FxHashMap::with_capacity_and_hasher(16_384, BuildHasherDefault::default()),
             dup_at_limit: false,
             count_at_limit: 0,
             dup_bloom: Vec::new(),
             adapter_first_hits: std::array::from_fn(|_| Vec::with_capacity(256)),
+            coarse_adapter_hits: std::array::from_fn(|_| Vec::new()),
         }
     }
 
     #[inline]
     fn ensure_pos_len(&mut self, len: usize) {
-        if len > self.pos_qual.len() {
-            self.pos_qual.resize(len, [0u64; PHRED_BINS]);
-            self.pos_bases.resize(len, [0u64; 5]);
+        let exact_need = if self.grouping == GroupingMode::Ungrouped {
+            len
+        } else {
+            len.min(EXACT_POS_LIMIT)
+        };
+        if exact_need > self.pos_qual.len() {
+            self.pos_qual.resize(exact_need, [0u64; PHRED_BINS]);
+            self.pos_bases.resize(exact_need, [0u64; 5]);
             for v in &mut self.adapter_first_hits {
-                v.resize(len, 0);
+                v.resize(exact_need, 0);
             }
         }
-        if len >= self.len_hist.len() {
+        if self.grouping != GroupingMode::Ungrouped && len > EXACT_POS_LIMIT {
+            let coarse_need = (len - EXACT_POS_LIMIT + COARSE_BUCKET_WIDTH - 1) / COARSE_BUCKET_WIDTH;
+            if coarse_need > self.coarse_qual.len() {
+                self.coarse_qual.resize(coarse_need, [0u64; PHRED_BINS]);
+                self.coarse_bases.resize(coarse_need, [0u64; 5]);
+                for v in &mut self.coarse_adapter_hits {
+                    v.resize(coarse_need, 0);
+                }
+            }
+        }
+        if len <= LEN_HIST_DIRECT_LIMIT && len >= self.len_hist.len() {
             self.len_hist.resize(len + 1, 0);
+        }
+    }
+
+    #[inline]
+    fn record_length(&mut self, len: usize) {
+        if len <= LEN_HIST_DIRECT_LIMIT {
+            self.len_hist[len] += 1;
+        } else {
+            *self.len_hist_large.entry(len).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn get_len_count(&self, len: usize) -> u64 {
+        if len <= LEN_HIST_DIRECT_LIMIT {
+            self.len_hist.get(len).copied().unwrap_or(0)
+        } else {
+            self.len_hist_large.get(&len).copied().unwrap_or(0)
         }
     }
 
@@ -244,39 +514,44 @@ impl QcAccumulator {
         }
 
         self.ensure_pos_len(len);
-        self.len_hist[len] += 1;
+        self.record_length(len);
 
         if len == 0 {
             return;
         }
 
-        // Optional Illumina tile tracking (skipped cleanly on SRA headers).
+        // Optional Illumina tile tracking (skipped cleanly on SRA/nanopore headers).
         let tile_idx = if !self.tiles_disabled {
             parse_illumina_tile(rec.header).and_then(|tile_id| self.get_or_insert_tile(tile_id, len))
         } else {
             None
         };
 
+        let trunc_len = gc_truncated_len(len);
+        let exact_end = if self.grouping == GroupingMode::Ungrouped {
+            len
+        } else {
+            len.min(EXACT_POS_LIMIT)
+        };
+
         // Single pass over sequence & quality bytes.
         let mut sum_q: u64 = 0;
-        let mut acgt: usize = 0;
-        let mut gc: usize = 0;
+        let mut gc_trunc: usize = 0;
         let mut kmer: u32 = 0;
         let mut valid_k: usize = 0;
         let mut seen_adapters: u8 = 0;
         let mut rmin = self.raw_qual_min;
         let mut rmax = self.raw_qual_max;
 
-        let pos_bases = &mut self.pos_bases[..len];
-        let pos_qual = &mut self.pos_qual[..len];
+        let pos_bases = &mut self.pos_bases[..exact_end];
+        let pos_qual = &mut self.pos_qual[..exact_end];
 
-        for i in 0..len {
+        for i in 0..exact_end {
             let b_idx = BASE_LUT[seq[i] as usize];
             pos_bases[i][b_idx as usize] += 1;
             if b_idx < 4 {
-                acgt += 1;
-                if b_idx == 1 || b_idx == 2 {
-                    gc += 1;
+                if i < trunc_len && (b_idx == 1 || b_idx == 2) {
+                    gc_trunc += 1;
                 }
                 kmer = ((kmer << 2) | (b_idx as u32)) & KMER_MASK;
                 valid_k += 1;
@@ -306,6 +581,48 @@ impl QcAccumulator {
             sum_q += q as u64;
         }
 
+        // Positions >= 10_000 (0-based >= 9999) use 100-bp coarse buckets when grouping is enabled.
+        for i in exact_end..len {
+            let bucket = (i - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+            let b_idx = BASE_LUT[seq[i] as usize];
+            self.coarse_bases[bucket][b_idx as usize] += 1;
+            if b_idx < 4 {
+                if i < trunc_len && (b_idx == 1 || b_idx == 2) {
+                    gc_trunc += 1;
+                }
+                kmer = ((kmer << 2) | (b_idx as u32)) & KMER_MASK;
+                valid_k += 1;
+                if valid_k >= ADAPTER_K && seen_adapters != ((1u8 << NUM_ADAPTERS) - 1) {
+                    if let Some(a_idx) = match_adapter_12mer(kmer) {
+                        let bit = 1u8 << a_idx;
+                        if (seen_adapters & bit) == 0 {
+                            seen_adapters |= bit;
+                            let start_pos = i + 1 - ADAPTER_K;
+                            if start_pos < EXACT_POS_LIMIT {
+                                self.adapter_first_hits[a_idx][start_pos] += 1;
+                            } else {
+                                let sb = (start_pos - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+                                self.coarse_adapter_hits[a_idx][sb] += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                valid_k = 0;
+            }
+
+            let qb = qual[i];
+            if qb < rmin {
+                rmin = qb;
+            }
+            if qb > rmax {
+                rmax = qb;
+            }
+            let q = qb.saturating_sub(33).min((PHRED_BINS - 1) as u8);
+            self.coarse_qual[bucket][q as usize] += 1;
+            sum_q += q as u64;
+        }
+
         self.raw_qual_min = rmin;
         self.raw_qual_max = rmax;
 
@@ -322,17 +639,26 @@ impl QcAccumulator {
             }
         }
 
-        // Per-sequence mean quality (rounded to nearest integer).
-        let mean_q_bin = ((2 * sum_q + len as u64) / (2 * len as u64)).min((PHRED_BINS - 1) as u64) as usize;
+        // Per-sequence mean quality (integer-truncated, matching FastQC PerSequenceQualityScores).
+        let mean_q_bin = (sum_q / len as u64).min((PHRED_BINS - 1) as u64) as usize;
         self.seq_qual_hist[mean_q_bin] += 1;
         if sum_q < 20 * (len as u64) {
             self.low_q20_reads += 1;
         }
 
-        // Per-sequence GC percentage (0..=100).
-        if acgt > 0 {
-            let gc_bin = (gc * 200 + acgt) / (2 * acgt);
-            self.seq_gc_hist[gc_bin.min(100)] += 1;
+        // Per-sequence GC distribution using FastQC's GCModel spreading.
+        if trunc_len > 0 {
+            let (lo, hi) = gc_pct_bounds(trunc_len, gc_trunc);
+            let claimed = *self
+                .gc_claim_cache
+                .entry(trunc_len)
+                .or_insert_with(|| compute_gc_claimed(trunc_len));
+            for p in lo..=hi {
+                let c = claimed[p];
+                if c > 0 {
+                    self.seq_gc_hist[p] += 1.0 / (c as f64);
+                }
+            }
         }
 
         // Sequence duplication & overrepresented tracking (first 100k unique 50 bp prefixes).
@@ -411,7 +737,7 @@ impl QcAccumulator {
             };
 
         if phred_shift > 0 {
-            for hist in &mut self.pos_qual {
+            for hist in self.pos_qual.iter_mut().chain(self.coarse_qual.iter_mut()) {
                 let mut shifted = [0u64; PHRED_BINS];
                 for q in phred_shift..PHRED_BINS {
                     shifted[q - phred_shift] += hist[q];
@@ -431,7 +757,7 @@ impl QcAccumulator {
         let mut total_g = 0u64;
         let mut total_t = 0u64;
         let mut total_n = 0u64;
-        for b in &self.pos_bases {
+        for b in self.pos_bases.iter().chain(self.coarse_bases.iter()) {
             total_a += b[0];
             total_c += b[1];
             total_g += b[2];
@@ -444,11 +770,16 @@ impl QcAccumulator {
         } else {
             0.0
         };
+        let gc_pct_truncated = if acgt_total > 0 {
+            ((total_g + total_c) * 100) / acgt_total
+        } else {
+            0
+        };
 
         let mut total_qual_sum = 0u64;
         let mut q20_bases = 0u64;
         let mut q30_bases = 0u64;
-        for hist in &self.pos_qual {
+        for hist in self.pos_qual.iter().chain(self.coarse_qual.iter()) {
             for (q, &cnt) in hist.iter().enumerate() {
                 if cnt > 0 {
                     total_qual_sum += (q as u64) * cnt;
@@ -484,7 +815,7 @@ impl QcAccumulator {
         };
         let basic_stats = BasicStatistics {
             status: basic_status,
-            filename: self.filename,
+            filename: self.filename.clone(),
             file_type: "Conventional base calls",
             encoding,
             total_sequences: self.total_reads,
@@ -494,72 +825,157 @@ impl QcAccumulator {
             min_length: min_len,
             max_length: self.max_len,
             gc_pct,
-            gc_pct_rounded: gc_pct.round() as u64,
+            gc_pct_rounded: gc_pct_truncated,
             q20_pct,
             q30_pct,
             mean_q,
             n_bases: total_n,
         };
 
-        // 2. Per Base Sequence Quality.
-        let mut per_base_quality = Vec::with_capacity(self.pos_qual.len());
+        let base_groups = make_base_groups(self.max_len, self.grouping);
+
+        // 2. Per Base Sequence Quality (grouped per FastQC BaseGroup).
+        let mut per_base_quality = Vec::with_capacity(base_groups.len());
         let mut pbq_status = ModuleStatus::Pass;
-        for (i, hist) in self.pos_qual.iter().enumerate() {
-            let stats = compute_hist_quartiles(hist);
-            if stats.count == 0 {
+        for g in &base_groups {
+            let mut mean_sum = 0.0f64;
+            let mut mean_n = 0usize;
+            let mut med_sum = 0.0f64;
+            let mut lq_sum = 0.0f64;
+            let mut uq_sum = 0.0f64;
+            let mut p10_sum = 0.0f64;
+            let mut p90_sum = 0.0f64;
+            let mut pct_n = 0usize;
+
+            let exact_start = g.lower - 1;
+            let exact_stop = if self.grouping == GroupingMode::Ungrouped {
+                g.upper.min(self.pos_qual.len())
+            } else {
+                g.upper.min(EXACT_POS_LIMIT).min(self.pos_qual.len())
+            };
+            for i in exact_start..exact_stop {
+                let st = compute_hist_quartiles(&self.pos_qual[i]);
+                if st.count > 0 {
+                    mean_sum += st.mean;
+                    mean_n += 1;
+                    med_sum += st.median;
+                    lq_sum += st.lower_quartile;
+                    uq_sum += st.upper_quartile;
+                    p10_sum += st.p10;
+                    p90_sum += st.p90;
+                    pct_n += 1;
+                }
+            }
+            if self.grouping != GroupingMode::Ungrouped && g.upper > EXACT_POS_LIMIT {
+                let c_lo = g.lower.saturating_sub(1).saturating_sub(EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+                let c_hi = ((g.upper - 1) - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+                for cb in c_lo..=c_hi.min(self.coarse_qual.len().saturating_sub(1)) {
+                    let st = compute_hist_quartiles(&self.coarse_qual[cb]);
+                    if st.count > 0 {
+                        mean_sum += st.mean;
+                        mean_n += 1;
+                        med_sum += st.median;
+                        lq_sum += st.lower_quartile;
+                        uq_sum += st.upper_quartile;
+                        p10_sum += st.p10;
+                        p90_sum += st.p90;
+                        pct_n += 1;
+                    }
+                }
+            }
+            if mean_n == 0 {
                 continue;
             }
-            if stats.lower_quartile < 5.0 || stats.median < 20.0 {
+            let mean = mean_sum / (mean_n as f64);
+            let median = med_sum / (pct_n as f64);
+            let lower_quartile = lq_sum / (pct_n as f64);
+            let upper_quartile = uq_sum / (pct_n as f64);
+            let p10 = p10_sum / (pct_n as f64);
+            let p90 = p90_sum / (pct_n as f64);
+
+            if lower_quartile < 5.0 || median < 20.0 {
                 pbq_status = ModuleStatus::Fail;
             } else if pbq_status != ModuleStatus::Fail
-                && (stats.lower_quartile < 10.0 || stats.median < 25.0)
+                && (lower_quartile < 10.0 || median < 25.0)
             {
                 pbq_status = ModuleStatus::Warn;
             }
             per_base_quality.push(PerBaseQualityRow {
-                base: i + 1,
-                mean: stats.mean,
-                median: stats.median,
-                lower_quartile: stats.lower_quartile,
-                upper_quartile: stats.upper_quartile,
-                p10: stats.p10,
-                p90: stats.p90,
+                base: g.label(),
+                mean,
+                median,
+                lower_quartile,
+                upper_quartile,
+                p10,
+                p90,
             });
         }
 
         // 3. Per Tile Sequence Quality.
-        let per_tile_quality = build_per_tile_quality(&mut self.tiles, self.max_len, phred_shift);
+        let per_tile_quality =
+            build_per_tile_quality(&mut self.tiles, &base_groups, self.max_len, phred_shift);
 
         // 4. Per Sequence Quality Scores.
         let mut per_seq_quality_rows = Vec::new();
         let mut mode_q = 0usize;
         let mut mode_cnt = 0u64;
+        let mut first_q = None;
+        let mut last_q = 0usize;
         for (q, &cnt) in self.seq_qual_hist.iter().enumerate() {
             if cnt > 0 {
-                per_seq_quality_rows.push((q, cnt));
+                if first_q.is_none() {
+                    first_q = Some(q);
+                }
+                last_q = q;
                 if cnt > mode_cnt {
                     mode_cnt = cnt;
                     mode_q = q;
                 }
             }
         }
+        if let Some(fq) = first_q {
+            for q in fq..=last_q {
+                per_seq_quality_rows.push((q, self.seq_qual_hist[q]));
+            }
+        }
         let psq_status = if self.total_reads == 0 {
             ModuleStatus::Pass
-        } else if mode_q < 20 {
+        } else if mode_q <= 20 {
             ModuleStatus::Fail
-        } else if mode_q < 27 {
+        } else if mode_q <= 27 {
             ModuleStatus::Warn
         } else {
             ModuleStatus::Pass
         };
 
-        // 5. Per Base Sequence Content & 7. Per Base N Content.
-        let mut per_base_content = Vec::with_capacity(self.pos_bases.len());
-        let mut per_base_n = Vec::with_capacity(self.pos_bases.len());
+        // 5. Per Base Sequence Content & 7. Per Base N Content (grouped per FastQC BaseGroup).
+        let mut per_base_content = Vec::with_capacity(base_groups.len());
+        let mut per_base_n = Vec::with_capacity(base_groups.len());
         let mut pbc_status = ModuleStatus::Pass;
         let mut pbn_status = ModuleStatus::Pass;
 
-        for (i, b) in self.pos_bases.iter().enumerate() {
+        for g in &base_groups {
+            let mut b = [0u64; 5];
+            let exact_start = g.lower - 1;
+            let exact_stop = if self.grouping == GroupingMode::Ungrouped {
+                g.upper.min(self.pos_bases.len())
+            } else {
+                g.upper.min(EXACT_POS_LIMIT).min(self.pos_bases.len())
+            };
+            for i in exact_start..exact_stop {
+                for k in 0..5 {
+                    b[k] += self.pos_bases[i][k];
+                }
+            }
+            if self.grouping != GroupingMode::Ungrouped && g.upper > EXACT_POS_LIMIT {
+                let c_lo = g.lower.saturating_sub(1).saturating_sub(EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+                let c_hi = ((g.upper - 1) - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH;
+                for cb in c_lo..=c_hi.min(self.coarse_bases.len().saturating_sub(1)) {
+                    for k in 0..5 {
+                        b[k] += self.coarse_bases[cb][k];
+                    }
+                }
+            }
             let acgt_pos = b[0] + b[1] + b[2] + b[3];
             let tot_pos = acgt_pos + b[4];
             if tot_pos == 0 {
@@ -582,8 +998,9 @@ impl QcAccumulator {
             } else if pbc_status != ModuleStatus::Fail && max_diff > 10.0 {
                 pbc_status = ModuleStatus::Warn;
             }
+            let lbl = g.label();
             per_base_content.push(PerBaseContentRow {
-                base: i + 1,
+                base: lbl.clone(),
                 g_pct,
                 a_pct,
                 t_pct,
@@ -597,7 +1014,7 @@ impl QcAccumulator {
                 pbn_status = ModuleStatus::Warn;
             }
             per_base_n.push(PerBaseNRow {
-                base: i + 1,
+                base: lbl,
                 n_pct,
             });
         }
@@ -605,20 +1022,53 @@ impl QcAccumulator {
         // 6. Per Sequence GC Content vs Theoretical Normal.
         let per_seq_gc = build_gc_distribution(&self.seq_gc_hist);
 
-        // 8. Sequence Length Distribution.
+        // 8. Sequence Length Distribution (grouped per FastQC SequenceLengthDistribution).
         let mut length_rows = Vec::new();
         let mut len_status = ModuleStatus::Pass;
         if self.total_reads > 0 {
-            if self.len_hist.first().copied().unwrap_or(0) > 0 {
+            if self.get_len_count(0) > 0 {
                 len_status = ModuleStatus::Fail;
             } else if min_len != self.max_len {
                 len_status = ModuleStatus::Warn;
             }
-            for l in min_len..=self.max_len {
-                let cnt = self.len_hist[l];
-                if cnt > 0 || min_len == self.max_len {
-                    length_rows.push((l, cnt));
+            let pad_min = min_len.saturating_sub(1);
+            let pad_max = self.max_len + 1;
+            let (start, step) = get_length_size_distribution(
+                pad_min,
+                pad_max,
+                self.grouping == GroupingMode::Ungrouped,
+            );
+            let mut raw_bins: Vec<(String, u64)> = Vec::new();
+            let mut cur = start;
+            while cur <= pad_max {
+                let end = (cur + step - 1).min(pad_max);
+                let mut cnt = 0u64;
+                if cur <= LEN_HIST_DIRECT_LIMIT {
+                    let direct_end = end.min(LEN_HIST_DIRECT_LIMIT).min(self.len_hist.len().saturating_sub(1));
+                    for l in cur..=direct_end {
+                        cnt += self.len_hist[l];
+                    }
                 }
+                if end > LEN_HIST_DIRECT_LIMIT {
+                    let lo_l = cur.max(LEN_HIST_DIRECT_LIMIT + 1);
+                    for (_, &v) in self.len_hist_large.range(lo_l..=end) {
+                        cnt += v;
+                    }
+                }
+                let lbl = if step == 1 {
+                    cur.to_string()
+                } else {
+                    format!("{cur}-{end}")
+                };
+                raw_bins.push((lbl, cnt));
+                cur = cur.saturating_add(step);
+            }
+            let n_bins = raw_bins.len();
+            for (idx, (lbl, cnt)) in raw_bins.into_iter().enumerate() {
+                if (idx == 0 || idx + 1 == n_bins) && cnt == 0 {
+                    continue;
+                }
+                length_rows.push((lbl, cnt));
             }
         }
 
@@ -635,8 +1085,10 @@ impl QcAccumulator {
         // 11. Adapter Content (cumulative per-position presence of 6 standard 12-mers).
         let adapter_content = build_adapter_content(
             &self.adapter_first_hits,
+            &self.coarse_adapter_hits,
             self.max_len,
             self.total_reads,
+            self.grouping,
         );
 
         FastqcReport {
@@ -753,8 +1205,9 @@ pub fn compute_hist_quartiles(hist: &[u64; PHRED_BINS]) -> HistQuartiles {
         };
     }
 
-    let kth = |rank_1based: u64| -> f64 {
-        let target = rank_1based.clamp(1, total);
+    let percentile = |pct: u64| -> f64 {
+        let target = (((total as u128) * (pct as u128)) / 100) as u64;
+        let target = target.max(1);
         let mut cum = 0u64;
         for (q, &c) in hist.iter().enumerate() {
             cum += c;
@@ -765,34 +1218,28 @@ pub fn compute_hist_quartiles(hist: &[u64; PHRED_BINS]) -> HistQuartiles {
         (PHRED_BINS - 1) as f64
     };
 
-    let median = if total % 2 == 1 {
-        kth((total + 1) / 2)
-    } else {
-        0.5 * (kth(total / 2) + kth(total / 2 + 1))
-    };
-
-    let rank = |pct: u64| -> u64 { ((total as u128 * pct as u128 + 99) / 100) as u64 };
-
     HistQuartiles {
         count: total,
         mean: (weighted_sum as f64) / (total as f64),
-        median,
-        lower_quartile: kth(rank(25)),
-        upper_quartile: kth(rank(75)),
-        p10: kth(rank(10)),
-        p90: kth(rank(90)),
+        median: percentile(50),
+        lower_quartile: percentile(25),
+        upper_quartile: percentile(75),
+        p10: percentile(10),
+        p90: percentile(90),
     }
 }
 
 fn build_per_tile_quality(
     tiles: &mut Vec<(u32, Vec<(u64, u64)>)>,
+    base_groups: &[BaseGroup],
     max_len: usize,
     phred_shift: usize,
 ) -> PerTileQualityModule {
-    if tiles.is_empty() || max_len == 0 {
+    if tiles.is_empty() || max_len == 0 || base_groups.is_empty() {
         return PerTileQualityModule {
             status: ModuleStatus::Skipped,
             tile_ids: Vec::new(),
+            base_labels: Vec::new(),
             rows: Vec::new(),
             min_delta: 0.0,
             max_delta: 0.0,
@@ -806,7 +1253,7 @@ fn build_per_tile_quality(
     let mut pos_cnt = vec![0u64; max_len];
     for (_, vec) in tiles.iter() {
         for (i, &(s, c)) in vec.iter().enumerate() {
-            if c > 0 {
+            if c > 0 && i < max_len {
                 pos_sum[i] += s.saturating_sub(c * phred_shift as u64);
                 pos_cnt[i] += c;
             }
@@ -827,15 +1274,28 @@ fn build_per_tile_quality(
     let mut min_delta = 0.0f64;
     let mut max_delta = 0.0f64;
     let tile_ids: Vec<u32> = tiles.iter().map(|(id, _)| *id).collect();
+    let base_labels: Vec<String> = base_groups.iter().map(|g| g.label()).collect();
 
     for (tile_id, vec) in tiles.iter() {
-        for (i, &(s, c)) in vec.iter().enumerate() {
-            if c == 0 || pos_cnt[i] == 0 {
+        for (g_idx, g) in base_groups.iter().enumerate() {
+            let mut d_sum = 0.0f64;
+            let mut d_n = 0usize;
+            let start = g.lower - 1;
+            let stop = g.upper.min(vec.len()).min(max_len);
+            for i in start..stop {
+                let (s, c) = vec[i];
+                if c == 0 || pos_cnt[i] == 0 {
+                    continue;
+                }
+                let adj_sum = s.saturating_sub(c * phred_shift as u64);
+                let t_mean = (adj_sum as f64) / (c as f64);
+                d_sum += t_mean - pos_mean[i];
+                d_n += 1;
+            }
+            if d_n == 0 {
                 continue;
             }
-            let adj_sum = s.saturating_sub(c * phred_shift as u64);
-            let t_mean = (adj_sum as f64) / (c as f64);
-            let delta = t_mean - pos_mean[i];
+            let delta = d_sum / (d_n as f64);
             if delta < min_delta {
                 min_delta = delta;
             }
@@ -849,7 +1309,8 @@ fn build_per_tile_quality(
             }
             rows.push(PerTileRow {
                 tile: *tile_id,
-                base: i + 1,
+                group_idx: g_idx,
+                base: base_labels[g_idx].clone(),
                 delta,
             });
         }
@@ -858,66 +1319,101 @@ fn build_per_tile_quality(
     PerTileQualityModule {
         status,
         tile_ids,
+        base_labels,
         rows,
         min_delta,
         max_delta,
     }
 }
 
-/// Fit theoretical normal distribution centered on modal GC bin and compute FastQC deviation score.
-pub fn build_gc_distribution(gc_hist: &[u64; 101]) -> PerSeqGcModule {
-    let total: u64 = gc_hist.iter().sum();
-    if total == 0 {
+/// Fit theoretical normal distribution centered on FastQC's averaged modal GC and compute deviation.
+pub fn build_gc_distribution(gc_hist: &[f64; 101]) -> PerSeqGcModule {
+    let total: f64 = gc_hist.iter().sum();
+    if total <= 0.0 {
         return PerSeqGcModule {
             status: ModuleStatus::Pass,
             mode: 50,
             stdev: 0.0,
             deviation_pct: 0.0,
-            observed: [0u64; 101],
+            observed: [0.0; 101],
             theoretical: [0.0; 101],
         };
     }
 
-    // Find modal GC bin (FastQC uses mode of observed GC distribution).
-    let mut mode = 0usize;
-    let mut mode_cnt = 0u64;
+    // Find modal GC bin.
+    let mut mode_idx = 0usize;
+    let mut mode_cnt = 0.0f64;
     for (i, &c) in gc_hist.iter().enumerate() {
         if c > mode_cnt {
             mode_cnt = c;
-            mode = i;
+            mode_idx = i;
         }
     }
 
-    // Estimate standard deviation around the modal GC value.
+    // Average across contiguous bins within 10% of peak height unless plateau reaches 0 or 100.
+    let threshold = mode_cnt - mode_cnt / 10.0;
+    let mut mode_sum = 0.0f64;
+    let mut mode_n = 0usize;
+    let mut hit_right = true;
+    for i in mode_idx..101 {
+        if gc_hist[i] > threshold {
+            mode_sum += i as f64;
+            mode_n += 1;
+        } else {
+            hit_right = false;
+            break;
+        }
+    }
+    let mut hit_left = true;
+    for i in (0..mode_idx).rev() {
+        if gc_hist[i] > threshold {
+            mode_sum += i as f64;
+            mode_n += 1;
+        } else {
+            hit_left = false;
+            break;
+        }
+    }
+    let mode_val = if hit_left || hit_right || mode_n == 0 {
+        mode_idx as f64
+    } else {
+        mode_sum / (mode_n as f64)
+    };
+
+    // Sample standard deviation around the averaged mode (N - 1 denominator, matching FastQC).
     let mut var_sum = 0.0f64;
     for (i, &c) in gc_hist.iter().enumerate() {
-        if c > 0 {
-            let diff = (i as f64) - (mode as f64);
-            var_sum += (c as f64) * diff * diff;
+        if c > 0.0 {
+            let diff = (i as f64) - mode_val;
+            var_sum += diff * diff * c;
         }
     }
-    let stdev = (var_sum / (total as f64)).sqrt().max(1.0);
-
-    // Normalized normal distribution over integer bins 0..=100.
-    let mut pdf = [0.0f64; 101];
-    let mut pdf_sum = 0.0f64;
-    let inv_2s2 = 0.5 / (stdev * stdev);
-    for i in 0..=100 {
-        let diff = (i as f64) - (mode as f64);
-        let v = (-diff * diff * inv_2s2).exp();
-        pdf[i] = v;
-        pdf_sum += v;
-    }
+    let stdev = if total > 1.0 {
+        (var_sum / (total - 1.0)).sqrt()
+    } else {
+        0.0
+    };
 
     let mut theoretical = [0.0f64; 101];
     let mut sum_abs_diff = 0.0f64;
-    for i in 0..=100 {
-        theoretical[i] = (pdf[i] / pdf_sum) * (total as f64);
-        sum_abs_diff += ((gc_hist[i] as f64) - theoretical[i]).abs();
+    if stdev > 0.0 && stdev.is_finite() {
+        let norm = 1.0 / (2.0 * std::f64::consts::PI * stdev * stdev).sqrt();
+        let inv_2s2 = 1.0 / (2.0 * stdev * stdev);
+        for i in 0..=100 {
+            let diff = (i as f64) - mode_val;
+            let prob = norm * (-(diff * diff) * inv_2s2).exp();
+            theoretical[i] = prob * total;
+            sum_abs_diff += (theoretical[i] - gc_hist[i]).abs();
+        }
+    } else {
+        theoretical[mode_idx] = total;
+        for i in 0..=100 {
+            sum_abs_diff += (theoretical[i] - gc_hist[i]).abs();
+        }
     }
 
-    // Total variation distance in percent = 50 * sum(|obs - exp|) / total (bounded 0..100).
-    let deviation_pct = 50.0 * sum_abs_diff / (total as f64);
+    // FastQC deviation percentage: 100 * sum(|theoretical - observed|) / total.
+    let deviation_pct = (sum_abs_diff / total) * 100.0;
     let status = if deviation_pct > 30.0 {
         ModuleStatus::Fail
     } else if deviation_pct > 15.0 {
@@ -928,7 +1424,7 @@ pub fn build_gc_distribution(gc_hist: &[u64; 101]) -> PerSeqGcModule {
 
     PerSeqGcModule {
         status,
-        mode,
+        mode: mode_val.round() as usize,
         stdev,
         deviation_pct,
         observed: *gc_hist,
@@ -1122,8 +1618,10 @@ fn build_overrepresented(
 
 fn build_adapter_content(
     first_hits: &[Vec<u64>; NUM_ADAPTERS],
+    coarse_hits: &[Vec<u64>; NUM_ADAPTERS],
     max_len: usize,
     total_reads: u64,
+    grouping: GroupingMode,
 ) -> AdapterContentModule {
     if total_reads == 0 || max_len < ADAPTER_K {
         return AdapterContentModule {
@@ -1134,25 +1632,61 @@ fn build_adapter_content(
     }
 
     let num_pos = max_len + 1 - ADAPTER_K;
+    let groups = make_base_groups(num_pos, grouping);
     let mut cum = [0u64; NUM_ADAPTERS];
-    let mut rows = Vec::with_capacity(num_pos);
+    let mut rows = Vec::with_capacity(groups.len());
     let mut max_pct = 0.0f64;
     let denom = total_reads as f64;
+    let mut next_exact = 0usize;
+    let mut next_coarse = 0usize;
 
-    for pos in 0..num_pos {
-        let mut pcts = [0.0f64; NUM_ADAPTERS];
-        for a in 0..NUM_ADAPTERS {
-            if pos < first_hits[a].len() {
-                cum[a] += first_hits[a][pos];
+    for g in &groups {
+        let mut pct_sums = [0.0f64; NUM_ADAPTERS];
+        let mut count_in_group = 0usize;
+
+        let exact_stop = if grouping == GroupingMode::Ungrouped {
+            g.upper
+        } else {
+            g.upper.min(EXACT_POS_LIMIT)
+        };
+        while next_exact < exact_stop {
+            for a in 0..NUM_ADAPTERS {
+                if next_exact < first_hits[a].len() {
+                    cum[a] += first_hits[a][next_exact];
+                }
+                pct_sums[a] += 100.0 * (cum[a] as f64) / denom;
             }
-            let p = 100.0 * (cum[a] as f64) / denom;
-            pcts[a] = p;
-            if p > max_pct {
-                max_pct = p;
+            count_in_group += 1;
+            next_exact += 1;
+        }
+
+        if grouping != GroupingMode::Ungrouped && g.upper > EXACT_POS_LIMIT {
+            let target_coarse_stop = ((g.upper - 1) - EXACT_POS_LIMIT) / COARSE_BUCKET_WIDTH + 1;
+            while next_coarse < target_coarse_stop {
+                for a in 0..NUM_ADAPTERS {
+                    if next_coarse < coarse_hits[a].len() {
+                        cum[a] += coarse_hits[a][next_coarse];
+                    }
+                    pct_sums[a] += 100.0 * (cum[a] as f64) / denom;
+                }
+                count_in_group += 1;
+                next_coarse += 1;
+            }
+        }
+
+        let mut pcts = [0.0f64; NUM_ADAPTERS];
+        if count_in_group > 0 {
+            let div = count_in_group as f64;
+            for a in 0..NUM_ADAPTERS {
+                let p = pct_sums[a] / div;
+                pcts[a] = p;
+                if p > max_pct {
+                    max_pct = p;
+                }
             }
         }
         rows.push(AdapterRow {
-            position: pos + 1,
+            position: g.label(),
             pcts,
         });
     }
@@ -1226,7 +1760,7 @@ pub struct BasicStatistics {
 }
 
 pub struct PerBaseQualityRow {
-    pub base: usize,
+    pub base: String,
     pub mean: f64,
     pub median: f64,
     pub lower_quartile: f64,
@@ -1242,13 +1776,15 @@ pub struct PerBaseQualityModule {
 
 pub struct PerTileRow {
     pub tile: u32,
-    pub base: usize,
+    pub group_idx: usize,
+    pub base: String,
     pub delta: f64,
 }
 
 pub struct PerTileQualityModule {
     pub status: ModuleStatus,
     pub tile_ids: Vec<u32>,
+    pub base_labels: Vec<String>,
     pub rows: Vec<PerTileRow>,
     pub min_delta: f64,
     pub max_delta: f64,
@@ -1261,7 +1797,7 @@ pub struct PerSeqQualityModule {
 }
 
 pub struct PerBaseContentRow {
-    pub base: usize,
+    pub base: String,
     pub g_pct: f64,
     pub a_pct: f64,
     pub t_pct: f64,
@@ -1278,12 +1814,12 @@ pub struct PerSeqGcModule {
     pub mode: usize,
     pub stdev: f64,
     pub deviation_pct: f64,
-    pub observed: [u64; 101],
+    pub observed: [f64; 101],
     pub theoretical: [f64; 101],
 }
 
 pub struct PerBaseNRow {
-    pub base: usize,
+    pub base: String,
     pub n_pct: f64,
 }
 
@@ -1294,7 +1830,7 @@ pub struct PerBaseNModule {
 
 pub struct LengthDistModule {
     pub status: ModuleStatus,
-    pub rows: Vec<(usize, u64)>,
+    pub rows: Vec<(String, u64)>,
 }
 
 pub struct DuplicationRow {
@@ -1322,7 +1858,7 @@ pub struct OverrepresentedModule {
 }
 
 pub struct AdapterRow {
-    pub position: usize,
+    pub position: String,
     pub pcts: [f64; NUM_ADAPTERS],
 }
 

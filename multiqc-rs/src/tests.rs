@@ -191,12 +191,12 @@ fn test_all_16_tool_parsers_end_to_end() {
          Unassigned_NoFeatures\t3000\t15000\n",
     );
 
-    // 9. dedupe-rs / statswrapper assembly stats
+    // 9. dedupe-rs / statswrapper format=3 assembly stats (`*_N50` = count, `*_L50` = bp)
     write_fixture(
         &dir,
         "asm/sample1.assembly_stats.txt",
         "n_scaffolds\tn_contigs\tscaf_bp\tcontig_bp\tgap_pct\tscaf_N50\tscaf_L50\tctg_N50\tctg_L50\tscaf_N90\tscaf_L90\tctg_N90\tctg_L90\tscaf_max\tctg_max\tscaf_n_gt50K\tscaf_pct_gt50K\tgc_avg\tgc_std\tfilename\n\
-         1200\t1200\t5400000\t5400000\t0.000\t25000\t48\t25000\t48\t8000\t210\t8000\t210\t180000\t180000\t5\t12.5\t0.542\t0.05\tsample1.dedupe.fasta\n",
+         1200\t1200\t5400000\t5400000\t0.000\t48\t25000\t48\t25000\t210\t8000\t210\t8000\t180000\t180000\t5\t12.5\t0.542\t0.05\tsample1.dedupe.fasta\n",
     );
 
     // 10. CheckM2 quality_report.tsv
@@ -664,6 +664,145 @@ fn test_html_structural_tag_balance() {
         html.matches("<section").count(),
         html.matches("</section>").count()
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fastqc_dedup_weighted_mean_q_bbtools_n50_multi_sample_mags_and_kraken_8col() {
+    let dir = temp_dir("regressions_4a");
+
+    // 1. Sibling fastqc_data.txt + fastqc_summary.json in the same directory -> counted once (3000 reads).
+    write_fixture(
+        &dir,
+        "mq1/b_fastqc/fastqc_data.txt",
+        "##FastQC\t0.12.1\n\
+         >>Basic Statistics\tpass\n\
+         #Measure\tValue\n\
+         Filename\tb.fastq\n\
+         Total Sequences\t3000\n\
+         Total Bases\t450 kbp\n\
+         Sequences flagged as poor quality\t0\n\
+         Sequence length\t150\n\
+         %GC\t50\n\
+         >>END_MODULE\n\
+         >>Per base sequence quality\tpass\n\
+         #Base\tMean\n\
+         1\t30.0\n\
+         >>END_MODULE\n",
+    );
+    write_fixture(
+        &dir,
+        "mq1/b_fastqc/fastqc_summary.json",
+        r#"{
+          "tool": "fastqc-rs",
+          "version": "0.1.0",
+          "basic_statistics": {
+            "filename": "b.fastq",
+            "total_sequences": 3000,
+            "total_bases": 450000,
+            "poor_quality_sequences": 0,
+            "min_length": 150,
+            "max_length": 150,
+            "gc_pct": 50.0,
+            "q20_pct": 99.0,
+            "q30_pct": 95.0,
+            "mean_q": 30.0
+          },
+          "module_statuses": {"Basic Statistics": "PASS"},
+          "per_base_mean_q": [30.0]
+        }"#,
+    );
+    let r_mq1 = scan_paths(&[dir.join("mq1")], 2, 4, "MQ1".to_string());
+    assert_eq!(r_mq1.fastqc.len(), 1);
+    assert_eq!(r_mq1.fastqc[0].q30_pct, Some(95.0));
+    let funnel = r_mq1.read_qc_funnel();
+    assert_eq!(funnel.len(), 1);
+    assert_eq!(funnel[0].count, 3000);
+
+    // 2. Variable-length fastqc_data.txt base-weighted mean_q (99x100 bp @ Q40 + 1x10000 bp @ Q5 => 22.412).
+    let mut mix_data = String::from(
+        "##FastQC\t0.12.1\n\
+         >>Basic Statistics\tpass\n\
+         #Measure\tValue\n\
+         Filename\tmix.fastq\n\
+         Total Sequences\t100\n\
+         Total Bases\t19.9 kbp\n\
+         Sequences flagged as poor quality\t0\n\
+         Sequence length\t100-10000\n\
+         %GC\t50\n\
+         >>END_MODULE\n\
+         >>Per base sequence quality\tpass\n\
+         #Base\tMean\n",
+    );
+    mix_data.push_str("1-100\t39.65\n101-10000\t5.0\n>>END_MODULE\n");
+    mix_data.push_str(
+        ">>Sequence Length Distribution\twarn\n\
+         #Length\tCount\n\
+         100\t99.0\n\
+         10000\t1.0\n\
+         >>END_MODULE\n",
+    );
+    write_fixture(&dir, "mq2/mix_fastqc/fastqc_data.txt", &mix_data);
+    let r_mq2 = scan_paths(&[dir.join("mq2")], 1, 4, "MQ2".to_string());
+    assert_eq!(r_mq2.fastqc.len(), 1);
+    let mq = r_mq2.fastqc[0].mean_q.unwrap();
+    assert!((mq - 22.41206).abs() < 0.05, "expected ~22.412, got {mq}");
+
+    // 3. BBTools statswrapper format=3: contigs 100k, 50k, 10k -> scaf_N50=1 (count), scaf_L50=100000 (bp).
+    write_fixture(
+        &dir,
+        "mq3/asm/asmA.assembly_stats.txt",
+        "n_scaffolds\tn_contigs\tscaf_bp\tcontig_bp\tgap_pct\tscaf_N50\tscaf_L50\tctg_N50\tctg_L50\tscaf_N90\tscaf_L90\tctg_N90\tctg_L90\tscaf_max\tctg_max\tscaf_n_gt50K\tscaf_pct_gt50K\tgc_avg\tgc_std\tfilename\n\
+         3\t3\t160000\t160000\t0.000\t1\t100000\t1\t100000\t2\t50000\t2\t50000\t100000\t100000\t2\t93.75\t0.50\t0.01\tasmA.fa\n",
+    );
+    let r_mq3 = scan_paths(&[dir.join("mq3")], 1, 4, "MQ3".to_string());
+    assert_eq!(r_mq3.assembly_stats.len(), 1);
+    assert_eq!(r_mq3.assembly_stats[0].scaf_n50, 100_000);
+    assert_eq!(r_mq3.assembly_stats[0].scaf_l50, 1);
+    assert_eq!(r_mq3.assembly_stats[0].ctg_n50, 100_000);
+
+    // 4. Multi-sample colliding MAG bin names (`bin.1` in s1 and s2) must remain distinct rows.
+    write_fixture(
+        &dir,
+        "mq4/s1/checkm2/quality_report.tsv",
+        "Name\tCompleteness\tContamination\tCompleteness_Model_Used\tGenome_Size\tGC_Content\tContig_N50\n\
+         bin.1\t97.0\t1.0\tNeural Network\t3000000\t0.50\t50000\n",
+    );
+    write_fixture(
+        &dir,
+        "mq4/s2/checkm2/quality_report.tsv",
+        "Name\tCompleteness\tContamination\tCompleteness_Model_Used\tGenome_Size\tGC_Content\tContig_N50\n\
+         bin.1\t20.0\t30.0\tNeural Network\t500000\t0.45\t3000\n",
+    );
+    let r_mq4 = scan_paths(&[dir.join("mq4")], 2, 5, "MQ4".to_string());
+    let exec = r_mq4.executive_mags();
+    assert_eq!(exec.len(), 2, "expected 2 qualified rows, got {:?}", exec);
+    assert_eq!(exec[0].mag_id, "s1/bin.1");
+    assert_eq!(exec[0].tier, MagTier::Hq);
+    assert_eq!(exec[1].mag_id, "s2/bin.1");
+    assert_eq!(exec[1].tier, MagTier::Lq);
+
+    // 5. Kraken2 8-column `--report-minimizer-data` parsed alongside standard 6-column report.
+    write_fixture(
+        &dir,
+        "mq5/s_6col.kraken2.report",
+        "20.00\t200\t200\tU\t0\tunclassified\n\
+         80.00\t800\t0\tR\t1\troot\n\
+         80.00\t800\t800\tD\t2\t  Bacteria\n",
+    );
+    write_fixture(
+        &dir,
+        "mq5/s_8col.kraken2.report",
+        "20.00\t200\t200\t0\t0\tU\t0\tunclassified\n\
+         80.00\t800\t0\t15000\t4200\tR\t1\troot\n\
+         80.00\t800\t800\t15000\t4200\tD\t2\t  Bacteria\n",
+    );
+    let r_mq5 = scan_paths(&[dir.join("mq5")], 2, 4, "MQ5".to_string());
+    assert_eq!(r_mq5.kraken.len(), 2);
+    assert_eq!(r_mq5.kraken[0].total_reads, 1000);
+    assert_eq!(r_mq5.kraken[1].total_reads, 1000);
+    assert_eq!(r_mq5.kraken[1].classified_reads, 800);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

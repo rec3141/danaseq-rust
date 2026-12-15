@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::io::write_string_file;
 use crate::json::JsonVal;
@@ -27,6 +27,7 @@ pub struct IngestConfig {
     pub no_sqlite: bool,
     pub force_reparse: bool,
     pub watch_secs: Option<u64>,
+    pub min_file_age_secs: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -99,12 +100,71 @@ struct ChunkAccum {
     n_protein_hits: i64,
 }
 
+type FileStamp = (u64, SystemTime);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((meta.len(), mtime))
+}
+
+fn is_temp_or_hidden(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    name.starts_with('.')
+        || name.ends_with(".tmp")
+        || name.ends_with(".part")
+        || name.ends_with(".partial")
+        || name.ends_with(".swp")
+        || name.ends_with('~')
+}
+
+/// Returns `Some(stamp)` if `path` is ready for ingestion under the configured settle policy
+/// (`min_file_age_secs` and watch-mode size/mtime stability), or `None` if it may still be written.
+fn check_file_settled(
+    path: &Path,
+    min_age_secs: u64,
+    watch_prev: Option<&HashMap<PathBuf, FileStamp>>,
+    watch_next: Option<&mut HashMap<PathBuf, FileStamp>>,
+) -> Option<FileStamp> {
+    let stamp = file_stamp(path)?;
+    let (len, mtime) = stamp;
+    if let Some(next_map) = watch_next {
+        next_map.insert(path.to_path_buf(), stamp);
+    }
+    if min_age_secs > 0 || watch_prev.is_some() {
+        if len == 0 {
+            return None;
+        }
+    }
+    if min_age_secs > 0 {
+        let now = SystemTime::now();
+        match now.duration_since(mtime) {
+            Ok(age) if age >= Duration::from_secs(min_age_secs) => {}
+            _ => return None,
+        }
+    }
+    if let Some(prev_map) = watch_prev {
+        if let Some(&prev_stamp) = prev_map.get(path) {
+            if prev_stamp != stamp {
+                return None;
+            }
+        }
+    }
+    Some(stamp)
+}
+
+fn stamp_unchanged(path: &Path, before: FileStamp) -> bool {
+    file_stamp(path).map(|after| after == before).unwrap_or(false)
+}
+
 enum ParseJob {
-    KrakenTsv { rel: String, path: PathBuf, chunk: String },
-    KrakenReport { rel: String, path: PathBuf },
-    Sketch { rel: String, path: PathBuf, chunk: String },
-    TetraLrn { rel: String, path: PathBuf, chunk: String, expected_cols: usize },
-    TetraLengths { rel: String, path: PathBuf, chunk: String },
+    KrakenTsv { rel: String, path: PathBuf, chunk: String, stamp: FileStamp },
+    KrakenReport { rel: String, path: PathBuf, stamp: FileStamp },
+    Sketch { rel: String, path: PathBuf, chunk: String, stamp: FileStamp },
+    TetraLrn { rel: String, path: PathBuf, chunk: String, expected_cols: usize, stamp: FileStamp },
+    TetraLengths { rel: String, path: PathBuf, chunk: String, stamp: FileStamp },
     Annotation {
         rel_tsv: String,
         rel_gff: String,
@@ -113,9 +173,11 @@ enum ParseJob {
         fa_path: Option<PathBuf>,
         fileid: String,
         is_bakta: bool,
+        tsv_stamp: FileStamp,
+        gff_stamp: FileStamp,
     },
-    Mapping { rel: String, path: PathBuf, reference: String, chunk: String },
-    Protein { rel: String, path: PathBuf },
+    Mapping { rel: String, path: PathBuf, reference: String, chunk: String, stamp: FileStamp },
+    Protein { rel: String, path: PathBuf, stamp: FileStamp },
 }
 
 enum ParsedPayload {
@@ -214,7 +276,7 @@ fn list_sorted_files(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && !is_temp_or_hidden(p))
         .collect();
     out.sort();
     out
@@ -237,11 +299,14 @@ fn read_or_default_tnfs(barcode_dir: &Path) -> Vec<String> {
     CANONICAL_TETRA_COLS.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Collect all pending parse jobs for one barcode directory.
+/// Collect all pending settled parse jobs for one barcode directory.
 fn collect_jobs(
     barcode_dir: &Path,
     imported: &HashSet<String>,
     tnfs: &[String],
+    min_age_secs: u64,
+    watch_prev: Option<&HashMap<PathBuf, FileStamp>>,
+    mut watch_next: Option<&mut HashMap<PathBuf, FileStamp>>,
 ) -> Vec<ParseJob> {
     let mut jobs = Vec::new();
 
@@ -253,10 +318,16 @@ fn collect_jobs(
             continue;
         }
         if name.ends_with(".tsv") || name.ends_with(".tsv.gz") {
+            let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                continue;
+            };
             let chunk = chunk_from_stem(&p);
-            jobs.push(ParseJob::KrakenTsv { rel, path: p, chunk });
+            jobs.push(ParseJob::KrakenTsv { rel, path: p, chunk, stamp });
         } else if name.ends_with(".report") || name.ends_with(".report.gz") {
-            jobs.push(ParseJob::KrakenReport { rel, path: p });
+            let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                continue;
+            };
+            jobs.push(ParseJob::KrakenReport { rel, path: p, stamp });
         }
     }
 
@@ -274,8 +345,11 @@ fn collect_jobs(
         if imported.contains(&rel) {
             continue;
         }
+        let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+            continue;
+        };
         let chunk = chunk_from_stem(&p);
-        jobs.push(ParseJob::Sketch { rel, path: p, chunk });
+        jobs.push(ParseJob::Sketch { rel, path: p, chunk, stamp });
     }
 
     // 3. tetra/*.lrn and tetra/*.lengths
@@ -286,16 +360,23 @@ fn collect_jobs(
             continue;
         }
         if name.ends_with(".lrn") || name.ends_with(".lrn.gz") {
+            let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                continue;
+            };
             let chunk = chunk_from_stem(&p);
             jobs.push(ParseJob::TetraLrn {
                 rel,
                 path: p,
                 chunk,
                 expected_cols: tnfs.len(),
+                stamp,
             });
         } else if name.ends_with(".lengths") || name.ends_with(".lengths.gz") {
+            let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                continue;
+            };
             let chunk = chunk_from_stem(&p);
-            jobs.push(ParseJob::TetraLengths { rel, path: p, chunk });
+            jobs.push(ParseJob::TetraLengths { rel, path: p, chunk, stamp });
         }
     }
 
@@ -333,6 +414,16 @@ fn collect_jobs(
                 if !gff_path.exists() {
                     continue;
                 }
+                let Some(tsv_stamp) =
+                    check_file_settled(&tsv_path, min_age_secs, watch_prev, watch_next.as_deref_mut())
+                else {
+                    continue;
+                };
+                let Some(gff_stamp) =
+                    check_file_settled(&gff_path, min_age_secs, watch_prev, watch_next.as_deref_mut())
+                else {
+                    continue;
+                };
                 let rel_gff = rel_string(barcode_dir, &gff_path);
                 let fa_plain = barcode_dir.join("fa").join(format!("{}.fa", fileid));
                 let fa_gz = barcode_dir.join("fa").join(format!("{}.fa.gz", fileid));
@@ -351,6 +442,8 @@ fn collect_jobs(
                     fa_path,
                     fileid: fileid.clone(),
                     is_bakta,
+                    tsv_stamp,
+                    gff_stamp,
                 });
             }
         }
@@ -382,11 +475,15 @@ fn collect_jobs(
                 if imported.contains(&rel) {
                     continue;
                 }
+                let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                    continue;
+                };
                 jobs.push(ParseJob::Mapping {
                     rel,
                     path: p,
                     reference,
                     chunk: chunk.clone(),
+                    stamp,
                 });
             }
         }
@@ -423,7 +520,10 @@ fn collect_jobs(
             if imported.contains(&rel) {
                 continue;
             }
-            jobs.push(ParseJob::Protein { rel, path: p });
+            let Some(stamp) = check_file_settled(&p, min_age_secs, watch_prev, watch_next.as_deref_mut()) else {
+                continue;
+            };
+            jobs.push(ParseJob::Protein { rel, path: p, stamp });
         }
     }
 
@@ -433,6 +533,15 @@ fn collect_jobs(
 /// Ingest a single barcode directory into SQLite (WAL + prepared-statement transaction)
 /// and optionally write TSV/JSONL snapshots.
 pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<IngestStats, String> {
+    ingest_barcode_dir_with_watch(barcode_dir, cfg, None, None)
+}
+
+fn ingest_barcode_dir_with_watch(
+    barcode_dir: &Path,
+    cfg: &IngestConfig,
+    watch_prev: Option<&HashMap<PathBuf, FileStamp>>,
+    watch_next: Option<&mut HashMap<PathBuf, FileStamp>>,
+) -> Result<IngestStats, String> {
     let t0 = Instant::now();
     let barcode = barcode_dir
         .file_name()
@@ -464,7 +573,14 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
     };
 
     let tnfs = read_or_default_tnfs(barcode_dir);
-    let jobs = collect_jobs(barcode_dir, &imported, &tnfs);
+    let jobs = collect_jobs(
+        barcode_dir,
+        &imported,
+        &tnfs,
+        cfg.min_file_age_secs,
+        watch_prev,
+        watch_next,
+    );
     if jobs.is_empty() {
         return Ok(IngestStats {
             barcodes: 1,
@@ -473,7 +589,8 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
         });
     }
 
-    // Parse all pending files in parallel across `cfg.threads` worker threads.
+    // Parse all pending files in parallel across `cfg.threads` worker threads,
+    // verifying each file's (size, mtime) did not change during parsing.
     let n_threads = cfg.threads.max(1).min(jobs.len());
     let next_idx = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<ParsedPayload>>> =
@@ -487,35 +604,47 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                     break;
                 }
                 let parsed = match &jobs[idx] {
-                    ParseJob::KrakenTsv { rel, path, chunk } => match parse_kraken_tsv(path) {
-                        Ok(rows) => Some(ParsedPayload::KrakenTsv {
+                    ParseJob::KrakenTsv { rel, path, chunk, stamp } => match parse_kraken_tsv(path) {
+                        Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::KrakenTsv {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
                             rows,
                         }),
+                        Ok(_) => {
+                            eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                            None
+                        }
                         Err(e) => {
                             eprintln!("[WARNING] kraken read failed {}: {}", rel, e);
                             None
                         }
                     },
-                    ParseJob::KrakenReport { rel, path } => {
+                    ParseJob::KrakenReport { rel, path, stamp } => {
                         match parse_kraken_report(path, &flowcell, &barcode) {
-                            Ok(rows) => Some(ParsedPayload::KrakenReport {
+                            Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::KrakenReport {
                                 rel: rel.clone(),
                                 rows,
                             }),
+                            Ok(_) => {
+                                eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                                None
+                            }
                             Err(e) => {
                                 eprintln!("[WARNING] krakenreport read failed {}: {}", rel, e);
                                 None
                             }
                         }
                     }
-                    ParseJob::Sketch { rel, path, chunk } => match parse_sketch_tsv(path) {
-                        Ok(rows) => Some(ParsedPayload::Sketch {
+                    ParseJob::Sketch { rel, path, chunk, stamp } => match parse_sketch_tsv(path) {
+                        Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Sketch {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
                             rows,
                         }),
+                        Ok(_) => {
+                            eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                            None
+                        }
                         Err(e) => {
                             eprintln!("[WARNING] sketch read failed {}: {}", rel, e);
                             None
@@ -526,23 +655,32 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                         path,
                         chunk,
                         expected_cols,
+                        stamp,
                     } => match parse_tetra_lrn(path, *expected_cols) {
-                        Ok(rows) => Some(ParsedPayload::TetraLrn {
+                        Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::TetraLrn {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
                             rows,
                         }),
+                        Ok(_) => {
+                            eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                            None
+                        }
                         Err(e) => {
                             eprintln!("[WARNING] tetra read failed {}: {}", rel, e);
                             None
                         }
                     },
-                    ParseJob::TetraLengths { rel, path, chunk } => match parse_lengths_file(path) {
-                        Ok(rows) => Some(ParsedPayload::TetraLengths {
+                    ParseJob::TetraLengths { rel, path, chunk, stamp } => match parse_lengths_file(path) {
+                        Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::TetraLengths {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
                             rows,
                         }),
+                        Ok(_) => {
+                            eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                            None
+                        }
                         Err(e) => {
                             eprintln!("[WARNING] lengths read failed {}: {}", rel, e);
                             None
@@ -556,6 +694,8 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                         fa_path,
                         fileid,
                         is_bakta,
+                        tsv_stamp,
+                        gff_stamp,
                     } => {
                         let res = (|| -> Result<ParsedPayload, String> {
                             let annots = parse_annotation_tsv(tsv_path, *is_bakta)?;
@@ -587,7 +727,19 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                             })
                         })();
                         match res {
-                            Ok(p) => Some(p),
+                            Ok(p)
+                                if stamp_unchanged(tsv_path, *tsv_stamp)
+                                    && stamp_unchanged(gff_path, *gff_stamp) =>
+                            {
+                                Some(p)
+                            }
+                            Ok(_) => {
+                                eprintln!(
+                                    "[WARNING] annotation changed while reading, deferring: {}",
+                                    rel_tsv
+                                );
+                                None
+                            }
                             Err(e) => {
                                 eprintln!("[WARNING] annotation failed {}: {}", rel_tsv, e);
                                 None
@@ -599,20 +751,29 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                         path,
                         reference,
                         chunk,
+                        stamp,
                     } => match parse_mapping_file(path, reference) {
-                        Ok(rows) => Some(ParsedPayload::Mapping {
+                        Ok(rows) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Mapping {
                             rel: rel.clone(),
                             chunk: chunk.clone(),
                             rows,
                         }),
+                        Ok(_) => {
+                            eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                            None
+                        }
                         Err(e) => {
                             eprintln!("[WARNING] mapping read failed {}: {}", rel, e);
                             None
                         }
                     },
-                    ParseJob::Protein { rel, path } => {
+                    ParseJob::Protein { rel, path, stamp } => {
                         match parse_protein_hits_file(barcode_dir, path, rel) {
-                            Ok(pf) => Some(ParsedPayload::Protein(pf)),
+                            Ok(pf) if stamp_unchanged(path, *stamp) => Some(ParsedPayload::Protein(pf)),
+                            Ok(_) => {
+                                eprintln!("[WARNING] file changed while reading, deferring: {}", rel);
+                                None
+                            }
                             Err(e) => {
                                 eprintln!("[WARNING] protein hits read failed {}: {}", rel, e);
                                 None
@@ -642,12 +803,11 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
     };
     let mut chunk_map: BTreeMap<String, ChunkAccum> = BTreeMap::new();
     let mut has_tetra = false;
-    let mut has_gff_stats = false;
     for p in &payloads {
-        match p {
-            ParsedPayload::TetraLrn { rows, .. } if !rows.is_empty() => has_tetra = true,
-            ParsedPayload::Annotation { stats: st, .. } if !st.is_empty() => has_gff_stats = true,
-            _ => {}
+        if let ParsedPayload::TetraLrn { rows, .. } = p {
+            if !rows.is_empty() {
+                has_tetra = true;
+            }
         }
     }
 
@@ -658,6 +818,7 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
         conn.begin()?;
         if cfg.force_reparse {
             conn.exec("DELETE FROM krakenreport")?;
+            conn.exec("DELETE FROM chunks")?;
         }
 
         let write_res = (|| -> Result<(), String> {
@@ -844,13 +1005,6 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                             stmt_len.bind_i64(2, r.length)?;
                             stmt_len.bind_opt_f64(3, r.mean_q)?;
                             stmt_len.step_done()?;
-                            if !has_gff_stats {
-                                stmt_stats.reset();
-                                stmt_stats.bind_text(1, &r.seqid)?;
-                                stmt_stats.bind_i64(2, r.length)?;
-                                stmt_stats.step_done()?;
-                                stats.stats_rows += 1;
-                            }
                             bases += r.length;
                         }
                         stats.length_rows += rows.len();
@@ -1003,19 +1157,21 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                 }
             }
 
-            // Upsert per-chunk summary rows idempotently by (barcode, chunk_id).
+            // Upsert per-chunk summary rows: additive across incremental passes for multi-file
+            // counts (`n_classified`, `n_sketch_classified`, `n_genes`, `n_mappings`), exact
+            // table count for `n_protein_hits`, and MAX for whole-chunk `n_reads`/`total_bases`.
             let mut stmt_chunk = conn.prepare(
                 "INSERT INTO chunks \
                  (barcode, chunk_id, flowcell, n_reads, total_bases, n_classified, n_sketch_classified, n_genes, n_mappings, n_protein_hits) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COUNT(*) FROM protein_hits WHERE chunk = ?2)) \
                  ON CONFLICT(barcode, chunk_id) DO UPDATE SET \
                  n_reads = MAX(chunks.n_reads, excluded.n_reads), \
                  total_bases = MAX(chunks.total_bases, excluded.total_bases), \
-                 n_classified = MAX(chunks.n_classified, excluded.n_classified), \
-                 n_sketch_classified = MAX(chunks.n_sketch_classified, excluded.n_sketch_classified), \
-                 n_genes = MAX(chunks.n_genes, excluded.n_genes), \
-                 n_mappings = MAX(chunks.n_mappings, excluded.n_mappings), \
-                 n_protein_hits = MAX(chunks.n_protein_hits, excluded.n_protein_hits)",
+                 n_classified = chunks.n_classified + excluded.n_classified, \
+                 n_sketch_classified = chunks.n_sketch_classified + excluded.n_sketch_classified, \
+                 n_genes = chunks.n_genes + excluded.n_genes, \
+                 n_mappings = chunks.n_mappings + excluded.n_mappings, \
+                 n_protein_hits = (SELECT COUNT(*) FROM protein_hits WHERE chunk = excluded.chunk_id)",
             )?;
             for (chunk_id, acc) in &chunk_map {
                 stmt_chunk.reset();
@@ -1028,7 +1184,6 @@ pub fn ingest_barcode_dir(barcode_dir: &Path, cfg: &IngestConfig) -> Result<Inge
                 stmt_chunk.bind_i64(7, acc.n_sketch_classified)?;
                 stmt_chunk.bind_i64(8, acc.n_genes)?;
                 stmt_chunk.bind_i64(9, acc.n_mappings)?;
-                stmt_chunk.bind_i64(10, acc.n_protein_hits)?;
                 stmt_chunk.step_done()?;
                 stats.chunks_updated += 1;
             }
@@ -1246,6 +1401,8 @@ fn write_snapshots(
 
 /// Run `ingest` across one barcode directory or an entire run root.
 pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, String> {
+    let is_watch = matches!(cfg.watch_secs, Some(s) if s > 0);
+    let mut watch_state: HashMap<PathBuf, FileStamp> = HashMap::new();
     loop {
         let t0 = Instant::now();
         let dirs = discover_barcode_dirs(&cfg.input);
@@ -1254,9 +1411,14 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, String> {
         }
 
         let mut total = IngestStats::default();
+        let mut next_watch_state: HashMap<PathBuf, FileStamp> = HashMap::new();
         if dirs.len() == 1 || cfg.threads <= 1 {
             for d in &dirs {
-                let s = ingest_barcode_dir(d, cfg)?;
+                let s = if is_watch {
+                    ingest_barcode_dir_with_watch(d, cfg, Some(&watch_state), Some(&mut next_watch_state))?
+                } else {
+                    ingest_barcode_dir(d, cfg)?
+                };
                 total.add(&s);
             }
         } else {
@@ -1267,6 +1429,8 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, String> {
             inner_cfg.threads = inner_threads;
             let next = AtomicUsize::new(0);
             let results: Mutex<Vec<Result<IngestStats, String>>> = Mutex::new(Vec::new());
+            let next_st_mutex: Mutex<HashMap<PathBuf, FileStamp>> = Mutex::new(HashMap::new());
+            let prev_ref = if is_watch { Some(&watch_state) } else { None };
 
             std::thread::scope(|scope| {
                 for _ in 0..n_outer {
@@ -1275,15 +1439,31 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, String> {
                         if i >= dirs.len() {
                             break;
                         }
-                        let res = ingest_barcode_dir(&dirs[i], &inner_cfg);
+                        let res = if is_watch {
+                            let mut local_next = HashMap::new();
+                            let r = ingest_barcode_dir_with_watch(
+                                &dirs[i],
+                                &inner_cfg,
+                                prev_ref,
+                                Some(&mut local_next),
+                            );
+                            next_st_mutex.lock().unwrap().extend(local_next);
+                            r
+                        } else {
+                            ingest_barcode_dir(&dirs[i], &inner_cfg)
+                        };
                         results.lock().unwrap().push(res);
                     });
                 }
             });
 
+            next_watch_state = next_st_mutex.into_inner().unwrap();
             for res in results.into_inner().unwrap() {
                 total.add(&res?);
             }
+        }
+        if is_watch {
+            watch_state = next_watch_state;
         }
 
         total.elapsed_secs = t0.elapsed().as_secs_f64();

@@ -49,11 +49,19 @@ pub fn run_pipeline(cfg: &Config) -> io::Result<(Vec<AssemblyResult>, Option<Ref
     };
 
     let results = if let Some(ref idx) = ref_index {
+        let effective_min_identity = if cfg.min_identity_explicit {
+            cfg.min_identity
+        } else if idx.is_metaquast() {
+            90.0
+        } else {
+            cfg.min_identity
+        };
         let params = AlignParams {
             min_alignment: cfg.min_alignment,
-            min_identity: cfg.min_identity,
+            min_identity: effective_min_identity,
             extensive_mis_size: cfg.extensive_mis_size,
             local_mis_size: cfg.local_mis_size,
+            circular: cfg.circular,
             threads: cfg.threads,
         };
         let mut out = Vec::with_capacity(cfg.assemblies.len());

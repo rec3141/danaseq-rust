@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use crate::json::JsonWriter;
 
@@ -453,50 +454,97 @@ impl ReportData {
     }
 
     /// Synthesizes unified executive per-MAG rows across CheckM2, MIMAG, BGC/Defense, and KEGG.
+    /// Same-named bins originating from distinct sample contexts are qualified as `<sample>/<bin>`
+    /// rather than merged or overwritten.
     pub fn executive_mags(&self) -> Vec<ExecutiveMagRow> {
-        let mut mag_ids: BTreeSet<String> = BTreeSet::new();
+        let mut mag_contexts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
         for c in &self.checkm2 {
-            mag_ids.insert(c.name.clone());
+            let ctx = mag_sample_context(&c.source_file);
+            mag_contexts.entry(c.name.clone()).or_default().insert(ctx);
         }
         for m in &self.mimag {
-            mag_ids.insert(m.name.clone());
+            let ctx = mag_sample_context(&m.source_file);
+            mag_contexts.entry(m.name.clone()).or_default().insert(ctx);
         }
         for b in &self.bgc_defense {
-            mag_ids.insert(b.bin_id.clone());
+            let ctx = mag_sample_context(&b.source_file);
+            mag_contexts.entry(b.bin_id.clone()).or_default().insert(ctx);
         }
         for k in &self.kegg {
+            let ctx = mag_sample_context(&k.source_file);
             for m in &k.mags {
-                mag_ids.insert(m.clone());
+                mag_contexts.entry(m.clone()).or_default().insert(ctx.clone());
             }
         }
 
-        let checkm_map: BTreeMap<&str, &Checkm2Entry> =
-            self.checkm2.iter().map(|c| (c.name.as_str(), c)).collect();
-        let mimag_map: BTreeMap<&str, &MimagEntry> =
-            self.mimag.iter().map(|m| (m.name.as_str(), m)).collect();
-        let bgc_map: BTreeMap<&str, &BgcDefenseMag> = self
-            .bgc_defense
-            .iter()
-            .map(|b| (b.bin_id.as_str(), b))
-            .collect();
+        // Build canonical keys `(context_key, bare_mag_name)` and display labels.
+        let mut key_to_label: BTreeMap<(String, String), String> = BTreeMap::new();
+        for (mag_name, ctxs) in &mag_contexts {
+            if ctxs.len() <= 1 {
+                if let Some((ctx_key, _)) = ctxs.iter().next() {
+                    key_to_label.insert((ctx_key.clone(), mag_name.clone()), mag_name.clone());
+                }
+            } else {
+                // Disambiguate colliding leaf labels if two distinct directories share a leaf name.
+                let mut label_counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for (_, lbl) in ctxs {
+                    *label_counts.entry(lbl.as_str()).or_insert(0) += 1;
+                }
+                let mut label_seen: BTreeMap<&str, usize> = BTreeMap::new();
+                for (ctx_key, lbl) in ctxs {
+                    let prefix = if label_counts.get(lbl.as_str()).copied().unwrap_or(0) > 1 {
+                        let n = label_seen.entry(lbl.as_str()).or_insert(0);
+                        *n += 1;
+                        format!("{lbl}_{n}")
+                    } else {
+                        lbl.clone()
+                    };
+                    let display = if prefix.is_empty() {
+                        mag_name.clone()
+                    } else {
+                        format!("{prefix}/{mag_name}")
+                    };
+                    key_to_label.insert((ctx_key.clone(), mag_name.clone()), display);
+                }
+            }
+        }
 
-        let mut kegg_complete: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut checkm_map: BTreeMap<(String, String), &Checkm2Entry> = BTreeMap::new();
+        for c in &self.checkm2 {
+            let (ctx_key, _) = mag_sample_context(&c.source_file);
+            checkm_map.insert((ctx_key, c.name.clone()), c);
+        }
+        let mut mimag_map: BTreeMap<(String, String), &MimagEntry> = BTreeMap::new();
+        for m in &self.mimag {
+            let (ctx_key, _) = mag_sample_context(&m.source_file);
+            mimag_map.insert((ctx_key, m.name.clone()), m);
+        }
+        let mut bgc_map: BTreeMap<(String, String), &BgcDefenseMag> = BTreeMap::new();
+        for b in &self.bgc_defense {
+            let (ctx_key, _) = mag_sample_context(&b.source_file);
+            bgc_map.insert((ctx_key, b.bin_id.clone()), b);
+        }
+
+        let mut kegg_complete: BTreeMap<(String, String), usize> = BTreeMap::new();
         for km in &self.kegg {
+            let (ctx_key, _) = mag_sample_context(&km.source_file);
             for (mi, mag) in km.mags.iter().enumerate() {
                 let c = km.values[mi].iter().filter(|&&v| v >= 0.999).count();
-                let entry = kegg_complete.entry(mag.as_str()).or_insert(0);
+                let entry = kegg_complete
+                    .entry((ctx_key.clone(), mag.clone()))
+                    .or_insert(0);
                 if c > *entry {
                     *entry = c;
                 }
             }
         }
 
-        let mut rows = Vec::with_capacity(mag_ids.len());
-        for mag_id in mag_ids {
-            let cm = checkm_map.get(mag_id.as_str()).copied();
-            let mm = mimag_map.get(mag_id.as_str()).copied();
-            let bg = bgc_map.get(mag_id.as_str()).copied();
-            let kc = kegg_complete.get(mag_id.as_str()).copied();
+        let mut rows = Vec::with_capacity(key_to_label.len());
+        for (full_key, mag_id) in key_to_label {
+            let cm = checkm_map.get(&full_key).copied();
+            let mm = mimag_map.get(&full_key).copied();
+            let bg = bgc_map.get(&full_key).copied();
+            let kc = kegg_complete.get(&full_key).copied();
 
             let completeness = cm.map(|c| c.completeness).or_else(|| mm.map(|m| m.completeness));
             let contamination = cm
@@ -1297,4 +1345,81 @@ impl ReportData {
         w.raw("]\n}\n");
         w.into_string()
     }
+}
+
+/// Derive a stable `(context_key, display_label)` identifying which sample produced a MAG report file.
+/// Tool-named subdirectories (`checkm2`, `checkm_rs`, `bgc`, `kegg`, etc.) are stripped so reports
+/// from different tools for the same sample share one context while reports from distinct sample
+/// directories stay separate.
+fn mag_sample_context(source_file: &str) -> (String, String) {
+    let p = Path::new(source_file);
+    let fname = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base = fname.strip_suffix(".gz").unwrap_or(&fname);
+    let lower = base.to_ascii_lowercase();
+
+    for suf in [
+        ".quality_report.tsv",
+        ".mimag_report.tsv",
+        ".mag_summary.tsv",
+        ".kegg_modules.tsv",
+        ".modules.tsv",
+        ".completeness.tsv",
+    ] {
+        if lower.ends_with(suf) && base.len() > suf.len() {
+            let stem = &base[..base.len() - suf.len()];
+            let parent = p
+                .parent()
+                .map(|d| {
+                    std::fs::canonicalize(d)
+                        .unwrap_or_else(|_| d.to_path_buf())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            return (format!("{parent}::{stem}"), stem.to_string());
+        }
+    }
+
+    let tool_dirs = [
+        "checkm2",
+        "checkm",
+        "checkm_rs",
+        "checkm-rs",
+        "mimag",
+        "bgc",
+        "bgc_defense",
+        "bgc-defense",
+        "kegg",
+        "keggpath",
+        "bins",
+        "mags",
+        "qc",
+        "reports",
+        "results",
+    ];
+
+    let mut cur = p.parent();
+    while let Some(dir) = cur {
+        let leaf = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if leaf.is_empty() {
+            break;
+        }
+        if tool_dirs.contains(&leaf.to_ascii_lowercase().as_str()) {
+            cur = dir.parent();
+            continue;
+        }
+        let canon = std::fs::canonicalize(dir)
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        return (canon, leaf);
+    }
+
+    (source_file.to_string(), String::new())
 }

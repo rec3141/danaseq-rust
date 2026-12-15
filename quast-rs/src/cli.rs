@@ -16,6 +16,8 @@ pub struct Config {
     pub threads: usize,
     pub min_alignment: usize,
     pub min_identity: f64,
+    pub min_identity_explicit: bool,
+    pub circular: bool,
     pub extensive_mis_size: usize,
     pub local_mis_size: usize,
     pub svg_path: Option<PathBuf>,
@@ -34,7 +36,9 @@ impl Default for Config {
             min_contig: 500,
             threads: 1,
             min_alignment: 65,
-            min_identity: 90.0,
+            min_identity: 95.0,
+            min_identity_explicit: false,
+            circular: true,
             extensive_mis_size: 1000,
             local_mis_size: 85,
             svg_path: None,
@@ -60,7 +64,9 @@ pub fn usage() -> &'static str {
        -l, --labels <A,B,...>          Comma-separated assembly labels\n\
        -t, --threads <INT>             Number of worker threads [default: 1]\n\
        --min-alignment <INT>           Minimum alignment length in bp [default: 65]\n\
-       --min-identity <FLOAT>          Minimum alignment identity %% [default: 90.0]\n\
+       --min-identity <FLOAT>          Minimum alignment identity %% [default: 95.0; 90.0 in metaQUAST]\n\
+       --eukaryote, --linear           Disable circular reference origin wraparound handling\n\
+       --circular                      Enable circular reference origin wraparound [default]\n\
        --extensive-mis-size <INT>      Extensive misassembly gap/overlap threshold [default: 1000]\n\
        --local-mis-size <INT>          Local misassembly minimum gap/overlap [default: 85]\n\
        --svg <FILE>                    Output path for standalone inline SVG chart\n\
@@ -146,6 +152,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Conf
                 cfg.min_identity = val
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --min-identity value: {}", val))?;
+                cfg.min_identity_explicit = true;
+            }
+            "--eukaryote" | "-e" | "--linear" => {
+                cfg.circular = false;
+            }
+            "--circular" => {
+                cfg.circular = true;
             }
             "--extensive-mis-size" => {
                 i += 1;
@@ -224,6 +237,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Conf
                         cfg.min_identity = val
                             .parse()
                             .map_err(|_| format!("invalid --min-identity value: {}", val))?;
+                        cfg.min_identity_explicit = true;
                     }
                     "--extensive-mis-size" => {
                         cfg.extensive_mis_size = val

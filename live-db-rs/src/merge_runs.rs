@@ -190,7 +190,7 @@ fn query_barcode_rollup(disc: &DiscoveredDb, rank_filter: &BTreeSet<String>) -> 
         let mut st = db.prepare("SELECT COUNT(*), COALESCE(SUM(length), 0), COALESCE(AVG(length), 0.0), AVG(mean_q) FROM read_lengths")?;
         if st.step_row()? {
             let n = st.col_i64(0);
-            if r.total_reads == 0 && n > 0 {
+            if n > r.total_reads {
                 r.total_reads = n;
                 r.total_bases = st.col_i64(1);
                 r.mean_length = st.col_f64(2);
@@ -205,7 +205,9 @@ fn query_barcode_rollup(disc: &DiscoveredDb, rank_filter: &BTreeSet<String>) -> 
         r.n_genes = db.query_i64("SELECT COUNT(*) FROM prokka_annotations").unwrap_or(0);
     }
     if db.table_exists("mapping") {
-        r.n_mappings = db.query_i64("SELECT COUNT(*) FROM mapping").unwrap_or(0);
+        r.n_mappings = db
+            .query_i64("SELECT COUNT(*) FROM mapping WHERE flag IS NULL OR (flag & 2308) = 0")
+            .unwrap_or(0);
     }
     if db.table_exists("protein_hits") {
         r.n_protein_hits = db.query_i64("SELECT COUNT(*) FROM protein_hits").unwrap_or(0);

@@ -531,54 +531,53 @@ pub fn compute_pca(
     }
 
     // 2. Compute exact symmetric D x D covariance matrix C = (1/N) X_c^T X_c in parallel.
-    let workers = threads.min(n).max(1);
-    let chunk_rows = (n + workers - 1) / workers;
-    let cov: Vec<f64> = thread::scope(|s| {
+    // Transpose centered rows into column-major layout so each output entry `C[i, j]` sums over
+    // `0..n` in the exact same order regardless of thread count, guaranteeing bitwise determinism.
+    let mut cols = vec![0.0f64; d * n];
+    for (r, row) in clr_flat.chunks_exact(d).enumerate() {
+        for j in 0..d {
+            cols[j * n + r] = (row[j] as f64) - mean[j];
+        }
+    }
+
+    let workers = threads.min(d).max(1);
+    let next_i = std::sync::atomic::AtomicUsize::new(0);
+    let row_parts: Vec<Vec<(usize, Vec<f64>)>> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
-        for t in 0..workers {
-            let r0 = t * chunk_rows;
-            let r1 = ((t + 1) * chunk_rows).min(n);
-            if r0 >= r1 {
-                continue;
-            }
-            let sub = &clr_flat[r0 * d..r1 * d];
-            let mean_ref = &mean;
+        for _ in 0..workers {
+            let cols_ref = &cols;
+            let next_ref = &next_i;
             handles.push(s.spawn(move || {
-                let mut local = vec![0.0f64; d * d];
-                let mut centered = vec![0.0f64; d];
-                for row in sub.chunks_exact(d) {
-                    for j in 0..d {
-                        centered[j] = (row[j] as f64) - mean_ref[j];
+                let mut my_rows = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= d {
+                        break;
                     }
-                    for i in 0..d {
-                        let xi = centered[i];
-                        let out_row = &mut local[i * d..i * d + d];
-                        for j in i..d {
-                            out_row[j] += xi * centered[j];
-                        }
+                    let ci = &cols_ref[i * n..(i + 1) * n];
+                    let mut upper = Vec::with_capacity(d - i);
+                    for j in i..d {
+                        let cj = &cols_ref[j * n..(j + 1) * n];
+                        upper.push(dot(ci, cj) * inv_n);
                     }
+                    my_rows.push((i, upper));
                 }
-                local
+                my_rows
             }));
         }
-        let mut acc = vec![0.0f64; d * d];
-        for h in handles {
-            let part = h.join().unwrap();
-            for (a, p) in acc.iter_mut().zip(part.iter()) {
-                *a += *p;
-            }
-        }
-        // Symmetrize and scale by 1/N.
-        for i in 0..d {
-            acc[i * d + i] *= inv_n;
-            for j in (i + 1)..d {
-                let v = acc[i * d + j] * inv_n;
-                acc[i * d + j] = v;
-                acc[j * d + i] = v;
-            }
-        }
-        acc
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+
+    let mut cov = vec![0.0f64; d * d];
+    for batch in row_parts {
+        for (i, upper) in batch {
+            for (off, &v) in upper.iter().enumerate() {
+                let j = i + off;
+                cov[i * d + j] = v;
+                cov[j * d + i] = v;
+            }
+        }
+    }
 
     let mut trace = 0.0f64;
     for i in 0..d {
@@ -648,9 +647,11 @@ pub fn compute_pca(
     }
 
     // 4. Project centered points onto top m eigenvectors in parallel.
+    let proj_workers = threads.min(n).max(1);
+    let chunk_rows = (n + proj_workers - 1) / proj_workers;
     let scores: Vec<f64> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for t in 0..workers {
+        let mut handles = Vec::with_capacity(proj_workers);
+        for t in 0..proj_workers {
             let r0 = t * chunk_rows;
             let r1 = ((t + 1) * chunk_rows).min(n);
             if r0 >= r1 {
