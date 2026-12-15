@@ -46,6 +46,24 @@ The time ratio compares the Rust and R fits, not runtimes for DESeq2, edgeR or l
 
 [Benchmark record 24 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L431)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for diffexpr-rs](../docs/deps/diffexpr-rs.svg)
+
+| Metric | Upstream (DESeq2 1.50.2) | Rust (`diffexpr-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | R, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 20 packages | 0 external crates.io dependencies |
+| Transitive packages | 135 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 1.64 GB installed closure | 0.93 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (20 packages)</summary>
+
+`bioconductor-biobase`, `bioconductor-biocgenerics`, `bioconductor-biocparallel`, `bioconductor-genomicranges`, `bioconductor-iranges`, `bioconductor-matrixgenerics`, `bioconductor-s4vectors`, `bioconductor-summarizedexperiment`, `libblas`, `libgcc`, `liblapack`, `liblzma`, `libstdcxx`, `libzlib`, `r-base`, `r-ggplot2`, `r-locfit`, `r-matrixstats`, `r-rcpp`, `r-rcpparmadillo`
+
+</details>
+
 ## Original software and methods
 
 [Love et al., DESeq2 (2014)](https://doi.org/10.1186/s13059-014-0550-8) · [Robinson et al., edgeR (2010)](https://doi.org/10.1093/bioinformatics/btp616) · [limma software](https://doi.org/10.18129/B9.bioc.limma)

@@ -41,6 +41,24 @@ The comparator time adds four separate callers. Of 1,337 reference coding sequen
 
 [Benchmark record 2 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L35)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for bakta-annot-rs](../docs/deps/bakta-annot-rs.svg)
+
+| Metric | Upstream (Bakta 1.12.0) | Rust (`bakta-annot-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 16 packages | 0 external crates.io dependencies |
+| Transitive packages | 150 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 1.22 GB installed closure | 1.04 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (16 packages)</summary>
+
+`alive-progress`, `aragorn`, `biopython`, `blast`, `diamond`, `infernal`, `ncbi-amrfinderplus`, `piler-cr`, `pycirclize`, `pyhmmer`, `pyrodigal`, `python`, `pyyaml`, `requests`, `trnascan-se`, `xopen`
+
+</details>
+
 ## Original software and methods
 
 [Schwengers et al., Bakta (2021)](https://doi.org/10.1099/mgen.0.000685)

@@ -36,6 +36,24 @@ The test recovered a 50 kb template as one contig. SPAdes ran in isolate mode.
 
 [Benchmark record 23 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L413)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for dbg-asm-rs](../docs/deps/dbg-asm-rs.svg)
+
+| Metric | Upstream (MEGAHIT 1.2.9) | Rust (`dbg-asm-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 7 packages | 0 external crates.io dependencies |
+| Transitive packages | 24 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 257 MB installed closure | 0.99 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (7 packages)</summary>
+
+`_openmp_mutex`, `bzip2`, `libgcc`, `libgomp`, `libstdcxx`, `libzlib`, `python`
+
+</details>
+
 ## Original software and methods
 
 [Li et al., MEGAHIT (2015)](https://doi.org/10.1093/bioinformatics/btv033)

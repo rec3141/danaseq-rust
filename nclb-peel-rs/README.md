@@ -40,6 +40,17 @@ This is the fraction of contamination removed in a controlled test. It is not th
 
 [Benchmark record 53 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L953)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for nclb-peel-rs](../docs/deps/nclb-peel-rs.svg)
+
+| Metric | Upstream | Rust (`nclb-peel-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Custom danaSeq tool (no standalone upstream binary) | Pure Rust 2021 (`std` only) |
+| Direct dependencies | — | 0 external crates.io dependencies |
+| Transitive packages | — | 0 runtime packages |
+| Artifact / footprint | — | 1.16 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
 ## Original software and methods
 
 [NCLB project, original implementation](https://github.com/rec3141/nclb) · [Cryomics Lab, danaSeq workflow and source](https://github.com/rec3141/danaSeq)

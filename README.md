@@ -30,6 +30,12 @@ The [72-tool report for `410a575`](https://github.com/Cryomics-Lab/reports-danas
 
 “Exact” applies only to the measured result. For example, [Bandage](bandage-rs/README.md) matched graph counts, while its drawing layout was outside the comparison. The [short-read assembler](dbg-asm-rs/README.md) cites MEGAHIT as a design reference and reports a separate comparison against SPAdes. Option lists highlight supported switches and important omissions. Run the binary with `--help` for syntax and defaults.
 
+## Dependency comparison
+
+![Upstream vs Rust dependency overview](docs/deps/overview.svg)
+
+Across the **66 crates** with standalone upstream counterparts, installed upstream closures carry a median of **69 transitive packages** (range **0–222**, heaviest: `BUSCO 6.1.0`), and the full **22-environment Nextflow + conda danaSeq stack** spans **758 unique packages** (19.6 GB unique footprint). Every crate in `danaseq-rust` compiles with **0 external crates.io dependencies** and **0 runtime interpreters** (71.8 MB combined across all 72 release binaries; per-crate graphs are embedded in each crate's `README.md` and summarized in [deps_summary.json](docs/deps/deps_summary.json)).
+
 ## Building from Source
 
 ### Prerequisites

@@ -42,6 +42,24 @@ The real-data timing includes 7.922 s of index loading. The accuracy figure come
 
 [Benchmark record 33 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L593)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for gtdb-place-rs](../docs/deps/gtdb-place-rs.svg)
+
+| Metric | Upstream (GTDB-Tk 2.8.0) | Rust (`gtdb-place-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 12 packages | 0 external crates.io dependencies |
+| Transitive packages | 56 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 414 MB installed closure | 0.95 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (12 packages)</summary>
+
+`dendropy`, `fastani`, `fasttree`, `hmmer`, `numpy`, `pplacer`, `prodigal`, `pydantic`, `python`, `skani`, `tqdm`, `wget`
+
+</details>
+
 ## Original software and methods
 
 [Chaumeil et al., GTDB-Tk](https://doi.org/10.1093/bioinformatics/btz848)

@@ -45,6 +45,24 @@ The test recovered five genes and 15 exons. Twelve exon boundaries agreed with t
 
 [Benchmark record 47 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L845)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for metaeuk-rs](../docs/deps/metaeuk-rs.svg)
+
+| Metric | Upstream (MetaEuk 7.bba0d80) | Rust (`metaeuk-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 25 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 164 MB installed closure | 0.75 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`_openmp_mutex`, `bzip2`, `gawk`, `libgcc`, `libstdcxx`, `libzlib`, `perl`, `wget`, `zlib`
+
+</details>
+
 ## Original software and methods
 
 [Levy Karin et al., MetaEuk (2020)](https://doi.org/10.1186/s40168-020-00808-x)

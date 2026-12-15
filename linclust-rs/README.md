@@ -36,6 +36,24 @@ All 999 clusters matched for the tested 90% identity and 80% coverage settings.
 
 [Benchmark record 38 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L683)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for linclust-rs](../docs/deps/linclust-rs.svg)
+
+| Metric | Upstream (MMseqs2 18.8cc5c) | Rust (`linclust-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 8 packages | 0 external crates.io dependencies |
+| Transitive packages | 26 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 325 MB installed closure | 0.84 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (8 packages)</summary>
+
+`_openmp_mutex`, `aria2`, `bzip2`, `gawk`, `libgcc`, `libstdcxx`, `libzlib`, `zlib`
+
+</details>
+
 ## Original software and methods
 
 [Steinegger and Söding, Linclust (2018)](https://doi.org/10.1038/s41467-018-04964-5) · [Li and Godzik, CD-HIT (2006)](https://doi.org/10.1093/bioinformatics/btl158)

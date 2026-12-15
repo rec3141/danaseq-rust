@@ -34,6 +34,24 @@ The comparison includes 100 planted errors and a 50 kb reference. Racon supplied
 
 [Benchmark record 43 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L773)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for lr-polish-rs](../docs/deps/lr-polish-rs.svg)
+
+| Metric | Upstream (Racon 1.5.0) | Rust (`lr-polish-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 27 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 193 MB installed closure | 0.87 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`libgcc`, `libstdcxx`, `libzlib`, `python`
+
+</details>
+
 ## Original software and methods
 
 [Vaser et al., Racon (2017)](https://doi.org/10.1101/gr.214270.116) · [Oxford Nanopore, Medaka software](https://github.com/nanoporetech/medaka)

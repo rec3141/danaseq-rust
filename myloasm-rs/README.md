@@ -35,6 +35,24 @@ The test used a known 50 kb template. The original assembler was unavailable.
 
 [Benchmark record 51 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L917)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for myloasm-rs](../docs/deps/myloasm-rs.svg)
+
+| Metric | Upstream (myloasm 0.5.0) | Rust (`myloasm-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 2 packages | 0 external crates.io dependencies |
+| Transitive packages | 4 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 36 MB installed closure | 0.80 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (2 packages)</summary>
+
+`libgcc`, `libstdcxx`
+
+</details>
+
 ## Original software and methods
 
 [myloasm authors, original software](https://github.com/bluenote-1577/myloasm)

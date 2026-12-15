@@ -34,6 +34,24 @@ The exact score covers eight positives and 200 background records with the share
 
 [Benchmark record 1 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L17)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for amr-scan-rs](../docs/deps/amr-scan-rs.svg)
+
+| Metric | Upstream (AMRFinderPlus 4.2.7) | Rust (`amr-scan-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 6 packages | 0 external crates.io dependencies |
+| Transitive packages | 62 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 812 MB installed closure | 1.02 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (6 packages)</summary>
+
+`blast`, `curl`, `hmmer`, `libcurl`, `libgcc`, `libstdcxx`
+
+</details>
+
 ## Original software and methods
 
 [Feldgarden et al., AMRFinderPlus (2021)](https://doi.org/10.1038/s41598-021-91456-0)

@@ -43,6 +43,24 @@ Prodigal single-genome training (`-p single`), training-file exchange and GenBan
 
 [Benchmark record 54 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L971)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for orfcall-rs](../docs/deps/orfcall-rs.svg)
+
+| Metric | Upstream (Prodigal 2.6.3) | Rust (`orfcall-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 2 packages | 0 external crates.io dependencies |
+| Transitive packages | 4 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 18 MB installed closure | 1.30 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (2 packages)</summary>
+
+`libgcc`, `libzlib`
+
+</details>
+
 ## Original software and methods
 
 [Hyatt et al., Prodigal (2010)](https://doi.org/10.1186/1471-2105-11-119)

@@ -42,6 +42,24 @@ The minimum set sizes matched across all five bins. Tied optima shared 112 of 12
 
 [Benchmark record 36 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L647)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for keggpath-rs](../docs/deps/keggpath-rs.svg)
+
+| Metric | Upstream (KEGG-Decoder + MinPath (GLPK) 1.3 + 5.0) | Rust (`keggpath-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Qt5 / X11, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 146 packages (max depth 7) | 0 runtime packages |
+| Artifact / footprint | 1.70 GB installed closure | 1.23 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`biopython`, `gmp`, `libgcc-ng`, `matplotlib`, `numpy`, `pandas`, `plotly`, `scipy`, `seaborn`
+
+</details>
+
 ## Original software and methods
 
 [Ye and Doak, MinPath (2009)](https://doi.org/10.1371/journal.pcbi.1000465) · [Graham et al., KEGG-Decoder software](https://github.com/bjtully/BioData/tree/master/KEGGDecoder)

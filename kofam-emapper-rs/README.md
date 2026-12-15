@@ -51,6 +51,24 @@ Seven significant KO assignments agreed. HMMER search alone took 0.21 s. The sep
 
 [Benchmark record 37 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L665)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for kofam-emapper-rs](../docs/deps/kofam-emapper-rs.svg)
+
+| Metric | Upstream (KofamScan 1.3.0) | Rust (`kofam-emapper-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Ruby, Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 3 packages | 0 external crates.io dependencies |
+| Transitive packages | 29 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 292 MB installed closure | 1.31 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (3 packages)</summary>
+
+`hmmer`, `parallel`, `ruby`
+
+</details>
+
 ## Original software and methods
 
 [Aramaki et al., KofamKOALA](https://doi.org/10.1093/bioinformatics/btz859) · [Cantalapiedra et al., eggNOG-mapper v2](https://doi.org/10.1093/molbev/msab293) · [KEGG-Decoder software](https://github.com/bjtully/BioData/tree/master/KEGGDecoder)

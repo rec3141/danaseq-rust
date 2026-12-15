@@ -41,6 +41,24 @@ At the same minimum length, Rust produced seven bins covering 1,273 contigs and 
 
 [Benchmark record 46 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L827)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for metabat-rs](../docs/deps/metabat-rs.svg)
+
+| Metric | Upstream (MetaBAT2 2.18) | Rust (`metabat-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 34 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 365 MB installed closure | 0.74 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`_openmp_mutex`, `boost-cpp`, `htslib`, `libdeflate`, `libgcc`, `libgomp`, `libstdcxx`, `libzlib`, `perl`
+
+</details>
+
 ## Original software and methods
 
 [Kang et al., MetaBAT2 (2019)](https://doi.org/10.7717/peerj.7359)

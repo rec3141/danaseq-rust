@@ -35,6 +35,24 @@ The shim installation took an additional 0.0102 s for 146 entries. In a separate
 
 [Benchmark record 22 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L395) · [16-sample workflow](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/polar16_410a575_summary.json)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for danaseq-rs](../docs/deps/danaseq-rs.svg)
+
+| Metric | Upstream (Nextflow + danaSeq conda stack) | Rust (`danaseq-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Nextflow (JVM), Python / ML, R, Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 22 conda environments (Nextflow `25.10.4`) | 0 external crates.io dependencies |
+| Transitive packages | 758 unique packages (3133 instances across envs) | 0 runtime packages |
+| Artifact / footprint | 19.6 GB unique (54.2 GB across envs) | 0.82 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) (72-crate suite: 71.8 MB) |
+
+<details>
+<summary>Upstream conda environments (22 environments)</summary>
+
+`illumina_assembly/dana-illumina-mag-bbmap`, `illumina_assembly/dana-illumina-mag-binning`, `illumina_assembly/dana-illumina-mag-megahit`, `illumina_assembly/dana-illumina-mag-spades`, `mag_analysis/dana-mag-annotate`, `mag_analysis/dana-mag-antismash`, `mag_analysis/dana-mag-assembly`, `mag_analysis/dana-mag-binette`, `mag_analysis/dana-mag-binning`, `mag_analysis/dana-mag-classify`, `mag_analysis/dana-mag-derep`, `mag_analysis/dana-mag-genomic`, `mag_analysis/dana-mag-gtdbtk`, `mag_analysis/dana-mag-pathviz`, `mag_analysis/dana-mag-prokka`, `mag_analysis/dana-mag-quality`, `mag_analysis/dana-mag-strain`, `mag_analysis/dana-mag-vamb`, `nanopore_live/dana-bakta`, `nanopore_live/dana-bbmap`, `nanopore_live/dana-prokka`, `nanopore_live/dana-tools`
+
+</details>
+
 ## Original software and methods
 
 [Cryomics Lab, danaSeq workflow and source](https://github.com/rec3141/danaSeq)

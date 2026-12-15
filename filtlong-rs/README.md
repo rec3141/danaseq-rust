@@ -47,6 +47,24 @@ The exact result applies to retained IDs under the tested length, mean-accuracy 
 
 [Benchmark record 31 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L557)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for filtlong-rs](../docs/deps/filtlong-rs.svg)
+
+| Metric | Upstream (Filtlong 0.3.1) | Rust (`filtlong-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 3 packages | 0 external crates.io dependencies |
+| Transitive packages | 5 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 27 MB installed closure | 0.65 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (3 packages)</summary>
+
+`libgcc`, `libstdcxx`, `libzlib`
+
+</details>
+
 ## Original software and methods
 
 [Wick, Filtlong software](https://github.com/rrwick/Filtlong)

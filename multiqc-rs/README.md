@@ -35,6 +35,24 @@ Three FastQC directories supplied the expected sample list. No live MultiQC comp
 
 [Benchmark record 50 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L899)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for multiqc-rs](../docs/deps/multiqc-rs.svg)
+
+| Metric | Upstream (MultiQC 1.35) | Rust (`multiqc-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 27 packages | 0 external crates.io dependencies |
+| Transitive packages | 112 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 958 MB installed closure | 1.34 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (27 packages)</summary>
+
+`click`, `coloredlogs`, `humanize`, `importlib-metadata`, `jinja2`, `jsonschema`, `markdown`, `natsort`, `numpy`, `packaging`, `pillow`, `plotly`, `polars`, `polars-runtime-compat`, `pyaml-env`, `pydantic`, `python`, `python-dotenv`, `python-kaleido`, `pyyaml`, `requests`, `rich`, `rich-click`, `spectra`, `tiktoken`, `tqdm`, `typeguard`
+
+</details>
+
 ## Original software and methods
 
 [Ewels et al., MultiQC (2016)](https://doi.org/10.1093/bioinformatics/btw354)

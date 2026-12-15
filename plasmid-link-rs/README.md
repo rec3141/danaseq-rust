@@ -33,6 +33,17 @@ All five labeled associations were recovered. The benchmark contains no separate
 
 [Benchmark record 57 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1025)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for plasmid-link-rs](../docs/deps/plasmid-link-rs.svg)
+
+| Metric | Upstream | Rust (`plasmid-link-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Custom danaSeq tool (no standalone upstream binary) | Pure Rust 2021 (`std` only) |
+| Direct dependencies | — | 0 external crates.io dependencies |
+| Transitive packages | — | 0 runtime packages |
+| Artifact / footprint | — | 0.98 MB ELF binary (`libz.so.1`) |
+
 ## Original software and methods
 
 [Cryomics Lab, danaSeq workflow and source](https://github.com/rec3141/danaSeq)

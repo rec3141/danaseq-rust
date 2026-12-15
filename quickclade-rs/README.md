@@ -34,6 +34,24 @@ The programs agreed on three of five nearest references with a shared custom col
 
 [Benchmark record 60 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1079)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for quickclade-rs](../docs/deps/quickclade-rs.svg)
+
+| Metric | Upstream (BBTools quickclade.sh 39.80) | Rust (`quickclade-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Java (JVM), C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 69 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 695 MB installed closure | 0.97 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`bzip2`, `libgcc`, `openjdk`, `samtools`
+
+</details>
+
 ## Original software and methods
 
 [Brian Bushnell, BBMap and the BBTools suite](https://bbmap.org/)

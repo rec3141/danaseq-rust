@@ -34,6 +34,24 @@ The adjusted Rand index covers shared contigs only. Upstream used the global env
 
 [Benchmark record 64 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1151)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for semibin-rs](../docs/deps/semibin-rs.svg)
+
+| Metric | Upstream (SemiBin2 2.2.0) | Rust (`semibin-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, PyTorch, CUDA, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 15 packages | 0 external crates.io dependencies |
+| Transitive packages | 149 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 9.31 GB installed closure | 0.87 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (15 packages)</summary>
+
+`bedtools`, `coloredlogs`, `hmmer`, `numexpr`, `numpy`, `pandas`, `prodigal`, `python`, `python-igraph`, `pytorch`, `pyyaml`, `requests`, `samtools`, `scikit-learn`, `tqdm`
+
+</details>
+
 ## Original software and methods
 
 [SemiBin2, Bioinformatics (2023)](https://doi.org/10.1093/bioinformatics/btad209)

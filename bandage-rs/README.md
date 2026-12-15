@@ -46,6 +46,24 @@ The match covers topology counts and subgraph reduction. It says nothing about S
 
 [Benchmark record 3 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L53)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for bandage-rs](../docs/deps/bandage-rs.svg)
+
+| Metric | Upstream (Bandage 0.9.0) | Rust (`bandage-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Qt5 / X11, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 7 packages | 0 external crates.io dependencies |
+| Transitive packages | 120 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 326 MB installed closure | 1.02 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (7 packages)</summary>
+
+`libc6`, `libgcc-s1`, `libqt5core5t64`, `libqt5gui5t64`, `libqt5svg5`, `libqt5widgets5t64`, `libstdc++6`
+
+</details>
+
 ## Original software and methods
 
 [Wick et al., Bandage (2015)](https://doi.org/10.1093/bioinformatics/btv383)

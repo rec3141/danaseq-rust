@@ -41,6 +41,24 @@ Long-read splice alignment, a full SAM postprocessing suite and guaranteed compa
 
 [Benchmark record 68 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1223)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for strobe-rs](../docs/deps/strobe-rs.svg)
+
+| Metric | Upstream (strobealign 0.17.0) | Rust (`strobe-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 5 packages | 0 external crates.io dependencies |
+| Transitive packages | 7 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 28 MB installed closure | 1.02 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (5 packages)</summary>
+
+`isa-l`, `libgcc`, `libstdcxx`, `libzlib`, `zlib`
+
+</details>
+
 ## Original software and methods
 
 [Sahlin, Strobealign (2022)](https://doi.org/10.1186/s13059-022-02831-7)

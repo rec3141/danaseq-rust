@@ -42,6 +42,24 @@ All 388 bins matched with the same proteins and alignments. With the Rust gene c
 
 [Benchmark record 19 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L341)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for checkm2-rs](../docs/deps/checkm2-rs.svg)
+
+| Metric | Upstream (CheckM2 1.1.0) | Rust (`checkm2-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, TensorFlow, LightGBM, CUDA, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 13 packages | 0 external crates.io dependencies |
+| Transitive packages | 145 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 7.00 GB installed closure | 0.93 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (13 packages)</summary>
+
+`diamond`, `keras`, `lightgbm`, `numpy`, `packaging`, `pandas`, `prodigal`, `python`, `requests`, `scikit-learn`, `scipy`, `tensorflow`, `tqdm`
+
+</details>
+
 ## Original software and methods
 
 [Chklovski et al., CheckM2 (2023)](https://doi.org/10.1038/s41592-023-01940-w)

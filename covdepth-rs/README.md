@@ -41,6 +41,24 @@ The unrounded correlation for mean depth was 0.99999643. The maximum absolute de
 
 [Benchmark record 21 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L377)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for covdepth-rs](../docs/deps/covdepth-rs.svg)
+
+| Metric | Upstream (MetaBAT2 jgi_summarize_bam_contig_depths 2.18) | Rust (`covdepth-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 34 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 365 MB installed closure | 0.84 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`_openmp_mutex`, `boost-cpp`, `htslib`, `libdeflate`, `libgcc`, `libgomp`, `libstdcxx`, `libzlib`, `perl`
+
+</details>
+
 ## Original software and methods
 
 [Kang et al., MetaBAT2 and its depth utility (2019)](https://doi.org/10.7717/peerj.7359)

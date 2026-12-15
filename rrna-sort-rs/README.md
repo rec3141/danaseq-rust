@@ -43,6 +43,24 @@ The five completeness calls agreed. This comparison covers the scan command, ind
 
 [Benchmark record 61 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1097)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for rrna-sort-rs](../docs/deps/rrna-sort-rs.svg)
+
+| Metric | Upstream (Barrnap 0.9) | Rust (`rrna-sort-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 3 packages | 0 external crates.io dependencies |
+| Transitive packages | 23 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 228 MB installed closure | 2.94 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (3 packages)</summary>
+
+`bedtools`, `hmmer`, `perl`
+
+</details>
+
 ## Original software and methods
 
 [Kopylova et al., SortMeRNA (2012)](https://doi.org/10.1093/bioinformatics/bts611) · [Seemann, Barrnap software](https://github.com/tseemann/barrnap)

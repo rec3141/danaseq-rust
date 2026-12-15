@@ -40,6 +40,24 @@ The test used 1,000 Kraken2-labeled contigs. Whokaryote could not load its model
 
 [Benchmark record 26 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L467)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for eukscreen-rs](../docs/deps/eukscreen-rs.svg)
+
+| Metric | Upstream (Tiara + Whokaryote 1.0.2 + 1.1.2) | Rust (`eukscreen-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, PyTorch, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 74 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 2.05 GB installed closure | 1.05 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`biopython`, `joblib`, `numba`, `numpy`, `pandas`, `pytorch`, `scikit-learn`, `skorch`, `tqdm`
+
+</details>
+
 ## Original software and methods
 
 [Karlicki et al., Tiara](https://doi.org/10.1093/bioinformatics/btab672) · [Pronk and Medema, Whokaryote](https://doi.org/10.1099/mgen.0.000823)

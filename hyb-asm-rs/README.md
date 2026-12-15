@@ -45,6 +45,24 @@ All 100 planted errors were corrected against a 50 kb truth sequence. Neither up
 
 [Benchmark record 35 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L629)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for hyb-asm-rs](../docs/deps/hyb-asm-rs.svg)
+
+| Metric | Upstream (Polypolish + Pilon 0.7.1 + 1.24) | Rust (`hyb-asm-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Java (JVM), C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 69 packages (max depth 4) | 0 runtime packages |
+| Artifact / footprint | 677 MB installed closure | 0.94 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`libgcc`, `libstdcxx`, `openjdk`, `python`
+
+</details>
+
 ## Original software and methods
 
 [Wick and Holt, Polypolish (2022)](https://doi.org/10.1371/journal.pcbi.1009802) · [Walker et al., Pilon (2014)](https://doi.org/10.1371/journal.pone.0112963)

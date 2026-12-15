@@ -33,6 +33,24 @@ The Binette run timed out after 60.07 s. The +12.50 figure is an increase in the
 
 [Benchmark record 16 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L287)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for binette-rs](../docs/deps/binette-rs.svg)
+
+| Metric | Upstream (Binette 1.2.1) | Rust (`binette-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, TensorFlow, LightGBM, CUDA, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 11 packages | 0 external crates.io dependencies |
+| Transitive packages | 157 packages (max depth 7) | 0 runtime packages |
+| Artifact / footprint | 7.00 GB installed closure | 0.69 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (11 packages)</summary>
+
+`checkm2`, `diamond`, `networkx`, `numpy`, `pandas`, `pyfastx`, `pyroaring`, `pyrodigal`, `python`, `rich`, `typer`
+
+</details>
+
 ## Original software and methods
 
 [Binette, Journal of Open Source Software](https://doi.org/10.21105/joss.06782)

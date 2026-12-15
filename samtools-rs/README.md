@@ -56,6 +56,24 @@ The comparison covered view, sort, index, flagstat, coverage and faidx.
 
 [Benchmark record 63 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1133)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for samtools-rs](../docs/deps/samtools-rs.svg)
+
+| Metric | Upstream (samtools 1.23.1) | Rust (`samtools-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 22 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 69 MB installed closure | 0.94 MB ELF binary (`libdeflate.so.0`) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`htslib`, `libgcc`, `libzlib`, `ncurses`
+
+</details>
+
 ## Original software and methods
 
 [Danecek et al., SAMtools and BCFtools (2021)](https://doi.org/10.1093/gigascience/giab008)

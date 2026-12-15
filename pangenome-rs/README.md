@@ -42,6 +42,24 @@ The test used known family assignments in six simulated genomes. Neither upstrea
 
 [Benchmark record 55 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L989)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for pangenome-rs](../docs/deps/pangenome-rs.svg)
+
+| Metric | Upstream (Panaroo 1.8.1) | Rust (`pangenome-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, scikit-learn, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 20 packages | 0 external crates.io dependencies |
+| Transitive packages | 124 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 883 MB installed closure | 1.11 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (20 packages)</summary>
+
+`biocode`, `biopython`, `cd-hit`, `dendropy`, `gffutils`, `intbitset`, `joblib`, `mafft`, `mash`, `matplotlib-base`, `networkx`, `numba`, `numpy`, `plotly`, `prank`, `python`, `python-edlib`, `scikit-learn`, `scipy`, `tqdm`
+
+</details>
+
 ## Original software and methods
 
 [Page et al., Roary (2015)](https://doi.org/10.1093/bioinformatics/btv421) · [Tonkin-Hill et al., Panaroo (2020)](https://doi.org/10.1186/s13059-020-02090-4)

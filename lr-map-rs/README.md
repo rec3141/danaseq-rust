@@ -36,6 +36,24 @@ All 300 primary placements agreed on target and strand. The Rust run took longer
 
 [Benchmark record 42 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L755)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for lr-map-rs](../docs/deps/lr-map-rs.svg)
+
+| Metric | Upstream (minimap2 2.28) | Rust (`lr-map-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | k8/V8 JS, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 3 packages | 0 external crates.io dependencies |
+| Transitive packages | 9 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 554 MB installed closure | 0.72 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (3 packages)</summary>
+
+`k8`, `libgcc`, `libzlib`
+
+</details>
+
 ## Original software and methods
 
 [Li, minimap2 (2018)](https://doi.org/10.1093/bioinformatics/bty191)

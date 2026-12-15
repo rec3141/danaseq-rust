@@ -54,6 +54,24 @@ The headline value is an absolute difference, so zero means agreement. Other tes
 
 [Benchmark record 25 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L449)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for ecodiv-rs](../docs/deps/ecodiv-rs.svg)
+
+| Metric | Upstream (R vegan 2.7) | Rust (`ecodiv-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | R, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 120 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 208 MB installed closure | 1.21 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`libc6`, `libgfortran5`, `liblapack3`, `r-base-core`, `r-cran-cluster`, `r-cran-lattice`, `r-cran-mass`, `r-cran-mgcv`, `r-cran-permute`
+
+</details>
+
 ## Original software and methods
 
 [Oksanen et al., vegan software](https://doi.org/10.32614/CRAN.package.vegan) · [scikit-bio software](https://scikit.bio/)

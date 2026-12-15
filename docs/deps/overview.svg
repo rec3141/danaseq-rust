@@ -1,0 +1,413 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1395" width="960" height="1395" role="img" aria-label="Aggregate upstream vs Rust dependency comparison across danaseq-rust">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</defs>
+<rect x="1" y="1" width="958" height="1393" rx="12" fill="#ffffff" stroke="#d8e2e8" stroke-width="1.5"/>
+<text x="24" y="34" font-size="18" font-weight="700" fill="#14232c">danaseq-rust — Upstream Transitive Dependencies vs. Zero-Dependency Rust</text>
+<text x="24" y="54" font-size="12" fill="#526571">Exact transitive dependency closures from installed conda-meta / pip / dpkg metadata across 66 upstream counterparts vs. 0 crates.io deps in all 72 Rust crates</text>
+<rect x="24" y="68" width="218" height="64" rx="8" fill="#fff3ed" stroke="#fed7aa" stroke-width="1"/>
+<text x="36" y="86" font-size="10.5" font-weight="600" fill="#526571">Median upstream</text>
+<text x="36" y="109" font-size="19" font-weight="800" fill="#c2410c">69 pkgs</text>
+<text x="36" y="124" font-size="10" fill="#526571">range 0 – 222 transitive pkgs</text>
+<rect x="255" y="68" width="218" height="64" rx="8" fill="#fff3ed" stroke="#fed7aa" stroke-width="1"/>
+<text x="267" y="86" font-size="10.5" font-weight="600" fill="#526571">Heaviest upstream</text>
+<text x="267" y="109" font-size="19" font-weight="800" fill="#c2410c">222 pkgs</text>
+<text x="267" y="124" font-size="10" fill="#526571">BUSCO 6.1.0</text>
+<rect x="486" y="68" width="218" height="64" rx="8" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1"/>
+<text x="498" y="86" font-size="10.5" font-weight="600" fill="#526571">Full danaSeq stack</text>
+<text x="498" y="109" font-size="19" font-weight="800" fill="#3730a3">758 pkgs</text>
+<text x="498" y="124" font-size="10" fill="#526571">22 conda envs · 19.6 GB</text>
+<rect x="717" y="68" width="218" height="64" rx="8" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="729" y="86" font-size="10.5" font-weight="600" fill="#526571">All 72 Rust crates</text>
+<text x="729" y="109" font-size="19" font-weight="800" fill="#047857">0 external</text>
+<text x="729" y="124" font-size="10" fill="#526571">71.8 MB total ELF binaries</text>
+<rect x="24" y="143" width="11" height="11" rx="2.5" fill="#eb6834"/>
+<text x="40" y="152" font-size="11" font-weight="600" fill="#334155">Python / ML</text>
+<rect x="129.5" y="143" width="11" height="11" rx="2.5" fill="#7c5cbf"/>
+<text x="145.5" y="152" font-size="11" font-weight="600" fill="#334155">R / Bioconductor</text>
+<rect x="267.5" y="143" width="11" height="11" rx="2.5" fill="#d97706"/>
+<text x="283.5" y="152" font-size="11" font-weight="600" fill="#334155">Java / JVM</text>
+<rect x="366.5" y="143" width="11" height="11" rx="2.5" fill="#2a78d6"/>
+<text x="382.5" y="152" font-size="11" font-weight="600" fill="#334155">C / C++ / Perl / Go</text>
+<circle cx="530.0" cy="148" r="4.5" fill="#1baf7a" stroke="#ffffff" stroke-width="1"/>
+<text x="540.0" y="152" font-size="11" font-weight="700" fill="#047857">Rust crate (0 crates.io deps)</text>
+<text x="24" y="172" font-size="10.5" font-weight="700" fill="#475569">Rust crate</text>
+<text x="152" y="172" font-size="10.5" font-weight="700" fill="#475569">Upstream counterpart</text>
+<text x="330" y="172" font-size="10.5" font-weight="700" fill="#475569">Transitive packages (installed closure)</text>
+<line x1="330.0" y1="176" x2="330.0" y2="1345.0" stroke="#94a3b8" stroke-width="1.2" />
+<text x="330.0" y="1359.0" text-anchor="middle" font-size="10" fill="#64748b">0</text>
+<line x1="437.8" y1="176" x2="437.8" y2="1345.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3 3"/>
+<text x="437.8" y="1359.0" text-anchor="middle" font-size="10" fill="#64748b">50</text>
+<line x1="545.6" y1="176" x2="545.6" y2="1345.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3 3"/>
+<text x="545.6" y="1359.0" text-anchor="middle" font-size="10" fill="#64748b">100</text>
+<line x1="653.3" y1="176" x2="653.3" y2="1345.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3 3"/>
+<text x="653.3" y="1359.0" text-anchor="middle" font-size="10" fill="#64748b">150</text>
+<line x1="761.1" y1="176" x2="761.1" y2="1345.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="3 3"/>
+<text x="761.1" y="1359.0" text-anchor="middle" font-size="10" fill="#64748b">200</text>
+<text x="24" y="198.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">busco-euk-rs</text>
+<text x="152" y="198.4" font-size="10" fill="#64748b">BUSCO</text>
+<rect x="330" y="189.2" width="478.5" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="195.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="815.5" y="198.4" font-size="9.8" font-weight="600" fill="#334155">222 pkgs · 2.40 GB</text>
+<rect x="20" y="202.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="215.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">comebin-rs</text>
+<text x="152" y="215.9" font-size="10" fill="#64748b">COMEBin</text>
+<rect x="330" y="206.7" width="476.4" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="212.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="813.4" y="215.9" font-size="9.8" font-weight="600" fill="#334155">221 pkgs · 5.90 GB</text>
+<text x="24" y="233.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">quast-rs</text>
+<text x="152" y="233.4" font-size="10" fill="#64748b">QUAST</text>
+<rect x="330" y="224.2" width="390.2" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="230.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="727.2" y="233.4" font-size="9.8" font-weight="600" fill="#334155">181 pkgs · 2.28 GB</text>
+<rect x="20" y="237.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="250.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">maxbin-rs</text>
+<text x="152" y="250.9" font-size="10" fill="#64748b">MaxBin2</text>
+<rect x="330" y="241.7" width="368.6" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="247.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="705.6" y="250.9" font-size="9.8" font-weight="600" fill="#334155">171 pkgs · 2.50 GB</text>
+<text x="24" y="268.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">mge-scan-rs</text>
+<text x="152" y="268.4" font-size="10" fill="#64748b">geNomad + CheckV</text>
+<rect x="330" y="259.2" width="362.1" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="265.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="699.1" y="268.4" font-size="9.8" font-weight="600" fill="#334155">168 pkgs · 7.73 GB</text>
+<rect x="20" y="272.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="285.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">binette-rs</text>
+<text x="152" y="285.9" font-size="10" fill="#64748b">Binette</text>
+<rect x="330" y="276.7" width="338.4" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="282.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="675.4" y="285.9" font-size="9.8" font-weight="600" fill="#334155">157 pkgs · 7.00 GB</text>
+<text x="24" y="303.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bakta-annot-rs</text>
+<text x="152" y="303.4" font-size="10" fill="#64748b">Bakta</text>
+<rect x="330" y="294.2" width="323.3" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="300.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="660.3" y="303.4" font-size="9.8" font-weight="600" fill="#334155">150 pkgs · 1.22 GB</text>
+<rect x="20" y="307.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="320.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">semibin-rs</text>
+<text x="152" y="320.9" font-size="10" fill="#64748b">SemiBin2</text>
+<rect x="330" y="311.7" width="321.2" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="317.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="658.2" y="320.9" font-size="9.8" font-weight="600" fill="#334155">149 pkgs · 9.31 GB</text>
+<text x="24" y="338.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">keggpath-rs</text>
+<text x="152" y="338.4" font-size="10" fill="#64748b">KEGG-Decoder + MinPath (…</text>
+<rect x="330" y="329.2" width="314.7" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="335.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="651.7" y="338.4" font-size="9.8" font-weight="600" fill="#334155">146 pkgs · 1.70 GB</text>
+<rect x="20" y="342.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="355.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">checkm2-rs</text>
+<text x="152" y="355.9" font-size="10" fill="#64748b">CheckM2</text>
+<rect x="330" y="346.7" width="312.6" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="352.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="649.6" y="355.9" font-size="9.8" font-weight="600" fill="#334155">145 pkgs · 7.00 GB</text>
+<text x="24" y="373.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">diffexpr-rs</text>
+<text x="152" y="373.4" font-size="10" fill="#64748b">DESeq2</text>
+<rect x="330" y="364.2" width="291.0" height="10.7" rx="3" fill="#7c5cbf" fill-opacity="0.88"/>
+<circle cx="330" cy="370.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="628.0" y="373.4" font-size="9.8" font-weight="600" fill="#334155">135 pkgs · 1.64 GB</text>
+<rect x="20" y="377.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="390.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">pangenome-rs</text>
+<text x="152" y="390.9" font-size="10" fill="#64748b">Panaroo</text>
+<rect x="330" y="381.7" width="267.3" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="387.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="604.3" y="390.9" font-size="9.8" font-weight="600" fill="#334155">124 pkgs · 883 MB</text>
+<text x="24" y="408.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bandage-rs</text>
+<text x="152" y="408.4" font-size="10" fill="#64748b">Bandage</text>
+<rect x="330" y="399.2" width="258.7" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="405.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="595.7" y="408.4" font-size="9.8" font-weight="600" fill="#334155">120 pkgs · 326 MB</text>
+<rect x="20" y="412.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="425.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">ecodiv-rs</text>
+<text x="152" y="425.9" font-size="10" fill="#64748b">R vegan</text>
+<rect x="330" y="416.7" width="258.7" height="10.7" rx="3" fill="#7c5cbf" fill-opacity="0.88"/>
+<circle cx="330" cy="422.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="595.7" y="425.9" font-size="9.8" font-weight="600" fill="#334155">120 pkgs · 208 MB</text>
+<text x="24" y="443.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">snv-phase-rs</text>
+<text x="152" y="443.4" font-size="10" fill="#64748b">inStrain</text>
+<rect x="330" y="434.2" width="243.6" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="440.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="580.6" y="443.4" font-size="9.8" font-weight="600" fill="#334155">113 pkgs · 598 MB</text>
+<rect x="20" y="447.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="460.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">multiqc-rs</text>
+<text x="152" y="460.9" font-size="10" fill="#64748b">MultiQC</text>
+<rect x="330" y="451.7" width="241.4" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="457.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="578.4" y="460.9" font-size="9.8" font-weight="600" fill="#334155">112 pkgs · 958 MB</text>
+<text x="24" y="478.4" font-size="10.2" font-weight="600" fill="#14232c" class="mono">vamb-rs</text>
+<text x="152" y="478.4" font-size="10" fill="#64748b">VAMB</text>
+<rect x="330" y="469.2" width="237.1" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="475.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="574.1" y="478.4" font-size="9.8" font-weight="600" fill="#334155">110 pkgs · 9.10 GB</text>
+<rect x="20" y="482.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="495.9" font-size="10.2" font-weight="600" fill="#14232c" class="mono">vamb-tax-rs</text>
+<text x="152" y="495.9" font-size="10" fill="#64748b">TaxVAMB (vamb)</text>
+<rect x="330" y="486.7" width="237.1" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="492.9" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="574.1" y="495.9" font-size="9.8" font-weight="600" fill="#334155">110 pkgs · 9.10 GB</text>
+<text x="24" y="513.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">lorbin-rs</text>
+<text x="152" y="513.5" font-size="10" fill="#64748b">LorBin</text>
+<rect x="330" y="504.2" width="198.3" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="510.4" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="535.3" y="513.5" font-size="9.8" font-weight="600" fill="#334155">92 pkgs · 1.93 GB</text>
+<rect x="20" y="517.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="531.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">checkm-rs</text>
+<text x="152" y="531.0" font-size="10" fill="#64748b">CheckM</text>
+<rect x="330" y="521.7" width="183.2" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="528.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="520.2" y="531.0" font-size="9.8" font-weight="600" fill="#334155">85 pkgs · 610 MB</text>
+<text x="24" y="548.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">graph-close-rs</text>
+<text x="152" y="548.5" font-size="10" fill="#64748b">Unicycler</text>
+<rect x="330" y="539.2" width="168.1" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="545.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="505.1" y="548.5" font-size="9.8" font-weight="600" fill="#334155">78 pkgs · 1.13 GB</text>
+<rect x="20" y="552.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="566.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bgc-defense-rs</text>
+<text x="152" y="566.0" font-size="10" fill="#64748b">DefenseFinder</text>
+<rect x="330" y="556.7" width="163.8" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="563.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="500.8" y="566.0" font-size="9.8" font-weight="600" fill="#334155">76 pkgs · 688 MB</text>
+<text x="24" y="583.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">eukscreen-rs</text>
+<text x="152" y="583.5" font-size="10" fill="#64748b">Tiara + Whokaryote</text>
+<rect x="330" y="574.2" width="159.5" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="580.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="496.5" y="583.5" font-size="9.8" font-weight="600" fill="#334155">74 pkgs · 2.05 GB</text>
+<rect x="20" y="587.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="601.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">taxkmer-rs</text>
+<text x="152" y="601.0" font-size="10" fill="#64748b">Kraken2</text>
+<rect x="330" y="591.7" width="150.9" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="598.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="487.9" y="601.0" font-size="9.8" font-weight="600" fill="#334155">70 pkgs · 895 MB</text>
+<text x="24" y="618.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbduk-rs</text>
+<text x="152" y="618.5" font-size="10" fill="#64748b">BBTools bbduk.sh</text>
+<rect x="330" y="609.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="615.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="618.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<rect x="20" y="622.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="636.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbkmer-rs</text>
+<text x="152" y="636.0" font-size="10" fill="#64748b">BBTools kmercountexact.sh</text>
+<rect x="330" y="626.7" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="633.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="636.0" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<text x="24" y="653.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbmap-rs</text>
+<text x="152" y="653.5" font-size="10" fill="#64748b">BBTools bbmap.sh</text>
+<rect x="330" y="644.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="650.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="653.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<rect x="20" y="657.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="671.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbmask-repair-rs</text>
+<text x="152" y="671.0" font-size="10" fill="#64748b">BBTools bbmask.sh / repa…</text>
+<rect x="330" y="661.7" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="668.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="671.0" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<text x="24" y="688.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbnorm-rs</text>
+<text x="152" y="688.5" font-size="10" fill="#64748b">BBTools bbnorm.sh / tadp…</text>
+<rect x="330" y="679.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="685.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="688.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<rect x="20" y="692.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="706.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbsplit-rs</text>
+<text x="152" y="706.0" font-size="10" fill="#64748b">BBTools bbsplit.sh / sea…</text>
+<rect x="330" y="696.7" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="703.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="706.0" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<text x="24" y="723.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bbvar-rs</text>
+<text x="152" y="723.5" font-size="10" fill="#64748b">BBTools callvariants.sh …</text>
+<rect x="330" y="714.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="720.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="723.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<rect x="20" y="727.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="741.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">dedupe-rs</text>
+<text x="152" y="741.0" font-size="10" fill="#64748b">BBTools dedupe.sh / refo…</text>
+<rect x="330" y="731.7" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="738.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="741.0" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<text x="24" y="758.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">quickclade-rs</text>
+<text x="152" y="758.5" font-size="10" fill="#64748b">BBTools quickclade.sh</text>
+<rect x="330" y="749.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="755.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="758.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<rect x="20" y="762.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="776.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">sketch-rs</text>
+<text x="152" y="776.0" font-size="10" fill="#64748b">BBTools comparesketch.sh</text>
+<rect x="330" y="766.7" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="773.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="776.0" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 695 MB</text>
+<text x="24" y="793.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">hyb-asm-rs</text>
+<text x="152" y="793.5" font-size="10" fill="#64748b">Polypolish + Pilon</text>
+<rect x="330" y="784.2" width="148.7" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="790.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="485.7" y="793.5" font-size="9.8" font-weight="600" fill="#334155">69 pkgs · 677 MB</text>
+<rect x="20" y="797.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="811.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">fastqc-rs</text>
+<text x="152" y="811.0" font-size="10" fill="#64748b">FastQC</text>
+<rect x="330" y="801.7" width="138.0" height="10.7" rx="3" fill="#d97706" fill-opacity="0.88"/>
+<circle cx="330" cy="808.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="475.0" y="811.0" font-size="9.8" font-weight="600" fill="#334155">64 pkgs · 658 MB</text>
+<text x="24" y="828.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">amr-scan-rs</text>
+<text x="152" y="828.5" font-size="10" fill="#64748b">AMRFinderPlus</text>
+<rect x="330" y="819.2" width="133.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="825.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="470.6" y="828.5" font-size="9.8" font-weight="600" fill="#334155">62 pkgs · 812 MB</text>
+<rect x="20" y="832.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="846.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">skani-coverm-rs</text>
+<text x="152" y="846.0" font-size="10" fill="#64748b">skani + CoverM</text>
+<rect x="330" y="836.7" width="129.3" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="843.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="466.3" y="846.0" font-size="9.8" font-weight="600" fill="#334155">60 pkgs · 941 MB</text>
+<text x="24" y="863.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">magscot-rs</text>
+<text x="152" y="863.5" font-size="10" fill="#64748b">MAGScoT</text>
+<rect x="330" y="854.2" width="120.7" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="860.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="457.7" y="863.5" font-size="9.8" font-weight="600" fill="#334155">56 pkgs · 1.26 GB</text>
+<rect x="20" y="867.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="881.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">gtdb-place-rs</text>
+<text x="152" y="881.0" font-size="10" fill="#64748b">GTDB-Tk</text>
+<rect x="330" y="871.7" width="120.7" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="878.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="457.7" y="881.0" font-size="9.8" font-weight="600" fill="#334155">56 pkgs · 414 MB</text>
+<text x="24" y="898.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">fastsne-rs</text>
+<text x="152" y="898.5" font-size="10" fill="#64748b">UMAP + scikit-learn t-SNE</text>
+<rect x="330" y="889.2" width="103.5" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="895.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="440.5" y="898.5" font-size="9.8" font-weight="600" fill="#334155">48 pkgs · 622 MB</text>
+<rect x="20" y="902.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="916.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">covdepth-rs</text>
+<text x="152" y="916.0" font-size="10" fill="#64748b">MetaBAT2 jgi_summarize_b…</text>
+<rect x="330" y="906.7" width="73.3" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="913.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="410.3" y="916.0" font-size="9.8" font-weight="600" fill="#334155">34 pkgs · 365 MB</text>
+<text x="24" y="933.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">metabat-rs</text>
+<text x="152" y="933.5" font-size="10" fill="#64748b">MetaBAT2</text>
+<rect x="330" y="924.2" width="73.3" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="930.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="410.3" y="933.5" font-size="9.8" font-weight="600" fill="#334155">34 pkgs · 365 MB</text>
+<rect x="20" y="937.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="951.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bcftools-rs</text>
+<text x="152" y="951.0" font-size="10" fill="#64748b">bcftools</text>
+<rect x="330" y="941.7" width="64.7" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="948.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="401.7" y="951.0" font-size="9.8" font-weight="600" fill="#334155">30 pkgs · 214 MB</text>
+<text x="24" y="968.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">kofam-emapper-rs</text>
+<text x="152" y="968.5" font-size="10" fill="#64748b">KofamScan</text>
+<rect x="330" y="959.2" width="62.5" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="965.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="399.5" y="968.5" font-size="9.8" font-weight="600" fill="#334155">29 pkgs · 292 MB</text>
+<rect x="20" y="972.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="986.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">lr-polish-rs</text>
+<text x="152" y="986.0" font-size="10" fill="#64748b">Racon</text>
+<rect x="330" y="976.7" width="58.2" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="983.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="395.2" y="986.0" font-size="9.8" font-weight="600" fill="#334155">27 pkgs · 193 MB</text>
+<text x="24" y="1003.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">linclust-rs</text>
+<text x="152" y="1003.5" font-size="10" fill="#64748b">MMseqs2</text>
+<rect x="330" y="994.2" width="56.0" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1000.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="393.0" y="1003.5" font-size="9.8" font-weight="600" fill="#334155">26 pkgs · 325 MB</text>
+<rect x="20" y="1007.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1021.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">metaeuk-rs</text>
+<text x="152" y="1021.0" font-size="10" fill="#64748b">MetaEuk</text>
+<rect x="330" y="1011.7" width="53.9" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1018.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="390.9" y="1021.0" font-size="9.8" font-weight="600" fill="#334155">25 pkgs · 164 MB</text>
+<text x="24" y="1038.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">dbg-asm-rs</text>
+<text x="152" y="1038.5" font-size="10" fill="#64748b">MEGAHIT</text>
+<rect x="330" y="1029.2" width="51.7" height="10.7" rx="3" fill="#eb6834" fill-opacity="0.88"/>
+<circle cx="330" cy="1035.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="388.7" y="1038.5" font-size="9.8" font-weight="600" fill="#334155">24 pkgs · 257 MB</text>
+<rect x="20" y="1042.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1056.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">rrna-sort-rs</text>
+<text x="152" y="1056.0" font-size="10" fill="#64748b">Barrnap</text>
+<rect x="330" y="1046.7" width="49.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1053.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="386.6" y="1056.0" font-size="9.8" font-weight="600" fill="#334155">23 pkgs · 228 MB</text>
+<text x="24" y="1073.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">samtools-rs</text>
+<text x="152" y="1073.5" font-size="10" fill="#64748b">samtools</text>
+<rect x="330" y="1064.2" width="47.4" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1070.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="384.4" y="1073.5" font-size="9.8" font-weight="600" fill="#334155">22 pkgs · 69 MB</text>
+<rect x="20" y="1077.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1091.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">hmmscan-rs</text>
+<text x="152" y="1091.0" font-size="10" fill="#64748b">HMMER3</text>
+<rect x="330" y="1081.7" width="36.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1088.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="373.6" y="1091.0" font-size="9.8" font-weight="600" fill="#334155">17 pkgs · 145 MB</text>
+<text x="24" y="1108.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">msa-rs</text>
+<text x="152" y="1108.5" font-size="10" fill="#64748b">MAFFT + MUSCLE</text>
+<rect x="330" y="1099.2" width="30.2" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1105.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="367.2" y="1108.5" font-size="9.8" font-weight="600" fill="#334155">14 pkgs · 57 MB</text>
+<rect x="20" y="1112.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1126.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">lr-asm-rs</text>
+<text x="152" y="1126.0" font-size="10" fill="#64748b">metaMDBG</text>
+<rect x="330" y="1116.7" width="25.9" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1123.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="362.9" y="1126.0" font-size="9.8" font-weight="600" fill="#334155">12 pkgs · 588 MB</text>
+<text x="24" y="1143.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">lr-map-rs</text>
+<text x="152" y="1143.5" font-size="10" fill="#64748b">minimap2</text>
+<rect x="330" y="1134.2" width="19.4" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1140.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="356.4" y="1143.5" font-size="9.8" font-weight="600" fill="#334155">9 pkgs · 554 MB</text>
+<rect x="20" y="1147.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1161.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">fastprep-rs</text>
+<text x="152" y="1161.0" font-size="10" fill="#64748b">fastp</text>
+<rect x="330" y="1151.7" width="15.1" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1158.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="352.1" y="1161.0" font-size="9.8" font-weight="600" fill="#334155">7 pkgs · 54 MB</text>
+<text x="24" y="1178.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">bedtools-rs</text>
+<text x="152" y="1178.5" font-size="10" fill="#64748b">BEDTools</text>
+<rect x="330" y="1169.2" width="15.1" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1175.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="352.1" y="1178.5" font-size="9.8" font-weight="600" fill="#334155">7 pkgs · 32 MB</text>
+<rect x="20" y="1182.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1196.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">strobe-rs</text>
+<text x="152" y="1196.0" font-size="10" fill="#64748b">strobealign</text>
+<rect x="330" y="1186.7" width="15.1" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1193.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="352.1" y="1196.0" font-size="9.8" font-weight="600" fill="#334155">7 pkgs · 28 MB</text>
+<text x="24" y="1213.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">protalign-rs</text>
+<text x="152" y="1213.5" font-size="10" fill="#64748b">DIAMOND</text>
+<rect x="330" y="1204.2" width="12.9" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1210.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="349.9" y="1213.5" font-size="9.8" font-weight="600" fill="#334155">6 pkgs · 41 MB</text>
+<rect x="20" y="1217.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1231.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">filtlong-rs</text>
+<text x="152" y="1231.0" font-size="10" fill="#64748b">Filtlong</text>
+<rect x="330" y="1221.7" width="10.8" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1228.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="347.8" y="1231.0" font-size="9.8" font-weight="600" fill="#334155">5 pkgs · 27 MB</text>
+<text x="24" y="1248.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">featcount-rs</text>
+<text x="152" y="1248.5" font-size="10" fill="#64748b">Subread featureCounts</text>
+<rect x="330" y="1239.2" width="8.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1245.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="345.6" y="1248.5" font-size="9.8" font-weight="600" fill="#334155">4 pkgs · 66 MB</text>
+<rect x="20" y="1252.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1266.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">myloasm-rs</text>
+<text x="152" y="1266.0" font-size="10" fill="#64748b">myloasm</text>
+<rect x="330" y="1256.7" width="8.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1263.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="345.6" y="1266.0" font-size="9.8" font-weight="600" fill="#334155">4 pkgs · 36 MB</text>
+<text x="24" y="1283.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">orfcall-rs</text>
+<text x="152" y="1283.5" font-size="10" fill="#64748b">Prodigal</text>
+<rect x="330" y="1274.2" width="8.6" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1280.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="345.6" y="1283.5" font-size="9.8" font-weight="600" fill="#334155">4 pkgs · 18 MB</text>
+<rect x="20" y="1287.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1301.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">salmon-rs</text>
+<text x="152" y="1301.0" font-size="10" fill="#64748b">Salmon</text>
+<rect x="330" y="1291.7" width="6.5" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1298.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="343.5" y="1301.0" font-size="9.8" font-weight="600" fill="#334155">3 pkgs · 31 MB</text>
+<text x="24" y="1318.5" font-size="10.2" font-weight="600" fill="#14232c" class="mono">phylotree-rs</text>
+<text x="152" y="1318.5" font-size="10" fill="#64748b">FastTree</text>
+<rect x="330" y="1309.2" width="6.5" height="10.7" rx="3" fill="#2a78d6" fill-opacity="0.88"/>
+<circle cx="330" cy="1315.5" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="343.5" y="1318.5" font-size="9.8" font-weight="600" fill="#334155">3 pkgs · 6.1 MB</text>
+<rect x="20" y="1322.0" width="920" height="17.5" fill="#f8fafc"/>
+<text x="24" y="1336.0" font-size="10.2" font-weight="600" fill="#14232c" class="mono">seqkit-rs</text>
+<text x="152" y="1336.0" font-size="10" fill="#64748b">SeqKit</text>
+<circle cx="330" cy="1333.0" r="3.2" fill="#1baf7a" stroke="#ffffff" stroke-width="0.9"/>
+<text x="337.0" y="1336.0" font-size="9.8" font-weight="600" fill="#334155">0 pkgs · 22 MB</text>
+<text x="24" y="1379" font-size="10" fill="#64748b">Not plotted above: danaseq-rs replaces the 22-env Nextflow + conda stack (758 unique pkgs, 19.6 GB); 5 custom danaSeq crates have no standalone upstream binary (all 0 crates.io deps).</text>
+</svg>

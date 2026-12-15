@@ -41,6 +41,24 @@ Both runs produced five bins. The adjusted Rand index measures agreement on cont
 
 [Benchmark record 70 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1259)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for vamb-rs](../docs/deps/vamb-rs.svg)
+
+| Metric | Upstream (VAMB 5.0.4) | Rust (`vamb-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, PyTorch, CUDA, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 11 packages | 0 external crates.io dependencies |
+| Transitive packages | 110 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 9.10 GB installed closure | 0.83 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (11 packages)</summary>
+
+`dadaptation`, `loguru`, `networkx`, `numpy`, `pycoverm`, `pyhmmer`, `pyrodigal`, `python`, `pytorch`, `scikit-learn`, `vambcore`
+
+</details>
+
 ## Original software and methods
 
 [Nissen et al., VAMB](https://doi.org/10.1038/s41587-020-00777-4)

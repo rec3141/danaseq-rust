@@ -33,6 +33,24 @@ Recall measures recovery of the labeled additions. It does not measure precision
 
 [Benchmark record 48 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L863)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for mge-scan-rs](../docs/deps/mge-scan-rs.svg)
+
+| Metric | Upstream (geNomad + CheckV 1.12.0 + 1.0.1) | Rust (`mge-scan-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, TensorFlow, CUDA, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 19 packages | 0 external crates.io dependencies |
+| Transitive packages | 168 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 7.73 GB installed closure | 1.08 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (19 packages)</summary>
+
+`aragorn`, `biopython`, `diamond`, `hmmer`, `importlib-metadata`, `kcounter`, `keras`, `mmseqs2`, `numba`, `numpy`, `prodigal-gv`, `psutil`, `pyrodigal-gv`, `python`, `python-crfsuite`, `rich-click`, `taxopy`, `tensorflow`, `xgboost`
+
+</details>
+
 ## Original software and methods
 
 [Camargo et al., geNomad](https://doi.org/10.1038/s41587-023-01953-y) · [Nayfach et al., CheckV](https://doi.org/10.1038/s41587-020-00774-7)

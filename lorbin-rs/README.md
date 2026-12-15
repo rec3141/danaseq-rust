@@ -34,6 +34,24 @@ Both programs produced five bins. ARI measures agreement of assignments independ
 
 [Benchmark record 40 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L719)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for lorbin-rs](../docs/deps/lorbin-rs.svg)
+
+| Metric | Upstream (LorBin 0.1.0) | Rust (`lorbin-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, PyTorch, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 92 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 1.93 GB installed closure | 0.91 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`biopython`, `hmmer`, `numpy`, `pandas`, `prodigal`, `python`, `pytorch`, `samtools`, `scikit-learn`
+
+</details>
+
 ## Original software and methods
 
 [LorMeBioAI, LorBin software](https://doi.org/10.5281/zenodo.13864645)

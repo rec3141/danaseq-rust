@@ -33,6 +33,24 @@ The installed COMEBin wrapper failed at import. The adjusted Rand index (ARI) us
 
 [Benchmark record 20 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L359)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for comebin-rs](../docs/deps/comebin-rs.svg)
+
+| Metric | Upstream (COMEBin 1.1.0) | Rust (`comebin-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, PyTorch, CUDA, Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 24 packages | 0 external crates.io dependencies |
+| Transitive packages | 221 packages (max depth 8) | 0 runtime packages |
+| Artifact / footprint | 5.90 GB installed closure | 0.83 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (24 packages)</summary>
+
+`bedtools`, `biolib`, `biopython`, `bwa`, `checkm-genome`, `click`, `fraggenescan`, `hmmer`, `hnswlib`, `leidenalg`, `numpy`, `perl`, `pplacer`, `prodigal`, `python`, `python-igraph`, `pytorch`, `pyyaml`, `samtools`, `scikit-learn`, `scipy`, `setuptools`, `tensorboard`, `tqdm`
+
+</details>
+
 ## Original software and methods
 
 [COMEBin, Nature Communications](https://doi.org/10.1038/s41467-023-44290-z)

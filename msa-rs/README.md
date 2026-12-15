@@ -34,6 +34,24 @@ MAFFT took 0.12 s and shared 98.22% of residue pairs with Rust. Only 293 of 314 
 
 [Benchmark record 49 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L881)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for msa-rs](../docs/deps/msa-rs.svg)
+
+| Metric | Upstream (MAFFT + MUSCLE 7.526 + 3.8.1551) | Rust (`msa-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 14 packages (max depth 3) | 0 runtime packages |
+| Artifact / footprint | 57 MB installed closure | 0.75 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`gawk`, `libgcc`, `libgcc-ng`, `libstdcxx`
+
+</details>
+
 ## Original software and methods
 
 [Katoh and Standley, MAFFT 7 (2013)](https://doi.org/10.1093/molbev/mst010) · [Edgar, MUSCLE (2004)](https://doi.org/10.1093/nar/gkh340)

@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 434" width="920" height="434" role="img" aria-label="lr-polish-rs upstream vs Rust dependency comparison">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+  <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#14232c" flood-opacity="0.12"/>
+  </filter>
+  <filter id="glow-green" x="-30%" y="-30%" width="160%" height="160%">
+    <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#1baf7a" flood-opacity="0.28"/>
+  </filter>
+</defs>
+<rect x="1" y="1" width="918" height="432" rx="12" fill="#ffffff" stroke="#d8e2e8" stroke-width="1.5"/>
+<text x="22" y="34" font-size="15.5" font-weight="700" fill="#14232c">lr-polish-rs — Dependency Graph Comparison</text>
+<rect x="620.5" y="14" width="279.5" height="28" rx="14" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="760.2" y="32" text-anchor="middle" font-size="11.2" font-weight="600" fill="#047857">27 transitive pkgs vs. 0 crates.io deps</text>
+<line x1="20" y1="54" x2="900" y2="54" stroke="#e8eef2" stroke-width="1"/>
+<rect x="20" y="66" width="540" height="306" rx="10" fill="#fafbfc" stroke="#dde5eb" stroke-width="1"/>
+<text x="34" y="90" font-size="12.5" font-weight="700" fill="#14232c">Upstream: Racon 1.5.0</text>
+<rect x="416.6" y="75" width="131.4" height="21" rx="10.5" fill="#fff3ed"/>
+<text x="482.3" y="89.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#c2410c">27 transitive pkgs</text>
+<ellipse cx="290.0" cy="236.0" rx="89.9" ry="44.0" fill="none" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="2 3"/>
+<ellipse cx="290.0" cy="236.0" rx="151.4" ry="74.0" fill="none" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="2 3"/>
+<ellipse cx="290.0" cy="236.0" rx="198.7" ry="97.2" fill="none" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="2 3"/>
+<ellipse cx="290.0" cy="236.0" rx="236.6" ry="115.7" fill="none" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="2 3"/>
+<path d="M330.4,164.6 Q228.7,221.7 107.1,274.1" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M380.4,176.6 Q367.5,210.5 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M418.2,196.6 Q289.0,187.5 159.5,162.7" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M438.6,221.9 Q392.6,229.9 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M439.0,249.1 Q392.7,241.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M379.9,236.0 Q346.0,205.3 330.4,164.6" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M419.3,274.5 Q384.3,252.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M382.1,294.8 Q368.3,261.3 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M332.5,307.1 Q346.9,266.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M277.1,309.8 Q323.1,267.7 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M277.1,309.8 Q284.5,286.6 290.0,280.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M200.1,236.0 Q290.0,236.0 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M223.5,302.5 Q300.1,264.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M178.8,286.3 Q280.9,257.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M149.2,263.2 Q268.1,247.7 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M138.6,236.5 Q268.8,200.4 392.2,152.6" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M138.6,236.5 Q263.5,236.2 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M461.4,156.2 Q363.7,182.8 290.0,192.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M148.4,209.7 Q273.1,188.9 392.2,152.6" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M148.4,209.7 Q229.1,205.8 290.0,192.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M148.4,209.7 Q312.4,234.1 483.7,257.8" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M148.4,209.7 Q236.7,266.3 307.5,332.8" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q328.9,191.5 380.4,176.6" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q345.1,200.1 418.2,196.6" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q353.9,211.0 438.6,221.9" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q354.1,222.7 439.0,249.1" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q328.7,217.1 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q345.6,233.7 419.3,274.5" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q329.6,242.4 382.1,294.8" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q308.3,247.7 332.5,307.1" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q284.5,248.8 277.1,309.8" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q261.4,245.7 223.5,302.5" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q242.2,238.7 178.8,286.3" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q290.0,236.0 290.0,280.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q229.5,228.8 149.2,263.2" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q224.9,217.3 138.6,236.5" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q229.1,205.8 148.4,209.7" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q241.6,195.8 177.4,186.5" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q260.6,188.7 221.5,170.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,192.0 Q283.5,185.4 274.9,162.3" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M290.0,236.0 Q328.7,236.0 379.9,236.0" fill="none" stroke="#eb6834" stroke-opacity="0.48" stroke-width="1.3"/>
+<path d="M290.0,236.0 Q251.3,236.0 200.1,236.0" fill="none" stroke="#eb6834" stroke-opacity="0.48" stroke-width="1.3"/>
+<path d="M290.0,236.0 Q290.0,254.9 290.0,280.0" fill="none" stroke="#eb6834" stroke-opacity="0.48" stroke-width="1.3"/>
+<path d="M290.0,236.0 Q290.0,217.1 290.0,192.0" fill="none" stroke="#eb6834" stroke-opacity="0.48" stroke-width="1.3"/>
+<path d="M177.4,186.5 Q280.2,214.7 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M177.4,186.5 Q181.0,226.4 149.2,263.2" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M483.7,257.8 Q373.3,226.5 290.0,192.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M221.5,170.0 Q299.2,207.6 379.9,236.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M221.5,170.0 Q260.6,226.5 290.0,280.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M307.5,332.8 Q371.2,243.3 461.4,156.2" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M307.5,332.8 Q297.5,258.7 290.0,192.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<path d="M159.5,162.7 Q233.9,223.4 290.0,280.0" fill="none" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="0.9"/>
+<circle cx="461.4" cy="156.2" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="392.2" cy="152.6" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="107.1" cy="274.1" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="483.7" cy="257.8" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="307.5" cy="332.8" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="159.5" cy="162.7" r="3.8" fill="#cbd5e1" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="330.4" cy="164.6" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="380.4" cy="176.6" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="418.2" cy="196.6" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="438.6" cy="221.9" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="439.0" cy="249.1" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="419.3" cy="274.5" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="382.1" cy="294.8" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="332.5" cy="307.1" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="277.1" cy="309.8" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="223.5" cy="302.5" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="178.8" cy="286.3" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="149.2" cy="263.2" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="138.6" cy="236.5" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="148.4" cy="209.7" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="177.4" cy="186.5" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="221.5" cy="170.0" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="274.9" cy="162.3" r="3.8" fill="#94a3b8" stroke="#64748b" stroke-width="0.5"/>
+<circle cx="379.9" cy="236.0" r="6.2" fill="#f08c5b" stroke="#ffffff" stroke-width="1.1"/>
+<circle cx="200.1" cy="236.0" r="6.2" fill="#f08c5b" stroke="#ffffff" stroke-width="1.1"/>
+<circle cx="290.0" cy="280.0" r="6.2" fill="#f08c5b" stroke="#ffffff" stroke-width="1.1"/>
+<circle cx="290.0" cy="192.0" r="6.2" fill="#f59e0b" stroke="#ffffff" stroke-width="1.1"/>
+<circle cx="290.0" cy="236.0" r="14.0" fill="#eb6834" stroke="#ffffff" stroke-width="2.2" filter="url(#shadow)"/>
+<rect x="267.5" y="200.0" width="45.0" height="18.0" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#eb6834" stroke-width="1.4"/>
+<text x="290.0" y="213.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#14232c">racon</text>
+<rect x="269.4" y="171.5" width="41.2" height="14.5" rx="4" fill="#fffbeb" fill-opacity="0.93" stroke="#f59e0b" stroke-width="0.8"/>
+<text x="290.0" y="182.2" text-anchor="middle" font-size="8.8" font-weight="600" fill="#92400e">python</text>
+<rect x="359.3" y="215.5" width="41.2" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="379.9" y="226.2" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">libgcc</text>
+<rect x="171.7" y="215.5" width="56.8" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="200.1" y="226.2" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">libstdcxx</text>
+<rect x="266.8" y="287.0" width="46.4" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="290.0" y="297.7" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">libzlib</text>
+<rect x="135.6" y="189.2" width="25.6" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="148.4" y="199.9" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">pip</text>
+<rect x="248.7" y="316.8" width="56.8" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="277.1" y="327.5" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">libsqlite</text>
+<rect x="126.0" y="270.2" width="46.4" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="149.2" y="280.9" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">ncurses</text>
+<rect x="115.4" y="243.5" width="46.4" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="138.6" y="254.2" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">openssl</text>
+<rect x="151.6" y="166.0" width="51.6" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="177.4" y="176.7" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">readline</text>
+<rect x="211.3" y="149.5" width="20.4" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="221.5" y="160.2" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">tk</text>
+<rect x="289.5" y="339.8" width="36.0" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="307.5" y="350.5" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">wheel</text>
+<rect x="291.6" y="144.1" width="77.6" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="330.4" y="154.8" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">_openmp_mutex</text>
+<rect x="362.4" y="183.6" width="36.0" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="380.4" y="194.3" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">bzip2</text>
+<rect x="425.2" y="189.3" width="88.0" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="469.2" y="200.0" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">ld_impl_linux-…</text>
+<rect x="412.8" y="228.9" width="51.6" height="14.5" rx="4" fill="#ffffff" fill-opacity="0.93" stroke="#cbd5e1" stroke-width="0.8"/>
+<text x="438.6" y="239.6" text-anchor="middle" font-size="8.8" font-weight="500" fill="#334155">libexpat</text>
+<circle cx="579" cy="219.0" r="13" fill="#ffffff" stroke="#d8e2e8" stroke-width="1.2"/>
+<path d="M 574 219.0 L 583 219.0 M 580 215.5 L 584 219.0 L 580 222.5" fill="none" stroke="#1baf7a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="598" y="66" width="302" height="306" rx="10" fill="#f4fbf8" stroke="#a7e3cb" stroke-width="1.2"/>
+<text x="612" y="90" font-size="12.5" font-weight="700" fill="#14232c">Rust: lr-polish-rs</text>
+<rect x="808" y="75" width="80" height="21" rx="10.5" fill="#dcfce7"/>
+<text x="848" y="89.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">0 crates.io</text>
+<circle cx="749.0" cy="174.0" r="40" fill="#d1fae5"/>
+<circle cx="749.0" cy="174.0" r="27" fill="#1baf7a" stroke="#ffffff" stroke-width="3" filter="url(#glow-green)"/>
+<text x="749.0" y="178.0" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">std</text>
+<text x="749.0" y="230.0" text-anchor="middle" font-size="13" font-weight="700" fill="#14232c" class="mono">lr-polish-rs</text>
+<text x="749.0" y="247.0" text-anchor="middle" font-size="10.5" fill="#475569">Rust 2021 · std only · 0.87 MB ELF</text>
+<line x1="624" y1="262" x2="874" y2="262" stroke="#c8e9da" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="749.0" y="279" text-anchor="middle" font-size="9.5" font-weight="600" fill="#64748b">OS dynamic baseline (ldd)</text>
+<rect x="666.4" y="292" width="44.0" height="21" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="688.4" y="306" text-anchor="middle" font-size="9.5" class="mono" fill="#475569">libc</text>
+<rect x="716.4" y="292" width="65.2" height="21" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="749.0" y="306" text-anchor="middle" font-size="9.5" class="mono" fill="#475569">libgcc_s</text>
+<rect x="787.6" y="292" width="44.0" height="21" rx="5" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1"/>
+<text x="809.6" y="306" text-anchor="middle" font-size="9.5" class="mono" fill="#0369a1">libz</text>
+<text x="749.0" y="358" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">0 runtime interpreters · 0 conda packages</text>
+<rect x="20.0" y="384" width="71.8" height="26" rx="6" fill="#fff3ed"/>
+<text x="55.9" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#c2410c">Direct: 4</text>
+<rect x="97.8" y="384" width="102.8" height="26" rx="6" fill="#fff3ed"/>
+<text x="149.2" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#c2410c">Transitive: 27</text>
+<rect x="206.6" y="384" width="65.6" height="26" rx="6" fill="#f1f5f9"/>
+<text x="239.4" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#334155">Depth: 4</text>
+<rect x="278.2" y="384" width="90.4" height="26" rx="6" fill="#f1f5f9"/>
+<text x="323.4" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#334155">Disk: 193 MB</text>
+<rect x="374.6" y="384" width="102.8" height="26" rx="6" fill="#f1f5f9"/>
+<text x="426.0" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#334155">Python · C/C++</text>
+<rect x="598.0" y="384" width="90.4" height="26" rx="6" fill="#dcfce7"/>
+<text x="643.2" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#047857">Crates.io: 0</text>
+<rect x="694.4" y="384" width="84.2" height="26" rx="6" fill="#dcfce7"/>
+<text x="736.5" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#047857">Runtimes: 0</text>
+<rect x="784.6" y="384" width="90.4" height="26" rx="6" fill="#e0f2fe"/>
+<text x="829.8" y="400.8" text-anchor="middle" font-size="10.4" font-weight="600" fill="#0369a1">ELF: 0.87 MB</text>
+</svg>

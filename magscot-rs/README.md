@@ -46,6 +46,24 @@ Both runs selected the same four bins given the same inputs. The timing is for c
 
 [Benchmark record 44 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L791)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for magscot-rs](../docs/deps/magscot-rs.svg)
+
+| Metric | Upstream (MAGScoT 1.0) | Rust (`magscot-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 4 packages | 0 external crates.io dependencies |
+| Transitive packages | 56 packages (max depth 8) | 0 runtime packages |
+| Artifact / footprint | 1.26 GB installed closure | 0.83 MB ELF binary (OS `libc`/`libm`/`libgcc_s` only) |
+
+<details>
+<summary>Upstream direct dependencies (4 packages)</summary>
+
+`hmmer`, `pandas`, `prodigal`, `python`
+
+</details>
+
 ## Original software and methods
 
 [MAGScoT (2022)](https://doi.org/10.1093/bioinformatics/btac694) · [Olm et al., dRep (2017)](https://doi.org/10.1038/ismej.2017.126)

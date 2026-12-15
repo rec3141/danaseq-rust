@@ -33,6 +33,24 @@ The close stage took 0.0014 s. Its output matched a known 20 kb cycle. The table
 
 [Benchmark record 32 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L575)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for graph-close-rs](../docs/deps/graph-close-rs.svg)
+
+| Metric | Upstream (Unicycler 0.5.1) | Rust (`graph-close-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 9 packages | 0 external crates.io dependencies |
+| Transitive packages | 78 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 1.13 GB installed closure | 1.08 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (9 packages)</summary>
+
+`blast`, `libgcc`, `libstdcxx`, `libzlib`, `miniasm`, `python`, `python_abi`, `racon`, `spades`
+
+</details>
+
 ## Original software and methods
 
 [Cryomics Lab, danaSeq workflow and source](https://github.com/rec3141/danaSeq) · [Wick et al., Unicycler (2017)](https://doi.org/10.1371/journal.pcbi.1005595) · [GraphBin software](https://github.com/metagentools/GraphBin)

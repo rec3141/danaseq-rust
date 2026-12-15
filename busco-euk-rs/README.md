@@ -43,6 +43,24 @@ BUSCO auto-lineage orchestration, its full gene predictor toolchain and automati
 
 [Benchmark record 17 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L305)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for busco-euk-rs](../docs/deps/busco-euk-rs.svg)
+
+| Metric | Upstream (BUSCO 6.1.0) | Rust (`busco-euk-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Java (JVM), Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 16 packages | 0 external crates.io dependencies |
+| Transitive packages | 222 packages (max depth 6) | 0 runtime packages |
+| Artifact / footprint | 2.40 GB installed closure | 1.89 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (16 packages)</summary>
+
+`augustus`, `bbmap`, `biopython`, `blast`, `fonts-conda-ecosystem`, `hmmer`, `matplotlib-base`, `metaeuk`, `miniprot`, `numpy`, `pandas`, `prodigal`, `python`, `requests`, `sepp`, `wget`
+
+</details>
+
 ## Original software and methods
 
 [Manni et al., BUSCO (2021)](https://doi.org/10.1093/molbev/msab199) · [Saary et al., EukCC (2020)](https://doi.org/10.1186/s13059-020-02155-4)

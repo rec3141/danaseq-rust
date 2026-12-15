@@ -56,6 +56,24 @@ Five commands were compared. An exact test result for those invocations does not
 
 [Benchmark record 65 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1169)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for seqkit-rs](../docs/deps/seqkit-rs.svg)
+
+| Metric | Upstream (SeqKit 2.14.0) | Rust (`seqkit-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Go (static binary) | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 0 packages | 0 external crates.io dependencies |
+| Transitive packages | 0 packages (max depth 0) | 0 runtime packages |
+| Artifact / footprint | 22 MB installed closure | 0.75 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (0 packages)</summary>
+
+None — distributed as a standalone static binary.
+
+</details>
+
 ## Original software and methods
 
 [Shen et al., SeqKit (2016)](https://doi.org/10.1371/journal.pone.0163962)

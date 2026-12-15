@@ -40,6 +40,24 @@ The metric compares results with independent Python calculations on 200 contigs.
 
 [Benchmark record 59 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1061)
 
+## Dependencies: upstream vs Rust
+
+![Upstream vs Rust dependency graph for quast-rs](../docs/deps/quast-rs.svg)
+
+| Metric | Upstream (QUAST 5.3.0) | Rust (`quast-rs`) |
+| --- | --- | --- |
+| Runtime ecosystem | Python, Java (JVM), Perl, C/C++ | Pure Rust 2021 (`std` only) |
+| Direct dependencies | 16 packages | 0 external crates.io dependencies |
+| Transitive packages | 181 packages (max depth 5) | 0 runtime packages |
+| Artifact / footprint | 2.28 GB installed closure | 0.86 MB ELF binary (`libz.so.1`) |
+
+<details>
+<summary>Upstream direct dependencies (16 packages)</summary>
+
+`bedtools`, `blast`, `bwa`, `circos`, `glimmerhmm`, `joblib`, `libgcc`, `libstdcxx`, `libzlib`, `matplotlib-base`, `minimap2`, `openjdk`, `perl`, `python`, `python_abi`, `simplejson`
+
+</details>
+
 ## Original software and methods
 
 [Gurevich et al., QUAST (2013)](https://doi.org/10.1093/bioinformatics/btt086)
