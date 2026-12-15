@@ -22,18 +22,19 @@ The complete upstream polishing workflow and production-scale strain resolution 
 
 | Measurement | Result |
 | --- | --- |
-| Input | 50 kb circular synthetic chromosome + 20x simulated HiFi reads (83 reads, 1,008,552 bp, 10-15 kb, 0.1% SNP error) |
-| Size | 50 kb ref, 1.01 Mb reads |
-| Reference | Known template |
-| Agreement | Custom task or no direct upstream run |
-| Ref recovery and identity (%) | 100.00 |
-| Rust wall time | 0.217 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Synthetic 2-replicon circular bacterial metagenome (1.0 Mb + 0.5 Mb; 35x simulated HiFi reads, 9-12 kb, 0.3% error) |
+| Size | 1.50 Mb genome (2 circular replicons); 5,006 reads (52.52 Mb, 17 MB FASTQ.gz) |
+| Reference | myloasm 0.5.0 |
+| Agreement | High agreement on the reported metric |
+| Head to head weighted identity pct | 99.92 |
+| Rust wall time | 13.0980 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 51.0450 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 3.9x |
 
-The test used a known 50 kb template. The original assembler was unavailable.
+Interleaved n=3 replicates after warm-up pass and OS page-cache warming at 4 threads; myloasm-rs 12.89-14.32s (median 13.10s, 3.9x faster) vs myloasm 0.5.0 (--hifi --clean-dir) 47.77-54.56s (median 51.05s). Both circularized both replicons to exact ground-truth lengths (1,000,000 bp and 500,000 bp) with 100.00% truth coverage: myloasm-rs achieved 1/2 exact circular rotation (100.000% on 1 Mb, 99.9984% on 500 kb; 99.9995% H2H identity across the 2 circular replicons) vs myloasm 0.5.0 2/2 exact circular rotations (100.000% identity, 2 contigs, 1,500,000 bp, N50 1,000,000 bp). Because myloasm-rs omits upstream's post-assembly skani dereplication and coverage filtering, it also emitted 57 small low-depth linear fragments (6-14 kb, +659 kb), giving 59 total contigs (2,159,434 bp, N50 500,000 bp, 99.920% weighted H2H identity across all contigs; byte-identical across replicates).
 
-[Benchmark record 51 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L917)
+[Benchmark record 51 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1009)
 
 ## Dependencies: upstream vs Rust
 

@@ -32,18 +32,19 @@ A full long-read assembler, read mapping and all of Pilon’s structural variant
 
 | Measurement | Result |
 | --- | --- |
-| Input | 50 kb synthetic draft with 100 planted errors (70 SNPs, 15 1-bp dels, 15 1-bp ins) + 30x 2x150bp PE reads (5,000 pairs) mapped with minimap2 -ax sr |
-| Size | 50 kb draft, 1.50 Mb reads |
-| Reference | Known template |
-| Agreement | Custom task or no direct upstream run |
-| Error correction rate (%) | 100.00 |
-| Rust wall time | 0.032 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Real bacterial genome draft (1.50 Mb, 5 contigs, 900 planted SNP/indel errors, 36x Illumina PE) |
+| Size | 1.50 Mb draft (5 contigs), 180,000 PE pairs (136 MB SAM) |
+| Reference | Polypolish 0.7.1 |
+| Agreement | Near-exact on the reported metric |
+| Pairwise polished identity pct | 100.00 |
+| Rust wall time | 1.1689 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 1 |
+| Upstream wall time | 2.0514 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 1.75x |
 
-All 100 planted errors were corrected against a 50 kb truth sequence. Neither upstream polisher was available.
+Identical bwa mem -a SAM alignment fed to both polishers at matched 1 thread (Polypolish polish is single-threaded; hyb-asm-rs at -t 4 median 1.5872s). hyb-asm-rs fixed 900/900 (100.00%) planted errors (600 SNPs + 150 1-3 bp insertions + 150 1-3 bp deletions; 0 false edits; 5/5 contigs bit-identical to truth; 100.000000% identity). Polypolish fixed 898/900 (99.78%; 2 indels / 5 bp remaining; 0 false edits; 4/5 contigs bit-identical; 99.999667% identity). Pairwise identity between hyb-asm-rs and Polypolish polished assemblies: 99.999667%. 1.75x faster.
 
-[Benchmark record 35 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L629)
+[Benchmark record 35 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L690)
 
 ## Dependencies: upstream vs Rust
 

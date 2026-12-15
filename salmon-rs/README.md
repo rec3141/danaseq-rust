@@ -33,18 +33,19 @@ Reading Salmon’s native indexes and the complete upstream selective-alignment 
 
 | Measurement | Result |
 | --- | --- |
-| Input | 200 synthetic transcripts (600-2,500 bp, 10 paralogous sharing 300 bp domains) + 30,000 simulated 2x150 bp IU pairs |
-| Size | 200 transcripts; 30,000 paired-end reads |
-| Reference | Known abundance values |
-| Agreement | Custom task or no direct upstream run |
-| TPM Pearson r | 0.9968 |
-| Rust wall time | 0.1981 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Bacterial CDS transcriptome (1,618 unique transcripts incl. 50 96%-id paralogs and 274 zero-expression, 300k PE pairs) |
+| Size | 1,618 transcripts, 300,000 PE pairs (600,000 reads) |
+| Reference | salmon 2.13.0 |
+| Agreement | Near-exact on the reported metric |
+| Tpm pearson r | 1.0000 |
+| Rust wall time | 1.4235 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.1529 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 0.81x |
 
-The TPM correlation uses known abundances. Salmon was unavailable for a direct runtime comparison.
+Full index + quant (-l A, 4 threads) on deduplicated real bacterial CDS plus 50 96%-identity paralogs. salmon-rs vs salmon: TPM Pearson r=0.999968, TPM Spearman rho=0.995638, estimated read-count Pearson r=0.999727, paralog-subset count r=0.999987; both mapped 300,000/300,000 read pairs. vs ground truth: TPM Pearson r=0.999733 (salmon-rs) vs 0.999749 (salmon); zero-expression false positives (>1 estimated read): 6 vs 3 of 274. Median stage split: salmon-rs index 0.0955s + quant 1.3210s = 1.4235s vs salmon index 0.5994s + quant 0.5277s = 1.1529s (salmon-rs indexes 6.3x faster; salmon quantifies 2.5x faster; combined 0.81x).
 
-[Benchmark record 62 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1115)
+[Benchmark record 62 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1240)
 
 ## Dependencies: upstream vs Rust
 

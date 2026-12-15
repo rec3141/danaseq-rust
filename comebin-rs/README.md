@@ -20,18 +20,19 @@ PyTorch checkpoints, GPU training and writing bin FASTAs from a feature matrix a
 
 | Measurement | Result |
 | --- | --- |
-| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples) |
-| Size | 7.50 Mb (542 contigs >= 4 kb) |
-| Reference | Known contig assignments |
-| Agreement | Custom task or no direct upstream run |
-| Adjusted Rand index versus ground truth | 0.9930 |
-| Rust wall time | 0.61 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | 5-genome RefSeq bacterial mock metagenome (3 samples, 2,387 contigs >= 1.5 kb) |
+| Size | 21.79 Mb (2,387 contigs, 3 multi-sample BAMs + JGI depths) |
+| Reference | COMEBin 1.1.0 |
+| Agreement | Different algorithm / stage scope |
+| Ari vs truth with markers | 0.1015 |
+| Rust wall time | 1.5459 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 314.3936 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 203.37x |
 
-The installed COMEBin wrapper failed at import. The adjusted Rand index (ARI) uses ground-truth labels.
+Upstream COMEBin 1.1.0 ran with default GPU (-d cuda, RTX 4000 Ada, -t 4, -s 42; CPU mode takes ~45s/epoch x 200 epochs) in 314.39s median (n=2 interleaved, >60s/run), producing 6 bins (99.74% bp binned, 99.57% bp purity, ARI vs truth 0.9625). comebin-rs ran pure CPU (-t 4 --seed 42) in 1.55s median (~203x faster, excluding 40.0s Prodigal+hmmsearch marker prep), but exposed two Stage 4 Leiden selection/splitting issues: (1) with bacterial SCG --markers (matching COMEBin's 40-SCG HMMs), recursive marker-conflict splitting over-fragmented the 5 genomes into 48 pure bins (100.0% purity, 79.71% bp binned, ARI vs truth 0.1015, ARI vs COMEBin 0.1036); (2) default CLI without --markers scored all resolutions negatively and chose r=40.0 (1 bin, 0.97% bp, ARI 0.0005, 1.4552s); (3) bypassing Stage 4 selection with --resolutions 1 recovered 7 bins in 1.4622s (99.98% bp binned, 100.0% bp purity, ARI vs truth 0.8811, pairwise ARI vs COMEBin 0.8934), confirming strong Stage 2/3 embeddings.
 
-[Benchmark record 20 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L359)
+[Benchmark record 20 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L369)
 
 ## Dependencies: upstream vs Rust
 

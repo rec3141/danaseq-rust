@@ -27,18 +27,19 @@ The entire QUAST external aligner pipeline, Icarus browser and all metaQUAST rep
 
 | Measurement | Result |
 | --- | --- |
-| Input | 200 real contigs (>=500 bp) from ERR15799235.metaspades.fasta (2,705,352 bp) + 100 kb synthetic 5-contig assembly vs 100 kb reference |
-| Size | 2.71 Mb (200 real contigs) + 100 kb synth |
-| Reference | Independent Python calculations |
-| Agreement | Custom task or no direct upstream run |
-| Exact metric agreement (%) | 100.00 |
-| Rust wall time | 0.0192 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Real polar metagenome assembly (ERR10878205 paired) |
+| Size | 27.21 Mb (16,905 contigs >= 500 bp) |
+| Reference | QUAST 5.3.0 |
+| Agreement | Exact on the reported metric |
+| Shared metrics exact match pct | 100.00 |
+| Rust wall time | 0.1405 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 1.8171 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 12.93x |
 
-The metric compares results with independent Python calculations on 200 contigs. QUAST was unavailable.
+Bit-exact 22/22 (100.0%) agreement across all shared QUAST metrics at -m 500 -t 4: # contigs=16,905, Total length=27,209,580 bp, Largest contig=25,950 bp, N50=1,537, N90=1,067, auN=2,147.8, L50=5,589, L90=14,269, GC=62.90%, # N's per 100 kbp=0.00, and all length-threshold counts/totals (>=0 to >=50,000 bp). Upstream QUAST invoked with --no-plots --no-html --no-icarus (plus a distutils.version.LooseVersion shim for Python 3.13). 12.93x faster.
 
-[Benchmark record 59 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1061)
+[Benchmark record 59 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1175)
 
 ## Dependencies: upstream vs Rust
 

@@ -22,18 +22,19 @@ The full metaMDBG production pipeline, polishing stack and validation on complex
 
 | Measurement | Result |
 | --- | --- |
-| Input | 50 kb circular synthetic chromosome + 20x simulated HiFi reads (83 reads, 1,008,552 bp, 10-15 kb, 0.1% SNP error) |
-| Size | 50 kb ref, 1.01 Mb reads |
-| Reference | Known template |
-| Agreement | Custom task or no direct upstream run |
-| Ref recovery and identity (%) | 100.00 |
-| Rust wall time | 0.126 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | Synthetic 2-replicon circular bacterial metagenome (1.0 Mb + 0.5 Mb; 35x simulated HiFi reads, 9-12 kb, 0.3% error) |
+| Size | 1.50 Mb genome (2 circular replicons); 5,006 reads (52.52 Mb, 17 MB FASTQ.gz) |
+| Reference | metaMDBG 1.3.1 |
+| Agreement | High agreement on the reported metric |
+| Head to head aligned identity pct | 100.00 |
+| Rust wall time | 2.5300 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 106.4190 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 42.06x |
 
-A 50 kb circular template supplied the truth. No metaMDBG time was recorded.
+Interleaved n=2 replicates (n=2 used because single upstream run exceeds 60s) after warm-up pass and OS page-cache warming at 4 threads; lr-asm-rs 2.47-2.59s (median 2.53s, 42.1x faster) vs metaMDBG 1.3.1 104.94-107.90s (median 106.42s). Both emitted 2 circular-tagged contigs matching both replicons: lr-asm-rs 1,499,828 bp (N50 999,827 bp, 99.87% truth coverage, 99.9991% identity vs truth, byte-identical across replicates) vs metaMDBG 1,493,271 bp (N50 997,808 bp, 99.55% truth coverage, 100.000% identity vs truth; ~6.7 kb trimmed at circular seams). Head-to-head alignment covered 99.87% of metaMDBG (1,491,316/1,493,271 bp) at 99.9991% base identity (99.43% of lr-asm-rs). lr-asm-rs uses a 3-step k' schedule (8,15,25) vs metaMDBG's 105 iterative multi-k passes.
 
-[Benchmark record 41 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L737)
+[Benchmark record 41 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L809)
 
 ## Dependencies: upstream vs Rust
 

@@ -29,18 +29,19 @@ Panaroo’s full graph-cleaning pipeline, all Roary external alignment backends 
 
 | Measurement | Result |
 | --- | --- |
-| Input | 6 synthetic mutated bacterial genomes (GFF3+FASTA, 0.8% AA divergence) with 50 core + 20 shell + 15 cloud gene families |
-| Size | 6 genomes, 375 genes (85 ground-truth families) |
-| Reference | Synthetic family membership |
-| Agreement | Custom task or no direct upstream run |
-| Family recovery accuracy (%) | 100.00 |
-| Rust wall time | 0.016 s |
-| Reported threads | 2 |
-| Upstream wall time | No paired timing |
+| Input | 20 E. coli K-12 MG1655 (GCF_000005845.2)-derived bacterial strains (GFF3+FASTA, 0.4-0.9% nt divergence, 2,200 non-redundant real CDS families: 1,200 core, 120 soft-core, 580 shell, 300 cloud) |
+| Size | 20 genomes, 36.11 Mb total (~1.81 Mb/genome), 32,856 CDS |
+| Reference | Panaroo 1.8.1 (--clean-mode strict) |
+| Agreement | Exact on the reported metric |
+| Cluster exact match rate | 1.0000 |
+| Rust wall time | 4.6440 s (median of 3 warm-cache interleaved replicates) |
+| Reported threads | 4 |
+| Upstream wall time | 45.5300 s (median of 3 warm-cache interleaved replicates) |
+| Speedup | 9.8x |
 
-The test used known family assignments in six simulated genomes. Neither upstream program was installed.
+Head-to-head interleaved n=3 benchmark (4 threads, page-cache warmed) comparing pangenome-rs build --split-paralogs vs Panaroo 1.8.1 --clean-mode strict on the exact same 20 GFF3+FASTA genomes (32,856 CDS across 2,200 ground-truth families). Exact gene-level partition agreement across all 32,856 CDS: 2,200/2,200 exact clusters matched (100.00%, Adjusted Rand Index = 1.0000) between pangenome-rs and Panaroo, and 2,200/2,200 (100.00%, ARI = 1.0000) against ground truth for both tools. Tier counts matched identically: Core=1,200 (99-100%), Soft-core=120 (95-99%), Shell=580 (15-95%), Cloud=300 (<15%), Total=2,200. Median wall time: 4.644s (including 1,320-gene 425,472-aa core MSA, Heaps' law openness, and SVG report) vs 45.530s for Panaroo without core MSA (9.80x speedup).
 
-[Benchmark record 55 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L989)
+[Benchmark record 55 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L1092)
 
 ## Dependencies: upstream vs Rust
 

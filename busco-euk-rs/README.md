@@ -29,19 +29,19 @@ BUSCO auto-lineage orchestration, its full gene predictor toolchain and automati
 
 | Measurement | Result |
 | --- | --- |
-| Input | ERR15799235 proteins vs domain_207.hmm |
-| Size | 2,000 proteins x 207 HMMs |
-| Reference | HMMER 3.4 hmmsearch |
-| Agreement | Near-exact agreement |
-| Marker status exact match rate | 0.9952 |
-| Rust wall time | 4.44 s |
-| Reported threads | 2 |
-| Comparator wall time | 1.97 s |
-| Comparator time ÷ Rust time | 0.44× |
+| Input | 2 public eukaryotic reference genomes: Saccharomyces cerevisiae R64 (GCF_000146045.2, 12.16 Mb) and Ostreococcus tauri (GCF_000214015.3, 13.03 Mb) |
+| Size | 2 eukaryotic genomes, 25.19 Mb total |
+| Reference | BUSCO 6.1.0 (--mode genome --metaeuk --offline -l eukaryota_odb10) |
+| Agreement | High agreement on the reported metric |
+| Completeness mae pp | 2.03 |
+| Rust wall time | 18.1310 s (median of 2 warm-cache interleaved replicates) |
+| Reported threads | 8 |
+| Upstream wall time | 276.8750 s (median of 2 warm-cache interleaved replicates) |
+| Speedup | 15.27x |
 
-206 of 207 marker statuses matched. The comparator is HMMER search alone. Reading the HMMER table took another 0.16 s.
+Head-to-head interleaved n=2 benchmark (8 threads, page-cache warmed, lineage pre-downloaded and timed strictly offline) comparing busco-euk-rs assess -m genome (built-in 72-marker eukaryota_core72 ODB) vs upstream BUSCO 6.1.0 -m genome --metaeuk --offline -l eukaryota_odb10 (255 markers, MetaEuk 7.bba0d80 + HMMER 3.4). Completeness agreed within 2.03 percentage points MAE despite the 72 vs 255 marker-set difference: Saccharomyces cerevisiae C:95.8% [S:95.8%, D:0.0%], F:4.2%, M:0.0% (n=72) vs BUSCO C:93.7% [S:92.9%, D:0.8%], F:0.8%, M:5.5% (n=255), deltaC=+2.13 pp; Ostreococcus tauri C:81.9% [S:80.6%, D:1.4%], F:5.6%, M:12.5% (n=72) vs BUSCO C:80.0% [S:79.2%, D:0.8%], F:5.9%, M:14.1% (n=255), deltaC=+1.94 pp. Median offline wall time: 18.131s vs 276.875s (15.27x speedup).
 
-[Benchmark record 17 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L305)
+[Benchmark record 17 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/fe1cf3a547d1bc44e6c3aa95888fe42af0cce364/results/parity_all72_410a575.json#L306)
 
 ## Dependencies: upstream vs Rust
 
