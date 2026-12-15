@@ -1,6 +1,41 @@
 # comebin-rs
 
-Zero-dependency pure-Rust implementation of the core COMEBin metagenomic binning algorithm (multi-view contrastive representation learning + Leiden community detection with marker-guided resolution selection and over-merged bin splitting).
+Metagenomic Binning · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Multi-view contig binning
+
+Learns a representation from several views of each contig with a contrastive loss, then clusters the embedding. The recorded score compares assignments with known labels.
+
+## Included options
+
+FASTA and depth tables or precomputed features, marker constraints, view count and seeded runs.
+
+**Selected options**  `--fasta`, `--depths`, `-o`, `--features`, `--markers`, `-m`, `--min-len`, `--min-bin-bp`, `--views`, `--threads`, `--seed`, `--out`, `--bins-dir`, `--epochs`, `--batch-size`, `--knn`, `--temperature`, `--resolutions`
+
+## Excluded options and limits
+
+PyTorch checkpoints, GPU training and writing bin FASTAs from a feature matrix alone.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples) |
+| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Reference | Known contig assignments |
+| Agreement | Custom task or no direct upstream run |
+| Adjusted Rand index versus ground truth | 0.9930 |
+| Rust wall time | 0.61 s |
+| Reported threads | 2 |
+| Upstream wall time | No paired timing |
+
+The installed COMEBin wrapper failed at import. The adjusted Rand index (ARI) uses ground-truth labels.
+
+[Benchmark record 20 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L359)
+
+## Original software and methods
+
+[COMEBin, Nature Communications](https://doi.org/10.1038/s41467-023-44290-z)
 
 ## Algorithm
 

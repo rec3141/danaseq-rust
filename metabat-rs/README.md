@@ -1,6 +1,49 @@
 # metabat-rs
 
-Zero-dependency pure-Rust MetaBAT2-inspired metagenomic binner (inspired by Kang et al. 2019, *PeerJ* 7:e7359).
+Metagenomic Binning · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Graph-based metagenomic binning
+
+Combines Hellinger-transformed tetranucleotide frequencies with abundance overlap on a sparse neighbor graph. A recruitment pass handles shorter contigs after core clustering.
+
+## Included options
+
+Depth or precomputed feature input, minimum and core lengths, graph thresholds, seeded runs and FASTA export.
+
+**Selected options**  `--core-min-len`, `--features`, `--fasta`, `--depths`, `--out`, `--bins-dir`, `--bin-prefix`, `--min-contig-len`, `--min-cls-size`, `--min-s`, `--minCV`, `--minCVSum`, `--max-edges`, `--threads`, `--seed`, `--no-add`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-m`, `-i`, `-a`, `-o`, `-s`, `-x`, `-t`
+
+</details>
+
+## Excluded options and limits
+
+MetaBAT2’s fitted Euclidean probability curves and exact graph construction or cluster numbering.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR10878205_paired |
+| Size | 27.7 Mb (16,905 contigs >= 1 kb) |
+| Reference | metabat2 2.12.1 |
+| Agreement | Different algorithm |
+| Adjusted Rand index shared contigs | 0.6745 |
+| Rust wall time | 0.297 s |
+| Reported threads | 2 |
+| Comparator wall time | 14.595 s |
+| Comparator time ÷ Rust time | 49.14× |
+
+At the same minimum length, Rust produced seven bins covering 1,273 contigs and MetaBAT2 produced five covering 1,154. ARI uses shared contigs only.
+
+[Benchmark record 46 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L827)
+
+## Original software and methods
+
+[Kang et al., MetaBAT2 (2019)](https://doi.org/10.7717/peerj.7359)
 
 ## Algorithm
 

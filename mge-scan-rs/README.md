@@ -1,10 +1,41 @@
-# `mge-scan-rs`
+# mge-scan-rs
 
-Zero-dependency pure-Rust (`std` + system `#[link(name = "z")]`) mobile genetic element (MGE) triage and detector covering the core capabilities of `danaSeq/mag_analysis/modules/mge.nf`:
+Mobile Genetic Elements · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs) · [Database setup](../README.md#runtime-database-setup)
 
-- **`classify`** (`geNomad` + `CheckV` essence): per-contig (`>= 1 kb`) plasmid / virus / chromosome triage combining exact terminal direct/inverted repeat (`DTR`/`ITR`, `>= 20 bp`) circularity detection, gene-architecture statistics (supplied GFF3/Bakta TSV or fast built-in table-11 6-frame ORF caller), palindromic 4-mer restriction-site avoidance, Karlin dinucleotide `δ*` & local GC mosaicism, short-range iteron repeats, optional depth-ratio anomaly (`--depths`), and word-boundary-safe hallmark matching, plus 2-state Viterbi provirus host-flank trimming (`provirus.tsv` / `provirus.fna`).
-- **`islands`** (`ISLANDPATH_DIMOB` essence): sliding-window (`8 kb`, step `1 kb`) Karlin dinucleotide relative-abundance bias `δ*(w, contig)` with per-contig `z`-score and mobility-gene / `16 bp` IS-TIR density, merging contiguous/overlapping windows `>= 8 kb` into non-overlapping `TSV`, `BED`, or `GFF3` genomic islands.
-- **`integrons`** (`INTEGRONFINDER` essence): dual-strand canonical `attC` recombination site palindrome scanner (`55–140 bp` `R''`/`L''`/`L'`/`R'` stems with `AAC`/`GTT` core box and inner VTS hairpin folding), linking nearby `intI` integrases and clustering adjacent `attC` loci (`<= 4 kb`) into `complete`, `CALIN`, and `In0` arrays in IntegronFinder-compatible `integrons.tsv` and `summary.tsv`.
+## Mobile-element annotation reports
+
+Combines local marker evidence and sequence features into reports for several annotation tasks. The recorded fixture measures recall of labeled elements, with no paired end-to-end timing.
+
+## Included options
+
+Classification and quality summaries, island and integron reports, optional reference indexes.
+
+**Selected options**  `--help` for each command
+
+## Excluded options and limits
+
+A full implementation of each upstream classifier, their entire model collections and experimental confirmation of mobility.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | 95 polar41_bins contigs + 3 viral + 2 plasmid contigs (geniceii) |
+| Size | 100 contigs, 3,379,678 bp |
+| Reference | Labeled fixture |
+| Agreement | Different algorithm |
+| Mge spikein recall | 1.0000 |
+| Rust wall time | 2.62 s |
+| Reported threads | 2 |
+| Upstream wall time | No paired timing |
+
+Recall measures recovery of the labeled additions. It does not measure precision across the full sample.
+
+[Benchmark record 48 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L863)
+
+## Original software and methods
+
+[Camargo et al., geNomad](https://doi.org/10.1038/s41587-023-01953-y) · [Nayfach et al., CheckV](https://doi.org/10.1038/s41587-020-00774-7)
 
 ## Build & Test
 
@@ -44,7 +75,7 @@ mge-scan-rs integrons \
   --threads 2
 ```
 
-## Benchmarks (`--threads 2`)
+## Additional measurements (`--threads 2`)
 
 - **CAMI III Human Gut Toy (`anonymous_gsa_pooled.fasta.gz`, 6.14M contigs / 3.92 Gbp, 240,001 contigs `>= 1 kb`, sequence-only zero-training):**
   - Runtime: **2m 14.2s** wall (`196.3s` user), peak RSS **31.5 MB**.

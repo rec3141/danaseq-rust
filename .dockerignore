@@ -17,3 +17,5 @@ Thumbs.db
 *.k2d
 *.hmm
 *.hmm.h3*
+
+/databases/

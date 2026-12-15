@@ -1,6 +1,50 @@
 # gtdb-place-rs
 
-Zero-dependency pure-Rust GTDB-Tk-style MAG taxonomic placement engine supporting both custom `.gtdb` (v1) and full GTDB r232 `.gtdb232` (v2) binary indices.
+Taxonomy & Phylogeny · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs) · [Database setup](../README.md#runtime-database-setup)
+
+## Genome taxonomy placement
+
+Combines sketch-based nucleotide similarity with protein marker evidence. The full-release importer reads the GTDB-Tk reference directory and writes a compact Rust index. The published test includes a self-check because the complete GTDB-Tk comparison failed.
+
+## Included options
+
+**Commands**  `build`, `build-gtdb-r232`, `classify`, `inspect`
+
+**Selected options**  `--db`, `--genome-dir`, `--taxonomy`, `--out`, `--proteins-dir`, `--radii`, `--kmer`, `--scale`, `--aa-scale`, `--min-orf-aa`, `--threads`, `--gtdbtk-db`, `--dna-sub`, `--aa-scale-bac`, `--aa-scale-arc`, `--out-dir`, `--extension`, `--format`, `--ani-threshold`, `--af-threshold`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `--top-k`, `--compat-pplacer-col`, `--json`
+
+</details>
+
+After sourcing the downloader exports, run `gtdb-place-rs build-gtdb-r232 --gtdbtk-db "$GTDBTK_DATA_PATH" --out refs.gtdb232`. Classification takes the resulting file via `--db`.
+
+## Excluded options and limits
+
+The upstream pplacer workflow and direct use of the raw release directory as the binary classification index.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | 4 real polar MAGs (3 Bacteria + 1 Archaea from bins) + 5-MAG 97% ANI mutated self-test |
+| Size | 4 real MAGs (10.5 MB) vs GTDB r232 (199,923 refs); 5 mutated MAGs (97% ANI) self-test |
+| Reference | Control labels and real-data timing |
+| Agreement | Custom task or no direct upstream run |
+| Domain and species accuracy (%) | 100.00 |
+| Rust wall time | 8.41 s |
+| Reported threads | 2 |
+| Upstream wall time | No paired timing |
+
+The real-data timing includes 7.922 s of index loading. The accuracy figure comes from five controlled queries. A direct GTDB-Tk run did not complete.
+
+[Benchmark record 33 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L593)
+
+## Original software and methods
+
+[Chaumeil et al., GTDB-Tk](https://doi.org/10.1093/bioinformatics/btz848)
 
 ## Two-Stage Placement Architecture
 

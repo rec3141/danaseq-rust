@@ -1,6 +1,44 @@
 # lr-map-rs
 
-Pure-Rust minimizer seed-and-chain long-read and contig mapper with minimap2-compatible CLI, PAF, and SAM output.
+Alignment & Mapping · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Long-read and contig mapping
+
+Seeds with minimizers, chains anchors and optionally computes base-level alignments. Agreement on the primary reference and strand leaves room for different coordinates and CIGAR strings.
+
+## Included options
+
+Reference indexing, ONT, HiFi and assembly presets, PAF or SAM output and secondary hits.
+
+**Commands**  `index`
+
+**Selected options**  `-d`, `-x`, `-a`, `-c`, `--cigar`, `-t`, `--threads`, `-o`, `-k`, `-w`, `-f`, `-n`, `-m`, `-N`, `-p`, `--secondary`, `--split-prefix`
+
+## Excluded options and limits
+
+Minimap2 MMI index compatibility and splice-aware presets. The split-prefix flag is accepted for CLI compatibility.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | polar41_bins/binette_rs_0003.fa + 300 simulated ONT-like long reads (3-8 kb, 4% error) |
+| Size | 506 contigs (2,859,874 bp); 300 long reads |
+| Reference | minimap2 |
+| Agreement | Near-exact agreement |
+| Primary contig and strand agreement (%) | 100.00 |
+| Rust wall time | 0.2321 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.1965 s |
+| Comparator time ÷ Rust time | 0.85× |
+
+All 300 primary placements agreed on target and strand. The Rust run took longer in this test.
+
+[Benchmark record 42 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L755)
+
+## Original software and methods
+
+[Li, minimap2 (2018)](https://doi.org/10.1093/bioinformatics/bty191)
 
 ## Presets (`-x`)
 

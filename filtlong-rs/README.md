@@ -1,0 +1,52 @@
+# filtlong-rs
+
+Read QC & Preprocessing · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Long-read filtering and validation
+
+Ranks reads by length and Phred quality, including windowed quality. Separate commands check file structure and summarize run quality.
+
+## Included options
+
+**Commands**  `filter`, `validate`, `stats`
+
+| Command | Selected options |
+| --- | --- |
+| `filter` | `-l`, `--min-length`, `-L`, `--max-length`, `-q`, `--min-mean-q`, `--min-window-q`, `--min_mean_q`, `--min_window_q`, `-w`, `--window-size`, `-t` |
+| `validate` | `--json`, `--salvage`, `-z`, `--gzip-level`, `-j`, `--threads` |
+| `stats` | `--json`, `--json-out`, `-j`, `--threads` |
+
+<details>
+<summary>Additional command-line options</summary>
+
+**filter**  `--target-bases`, `-p`, `--keep-percent`, `--length-weight`, `--mean-q-weight`, `--window-q-weight`, `--headcrop`, `--tailcrop`, `--to-fasta`, `--dedupe`, `-D`, `--no-dedupe`, `--exclude-ids`, `--nano-hq`, `--nano-hq-check`, `-o`, `--output`, `-z`, `--gzip-level`, `-j`, `--threads`, `--json`, `--verbose`
+
+</details>
+
+Use `--min-mean-q` for Phred scores and `--min_mean_q` for percentage accuracy.
+
+## Excluded options and limits
+
+The upstream external-reference scoring workflow and alignment-based polishing.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | Synthetic Nanopore long reads (400-25,000 bp, Q7-Q22) |
+| Size | 500 reads (3,897,792 bp) |
+| Reference | filtlong (Filtlong v0.3.1) |
+| Agreement | Exact on the reported metric |
+| Kept read id jaccard | 1.0000 |
+| Rust wall time | 0.25 s |
+| Reported threads | 2 |
+| Comparator wall time | 1.2 s |
+| Comparator time ÷ Rust time | 4.8× |
+
+The exact result applies to retained IDs under the tested length, mean-accuracy and retention filters. The underscore and hyphen quality flags use different units.
+
+[Benchmark record 31 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L557)
+
+## Original software and methods
+
+[Wick, Filtlong software](https://github.com/rrwick/Filtlong)

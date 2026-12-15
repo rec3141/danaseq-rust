@@ -1,6 +1,48 @@
 # nclb-peel-rs
 
-Zero-dependency pure-Rust deterministic chimera peeling, stealth-tail purification, and orphan contig rescue engine (NCLB v4.6 algorithm).
+Binning & Refinement · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Contig refinement and rescue
+
+Applies deterministic marker, composition and coverage checks to existing assignments. The measured change is contamination reduction within a fixture. It is not an upstream agreement score.
+
+## Included options
+
+Initial bins, depth or feature tables, optional marker sets and taxonomy, refined assignments and FASTA export.
+
+**Selected options**  `--fasta`, `--depths`, `--features`, `--markers`, `--bins`, `--tblout`, `--marker-sets`, `--taxonomy`, `--output`, `--bins-dir`, `--min-bin-bp`, `--report`, `--mode`, `--threads`, `--seed`, `--min-len`, `--min-contam`, `--max-rounds`, `--tblout-evalue`, `--no-unseeded`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-o`, `--no-stealth`
+
+</details>
+
+## Excluded options and limits
+
+De novo assembly, a general-purpose initial binner and automatic generation of every external evidence table.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | Synthetic chimera (binette_rs_0001 + binette_rs_0002) + clean control (binette_rs_0003) |
+| Size | 839 contigs (8.31 Mbp, 2 input bins) |
+| Reference | Contamination before refinement |
+| Agreement | Custom task or no direct upstream run |
+| Fraction of contamination removed | 0.9425 |
+| Rust wall time | 0.03 s |
+| Reported threads | 2 |
+| Upstream wall time | No paired timing |
+
+This is the fraction of contamination removed in a controlled test. It is not the fraction of assignments matching another binner.
+
+[Benchmark record 53 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L953)
+
+## Original software and methods
+
+[NCLB project, original implementation](https://github.com/rec3141/nclb) · [Cryomics Lab, danaSeq workflow and source](https://github.com/rec3141/danaSeq)
 
 ## Algorithm & Thresholds
 

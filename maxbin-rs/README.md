@@ -1,6 +1,49 @@
 # maxbin-rs
 
-Zero-dependency pure-Rust MaxBin2-inspired metagenomic binner (inspired by Wu et al. 2016).
+Metagenomic Binning · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Abundance and composition binning
+
+Models tetranucleotide features with a length adjustment and fits abundance distributions across samples. Marker-based initialization can change the number of clusters. The partial-chromosome test produced divergent partitions.
+
+## Included options
+
+FASTA or feature input, abundance, optional markers and bin FASTA export.
+
+**Selected options**  `--markers`, `--features`, `--fasta`, `--depths`, `--out`, `--write-fasta`, `--out-bins-dir`, `--bin-prefix`, `--threads`, `--hmm-bin`, `--hmm-db`, `--orf-bin`, `--min-bin-bp`, `--min-depth`, `--tnf-metric`, `--seed`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-i`, `-a`, `-o`, `-m`, `-t`, `-v`
+
+</details>
+
+## Excluded options and limits
+
+The MaxBin Perl wrapper’s external marker search, upstream model files and guaranteed reproduction of its seed choices.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated samples) |
+| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Reference | MaxBin 2.2.7 (run_MaxBin.pl) |
+| Agreement | Different algorithm |
+| Adjusted Rand index versus upstream | 0.3573 |
+| Rust wall time | 0.053 s |
+| Reported threads | 2 |
+| Comparator wall time | 4.642 s |
+| Comparator time ÷ Rust time | 87.58× |
+
+MaxBin found two marker seeds in the partial chromosome fixture and returned two bins for five genomes. The low ARI reflects a real difference in partitions.
+
+[Benchmark record 45 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L809)
+
+## Original software and methods
+
+[Wu et al., MaxBin 2.0](https://doi.org/10.1093/bioinformatics/btv638)
 
 ## Algorithm
 

@@ -1,6 +1,49 @@
 # checkm-rs
 
-Zero-dependency pure-Rust MAG quality, contamination, strain heterogeneity, domain (`Bacteria`/`Archaea`/`Likely_Eukarya`), and MIMAG rRNA/tRNA completeness scorer using the embedded CheckM1 207-marker collocated model.
+MAG Quality Assessment · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs) · [Database setup](../README.md#runtime-database-setup)
+
+## Marker-based bin quality
+
+Applies domain marker sets to per-contig evidence. The optional RNA scan adds completeness criteria. The measured pipeline includes gene calling and profile search as well as scoring.
+
+## Included options
+
+Bin directories or assignment tables, marker JSON, HMMER or DIAMOND tables and MIMAG checks.
+
+**Selected options**  `--bins-dir`, `--bins`, `--bins-tsv`, `--assembly`, `--contigs-meta`, `--markers`, `--hmm-tblout`, `--tblout`, `--domtblout`, `--diamond-tsv`, `--marker-sets`, `--mimag`, `--rna-gff`, `--out-dir`, `--threads`, `--max-evalue`, `--min-score`, `--no-model-cutoffs`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-i`, `-a`, `-b`, `-o`, `-t`
+
+</details>
+
+## Excluded options and limits
+
+CheckM’s full reference-tree lineage workflow, tree placement and interactive plotting.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | 5 polar MAGs from polar41_bins (binette_rs_0001..0005) |
+| Size | 5 MAGs (2,094 contigs, 11.73 Mbp) |
+| Reference | checkm (CheckM v1.2.3 taxonomy_wf domain Bacteria) |
+| Agreement | High agreement |
+| Completeness MAE (%) | 1.24 |
+| Rust wall time | 13.69 s |
+| Reported threads | 2 |
+| Comparator wall time | 71.69 s |
+| Comparator time ÷ Rust time | 5.24× |
+
+Scoring alone took 0.12 s. End-to-end mean absolute errors were 1.236 percentage points for completeness and 1.376 for contamination.
+
+[Benchmark record 18 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L323)
+
+## Original software and methods
+
+[Parks et al., CheckM (2015)](https://doi.org/10.1101/gr.186072.114)
 
 ## Key Behavior & Approximations
 

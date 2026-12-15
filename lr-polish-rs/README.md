@@ -1,8 +1,42 @@
 # lr-polish-rs
 
-Zero-dependency pure-Rust long-read consensus polisher using quality-weighted CIGAR pileup and banded SPOA (Partial Order Alignment) window consensus.
+Assembly & Polishing · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
 
-> **Algorithm note:** `lr-polish-rs` is a pileup + POA consensus polisher (Racon-style window consensus with homopolymer-aware pileup). It does not run a neural network or Medaka-style basecalling model.
+## Long-read consensus polishing
+
+Uses a quality-weighted, homopolymer-aware CIGAR pileup and banded partial-order alignment for window consensus. The benchmark compares error correction against Racon.
+
+## Included options
+
+BAM or SAM alignments, coverage and quality cutoffs, window size, overlap and consensus mode.
+
+**Selected options**  `--draft`, `--bam`, `--sam`, `-o`, `--output`, `--min-cov`, `--min-mapq`, `--window`, `--overlap`, `--max-depth`, `--poa-threshold`, `--mode`, `--threads`, `--stats`
+
+## Excluded options and limits
+
+Medaka’s neural network weights, raw-signal inference and a built-in read mapper.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | 50 kb synthetic draft with 100 planted errors (70 SNPs, 15 1-bp dels, 15 1-bp ins) + 25x simulated long reads (212 reads, 1,252,600 bp, 4-8 kb, 0.3% SNP + 0.1% indel error) mapped with minimap2 -ax map-ont |
+| Size | 50 kb draft, 1.25 Mb reads |
+| Reference | racon v1.5.0 (racon) |
+| Agreement | High agreement |
+| Error correction rate (%) | 100.00 |
+| Rust wall time | 0.08 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.418 s |
+| Comparator time ÷ Rust time | 5.22× |
+
+The comparison includes 100 planted errors and a 50 kb reference. Racon supplied the timed baseline.
+
+[Benchmark record 43 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L773)
+
+## Original software and methods
+
+[Vaser et al., Racon (2017)](https://doi.org/10.1101/gr.214270.116) · [Oxford Nanopore, Medaka software](https://github.com/nanoporetech/medaka)
 
 ## Usage
 

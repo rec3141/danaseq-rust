@@ -1,6 +1,49 @@
 # protalign-rs
 
-Zero-dependency pure-Rust DIAMOND-style protein aligner (`makedb` and `blastp`) using spaced seeds over a Murphy-11 reduced amino-acid alphabet, banded BLOSUM62 gapped alignment, Finite-Size-Corrected E-values, low-complexity masking, and composition-based score adjustment.
+Sequence Search · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Protein database search
+
+Uses Murphy-11 spaced seeds and affine-gap alignment against a local index. The reported comparison focuses on the best hit. Lower-ranked matches and significance estimates may differ.
+
+## Included options
+
+**Commands**  `makedb`, `blastp`
+
+**Selected options**  `--in`, `--db`, `--sensitive`, `--max-seed-freq`, `--query`, `--out`, `--outfmt`, `--max-target-seqs`, `--evalue`, `--min-pident`, `--id`, `--query-cover`, `--subject-cover`, `--min-length`, `--masking`, `--comp-based-stats`, `--threads`, `--marferret-rollup`, `--marferret-proteins`, `--taxonomy`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-o`, `-d`, `-q`, `-f`, `-k`, `-e`, `-t`, `--pfam`
+
+</details>
+
+## Excluded options and limits
+
+Translated blastx searches, direct use of DIAMOND dmnd indexes, DAA archives and complete support for every DIAMOND output field.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR15799235 proteins (first 500 queries vs first 2,000 targets) |
+| Size | 500 queries x 2,000 targets (607,987 aa) |
+| Reference | diamond blastp (DIAMOND 2.1.11) |
+| Agreement | High agreement |
+| Top hit agreement | 0.9980 |
+| Rust wall time | 0.3 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.34 s |
+| Comparator time ÷ Rust time | 1.13× |
+
+499 of 500 top hits agreed, while all-hit recall was 622 of 652. Index creation took 0.17 s in Rust and 0.03 s in DIAMOND.
+
+[Benchmark record 58 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1043)
+
+## Original software and methods
+
+[Buchfink et al., DIAMOND (2021)](https://doi.org/10.1038/s41592-021-01101-x)
 
 ## Approximate DIAMOND Alternative Notice
 

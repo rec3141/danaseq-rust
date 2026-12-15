@@ -1,6 +1,42 @@
 # lorbin-rs
 
-Zero-dependency pure-Rust LorBin-inspired long-read and metagenomic binner.
+Metagenomic Binning · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Long-read binning
+
+Protects long chromosome seeds during recruitment and uses iterative Leiden clustering on composition and abundance features for the remaining contigs.
+
+## Included options
+
+FASTA or feature tables, abundance, assembly metadata, markers and bin-length controls.
+
+**Selected options**  `-a`, `-o`, `--features`, `--fasta`, `--depths`, `--assembly-info`, `--markers`, `--bin-length`, `--min-contig`, `-t`, `--threads`, `--seed`, `--output`, `--bins-dir`, `--no-seeds`
+
+## Excluded options and limits
+
+Direct reuse of Python estimator state, upstream environment management and identical label numbers.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | zymo5_syn (5 Zymo bacterial chromosomes, 4 simulated BAMs) |
+| Size | 7.50 Mb (542 contigs >= 4 kb) |
+| Reference | LorBin 0.1.0 (LorBin bin) |
+| Agreement | High agreement |
+| Adjusted Rand index versus upstream | 0.9075 |
+| Rust wall time | 0.068 s |
+| Reported threads | 2 |
+| Comparator wall time | 22.79 s |
+| Comparator time ÷ Rust time | 335.15× |
+
+Both programs produced five bins. ARI measures agreement of assignments independently of the bin names.
+
+[Benchmark record 40 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L719)
+
+## Original software and methods
+
+[LorMeBioAI, LorBin software](https://doi.org/10.5281/zenodo.13864645)
 
 ## Algorithm
 

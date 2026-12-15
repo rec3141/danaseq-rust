@@ -1,6 +1,42 @@
 # semibin-rs
 
-Zero-dependency pure-Rust SemiBin2-inspired implementation of self-supervised contrastive metagenomic binning with resolution-limit-free Leiden clustering (no Python, no PyTorch, no external crates).
+Metagenomic Binning · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Self-supervised contig binning
+
+Learns a contrastive representation from must-link and cannot-link evidence and clusters a neighbor graph. The comparison uses contigs shared by both assignments.
+
+## Included options
+
+FASTA with depth input or precomputed features, marker constraints, saved features and bin output.
+
+**Selected options**  `--min-len`, `--features`, `--fasta`, `--depths`, `--out`, `--save-features`, `--markers`, `--out-bins-dir`, `--bin-prefix`, `--ml-min-len`, `--min-bin-bp`, `--threads`, `--seed`, `--epochs`, `--knn`, `--objective`, `--resolution`, `--restarts`
+
+## Excluded options and limits
+
+Pretrained SemiBin environment checkpoints, GPU execution and FASTA bin export in features-only mode.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR10878205_paired |
+| Size | 27.7 Mb (16,905 contigs >= 1 kb) |
+| Reference | SemiBin2 2.2.0 |
+| Agreement | Different algorithm |
+| Adjusted Rand index shared contigs | 0.7486 |
+| Rust wall time | 0.576 s |
+| Reported threads | 2 |
+| Comparator wall time | 12.128 s |
+| Comparator time ÷ Rust time | 21.06× |
+
+The adjusted Rand index covers shared contigs only. Upstream used the global environment model.
+
+[Benchmark record 64 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L1151)
+
+## Original software and methods
+
+[SemiBin2, Bioinformatics (2023)](https://doi.org/10.1093/bioinformatics/btad209)
 
 ## Algorithm (v0.2.0)
 

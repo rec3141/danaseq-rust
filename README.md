@@ -11,16 +11,24 @@ A suite of **72 zero-dependency pure-Rust bioinformatics crates** powering metag
 
 ## Architecture Overview
 
+Choose a tool for its algorithm, supported commands, exclusions, original software citation and benchmark results. The [crate inventory](CRATES.md) also lists licenses and runtime data.
+
 | Workflow Stage | Key Crates |
 |---|---|
-| Read QC & Preprocessing | `fastprep-rs`, `fastqc-rs`, `filtlong-rs`, `rrna-sort-rs`, `bbtools-rs/{bbduk-rs,bbnorm-rs,bbmask-repair-rs,dedupe-rs,bbkmer-rs}`, `seqkit-rs` |
-| Mapping, BAM I/O & Coverage | `strobe-rs`, `lr-map-rs`, `bbtools-rs/{bbmap-rs,bbsplit-rs,bbvar-rs}`, `samtools-rs`, `covdepth-rs`, `skani-coverm-rs` |
-| Assembly Inspection & Polishing | `quast-rs`, `bandage-rs`, `graph-close-rs`, `lr-polish-rs`, `hyb-asm-rs` *(Experimental prototypes: `dbg-asm-rs`, `lr-asm-rs`, `myloasm-rs`)* |
-| Prokaryotic & Eukaryotic Binning | `metabat-rs`, `maxbin-rs`, `semibin-rs`, `comebin-rs`, `vamb-rs`, `vamb-tax-rs` *(Optional)*, `lorbin-rs`, `eukscreen-rs`, `nclb-euk-rs`, `nclb-peel-rs`, `magscot-rs`, `binette-rs` |
-| Gene Calling & Quality Assessment | `orfcall-rs` *(GPL-3.0-only)*, `hmmscan-rs`, `protalign-rs`, `checkm-rs`, `checkm2-rs`, `busco-euk-rs`, `metaeuk-rs` |
-| Taxonomy, Phylogeny & Pangenomics | `gtdb-place-rs`, `taxkmer-rs`, `quickclade-rs`, `bbtools-rs/sketch-rs`, `msa-rs`, `phylotree-rs`, `linclust-rs`, `pangenome-rs`, `snv-phase-rs` |
-| Function, MGEs & Metatranscriptomics | `bakta-annot-rs`, `kofam-emapper-rs`, `keggpath-rs`, `amr-scan-rs`, `bgc-defense-rs`, `mge-scan-rs`, `plasmid-link-rs`, `salmon-rs`, `featcount-rs`, `diffexpr-rs` |
-| Ecology, Reporting & Orchestration | `ecodiv-rs`, `bcftools-rs`, `bedtools-rs`, `fastsne-rs`, `vizprep-rs`, `multiqc-rs`, `live-db-rs`, `danaseq-rs` |
+| Read QC & Preprocessing | [`fastprep-rs`](fastprep-rs/README.md), [`fastqc-rs`](fastqc-rs/README.md), [`filtlong-rs`](filtlong-rs/README.md), [`rrna-sort-rs`](rrna-sort-rs/README.md), [`bbduk-rs`](bbtools-rs/bbduk-rs/README.md), [`bbnorm-rs`](bbtools-rs/bbnorm-rs/README.md), [`bbmask-repair-rs`](bbtools-rs/bbmask-repair-rs/README.md), [`dedupe-rs`](bbtools-rs/dedupe-rs/README.md), [`bbkmer-rs`](bbtools-rs/bbkmer-rs/README.md), [`seqkit-rs`](seqkit-rs/README.md) |
+| Mapping, BAM I/O & Coverage | [`strobe-rs`](strobe-rs/README.md), [`lr-map-rs`](lr-map-rs/README.md), [`bbmap-rs`](bbtools-rs/bbmap-rs/README.md), [`bbsplit-rs`](bbtools-rs/bbsplit-rs/README.md), [`bbvar-rs`](bbtools-rs/bbvar-rs/README.md), [`samtools-rs`](samtools-rs/README.md), [`covdepth-rs`](covdepth-rs/README.md), [`skani-coverm-rs`](skani-coverm-rs/README.md) |
+| Assembly Inspection & Polishing | [`quast-rs`](quast-rs/README.md), [`bandage-rs`](bandage-rs/README.md), [`graph-close-rs`](graph-close-rs/README.md), [`lr-polish-rs`](lr-polish-rs/README.md), [`hyb-asm-rs`](hyb-asm-rs/README.md) *(Experimental prototypes: [`dbg-asm-rs`](dbg-asm-rs/README.md), [`lr-asm-rs`](lr-asm-rs/README.md), [`myloasm-rs`](myloasm-rs/README.md))* |
+| Prokaryotic & Eukaryotic Binning | [`metabat-rs`](metabat-rs/README.md), [`maxbin-rs`](maxbin-rs/README.md), [`semibin-rs`](semibin-rs/README.md), [`comebin-rs`](comebin-rs/README.md), [`vamb-rs`](vamb-rs/README.md), [`vamb-tax-rs`](vamb-tax-rs/README.md) *(Optional)*, [`lorbin-rs`](lorbin-rs/README.md), [`eukscreen-rs`](eukscreen-rs/README.md), [`nclb-euk-rs`](nclb-euk-rs/README.md), [`nclb-peel-rs`](nclb-peel-rs/README.md), [`magscot-rs`](magscot-rs/README.md), [`binette-rs`](binette-rs/README.md) |
+| Gene Calling & Quality Assessment | [`orfcall-rs`](orfcall-rs/README.md) *(GPL-3.0-only)*, [`hmmscan-rs`](hmmscan-rs/README.md), [`protalign-rs`](protalign-rs/README.md), [`checkm-rs`](checkm-rs/README.md), [`checkm2-rs`](checkm2-rs/README.md), [`busco-euk-rs`](busco-euk-rs/README.md), [`metaeuk-rs`](metaeuk-rs/README.md) |
+| Taxonomy, Phylogeny & Pangenomics | [`gtdb-place-rs`](gtdb-place-rs/README.md), [`taxkmer-rs`](taxkmer-rs/README.md), [`quickclade-rs`](quickclade-rs/README.md), [`sketch-rs`](bbtools-rs/sketch-rs/README.md), [`msa-rs`](msa-rs/README.md), [`phylotree-rs`](phylotree-rs/README.md), [`linclust-rs`](linclust-rs/README.md), [`pangenome-rs`](pangenome-rs/README.md), [`snv-phase-rs`](snv-phase-rs/README.md) |
+| Function, MGEs & Metatranscriptomics | [`bakta-annot-rs`](bakta-annot-rs/README.md), [`kofam-emapper-rs`](kofam-emapper-rs/README.md), [`keggpath-rs`](keggpath-rs/README.md), [`amr-scan-rs`](amr-scan-rs/README.md), [`bgc-defense-rs`](bgc-defense-rs/README.md), [`mge-scan-rs`](mge-scan-rs/README.md), [`plasmid-link-rs`](plasmid-link-rs/README.md), [`salmon-rs`](salmon-rs/README.md), [`featcount-rs`](featcount-rs/README.md), [`diffexpr-rs`](diffexpr-rs/README.md) |
+| Ecology, Reporting & Orchestration | [`ecodiv-rs`](ecodiv-rs/README.md), [`bcftools-rs`](bcftools-rs/README.md), [`bedtools-rs`](bedtools-rs/README.md), [`fastsne-rs`](fastsne-rs/README.md), [`vizprep-rs`](vizprep-rs/README.md), [`multiqc-rs`](multiqc-rs/README.md), [`live-db-rs`](live-db-rs/README.md), [`danaseq-rs`](danaseq-rs/README.md) |
+
+### Reading the benchmarks
+
+The [72-tool report for `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json) records 50 paired timings. Each page identifies the input, thread count, comparator and metric. A ratio above 1 means Rust took less wall time on that workload. Where an upstream run was unavailable, the page identifies the available evidence, such as known labels or an independent calculation.
+
+“Exact” applies only to the measured result. For example, [Bandage](bandage-rs/README.md) matched graph counts, while its drawing layout was outside the comparison. The [short-read assembler](dbg-asm-rs/README.md) cites MEGAHIT as a design reference and reports a separate comparison against SPAdes. Option lists highlight supported switches and important omissions. Run the binary with `--help` for syntax and defaults.
 
 ## Building from Source
 
@@ -56,39 +64,21 @@ export PATH="$(pwd)/bin:$PATH"
 
 ## Runtime Database Setup
 
-Large external reference databases are not distributed in this repository or in container images. Supply them via CLI flags or environment variables:
+Use [download-databases.sh](download-databases.sh) on the host. This [danaSeq port](https://github.com/rec3141/danaSeq/blob/27aecf047377de14ad186b2f99eb93413fc0ad7f/download-databases.sh) prepares the reference files used by the Rust tools. Run it without arguments to choose databases interactively, or combine flags for a repeatable setup.
 
-- **CheckM1 207-marker HMMs (`danaseq-rs mag-run`, `hmmscan-rs`)**:
-  Pass `--hmm-db /path/to/domain_207.hmm` or set `DANASEQ_HMM_DB=/path/to/domain_207.hmm`.
-- **CheckM2 (`checkm2-rs`)**:
-  Download CheckM2 models/data and the UniRef100 DIAMOND database (`uniref100.KO.1.dmnd`), then set:
-  ```bash
-  export CHECKM2_MODELS_DIR=/path/to/checkm2/models
-  export CHECKM2_DATA_DIR=/path/to/checkm2/data
-  export CHECKM2DB=/path/to/CheckM2_database/uniref100.KO.1.dmnd
-  ```
-  (or pass `--models-dir`, `--data-dir`, and `--database_path`, or build a `.pdbidx` with `protalign-rs`).
-- **GTDB (`gtdb-place-rs`)**:
-  Download a GTDB release package (e.g. r232) and point `--gtdb-dir` or `GTDBTK_DATA_PATH` to the extracted directory.
-- **KOfam / eggNOG (`kofam-emapper-rs`)**:
-  Download KOfam `profiles/` and `ko_list` from GenomeNet and pass `--profiles` and `--ko-list` (or set `KOFAM_DB_DIR` for integration tests).
-- **KEGG Modules & Pathway Maps (`keggpath-rs`)**:
-  KEGG module definitions and pathway->KO maps are not bundled (see https://www.kegg.jp/kegg/legal.html). Supply user-downloaded files at runtime:
-  ```bash
-  export KEGG_MODULES_PATH=/path/to/kegg_modules.tsv   # TSV, JSON, or KEGG flat file (or --modules <file>)
-  export KEGG_PATHWAYS_PATH=/path/to/pathway_ko.tsv    # TSV pathway_id\tko_id (or --pathway-map <file>)
-  ```
-- **BUSCO / EukODB (`busco-euk-rs`)**:
-  Build a compact `.eukodb` archive locally from downloaded BUSCO/Pfam/KOfam HMMs or eukaryotic reference proteomes:
-  ```bash
-  busco-euk-rs build-odb --hmms /path/to/hmms --ko-list /path/to/ko_list -o /path/to/euk.eukodb
-  export BUSCO_EUK_ODB=/path/to/euk.eukodb
-  busco-euk-rs assess -i mag.fa --odb "$BUSCO_EUK_ODB" -o busco_out
-  ```
-- **CheckV / geNomad (`mge-scan-rs`)**:
-  Download the upstream CheckV or geNomad database directory and compile a binary marker index (`.cvdb`) via `mge-scan-rs` or pass the database directory at runtime.
-- **AMR / Virulence / CAZyme (`amr-scan-rs`)**:
-  For comprehensive screening beyond the compact built-in catalog in `amr-scan-rs/src/builtin_amr.rs`, pass user-supplied AMRFinderPlus, CARD, VFDB, or dbCAN FASTA/HMM databases.
+```bash
+./download-databases.sh --list
+db="$PWD/databases"
+./download-databases.sh --db_dir "$db" --checkm --kofam --dry-run
+./download-databases.sh --db_dir "$db" --checkm --kofam
+./download-databases.sh --db_dir "$db" --checkm --kofam --check
+source <(./download-databases.sh --db_dir "$db" --env)
+```
+
+- **Storage.** The default is `databases/` beside the script. Use `--db_dir` to reuse a danaSeq store. The installer skips ready layouts and refuses to overwrite incomplete ones. It can add the 207-marker file to an existing CheckM collection. `--check` checks required files offline. Only the CheckM download has a pinned SHA-256. Set `CHECKM_ARCHIVE` to reuse a local copy of `checkm_data_2015_01_16.tar.gz` with the same verification.
+- **Requirements.** Use Bash, curl, tar, gzip, standard Unix utilities and `sha256sum` or `shasum`. The CheckM2, CheckV and geNomad options call their upstream downloaders. Put those commands ahead of the Rust shims on `PATH` or set `DANASEQ_ENV_DIR` to the parent of `dana-mag-quality/`. **`--all` includes GTDB r232**, which alone needs about 61 GB for the archive plus 98 GB for extraction.
+- **Using the results.** `--env` prints Bash exports for available data. [danaSeq](danaseq-rs/README.md), [CheckM2](checkm2-rs/README.md) and [BUSCO](busco-euk-rs/README.md) read their respective settings directly. The other paths are shell conveniences for explicit CLI arguments. See [GTDB indexing](gtdb-place-rs/README.md), [KOfam](kofam-emapper-rs/README.md), [rRNA indexing](rrna-sort-rs/README.md) and [MetaEuk](metaeuk-rs/README.md).
+- **Separate inputs.** `--busco-hmms PATH` builds an EukODB from local profiles. CheckM2 models come from its software package. Supply licensed [KEGG files](keggpath-rs/README.md), eggNOG FASTA and annotations, and custom catalogs separately. The script covers eight downloads for this suite and omits pipeline-only installers.
 
 ## Container Usage
 
@@ -104,8 +94,8 @@ docker run --rm danaseq-rust:local danaseq-rs doctor
 # Run a tool with host data and reference DBs mounted read-only
 docker run --rm \
   -v /path/to/work:/work \
-  -v /path/to/refdbs:/refdbs:ro \
-  -e CHECKM2DB=/refdbs/checkm2/uniref100.KO.1.dmnd \
+  -v "$db:/refdbs:ro" \
+  -e DANASEQ_HMM_DB=/refdbs/checkm_data/domain_207.hmm \
   -w /work \
   danaseq-rust:local danaseq-rs --help
 ```

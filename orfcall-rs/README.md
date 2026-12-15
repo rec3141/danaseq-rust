@@ -1,6 +1,51 @@
 # orfcall-rs
 
-Zero-dependency pure-Rust metagenomic prokaryotic gene caller with Prodigal 2.6.3 metagenomic parity and native multi-genetic-code (`11`, `4`, `15`, `25`, `111`, `--auto-code`) support.
+Gene Calling · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Metagenomic gene calling
+
+Uses the Prodigal 2.6.3 metagenomic models for the supported standard paths. Automatic code selection and the experimental caller have separate behavior. The benchmark counts exact coordinates.
+
+## Included options
+
+Metagenomic mode, protein and nucleotide FASTA, GFF output, code selection, masking and parallel processing.
+
+**Selected options**  `--input`, `--proteins`, `--nucleotides`, `--gff`, `--code`, `--auto-code`, `--fast`, `--min-gene-bp`, `--min-edge-bp`, `--threads`, `--closed-ends`, `--mask-n`, `--no-em`, `--quiet`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-i`, `-a`, `-d`, `-o`, `-g`, `-t`, `-c`, `-m`, `-p`, `-f`, `-q`
+
+</details>
+
+Procedure `-p` accepts `meta` and `anon`. Format `-f` accepts `gff` and `gff3`.
+
+## Excluded options and limits
+
+Prodigal single-genome training (`-p single`), training-file exchange and GenBank (`-f gbk`) or SCO output.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR15799235 (69.00 Mbp, 33,064 contigs) + GENICEII circular ONT (27.10 Mbp, 2,387 contigs) |
+| Size | 113,313 genes (96.11 Mbp total) |
+| Reference | prodigal (Prodigal 2.6.3) |
+| Agreement | Near-exact agreement |
+| Exact gene coordinate match rate | 0.9999 |
+| Rust wall time | 9.18 s |
+| Reported threads | 4 |
+| Comparator wall time | 245.13 s |
+| Comparator time ÷ Rust time | 26.7× |
+
+113,305 of 113,313 calls matched both ends. The remaining eight shared the stop. Rust took 33.04 s with one thread, compared with 245.13 s for single-threaded Prodigal.
+
+[Benchmark record 54 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L971)
+
+## Original software and methods
+
+[Hyatt et al., Prodigal (2010)](https://doi.org/10.1186/1471-2105-11-119)
 
 ## Caller Backends
 

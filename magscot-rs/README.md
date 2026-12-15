@@ -1,6 +1,54 @@
 # magscot-rs
 
-Zero-dependency pure-Rust MAGScoT-inspired consensus bin refinement (`consensus`) and windowed FracMinHash containment-ANI bin dereplication (`derep`).
+Binning & Refinement · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Consensus bins and dereplication
+
+Scores candidate merges with marker evidence. A separate dereplication command estimates nucleotide similarity from containment sketches. The consensus benchmark does not validate the dereplication stage.
+
+## Included options
+
+**Commands**  `consensus`, `derep`
+
+| Command | Selected options |
+| --- | --- |
+| `consensus` | `--bins`, `--markers`, `--fasta`, `-o`, `--contigs-meta`, `--output`, `--marker-sets`, `--max-evalue`, `--bins-dir`, `--summary`, `--score-weight-c`, `--score-weight-x` |
+| `derep` | `--bins-dir`, `--quality`, `-o`, `--output`, `--reps-dir`, `--ani`, `--min-af`, `--min-completeness`, `--max-contamination`, `--min-size-bp`, `--kmer`, `--scale` |
+
+<details>
+<summary>Additional command-line options</summary>
+
+**consensus**  `--q5`, `--min-score`, `-t`, `--threads`, `--max-contamination`, `--min-size-bp`, `--min-input-bp`, `--min-markers`, `--min-sharing`, `--max-iterations`, `--refine`, `--prefix`, `-c`
+
+**derep**  `--cluster-mode`, `-t`, `--threads`
+
+</details>
+
+## Excluded options and limits
+
+The full dRep comparison pipeline, all-vs-all alignment of every genome pair and automatic marker discovery.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | zymo5_syn 4-binner consensus (comebin-rs, maxbin-rs, vamb-rs, lorbin-rs) |
+| Size | 7.50 Mb (542 contigs, 36 input bins, 311 GTDBtk HMM hits) |
+| Reference | MAGScoT (danaSeq magscot.py) |
+| Agreement | Exact on the reported metric |
+| Adjusted Rand index versus upstream | 1.0000 |
+| Rust wall time | 0.003 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.311 s |
+| Comparator time ÷ Rust time | 103.67× |
+
+Both runs selected the same four bins given the same inputs. The timing is for consensus refinement.
+
+[Benchmark record 44 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L791)
+
+## Original software and methods
+
+[MAGScoT (2022)](https://doi.org/10.1093/bioinformatics/btac694) · [Olm et al., dRep (2017)](https://doi.org/10.1038/ismej.2017.126)
 
 ## Subcommands
 

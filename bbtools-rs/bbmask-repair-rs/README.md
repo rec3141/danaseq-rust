@@ -1,0 +1,54 @@
+# bbmask-repair-rs
+
+Read QC & Preprocessing · **Production** · [All tools](../../CRATES.md) · [Build instructions](../../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Masking and read repair
+
+Combines entropy, repeat and alignment masks with name-based pairing, demultiplexing and adapter detection. The parity figure measures the bases affected by the mask.
+
+## Included options
+
+**Commands**  `bbmask`, `repair`, `filterbyname`, `demuxbyname`, `poretrim`
+
+| Command | Selected options |
+| --- | --- |
+| `bbmask` | `in=`, `out=`, `entropy=`, `window=`, `k=`, `ke=`, `masklowentropy=`, `maskrepeats=`, `kr=`, `maxk=`, `minlen=`, `mincount=` |
+| `repair` | `in1=`, `in2=`, `out1=`, `out2=`, `outs=`, `repair=`, `fint=`, `tossbrokenreads=`, `ain=`, `qout=`, `ow=`, `zl=` |
+| `filterbyname` | `in=`, `in2=`, `out=`, `out2=`, `names=`, `include=`, `substring=`, `prefix=`, `ignorejunk=`, `case=`, `ow=`, `zl=` |
+| `demuxbyname` | `in=`, `in2=`, `out=`, `outu=`, `names=`, `prefixmode=`, `barcode=`, `delimiter=`, `column=`, `length=`, `hdist=`, `stats=` |
+| `poretrim` | `in=`, `out=`, `ow=`, `zl=`, `--adapters`, `--end-threshold`, `--middle-threshold`, `--end-size`, `--discard-middle`, `--min-len`, `--threads`, `--stats` |
+
+<details>
+<summary>Additional command-line options</summary>
+
+**bbmask**  `lowercase=`, `sam=`, `mincov=`, `maxcov=`, `threads=`, `ow=`, `zl=`
+
+**demuxbyname**  `ow=`, `zl=`
+
+</details>
+
+## Excluded options and limits
+
+Porechop’s full adapter catalog, arbitrary barcode edit distances and the Java runtime options.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR15799235 R1 10,000 reads (entropy=0.70, window=80, k=5) |
+| Size | 10,000 reads (1.70 Mb) |
+| Reference | BBTools 39.91, bbmask.sh |
+| Agreement | Near-exact agreement |
+| Base mask exact match (%) | 100.00 |
+| Rust wall time | 0.019 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.533 s |
+| Comparator time ÷ Rust time | 28.05× |
+
+The reported percentage rounds to 100.00. Masks differed at 66 of 1,700,000 bases.
+
+[Benchmark record 7 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L125)
+
+## Original software and methods
+
+[Brian Bushnell, BBMap and the BBTools suite](https://bbmap.org/) · [Wick, Porechop software](https://github.com/rrwick/Porechop)

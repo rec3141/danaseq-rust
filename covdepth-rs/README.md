@@ -1,6 +1,49 @@
 # covdepth-rs
 
-Zero-dependency multi-threaded BAM/SAM/PAF contig depth and FASTA TNF/k-mer extractor.
+Variants & Coverage · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Contig depth and composition
+
+Computes depth, variance and breadth directly from alignments. Edge trimming and read filters affect the denominator, so compare depth values with those settings matched.
+
+## Included options
+
+BAM, SAM and PAF depth summaries, identity and mapping-quality filters, edge handling and FASTA composition.
+
+**Selected options**  `--bam`, `--output`, `--outputDepth`, `--min-id`, `--end-trim`, `--maxEdgeBases`, `--includeEdgeBases`, `--min-mapq`, `--minMapQual`, `--min-contig-len`, `--exclude-supplementary`, `--breadth-out`, `--fasta`, `--tnf-out`, `--k5-out`, `--threads`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-b`, `-o`, `-t`
+
+</details>
+
+## Excluded options and limits
+
+The MetaBAT clustering stage, CRAM decoding and generating alignments from raw reads.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | ERR15799235 10,000 real mapped reads sorted BAM on 200 megahit contigs |
+| Size | 200 contigs (1,069,372 bp); 10,000 mapped reads |
+| Reference | jgi_summarize_bam_contig_depths |
+| Agreement | Near-exact agreement |
+| Depth Pearson r | 1.0000 |
+| Rust wall time | 0.0216 s |
+| Reported threads | 2 |
+| Comparator wall time | 0.1734 s |
+| Comparator time ÷ Rust time | 8.03× |
+
+The unrounded correlation for mean depth was 0.99999643. The maximum absolute depth difference was 0.02185.
+
+[Benchmark record 21 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L377)
+
+## Original software and methods
+
+[Kang et al., MetaBAT2 and its depth utility (2019)](https://doi.org/10.7717/peerj.7359)
 
 ## MetaBAT2 / `jgi_summarize_bam_contig_depths` Compatibility
 

@@ -1,6 +1,48 @@
 # eukscreen-rs
 
-Zero-dependency pure-Rust eukaryotic and organelle contig screener designed as a drop-in replacement for `danaSeq`'s Tiara + Whokaryote pipeline.
+Eukaryotic Screening · **Production** · [All tools](../CRATES.md) · [Build instructions](../README.md#building-from-source) · [CLI source](src/main.rs)
+
+## Eukaryotic and organelle screening
+
+Combines locally trained tree and neural models to label contigs. The evaluation uses externally assigned labels because neither original classifier ran successfully in the test environment.
+
+## Included options
+
+Built-in and custom models, training labels, depth input and split FASTA output.
+
+**Selected options**  `--train`, `--labels`, `--model-out`, `--input`, `--output`, `--min-len`, `--threads`, `--model`, `--depths`, `--split-fasta`, `--euk-threshold`, `--no-structure-gate`, `--emit-rust`, `--cv-folds`, `--seed`
+
+<details>
+<summary>Additional command-line options</summary>
+
+**Options**  `-i`, `-o`, `-m`, `-t`
+
+</details>
+
+## Excluded options and limits
+
+Loading Tiara weights or Whokaryote’s serialized scikit-learn model and exact reproduction of their class probabilities.
+
+## Timing and parity
+
+| Measurement | Result |
+| --- | --- |
+| Input | CAMI III gut Kraken2-labeled contigs >= 3 kb (500 Eukaryota + 500 Bacteria/Archaea) |
+| Size | 1,000 contigs >= 3 kb |
+| Reference | Kraken2 labels |
+| Agreement | Different algorithm |
+| F1 score | 0.9860 |
+| Rust wall time | 0.47 s |
+| Reported threads | 2 |
+| Upstream wall time | No paired timing |
+
+The test used 1,000 Kraken2-labeled contigs. Whokaryote could not load its model, and Tiara was unavailable.
+
+[Benchmark record 26 at `410a575`](https://github.com/Cryomics-Lab/reports-danaseq-rust/blob/aa4f295f7362dad4756bae00bca4ff5b4129883e/results/parity_all72_410a575.json#L467)
+
+## Original software and methods
+
+[Karlicki et al., Tiara](https://doi.org/10.1093/bioinformatics/btab672) · [Pronk and Medema, Whokaryote](https://doi.org/10.1099/mgen.0.000823)
 
 ## Algorithm
 
