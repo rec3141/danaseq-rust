@@ -71,7 +71,7 @@ FILTER OPTIONS:
 SCAN OPTIONS:
   <FASTA|DIR>...          Contig/MAG FASTA files or bin directory (or -i <PATH>)
   --index <PATH>          Optional .rrnaidx index (omitting uses built-in universal 16S/23S/5S profiles)
-  --kingdom <all|bac|arc> Built-in kingdom profiles [default: all]
+  --kingdom <all|bac|arc|euk> Built-in kingdom profiles [default: all]
   --no-builtin-5s         Disable built-in 5S PWM detection
   --min-completeness <F>  Minimum gene completeness fraction [default: 0.15]
   --evalue <FLOAT>        Maximum e-value threshold for built-in scan [default: 1e-6]
@@ -307,6 +307,7 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
                     "all" => ScanKingdom::All,
                     "bac" | "bacteria" => ScanKingdom::Bac,
                     "arc" | "archaea" => ScanKingdom::Arc,
+                    "euk" | "eukaryota" | "eukaryote" => ScanKingdom::Euk,
                     _ => return Err(format!("invalid --kingdom value: {v}")),
                 };
             }

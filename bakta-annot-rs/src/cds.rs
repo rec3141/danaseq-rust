@@ -153,7 +153,7 @@ pub fn call_contig_masked(
     masked: &[(usize, usize)],
 ) -> ContigResult {
     let bin = model.bin_for_gc(contig.gc_fraction());
-    call_contig_with_bin(contig, model.code, bin, cfg, masked)
+    call_contig_with_bin(contig, model, bin, cfg, masked)
 }
 
 /// Call genes on a single contig using a fixed `ScoringModel` with no masked loci.
@@ -180,11 +180,12 @@ fn overlaps_any_masked(start: usize, end: usize, masked: &[(usize, usize)]) -> b
 
 fn call_contig_with_bin(
     contig: &Contig,
-    code: GeneticCode,
+    model: &ScoringModel,
     bin: &BinModel,
     cfg: &CallConfig,
     masked: &[(usize, usize)],
 ) -> ContigResult {
+    let code = model.code;
     let len = contig.len();
     let min_any = if cfg.closed_ends {
         cfg.min_gene_bp
@@ -203,8 +204,8 @@ fn call_contig_with_bin(
 
     let rc = contig.revcomp();
     let mut cands = Vec::with_capacity((len / 90).max(16));
-    enumerate_strand_candidates(&contig.seq, false, len, code, bin, cfg, &mut cands);
-    enumerate_strand_candidates(&rc, true, len, code, bin, cfg, &mut cands);
+    enumerate_strand_candidates(&contig.seq, false, len, model, bin, cfg, &mut cands);
+    enumerate_strand_candidates(&rc, true, len, model, bin, cfg, &mut cands);
 
     // Mask out any candidate ORF overlapping a Stage 1 rRNA, tRNA, tmRNA, or CRISPR locus
     // before Viterbi DP so CDS calls never overwrite structural RNAs or CRISPR arrays.
@@ -255,17 +256,19 @@ fn enumerate_strand_candidates(
     seq: &[u8],
     is_rev: bool,
     contig_len: usize,
-    code: GeneticCode,
+    model: &ScoringModel,
     bin: &BinModel,
     cfg: &CallConfig,
     out: &mut Vec<CandidateOrf>,
 ) {
+    let code = model.code;
     let n = seq.len();
     let strand: i8 = if is_rev { -1 } else { 1 };
     // Universal stop-free run likelihood bonus scaled by the genetic code's stop frequency.
     let stop_bonus_per_codon = 1.35 * (-code.no_stop_prob(bin.gc).ln());
 
     let mut suffix_cscore: Vec<f64> = Vec::new();
+    let mut alt_suffix_cscore: Vec<f64> = Vec::new();
     let mut stop_cands: Vec<CandidateOrf> = Vec::new();
 
     for frame in 0..3 {
@@ -316,6 +319,49 @@ fn enumerate_strand_candidates(
                                 }
                             };
                             suffix_cscore[k] = suffix_cscore[k + 1] + step_score;
+                        }
+
+                        // Evaluate a local GC-matched bin for long segments whose GC deviates
+                        // substantially from the contig average (e.g. horizontally transferred islands).
+                        if n_cod >= 50 {
+                            let seg_gc = slice_gc(&seq[seg_start..coding_end]);
+                            if (seg_gc - bin.gc).abs() > 0.05 {
+                                let alt_bin = model.bin_for_gc(seg_gc);
+                                let alt_stop_bonus = 1.35 * (-code.no_stop_prob(alt_bin.gc).ln());
+                                alt_suffix_cscore.clear();
+                                alt_suffix_cscore.resize(n_cod + 1, 0.0);
+                                for k in (0..n_cod).rev() {
+                                    let p = seg_start + k * 3;
+                                    let step_score = if k + 1 < n_cod {
+                                        match (
+                                            codon_index(seq[p], seq[p + 1], seq[p + 2]),
+                                            codon_index(seq[p + 3], seq[p + 4], seq[p + 5]),
+                                        ) {
+                                            (Some(c1), Some(c2)) => {
+                                                alt_bin.dicodon_score[(c1 << 6) | c2] as f64
+                                                    + alt_stop_bonus
+                                            }
+                                            _ => -1.25,
+                                        }
+                                    } else {
+                                        match codon_index(seq[p], seq[p + 1], seq[p + 2]) {
+                                            Some(c1) => {
+                                                0.5 * (alt_bin.codon_score[c1] as f64) + alt_stop_bonus
+                                            }
+                                            None => -1.25,
+                                        }
+                                    };
+                                    alt_suffix_cscore[k] = alt_suffix_cscore[k + 1] + step_score;
+                                }
+                                // Apply a small mixture prior penalty when switching from the core genome bin.
+                                const ISLAND_SWITCH_PENALTY: f64 = 2.0;
+                                for k in 0..n_cod {
+                                    let alt_s = alt_suffix_cscore[k] - ISLAND_SWITCH_PENALTY;
+                                    if alt_s > suffix_cscore[k] {
+                                        suffix_cscore[k] = alt_s;
+                                    }
+                                }
+                            }
                         }
 
                         stop_cands.clear();

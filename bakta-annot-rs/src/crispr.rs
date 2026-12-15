@@ -408,13 +408,71 @@ fn extend_crispr_seed(
         return None;
     }
 
-    // Verify all copies are within `cfg.max_mismatches` of consensus and spacers are valid & non-identical.
-    let valid_starts: Vec<usize> = starts
+    // Verify core copies are within `cfg.max_mismatches` of consensus and spacers are valid & non-identical.
+    let mut valid_starts: Vec<usize> = starts
         .into_iter()
         .filter(|&st| hamming_bounded(&seq[st..st + r_len], &consensus_enc, cfg.max_mismatches) <= cfg.max_mismatches)
         .collect();
     if valid_starts.len() < cfg.min_repeats {
         return None;
+    }
+
+    // Check one flanking degenerate leader/trailer repeat at the expected array period (matching
+    // MinCED/CRT terminal repeat extension, where the final repeat often accumulates mutations).
+    let core_sp_sum: usize = valid_starts
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0] + r_len))
+        .sum();
+    let avg_sp = core_sp_sum / (valid_starts.len() - 1).max(1);
+    let max_term_mism = r_len / 3; // >= 67% positional identity
+    if avg_sp >= cfg.min_spacer_len && avg_sp <= cfg.max_spacer_len {
+        // Right trailer repeat check
+        let last_st = *valid_starts.last().unwrap();
+        let approx_r = last_st + r_len + avg_sp;
+        let r_lo = (last_st + r_len + cfg.min_spacer_len).max(approx_r.saturating_sub(5));
+        let r_hi = (last_st + r_len + cfg.max_spacer_len)
+            .min(approx_r + 5)
+            .min(n.saturating_sub(r_len));
+        let mut best_r: Option<(usize, usize)> = None;
+        for cand in r_lo..=r_hi {
+            let hd = hamming_bounded(&seq[cand..cand + r_len], &consensus_enc, max_term_mism);
+            if hd <= max_term_mism {
+                let d_err = cand.abs_diff(approx_r);
+                if best_r.map_or(true, |(bp, bhd)| {
+                    hd < bhd || (hd == bhd && d_err < bp.abs_diff(approx_r))
+                }) {
+                    best_r = Some((cand, hd));
+                }
+            }
+        }
+        if let Some((cand, _)) = best_r {
+            valid_starts.push(cand);
+        }
+
+        // Left leader repeat check
+        let first_st = valid_starts[0];
+        if first_st >= r_len + cfg.min_spacer_len {
+            let approx_l = first_st.saturating_sub(r_len + avg_sp);
+            let l_lo = first_st
+                .saturating_sub(r_len + cfg.max_spacer_len)
+                .max(approx_l.saturating_sub(5));
+            let l_hi = (first_st - r_len - cfg.min_spacer_len).min(approx_l + 5);
+            let mut best_l: Option<(usize, usize)> = None;
+            for cand in l_lo..=l_hi {
+                let hd = hamming_bounded(&seq[cand..cand + r_len], &consensus_enc, max_term_mism);
+                if hd <= max_term_mism {
+                    let d_err = cand.abs_diff(approx_l);
+                    if best_l.map_or(true, |(bp, bhd)| {
+                        hd < bhd || (hd == bhd && d_err < bp.abs_diff(approx_l))
+                    }) {
+                        best_l = Some((cand, hd));
+                    }
+                }
+            }
+            if let Some((cand, _)) = best_l {
+                valid_starts.insert(0, cand);
+            }
+        }
     }
 
     let mut spacer_sum = 0usize;

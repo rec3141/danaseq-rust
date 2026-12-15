@@ -218,17 +218,18 @@ impl TrnaScanner {
                     }
 
                     // Anticodon loop `[ac5+5..ac5+12]`: Y32-T33-NNN-R37-Y38.
+                    // Strongly prefer T33, while allowing rare non-canonical A33/C33/G33 variants
+                    // (such as some bacterial Type II tRNA-Ser isoacceptors) when stems are strong.
                     let b32 = seq[ac5 + 5];
                     let b33 = seq[ac5 + 6];
                     let b37 = seq[ac5 + 10];
-                    if b33 != BASE_T && b33 != BASE_C {
-                        continue;
-                    }
                     let mut ac_loop_sc = 0.0;
                     if b33 == BASE_T {
                         ac_loop_sc += 6.5;
-                    } else {
+                    } else if b33 == BASE_C {
                         ac_loop_sc -= 2.0;
+                    } else {
+                        ac_loop_sc -= 4.5;
                     }
                     if b32 == BASE_C || b32 == BASE_T {
                         ac_loop_sc += 3.0;
@@ -353,7 +354,7 @@ impl TrnaScanner {
                 continue;
             }
             let t = i - 4;
-            if t < 270 || t + 20 > slen {
+            if t < 10 || t + 20 > slen {
                 continue;
             }
             // Strong T-arm required for tmRNA TLD.
@@ -372,36 +373,87 @@ impl TrnaScanner {
                 continue;
             }
 
-            let min_a5 = t.saturating_sub(420);
-            let max_a5 = t.saturating_sub(270);
+            let has_cca = t + 23 <= slen
+                && seq[t + 20] == BASE_C
+                && seq[t + 21] == BASE_C
+                && seq[t + 22] == BASE_A;
+
             let mut best: Option<(usize, usize, String, f64)> = None;
 
-            for a5 in min_a5..=max_a5 {
-                // tmRNA 5' starts almost universally with `GGG` (or `GG[GA]`).
-                if !(seq[a5] == BASE_G && seq[a5 + 1] == BASE_G && (seq[a5 + 2] == BASE_G || seq[a5 + 2] == BASE_A)) {
-                    continue;
-                }
-                let (acc_pairs, acc_wc, acc_sc) = score_stem(seq, a5, t + 12, 7);
-                if acc_pairs < 6 || acc_wc < 5 {
-                    continue;
-                }
-                // Check tmRNA invariant G-U wobble at position 3-70 (alaRS recognition!) or strong GC stem.
-                let has_gu3 = seq[a5 + 2] == BASE_G && seq[t + 16] == BASE_T;
-                let has_cca = t + 23 <= slen
-                    && seq[t + 20] == BASE_C
-                    && seq[t + 21] == BASE_C
-                    && seq[t + 22] == BASE_A;
+            // 1. Canonical one-piece tmRNA: 5' acceptor stem `270..420` bp upstream of T-loop.
+            if t >= 270 {
+                let min_a5 = t.saturating_sub(420);
+                let max_a5 = t.saturating_sub(270);
 
-                // Search for internal proteolysis tag ORF `70..190` bp downstream of `a5`,
-                // coding for 8-16 residues ending in `[LAIV]AA*` (classic `ANDENYALAA*`).
-                if let Some((tag_pep, tag_sc)) = find_tmrna_tag_orf(seq, a5 + 65, (a5 + 220).min(t - 40)) {
-                    let total = acc_sc + t_stem_sc + t_loop_sc + tag_sc
-                        + if has_gu3 { 5.0 } else { 0.0 }
-                        + if has_cca { 4.0 } else { 0.0 };
-                    if total >= self.min_tmrna_score {
-                        let end_excl = if has_cca { t + 23 } else { t + 20 };
-                        if best.as_ref().map_or(true, |b| total > b.3) {
-                            best = Some((a5, end_excl, tag_pep, total));
+                for a5 in min_a5..=max_a5 {
+                    // tmRNA 5' starts almost universally with `GGG` (or `GG[GA]`).
+                    if !(seq[a5] == BASE_G
+                        && seq[a5 + 1] == BASE_G
+                        && (seq[a5 + 2] == BASE_G || seq[a5 + 2] == BASE_A))
+                    {
+                        continue;
+                    }
+                    let (acc_pairs, acc_wc, acc_sc) = score_stem(seq, a5, t + 12, 7);
+                    if acc_pairs < 6 || acc_wc < 5 {
+                        continue;
+                    }
+                    // Check tmRNA invariant G-U wobble at position 3-70 (alaRS recognition!) or strong GC stem.
+                    let has_gu3 = seq[a5 + 2] == BASE_G && seq[t + 16] == BASE_T;
+
+                    // Search for internal proteolysis tag ORF `65..220` bp downstream of `a5`,
+                    // coding for 8-18 residues ending in `[LAIVF]AA*` (classic `ANDENYALAA*`).
+                    if let Some((tag_pep, tag_sc)) =
+                        find_tmrna_tag_orf(seq, a5 + 65, (a5 + 220).min(t - 40))
+                    {
+                        let total = acc_sc
+                            + t_stem_sc
+                            + t_loop_sc
+                            + tag_sc
+                            + if has_gu3 { 5.0 } else { 0.0 }
+                            + if has_cca { 4.0 } else { 0.0 };
+                        if total >= self.min_tmrna_score {
+                            let end_excl = if has_cca { t + 23 } else { t + 20 };
+                            if best.as_ref().map_or(true, |b| total > b.3) {
+                                best = Some((a5, end_excl, tag_pep, total));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Permuted (two-piece) tmRNA (e.g. Cyanobacteria / Alphaproteobacteria):
+            // 3' T-arm + acceptor 3' precedes the 5' acceptor stem (`GGG...`) by a short intervening
+            // sequence (`5..60` bp), followed downstream by the internal proteolysis tag ORF.
+            if best.is_none() && t + 210 <= slen {
+                let min_a5 = (t + 22).min(slen);
+                let max_a5 = (t + 80).min(slen.saturating_sub(150));
+                for a5 in min_a5..=max_a5 {
+                    if !(seq[a5] == BASE_G
+                        && seq[a5 + 1] == BASE_G
+                        && (seq[a5 + 2] == BASE_G || seq[a5 + 2] == BASE_A))
+                    {
+                        continue;
+                    }
+                    let (acc_pairs, acc_wc, acc_sc) = score_stem(seq, a5, t + 12, 7);
+                    if acc_pairs < 6 || acc_wc < 5 {
+                        continue;
+                    }
+                    let has_gu3 = seq[a5 + 2] == BASE_G && seq[t + 16] == BASE_T;
+                    let tag_from = a5 + 45;
+                    let tag_to = (a5 + 210).min(slen);
+                    if let Some((tag_pep, tag_sc)) = find_tmrna_tag_orf(seq, tag_from, tag_to) {
+                        let total = acc_sc
+                            + t_stem_sc
+                            + t_loop_sc
+                            + tag_sc
+                            + if has_gu3 { 5.0 } else { 0.0 }
+                            + if has_cca { 4.0 } else { 0.0 };
+                        if total >= self.min_tmrna_score {
+                            let st = t.saturating_sub(15);
+                            let en = (a5 + 190).min(slen);
+                            if best.as_ref().map_or(true, |b| total > b.3) {
+                                best = Some((st, en, tag_pep, total));
+                            }
                         }
                     }
                 }
@@ -529,7 +581,7 @@ fn score_d_arm(seq: &[u8], d_start: usize, d_end: usize) -> f64 {
     let mut best = -10.0f64;
     for stem_len in [4usize, 3] {
         for off5 in 0..=1usize {
-            for off3 in 0..=1usize {
+            for off3 in 0..=4usize {
                 let s5 = d_start + off5;
                 let s3_end = d_end.saturating_sub(off3);
                 if s3_end < s5 + 2 * stem_len + 5 {
@@ -647,8 +699,8 @@ fn find_tmrna_tag_orf(seq: &[u8], from: usize, to: usize) -> Option<(String, f64
             continue;
         }
 
-        // Extend upstream 8..=15 codons looking for the resume codon (GCA/GCU/GCC = Ala, or Gly/Ser).
-        for n_aa in 8..=15usize {
+        // Extend upstream 8..=18 codons looking for the resume codon (GCA/GCU/GCC = Ala, or Gly/Ser).
+        for n_aa in 8..=18usize {
             if stop_pos < n_aa * 3 + from.saturating_sub(15) {
                 break;
             }

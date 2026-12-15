@@ -667,8 +667,21 @@ pub fn parse_ref_header(header: &str, seq_enc: Vec<u8>) -> RefProtein {
         }
     }
 
-    // Strip UniProt metadata tail starting at ` OS=`, ` OX=`, ` GN=`, ` PE=`, ` SV=`, or `[gene=`.
-    for marker in [" OS=", " OX=", " GN=", " PE=", " SV=", " [gene=", " [EC:", " [EC="] {
+    // Strip UniProt and UniRef metadata tails (` OS=`, ` OX=`, ` GN=`, ` PE=`, ` SV=`, ` n=`, ` Tax=`, ` TaxID=`, ` RepID=`, `[gene=`, `[EC:`).
+    for marker in [
+        " OS=",
+        " OX=",
+        " GN=",
+        " PE=",
+        " SV=",
+        " n=",
+        " Tax=",
+        " TaxID=",
+        " RepID=",
+        " [gene=",
+        " [EC:",
+        " [EC=",
+    ] {
         if let Some(pos) = desc.find(marker) {
             desc.truncate(pos);
         }

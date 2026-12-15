@@ -61,7 +61,7 @@ fn test_kofam_ko_list_full_vs_domain_and_star_flag() {
     assert_eq!(ko_map["K00492"].score_type, ScoreType::None);
 
     let raw = parse_tblout(&tbl_path, &ko_map).unwrap();
-    let gated = gate_hits(&raw, &ko_map, 1.0, 0.01, false);
+    let gated = gate_hits(&raw, &ko_map, 1.0, Some(0.01), false);
     assert_eq!(gated.len(), 4);
 
     let by_gene: BTreeMap<&str, &kofam_emapper_rs::kofam::KofamHit> =
@@ -75,7 +75,7 @@ fn test_kofam_ko_list_full_vs_domain_and_star_flag() {
     assert!(!by_gene["geneD"].significant);
 
     // threshold_scale = 0.85 lowers K00001 threshold to 170.0 -> geneB becomes significant!
-    let gated_scaled = gate_hits(&raw, &ko_map, 0.85, 0.01, false);
+    let gated_scaled = gate_hits(&raw, &ko_map, 0.85, Some(0.01), false);
     let b_scaled = gated_scaled.iter().find(|h| h.gene == "geneB").unwrap();
     assert!(b_scaled.significant);
 
@@ -92,7 +92,7 @@ fn test_kofam_ko_list_full_vs_domain_and_star_flag() {
     assert_eq!(stats.significant_hits, 2);
     assert_eq!(stats.annotated_genes, 2);
     let detail_txt = fs::read_to_string(&out_detail).unwrap();
-    assert!(detail_txt.contains("*\tgeneA\tK00001\t200.00\t210.0"));
+    assert!(detail_txt.contains("*\tgeneA\tK00001\t200.00\t210.0\t1e-60\t\"alcohol dehydrogenase [EC:1.1.1.1]\""));
     assert!(detail_txt.contains("\n\tgeneB\tK00001\t200.00\t180.0"));
     assert!(detail_txt.contains("*\tgeneC\tK00005\t300.00\t315.0"));
 
@@ -102,6 +102,7 @@ fn test_kofam_ko_list_full_vs_domain_and_star_flag() {
         tblout: Some(tbl_path),
         output: Some(out_mapper.clone()),
         format: KofamFormat::Mapper,
+        report_unannotated: Some(false),
         ..Default::default()
     };
     execute_kofam(&cfg_m).unwrap();
@@ -119,7 +120,7 @@ fn test_kofam_ko_list_full_vs_domain_and_star_flag() {
     let dom_raw = parse_domtblout(&dom_path, &ko_map).unwrap();
     assert_eq!(dom_raw.len(), 1);
     assert!((dom_raw[0].dom_score - 225.0).abs() < 1e-6);
-    let dom_gated = gate_hits(&dom_raw, &ko_map, 1.0, 0.01, false);
+    let dom_gated = gate_hits(&dom_raw, &ko_map, 1.0, Some(0.01), false);
     assert!(dom_gated[0].significant);
 
     let _ = fs::remove_dir_all(&dir);
@@ -162,7 +163,8 @@ fn test_emapper_21_col_schema_and_orthology_transfer() {
     };
     let stats = execute_emapper(&cfg).unwrap();
     assert_eq!(stats.seed_orthologs_selected, 2);
-    assert_eq!(stats.annotated_with_ko, 2);
+    // ref3 in annot.tsv explicitly has KEGG_ko = `-` and must NOT be overwritten with a guessed KO.
+    assert_eq!(stats.annotated_with_ko, 1);
 
     let txt = fs::read_to_string(&out_path).unwrap();
     let data_lines: Vec<&str> = txt
@@ -184,11 +186,11 @@ fn test_emapper_21_col_schema_and_orthology_transfer() {
     assert_eq!(q1_cols[11], "ko:K03782");
     assert_eq!(q1_cols[20], "peroxidase");
 
-    // q3 had Citrate synthase description -> enriched with ko:K01647 from built-in dictionary.
+    // q3 came from annot.tsv with KEGG_ko = `-`, which is preserved faithfully.
     let q3_cols: Vec<&str> = data_lines[1].split('\t').collect();
     assert_eq!(q3_cols[0], "q3");
-    assert_eq!(q3_cols[11], "ko:K01647");
-    assert_eq!(q3_cols[6], "C");
+    assert_eq!(q3_cols[11], "-");
+    assert_eq!(q3_cols[7], "Citrate synthase");
 
     assert!(fs::read_to_string(&seed_path).unwrap().contains("q1\tref2\t"));
     let _ = fs::remove_dir_all(&dir);
@@ -242,9 +244,9 @@ fn test_emapper_native_spaced_seed_search_and_determinism() {
 }
 
 #[test]
-fn test_kegg_decoder_fractional_completeness_partial_vs_full() {
-    // Nitrogen fixation: K02588+K02586+K02591 (3-subunit complex).
-    let nif = KeggExpr::parse("K02588+K02586+K02591");
+fn test_kegg_decoder_strict_complexes_and_stepwise_completeness() {
+    // Nitrogen fixation: K02588 K02586 K02591 (3 independent steps matching upstream KEGG_decoder.py).
+    let nif = KeggExpr::parse("K02588 K02586 K02591");
     let empty: HashSet<String> = HashSet::new();
     assert!((nif.evaluate(&empty) - 0.0).abs() < 1e-9);
 
@@ -260,21 +262,35 @@ fn test_kegg_decoder_fractional_completeness_partial_vs_full() {
         .collect();
     assert!((nif.evaluate(&full_nif) - 1.0).abs() < 1e-9);
 
-    // Alternative complexes: nitric oxide reduction (K04561+K02305,K15877)
-    let nor = KeggExpr::parse("(K04561+K02305,K15877)");
+    // Obligate complex: nitric oxide reduction K04561+K02305 requires BOTH subunits (strict AND).
+    let nor = KeggExpr::parse("K04561+K02305");
     let half_norbc: HashSet<String> = ["K04561"].into_iter().map(String::from).collect();
-    assert!((nor.evaluate(&half_norbc) - 0.5).abs() < 1e-9);
-    let norz: HashSet<String> = ["K15877"].into_iter().map(String::from).collect();
-    assert!((nor.evaluate(&norz) - 1.0).abs() < 1e-9);
+    assert!((nor.evaluate(&half_norbc) - 0.0).abs() < 1e-9);
+    let full_norbc: HashSet<String> = ["K04561", "K02305"].into_iter().map(String::from).collect();
+    assert!((nor.evaluate(&full_norbc) - 1.0).abs() < 1e-9);
 
-    // Sequential steps with complex: dissimilatory sulfate reduction
-    // K00958 (K00394+K00395) (K11180+K11181) -> 3 steps: sat=1.0, apr=0.5, dsr=1.0 => 2.5/3.0
+    // Sequential steps with obligate complexes: dissimilatory sulfate reduction
+    // K00958 (K00394+K00395) (K11180+K11181) -> 3 steps: sat=1.0, apr=0.0 (incomplete), dsr=1.0 => 2/3
     let dsr = KeggExpr::parse("K00958 (K00394+K00395) (K11180+K11181)");
     let dsr_kos: HashSet<String> = ["K00958", "K00394", "K11180", "K11181"]
         .into_iter()
         .map(String::from)
         .collect();
-    assert!((dsr.evaluate(&dsr_kos) - (2.5 / 3.0)).abs() < 1e-9);
+    assert!((dsr.evaluate(&dsr_kos) - (2.0 / 3.0)).abs() < 1e-9);
+
+    // Upstream KEGG_decoder.tca_cycle() parity on the 8 KOs (4 of 8 steps complete = 0.5000).
+    let tca = DECODER_PATHWAYS.iter().find(|p| p.id == "TCA_cycle").unwrap();
+    let tca_expr = KeggExpr::parse(tca.definition);
+    let tca_8: HashSet<String> = [
+        "K01647", "K01681", "K00031", "K00164", "K01902", "K00239", "K01679", "K00024",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert!(
+        (tca_expr.evaluate(&tca_8) - 0.5).abs() < 1e-9,
+        "TCA_cycle must equal upstream KEGG_decoder.py (0.5)"
+    );
 }
 
 #[test]
@@ -561,6 +577,381 @@ fn test_kofam_native_plan7_real_profile_determinism() {
     let s2 = fs::read_to_string(&out2).unwrap();
     assert_eq!(s1, s2, "threads=1 and threads=2 kofam outputs must be identical");
     assert!(s1.contains("*\tOMGMHN_0000001\tK03782\t"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kofam_evalue_gating_order_unannotated_and_detail_tsv_format() {
+    let dir = tmp_dir("kofam_spec_parity");
+    let ko_list = dir.join("ko_list");
+    fs::write(
+        &ko_list,
+        "knum\tthreshold\tscore_type\tprofile_type\tF-measure\tnseq\tnseq_used\talen\tmlen\teff_nseq\tre/pos\tdefinition\n\
+         K00001\t100.00\tfull\tall\t0.9\t10\t10\t100\t100\t1.0\t0.5\tfirst KO \"quoted\"\n\
+         K00002\t200.00\tfull\tall\t0.9\t10\t10\t100\t100\t1.0\t0.5\tsecond KO\n\
+         K00004\t15.00\tfull\tall\t0.9\t10\t10\t100\t100\t1.0\t0.5\tweak threshold KO\n",
+    )
+    .unwrap();
+    // Query order is intentionally non-lexicographic: g_z, g_unannot, g_a.
+    let faa = dir.join("q.faa");
+    fs::write(
+        &faa,
+        ">g_z\nMKTAYIAKQRQISFVKSHFSRQ\n>g_unannot\nMKLAVIGAGVAGLAAALRLAGH\n>g_a\nMIRMAWHSAGSYRTADGRGGGG\n",
+    )
+    .unwrap();
+    // g_z hits K00001 (score 220, ratio 2.2) and K00002 (score 250, ratio 1.25): raw score order puts K00002 first.
+    // g_a hits K00004 (score 19.0 >= 15.0, E = 2.7e-6): with -E 1e-6 it loses `*` but stays in detail-tsv.
+    let tbl = dir.join("hits.tbl");
+    fs::write(
+        &tbl,
+        "g_z - K00001 - 1e-50 220.0 0.0 1e-49 218.0 0.0 1.0 1 0 0 1 1 1 1 d\n\
+         g_z - K00002 - 1e-60 250.0 0.0 1e-59 248.0 0.0 1.0 1 0 0 1 1 1 1 d\n\
+         g_a - K00004 - 2.7e-6 19.0 0.0 2.7e-6 19.0 0.0 1.0 1 0 0 1 1 1 1 d\n",
+    )
+    .unwrap();
+
+    let out_detail = dir.join("detail.tsv");
+    let cfg_d = KofamConfig {
+        ko_list: ko_list.clone(),
+        tblout: Some(tbl.clone()),
+        faa: Some(faa.clone()),
+        output: Some(out_detail.clone()),
+        format: KofamFormat::DetailTsv,
+        max_evalue: Some(1e-6),
+        ..Default::default()
+    };
+    execute_kofam(&cfg_d).unwrap();
+    let dtxt = fs::read_to_string(&out_detail).unwrap();
+    let drows: Vec<&str> = dtxt.lines().skip(2).collect();
+    assert_eq!(drows.len(), 3, "non-significant row must remain in detail-tsv: {:?}", drows);
+    // Query order: g_z before g_a; within g_z, K00002 (250.0) before K00001 (220.0).
+    assert!(drows[0].starts_with("*\tg_z\tK00002\t200.00\t250.0\t1e-60\t\"second KO\""));
+    assert!(drows[1].starts_with("*\tg_z\tK00001\t100.00\t220.0\t1e-50\t\"first KO \"\"quoted\"\"\""));
+    // g_a has E = 2.7e-6 > 1e-6 -> no `*`, formatted as 2.7e-06.
+    assert!(drows[2].starts_with("\tg_a\tK00004\t15.00\t19.0\t2.7e-06\t\"weak threshold KO\""));
+
+    // Mapper-one-line defaults to reporting unannotated genes in query-FASTA order, and respects -E.
+    let out_m1 = dir.join("m1.tsv");
+    let cfg_m1 = KofamConfig {
+        ko_list,
+        tblout: Some(tbl),
+        faa: Some(faa),
+        output: Some(out_m1.clone()),
+        format: KofamFormat::MapperOneLine,
+        max_evalue: Some(1e-6),
+        ..Default::default()
+    };
+    execute_kofam(&cfg_m1).unwrap();
+    let m1txt = fs::read_to_string(&out_m1).unwrap();
+    assert_eq!(m1txt, "g_z\tK00002\tK00001\ng_unannot\ng_a\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_emapper_builtin_no_false_positive_fabrications() {
+    let dir = tmp_dir("emapper_no_fp");
+    let faa = dir.join("q.faa");
+    fs::write(
+        &faa,
+        ">q1 malate dehydrogenase (oxaloacetate-decarboxylating)\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q2 2,3-bisphosphoglycerate-independent phosphoglycerate mutase\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q3 assimilatory nitrate reductase NasA\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q4 type II NADH dehydrogenase Ndh\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q5 dihydrolipoamide acetyltransferase of PDH complex\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q6 SAT domain-containing protein\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q7 mandelate racemase enolase superfamily\nMKTAYIAKQRQISFVKSHFSRQ\n\
+         >q8 succinate dehydrogenase iron-sulfur subunit SdhB\nMKTAYIAKQRQISFVKSHFSRQ\n",
+    )
+    .unwrap();
+    let out = dir.join("out.annotations");
+    let cfg = EmapperConfig {
+        faa: Some(faa),
+        output: Some(out.clone()),
+        ..Default::default()
+    };
+    let stats = execute_emapper(&cfg).unwrap();
+    assert_eq!(
+        stats.annotated_with_ko, 0,
+        "confusing/non-exact descriptions must not receive fabricated KOs"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kegg_decoder_mapper_one_line_4plus_kos_and_per_mag_eggnog_header() {
+    let dir = tmp_dir("decoder_4kos_permag");
+    let m1l = dir.join("m1l.txt");
+    fs::write(&m1l, "c1_1\tK00370\tK00371\tK00374\tK02567\nc1_2\tK02568\n").unwrap();
+    let bins = dir.join("bins.tsv");
+    fs::write(&bins, "contig_id\tbin_id\nc1\tBIN1\n").unwrap();
+    let out = dir.join("mat.tsv");
+    let cfg = DecoderConfig {
+        kofam: Some(m1l),
+        bins: Some(bins),
+        output: Some(out.clone()),
+        layout: MatrixLayout::PathwayRows,
+        ..Default::default()
+    };
+    let stats = execute_kegg_decoder(&cfg).unwrap();
+    assert_eq!(stats.total_ko_assignments, 5, "all 5 KOs across 4-KO mapper-one-line row must be loaded");
+    let txt = fs::read_to_string(&out).unwrap();
+    let nar = txt.lines().find(|l| l.starts_with("nitrate_reduction_nar\t")).unwrap();
+    assert_eq!(nar, "nitrate_reduction_nar\t1.0000");
+    let nap = txt.lines().find(|l| l.starts_with("nitrate_reduction_nap\t")).unwrap();
+    assert_eq!(nap, "nitrate_reduction_nap\t1.0000");
+
+    // Per-MAG directory with eggNOG `#query...KEGG_ko` header and headerless `g1\tKO` file.
+    let pmd = dir.join("pmd");
+    fs::create_dir_all(&pmd).unwrap();
+    fs::write(
+        pmd.join("MAG_EGG.tsv"),
+        "## emapper-2.1\n#query\tseed\tKEGG_ko\tdesc\ng1\ts1\tko:K00376\tnosZ\n",
+    )
+    .unwrap();
+    fs::write(pmd.join("MAG_HDRLESS.tsv"), "g1\tK00376\n").unwrap();
+    let out_pm = dir.join("pm.tsv");
+    let cfg_pm = DecoderConfig {
+        per_mag_dir: Some(pmd),
+        output: Some(out_pm.clone()),
+        layout: MatrixLayout::PathwayRows,
+        ..Default::default()
+    };
+    let st_pm = execute_kegg_decoder(&cfg_pm).unwrap();
+    assert_eq!(st_pm.n_genomes, 2);
+    let pm_txt = fs::read_to_string(&out_pm).unwrap();
+    let nos = pm_txt.lines().find(|l| l.starts_with("nitrous_oxide_reduction\t")).unwrap();
+    assert_eq!(nos, "nitrous_oxide_reduction\t1.0000\t1.0000");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_protein_db_rejects_duplicate_and_empty_ids() {
+    let dir = tmp_dir("protdb_validation");
+    let dup = dir.join("dup.faa");
+    fs::write(&dup, ">g1\nMKTAY\n>g1\nMKLAV\n").unwrap();
+    assert!(
+        kofam_emapper_rs::fasta::ProteinDb::from_path(&dup).is_err(),
+        "duplicate FASTA IDs must be rejected"
+    );
+
+    let unnamed = dir.join("unnamed.faa");
+    fs::write(&unnamed, ">\nMKTAY\n").unwrap();
+    assert!(
+        kofam_emapper_rs::fasta::ProteinDb::from_path(&unnamed).is_err(),
+        "unnamed FASTA records must be rejected"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_synthetic_hmmer3_profile(name: &str, consensus: &str) -> String {
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    let m = consensus.len();
+    let mut out = String::new();
+    out.push_str("HMMER3/f [3.4 | Aug 2023]\n");
+    out.push_str(&format!("NAME  {name}\n"));
+    out.push_str(&format!("LENG  {m}\n"));
+    out.push_str("ALPH  amino\n");
+    out.push_str("STATS LOCAL MSV      -9.5000  0.71000\n");
+    out.push_str("STATS LOCAL VITERBI  -10.2000  0.71000\n");
+    out.push_str("STATS LOCAL FORWARD  -4.0000  0.71000\n");
+    out.push_str("HMM          A        C        D        E        F        G        H        I        K        L        M        N        P        Q        R        S        T        V        W        Y\n");
+    out.push_str("            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n");
+    out.push_str("  COMPO   2.68618  4.42225  2.77519  2.73123  3.46354  2.40513  3.72494  3.29354  2.67741  2.69355  4.24690  2.90347  2.73739  3.18146  2.89801  2.37887  2.77519  2.98518  4.58477  3.61503\n");
+    out.push_str("          2.68618  4.42225  2.77519  2.73123  3.46354  2.40513  3.72494  3.29354  2.67741  2.69355  4.24690  2.90347  2.73739  3.18146  2.89801  2.37887  2.77519  2.98518  4.58477  3.61503\n");
+    out.push_str("          0.01500  4.60000  5.50000  0.61958  0.77255  0.00000        *\n");
+    for (idx, &ch) in consensus.as_bytes().iter().enumerate() {
+        let k = idx + 1;
+        out.push_str(&format!("{k:>7} "));
+        for &a in AA {
+            // Strong emission on consensus residue (~0.75), uniform ~0.01316 elsewhere.
+            let cost = if a == ch { 0.28768 } else { 4.33060 };
+            out.push_str(&format!(" {cost:7.5}"));
+        }
+        out.push_str(&format!("      {k} {} - - -\n", (ch as char).to_ascii_lowercase()));
+        out.push_str("          2.68618  4.42225  2.77519  2.73123  3.46354  2.40513  3.72494  3.29354  2.67741  2.69355  4.24690  2.90347  2.73739  3.18146  2.89801  2.37887  2.77519  2.98518  4.58477  3.61503\n");
+        if k < m {
+            out.push_str("          0.01500  4.60000  5.50000  0.61958  0.77255  0.48576  0.95510\n");
+        } else {
+            out.push_str("          0.01500  4.60000        *  0.61958  0.77255  0.00000        *\n");
+        }
+    }
+    out.push_str("//\n");
+    out
+}
+
+#[test]
+fn test_plan7_multidomain_and_biased_fusion_null2_scoring() {
+    use kofam_emapper_rs::dp::{evaluate_hit_full, DpWorkspace};
+    use kofam_emapper_rs::fasta::encode_aa;
+    use kofam_emapper_rs::hmm::{parse_hmm_reader, Profile};
+
+    let encode = |s: &str| -> Vec<u8> { s.bytes().map(encode_aa).collect() };
+
+    let cons = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQT";
+    let hmm_txt = write_synthetic_hmmer3_profile("K99901", cons);
+    let models = parse_hmm_reader(hmm_txt.as_bytes()).unwrap();
+    let prof = Profile::from_model(&models[0], 0);
+    let mut ws = DpWorkspace::new(prof.length);
+
+    let single = encode(cons);
+    let biased_tail = "AAAAQSQQ".repeat(30);
+    let fusion_biased = encode(&format!("{cons}{biased_tail}"));
+    let linker = "VNPDFGHTYKLMWQRSACDEIKLNPQSTVWYFGHMRSTVNP";
+    let tandem = encode(&format!("{cons}{linker}{cons}"));
+
+    let ev_s = evaluate_hit_full(&prof, &single, 10, true, None, &mut ws);
+    let ev_b = evaluate_hit_full(&prof, &fusion_biased, 10, true, None, &mut ws);
+    let ev_t = evaluate_hit_full(&prof, &tandem, 10, true, None, &mut ws);
+
+    assert_eq!(ev_s.env, 1);
+    assert_eq!(ev_b.env, 1);
+    assert!(
+        (ev_b.dom_score - ev_s.dom_score).abs() < 6.0,
+        "biased tail must not crush domain score: single={:.1}, fusion_biased={:.1}",
+        ev_s.dom_score,
+        ev_b.dom_score
+    );
+    assert!(
+        (ev_b.seq_score - ev_b.dom_score).abs() < 3.0,
+        "single-domain biased fusion seq_score ({:.1}) and dom_score ({:.1}) must agree closely",
+        ev_b.seq_score,
+        ev_b.dom_score
+    );
+    assert_eq!(ev_t.env, 2, "tandem two-copy protein must resolve 2 envelopes");
+    assert!(
+        (ev_t.dom_score - ev_s.dom_score).abs() < 6.0,
+        "tandem single-domain score ({:.1}) must match isolated domain ({:.1})",
+        ev_t.dom_score,
+        ev_s.dom_score
+    );
+    assert!(
+        ev_t.seq_score > 1.75 * ev_s.dom_score,
+        "tandem full-sequence score ({:.1}) must accumulate both domains (~2x {:.1})",
+        ev_t.seq_score,
+        ev_s.dom_score
+    );
+}
+
+#[test]
+fn test_kofam_external_hmmsearch_dir_hal_and_hmm_parity() {
+    // Run only when both hmmbuild and hmmsearch are available on PATH.
+    let have_tools = Command::new("hmmbuild").arg("-h").output().is_ok()
+        && Command::new("hmmsearch").arg("-h").output().is_ok();
+    if !have_tools {
+        return;
+    }
+
+    let dir = tmp_dir("kofam_ext_parity");
+    let cons_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTKLVNPDYFTEMIGRSWQC";
+    let cons_b = "GVFDEKLMRNPQSTVWYAICFHQKDGLVREPNTYWMACSQFHDKILVNPRSTEGYMWCAQFHNKLVDPRTEYISWMCGQFHKLNDRTEVPACWYMIFG";
+
+    let build_hmm = |name: &str, cons: &str| -> PathBuf {
+        let msa = dir.join(format!("{name}.msa"));
+        let mut s = String::new();
+        let bytes = cons.as_bytes();
+        let aa = b"ACDEFGHIKLMNPQRSTVWY";
+        for i in 0..10usize {
+            let mut row = bytes.to_vec();
+            for j in (i..row.len()).step_by(9) {
+                row[j] = aa[(j * 7 + i * 3) % aa.len()];
+            }
+            s.push_str(&format!(">{name}_{i}\n{}\n", std::str::from_utf8(&row).unwrap()));
+        }
+        fs::write(&msa, s).unwrap();
+        let hmm = dir.join(format!("{name}.hmm"));
+        let st = Command::new("hmmbuild")
+            .args(["--amino", "-n", name])
+            .arg(&hmm)
+            .arg(&msa)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        hmm
+    };
+
+    let hmm_a = build_hmm("K00001", cons_a);
+    let hmm_b = build_hmm("K00002", cons_b);
+    let pdir = dir.join("profiles");
+    fs::create_dir_all(&pdir).unwrap();
+    fs::copy(&hmm_a, pdir.join("K00001.hmm")).unwrap();
+    fs::copy(&hmm_b, pdir.join("K00002.hmm")).unwrap();
+    let hal = pdir.join("prokaryote.hal");
+    fs::write(&hal, "K00001.hmm\nK00002.hmm\n").unwrap();
+
+    let faa = dir.join("query.faa");
+    let biased = "AAAAQSQQ".repeat(25);
+    let linker = "VNPDFGHTYKLMWQRSACDEIKLNPQSTVWYFGHMRST";
+    fs::write(
+        &faa,
+        format!(
+            ">g_single\n{cons_a}\n>g_biased\n{cons_a}{biased}{cons_b}\n>g_tandem\n{cons_a}{linker}{cons_a}\n>g_none\n{}\n",
+            "ACDEFGHIKLMNPQRSTVWY".repeat(6)
+        ),
+    )
+    .unwrap();
+
+    let ko_list = dir.join("ko_list");
+    fs::write(
+        &ko_list,
+        "knum\tthreshold\tscore_type\tprofile_type\tF-measure\tnseq\tnseq_used\talen\tmlen\teff_nseq\tre_pos\tdefinition\n\
+         K00001\t80.00\tdomain\ttrim\t0.9\t10\t10\t100\t100\t2.0\t0.5\talpha enzyme\n\
+         K00002\t80.00\tfull\ttrim\t0.9\t10\t10\t100\t100\t2.0\t0.5\tbeta enzyme\n",
+    )
+    .unwrap();
+
+    // External hmmsearch via directory and .hal must succeed and match identically.
+    let out_dir = dir.join("ext_dir.tsv");
+    let out_hal = dir.join("ext_hal.tsv");
+    let out_native = dir.join("native.tsv");
+    for (prof_arg, out_arg, bin) in [
+        (&pdir, &out_dir, Some(PathBuf::from("hmmsearch"))),
+        (&hal, &out_hal, Some(PathBuf::from("hmmsearch"))),
+        (&hal, &out_native, None),
+    ] {
+        let cfg = KofamConfig {
+            ko_list: ko_list.clone(),
+            faa: Some(faa.clone()),
+            profiles: Some(prof_arg.clone()),
+            hmmscan_bin: bin,
+            output: Some(out_arg.clone()),
+            format: KofamFormat::DetailTsv,
+            max_evalue: Some(1e-6),
+            ..Default::default()
+        };
+        execute_kofam(&cfg).unwrap();
+    }
+
+    let txt_dir = fs::read_to_string(&out_dir).unwrap();
+    let txt_hal = fs::read_to_string(&out_hal).unwrap();
+    let txt_nat = fs::read_to_string(&out_native).unwrap();
+    assert_eq!(txt_dir, txt_hal, "external hmmsearch on dir and .hal must match");
+    assert!(txt_dir.starts_with("#\tgene name\tKO\tthrshld\tscore\tE-value\t\"KO definition\"\n"));
+
+    let parse_sig_scores = |txt: &str| -> BTreeMap<(String, String), f64> {
+        txt.lines()
+            .filter(|l| l.starts_with("*\t"))
+            .map(|l| {
+                let c: Vec<&str> = l.split('\t').collect();
+                ((c[1].to_string(), c[2].to_string()), c[4].parse::<f64>().unwrap())
+            })
+            .collect()
+    };
+    let ext_scores = parse_sig_scores(&txt_hal);
+    let nat_scores = parse_sig_scores(&txt_nat);
+    assert_eq!(ext_scores.len(), 4);
+    assert_eq!(nat_scores.len(), 4);
+    for (key, up_sc) in &ext_scores {
+        let rs_sc = nat_scores.get(key).copied().expect("native hit missing");
+        assert!(
+            (rs_sc - up_sc).abs() <= 6.0,
+            "native vs hmmsearch score drift for {key:?}: native={rs_sc:.1}, hmmsearch={up_sc:.1}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

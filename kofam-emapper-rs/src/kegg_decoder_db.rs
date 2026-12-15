@@ -12,7 +12,8 @@ pub struct DecoderPathway {
     pub name: &'static str,
     pub category: &'static str,
     /// KEGG Boolean definition: spaces = sequential steps, `,` = alternative pathways/isozymes,
-    /// `+` = multi-subunit complex (scored fractionally), `-` = optional subunit, `(...)` = grouping.
+    /// `+` = obligate multi-subunit complex (strict AND, all required subunits must be present),
+    /// `-` = optional subunit, `(...)` = grouping.
     pub definition: &'static str,
 }
 
@@ -43,7 +44,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "glycolysis",
         name: "Glycolysis (EMP)",
         category: "Central Carbon",
-        definition: "(K00844,K12407,K00845,K00886,K25026) (K01810,K06859,K13810,K15916) (K00850,K16370,K21071) (K01623,K01624,K11645) K01803 (K00134,K00150) K00927 (K01834,K15633,K15634,K15635) K01689 (K00873,K12406)",
+        definition: "K01835 K01810 (K00850,K00895) K01623 (K00134,K00150) K00927 (K01834,K15633) K01689 (K00873,K01006)",
     },
     DecoderPathway {
         id: "gluconeogenesis",
@@ -55,7 +56,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "TCA_cycle",
         name: "TCA cycle",
         category: "Central Carbon",
-        definition: "K01647 (K01681,K01682) (K00031,K00030) (K00164+K00658+K00382,K00174+K00175) (K01902+K01903,K01899+K01900,K18118) (K00239+K00240+K00241,K00234+K00235+K00236+K00237) (K01676,K01679,K01677+K01678) (K00024,K00025,K00026,K00116)",
+        definition: "K01647 (K01681,K01682) (K00031,K00030,K17753) (K00174+K00175) (K01899+K01900,K01902+K01903,K18118) (K00244+K00245+K00246+K00247,K00239+K00240+K00241+K00242,K00234+K00235+K00236+K00237) (K01677+K01678+K01679,K01676) (K00116,K00025,K00026,K00024)",
     },
     DecoderPathway {
         id: "pentose_phosphate_oxidative",
@@ -111,7 +112,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "rTCA_cycle",
         name: "Reductive TCA (rTCA)",
         category: "Carbon Fixation",
-        definition: "(K00169+K00170+K00171+K00172,K03737) (K01648,K15230+K15231,K15232+K15233+K15234) (K01902+K01903) (K00174+K00175) (K00244+K00245+K00246,K18556+K18557)",
+        definition: "(K15230+K15231,K15232+K15233+K15234)",
     },
     DecoderPathway {
         id: "wood_ljungdahl",
@@ -187,13 +188,13 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "nitrogen_fixation",
         name: "Nitrogen fixation (nifHDK)",
         category: "Nitrogen",
-        definition: "K02588+K02586+K02591",
+        definition: "K02588 K02586 K02591",
     },
     DecoderPathway {
         id: "ammonia_oxidation_amo",
         name: "Ammonia oxidation (amoABC)",
         category: "Nitrogen",
-        definition: "K10944+K10945+K10946",
+        definition: "K10944 K10945 K10946",
     },
     DecoderPathway {
         id: "hydroxylamine_oxidation",
@@ -209,9 +210,9 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
     },
     DecoderPathway {
         id: "nitrate_reduction_nar",
-        name: "Nitrate reduction (narGHI)",
+        name: "Nitrate reduction (narGH)",
         category: "Nitrogen",
-        definition: "K00370+K00371+K00374",
+        definition: "K00370+K00371",
     },
     DecoderPathway {
         id: "nitrate_reduction_nap",
@@ -235,7 +236,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "nitric_oxide_reduction",
         name: "Nitric oxide reduction (nor)",
         category: "Nitrogen",
-        definition: "(K04561+K02305,K15877)",
+        definition: "K04561+K02305",
     },
     DecoderPathway {
         id: "nitrous_oxide_reduction",
@@ -259,7 +260,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "anammox",
         name: "Anammox (hzs/hdh)",
         category: "Nitrogen",
-        definition: "(K20932+K20933+K20934) K20935",
+        definition: "K20932 K20933 K20934 K20935",
     },
     DecoderPathway {
         id: "urea_degradation",
@@ -285,7 +286,7 @@ pub const DECODER_PATHWAYS: &[DecoderPathway] = &[
         id: "thiosulfate_oxidation_sox",
         name: "Thiosulfate oxidation (SOX)",
         category: "Sulfur",
-        definition: "K17222 K17223 K17224 (K17225,K17226,K17227,K22622)",
+        definition: "K17222 K17223 K17224 K17225 K17226 K17227",
     },
     DecoderPathway {
         id: "sulfide_oxidation_sqr_fcc",
@@ -730,18 +731,21 @@ impl KeggExpr {
                 best
             }
             KeggExpr::Complex(subs) => {
-                let mut sum = 0.0;
-                let mut n = 0usize;
+                // Obligate multi-subunit complex: satisfied (1.0) iff every required subunit is present,
+                // matching upstream KEGG-Decoder strict complex rules.
+                let mut any_req = false;
                 for s in subs {
                     if !matches!(s, KeggExpr::Optional) {
-                        sum += s.evaluate(kos);
-                        n += 1;
+                        any_req = true;
+                        if s.evaluate(kos) < 1.0 - 1e-9 {
+                            return 0.0;
+                        }
                     }
                 }
-                if n == 0 {
-                    0.0
+                if any_req {
+                    1.0
                 } else {
-                    sum / (n as f64)
+                    0.0
                 }
             }
             KeggExpr::Optional => 1.0,
@@ -762,17 +766,7 @@ impl KeggExpr {
                 }
                 (sum, n)
             }
-            KeggExpr::Complex(subs) => {
-                let mut sum = 0.0;
-                let mut n = 0usize;
-                for s in subs {
-                    if !matches!(s, KeggExpr::Optional) {
-                        sum += s.evaluate(kos);
-                        n += 1;
-                    }
-                }
-                (sum, n)
-            }
+            KeggExpr::Complex(_) => (self.evaluate(kos), 1),
             other => (other.evaluate(kos), 1),
         }
     }

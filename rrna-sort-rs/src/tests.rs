@@ -13,11 +13,11 @@ use crate::kmer::{
     unpack_2bit_slice, BASE_TO_2BIT, SpacedShape,
 };
 use crate::motifs::{
-    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, RF00001_5S_LEN,
-    RF00001_5S_PWM,
+    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, EUK_18S_BLOCKS,
+    EUK_18S_BLOCKS_LEN, EUK_28S_BLOCKS, EUK_28S_BLOCKS_LEN, RF00001_5S_LEN, RF00001_5S_PWM,
 };
 use crate::scan::{run_scan, ScanConfig, ScanKingdom};
-use crate::taxonomy::{RrnaType, TaxonomyTree};
+use crate::taxonomy::{Kingdom, RrnaType, TaxonomyTree};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -637,4 +637,169 @@ fn test_low_complexity_kmer_filter() {
     assert!(is_low_complexity_kmer(encode(b"TACTACTACTACTACTAC"), 18));
     assert!(!is_low_complexity_kmer(encode(b"GTGCCAGCAGCCGCGGTA"), 18));
     assert!(!is_low_complexity_kmer(encode(b"AACGGGATTAGATACCCG"), 18));
+}
+
+#[test]
+fn test_scan_partial_fragments_no_flank_overprojection_and_not_mimag_complete() {
+    let dir = temp_dir("partial_frag");
+    let mag_fa = dir.join("frag.fa");
+    let mut rng = Rng::new(12345);
+
+    let full_23s = synthesize_from_blocks(&mut rng, BAC_23S_BLOCKS_LEN, BAC_23S_BLOCKS);
+    let full_16s = synthesize_from_blocks(&mut rng, BAC_16S_BLOCKS_LEN, BAC_16S_BLOCKS);
+    let frag_23s = &full_23s[full_23s.len() - 700..];
+    let frag_16s = &full_16s[..500];
+
+    let mut contig = rng.rand_seq(5000);
+    let f23_start = contig.len() + 1; // 5001
+    contig.extend_from_slice(frag_23s);
+    let f23_end = contig.len(); // 5700
+    contig.extend_from_slice(&rng.rand_seq(5000));
+    let f16_start = contig.len() + 1; // 10701
+    contig.extend_from_slice(frag_16s);
+    let f16_end = contig.len(); // 11200
+    contig.extend_from_slice(&rng.rand_seq(5000));
+
+    fs::write(&mag_fa, format!(">FRAG\n{}\n", String::from_utf8_lossy(&contig))).unwrap();
+
+    let cfg = ScanConfig {
+        inputs: vec![mag_fa.to_string_lossy().into_owned()],
+        kingdom: ScanKingdom::All,
+        builtin_5s: true,
+        min_completeness: 0.15,
+        threads: 2,
+        ..Default::default()
+    };
+    let rep = run_scan(&cfg).unwrap();
+    let s = &rep.summaries[0];
+    assert!(!s.has_16s, "partial 16S fragment must not set has_16s");
+    assert!(!s.has_23s, "partial 23S fragment must not set has_23s");
+    assert!(!s.mimag_rrna_complete, "partial fragments must not pass MIMAG");
+
+    for c in &rep.calls {
+        assert!(c.partial, "fragment call {:?} must be marked partial", c);
+        assert!(c.completeness < 0.45, "fragment completeness too high: {}", c.completeness);
+        match c.rrna_type {
+            RrnaType::R23S => {
+                assert!(c.start >= f23_start, "23S projected into upstream flank: {} < {}", c.start, f23_start);
+                assert!(c.end <= f23_end + 30, "23S projected into downstream flank: {} > {}", c.end, f23_end);
+            }
+            RrnaType::R16S => {
+                assert!(c.start + 30 >= f16_start, "16S projected into upstream flank: {} < {}", c.start, f16_start);
+                assert!(c.end <= f16_end, "16S projected into downstream flank: {} > {}", c.end, f16_end);
+            }
+            _ => {}
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_scan_eukaryotic_18s_28s_not_mimag_prokaryotic() {
+    let dir = temp_dir("scan_euk");
+    let euk_fa = dir.join("yeast_syn.fa");
+    let mut rng = Rng::new(7777);
+
+    let s18 = synthesize_from_blocks(&mut rng, EUK_18S_BLOCKS_LEN, EUK_18S_BLOCKS);
+    let s28 = synthesize_from_blocks(&mut rng, EUK_28S_BLOCKS_LEN, EUK_28S_BLOCKS);
+
+    let mut contig = rng.rand_seq(2000);
+    contig.extend_from_slice(&s18);
+    contig.extend_from_slice(&rng.rand_seq(500));
+    contig.extend_from_slice(&s28);
+    contig.extend_from_slice(&rng.rand_seq(2000));
+
+    fs::write(&euk_fa, format!(">CHR1\n{}\n", String::from_utf8_lossy(&contig))).unwrap();
+
+    let cfg = ScanConfig {
+        inputs: vec![euk_fa.to_string_lossy().into_owned()],
+        kingdom: ScanKingdom::All,
+        builtin_5s: true,
+        min_completeness: 0.15,
+        threads: 2,
+        ..Default::default()
+    };
+    let rep = run_scan(&cfg).unwrap();
+    let s = &rep.summaries[0];
+    assert_eq!(s.n_18s, 1, "expected 1 eukaryotic 18S call");
+    assert_eq!(s.n_28s, 1, "expected 1 eukaryotic 28S call");
+    assert_eq!(s.n_16s, 0, "eukaryotic 18S must not be called as 16S");
+    assert_eq!(s.n_23s, 0, "eukaryotic 28S must not be called as 23S");
+    assert!(!s.has_16s && !s.has_23s && !s.mimag_rrna_complete);
+    for c in &rep.calls {
+        assert_eq!(c.kingdom, Kingdom::Eukaryota);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_filter_taxonomy_deterministic_with_tied_genera() {
+    let dir = temp_dir("filter_det");
+    let ref_fa = dir.join("refs.fa");
+    let idx_path = dir.join("refs.rrnaidx");
+    let reads_fq = dir.join("reads.fq");
+
+    let mut rng = Rng::new(424242);
+    let base_16s = rng.rand_seq(1540);
+    let genera = [
+        "Escherichia",
+        "Salmonella",
+        "Klebsiella",
+        "Cronobacter",
+        "Enterobacter",
+        "Citrobacter",
+        "Serratia",
+        "Pantoea",
+    ];
+    let mut ref_buf = String::new();
+    for (gi, g) in genera.iter().enumerate() {
+        let variant = rng.mutate(&base_16s, 0.01);
+        ref_buf.push_str(&format!(
+            ">REF_{gi} Bacteria;Pseudomonadota;Gammaproteobacteria;Enterobacterales;Enterobacteriaceae;{g};{g} sp.\n{}\n",
+            String::from_utf8_lossy(&variant)
+        ));
+    }
+    fs::write(&ref_fa, ref_buf).unwrap();
+
+    let idx = RrnaIndex::build(&[ref_fa], &IndexBuildConfig::default()).unwrap();
+    idx.save(&idx_path).unwrap();
+    let loaded = RrnaIndex::load(&idx_path).unwrap();
+
+    // Generate 200 reads drawn from base_16s (close to all 8 genera)
+    let qual = "I".repeat(150);
+    let mut fq_buf = String::new();
+    for i in 0..200usize {
+        let start = (i * 7) % (base_16s.len() - 150);
+        let rseq = &base_16s[start..start + 150];
+        fq_buf.push_str(&format!("@r{i}\n{}\n+\n{qual}\n", String::from_utf8_lossy(rseq)));
+    }
+    fs::write(&reads_fq, fq_buf).unwrap();
+
+    let mut first_hits: Option<String> = None;
+    let mut first_tax: Option<String> = None;
+    for run in 0..5usize {
+        let hits_p = dir.join(format!("hits_{run}.tsv"));
+        let tax_p = dir.join(format!("tax_{run}.tsv"));
+        let fcfg = FilterConfig {
+            single: Some(reads_fq.clone()),
+            hits_out: Some(hits_p.clone()),
+            tax_out: Some(tax_p.clone()),
+            threads: if run % 2 == 0 { 1 } else { 2 },
+            ..Default::default()
+        };
+        run_filter(&loaded, &fcfg).unwrap();
+        let h = fs::read_to_string(&hits_p).unwrap();
+        let t = fs::read_to_string(&tax_p).unwrap();
+        if let Some(ref prev_h) = first_hits {
+            assert_eq!(&h, prev_h, "hits_out differed on run {run}");
+            assert_eq!(&t, first_tax.as_ref().unwrap(), "tax_out differed on run {run}");
+        } else {
+            first_hits = Some(h);
+            first_tax = Some(t);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

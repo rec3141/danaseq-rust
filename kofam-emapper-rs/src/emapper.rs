@@ -243,19 +243,72 @@ const BUILTIN_CORE: &[CoreEntry] = &[
     CoreEntry { gene: "fdhA", keywords: &["formate dehydrogenase"], og: "COG0243@1|root,COG0243@2|Bacteria", cog: "C", desc: "Formate dehydrogenase", gos: "GO:0008863,GO:0015942", ec: "1.17.1.9", ko: "ko:K00123", pathway: "ko00630,ko00680", module: "-", pfams: "Molybdopterin" },
 ];
 
+/// Strips UniProt/UniRef metadata tails (` OS=`, ` OX=`, ` GN=`, ` n=`, ` Tax=`, `[...`)
+/// from a header description for exact product-name matching.
+fn clean_product_description(hint: &str) -> String {
+    let mut s = hint.trim().to_string();
+    for marker in [
+        " OS=",
+        " OX=",
+        " GN=",
+        " PE=",
+        " SV=",
+        " n=",
+        " Tax=",
+        " TaxID=",
+        " RepID=",
+        " [",
+    ] {
+        if let Some(pos) = s.find(marker) {
+            s.truncate(pos);
+        }
+    }
+    s.trim().to_ascii_lowercase()
+}
+
+/// Extracts an explicit gene symbol only from structured metadata (`GN=<sym>` or `[gene=<sym>]`).
+fn extract_explicit_gene(hint: &str) -> Option<String> {
+    for tok in hint.split_whitespace() {
+        if let Some(g) = tok.strip_prefix("GN=") {
+            let g = g.trim_end_matches(';');
+            if !g.is_empty() {
+                return Some(g.to_ascii_lowercase());
+            }
+        }
+        if let Some(g) = tok.strip_prefix("[gene=").and_then(|s| s.strip_suffix(']')) {
+            if !g.is_empty() {
+                return Some(g.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `hint` contains the exact KO accession token (e.g. `K00024` or `ko:K00024`)
+/// on word boundaries.
+fn contains_exact_ko(hint: &str, ko_bare: &str) -> bool {
+    if ko_bare.len() != 6 || !ko_bare.starts_with('K') {
+        return false;
+    }
+    hint.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == ko_bare)
+}
+
 fn lookup_builtin(hint_text: &str) -> Option<EggnogAnnot> {
-    let lower = hint_text.to_ascii_lowercase();
-    if lower.is_empty() || lower == "hypothetical protein" {
-        return None;
+    let norm_desc = clean_product_description(hint_text);
+    let explicit_gene = extract_explicit_gene(hint_text);
+    if norm_desc.is_empty() || norm_desc == "hypothetical protein" {
+        if explicit_gene.is_none() {
+            return None;
+        }
     }
     for entry in BUILTIN_CORE {
         let gene_l = entry.gene.to_ascii_lowercase();
-        let gene_match = lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == gene_l);
-        let kw_match = entry.keywords.iter().any(|kw| lower.contains(kw));
+        let gene_match = explicit_gene.as_deref() == Some(gene_l.as_str());
+        let kw_match = !norm_desc.is_empty()
+            && entry.keywords.iter().any(|&kw| norm_desc == kw);
         let ko_bare = entry.ko.strip_prefix("ko:").unwrap_or(entry.ko);
-        let ko_match = !ko_bare.is_empty() && ko_bare != "-" && hint_text.contains(ko_bare);
+        let ko_match = contains_exact_ko(hint_text, ko_bare);
         if gene_match || kw_match || ko_match {
             return Some(EggnogAnnot {
                 eggnog_ogs: entry.og.to_string(),
@@ -880,7 +933,9 @@ pub fn execute_emapper(cfg: &EmapperConfig) -> Result<EmapperStats, String> {
     let mut by_query_dedup: BTreeMap<String, (SeedHit, EggnogAnnot)> = BTreeMap::new();
 
     for hit in seed_hits {
-        let mut ann = if let Some(found) = annot_map.get(&hit.seed_ortholog) {
+        let ann = if let Some(found) = annot_map.get(&hit.seed_ortholog) {
+            // Transfer strictly what the eggNOG/reference annotation table holds without
+            // fabricating missing KOs from heuristics.
             stats.annotated_from_tsv += 1;
             found.clone()
         } else if let Some(found) = annot_map.get(&hit.query) {
@@ -906,40 +961,6 @@ pub fn execute_emapper(cfg: &EmapperConfig) -> Result<EmapperStats, String> {
                 bare
             }
         };
-
-        // Enrich description-only records with curated core metadata when possible.
-        if ann.kegg_ko.is_empty() && !ann.description.is_empty() {
-            if let Some(core) = lookup_builtin(&ann.description) {
-                if ann.eggnog_ogs.is_empty() {
-                    ann.eggnog_ogs = core.eggnog_ogs;
-                    ann.max_annot_lvl = core.max_annot_lvl;
-                }
-                if ann.cog_category.is_empty() {
-                    ann.cog_category = core.cog_category;
-                }
-                if ann.preferred_name.is_empty() {
-                    ann.preferred_name = core.preferred_name;
-                }
-                if ann.gos.is_empty() {
-                    ann.gos = core.gos;
-                }
-                if ann.ec.is_empty() {
-                    ann.ec = core.ec;
-                }
-                if ann.kegg_ko.is_empty() {
-                    ann.kegg_ko = core.kegg_ko;
-                }
-                if ann.kegg_pathway.is_empty() {
-                    ann.kegg_pathway = core.kegg_pathway;
-                }
-                if ann.kegg_module.is_empty() {
-                    ann.kegg_module = core.kegg_module;
-                }
-                if ann.pfams.is_empty() {
-                    ann.pfams = core.pfams;
-                }
-            }
-        }
 
         if !ann.is_empty() || cfg.hits.is_some() || cfg.db.is_some() {
             if !ann.kegg_ko.is_empty() && ann.kegg_ko != "-" {

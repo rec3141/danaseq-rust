@@ -310,10 +310,10 @@ pub fn normalize_ko(raw: &str) -> Option<&str> {
     }
 }
 
-/// Invokes `f` for each valid 6-char KO ID in a comma/semicolon/space-separated field.
+/// Invokes `f` for each valid 6-char KO ID in a comma/semicolon/whitespace-separated field.
 #[inline]
 pub fn for_each_ko<'a, F: FnMut(&'a str)>(field: &'a str, mut f: F) {
-    for part in field.split(|c| c == ',' || c == ';' || c == ' ') {
+    for part in field.split(|c| c == ',' || c == ';' || c == ' ' || c == '\t') {
         if let Some(ko) = normalize_ko(part) {
             f(ko);
         }

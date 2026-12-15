@@ -582,4 +582,137 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_decoder_tca_matches_upstream_and_headerless_mag_protein_input() {
+        let dir = temp_dir("decoder_tca_mag_prot");
+        let dec_in = dir.join("dec_in.tsv");
+        let mods_tsv = dir.join("mods.tsv");
+        let mod_out = dir.join("mods_out.tsv");
+        let dec_out = dir.join("dec_out.tsv");
+
+        // Headerless KEGG-Decoder `<mag>_<protein>\tKO` with the 8 KOs where upstream
+        // KEGG_decoder.tca_cycle() scores exactly 0.5 (4 of 8 steps strictly satisfied).
+        fs::write(
+            &dec_in,
+            "binA_g1\tK01647\n\
+             binA_g2\tK01681\n\
+             binA_g3\tK00031\n\
+             binA_g4\tK00164\n\
+             binA_g5\tK01902\n\
+             binA_g6\tK00239\n\
+             binA_g7\tK01679\n\
+             binA_g8\tK00024\n",
+        )
+        .unwrap();
+        fs::write(&mods_tsv, "M00001\tTest\tCat\tK01647\n").unwrap();
+
+        let cfg = modules::ModulesArgs {
+            input: dec_in.to_string_lossy().into_owned(),
+            output: mod_out.to_string_lossy().into_owned(),
+            long_out: None,
+            decoder_out: Some(dec_out.to_string_lossy().into_owned()),
+            definitions: Some(mods_tsv.to_string_lossy().into_owned()),
+            complex_mode: ComplexMode::Strict,
+            compat_danaseq: false,
+            threads: 1,
+        };
+        let (n_mags, _) = modules::run_modules(&cfg).unwrap();
+        assert_eq!(n_mags, 1, "binA_g1..binA_g8 must collapse into 1 MAG 'binA'");
+
+        let dec_txt = fs::read_to_string(&dec_out).unwrap();
+        let mut lines = dec_txt.lines();
+        let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        let row: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        assert_eq!(row[0], "binA");
+        let tca_idx = header.iter().position(|&h| h == "TCA_cycle").unwrap();
+        assert_eq!(row[tca_idx], "0.500", "TCA_cycle must match upstream KEGG_decoder.py (0.500)");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_per_mag_dir_headerless_tsv_and_eggnog_hash_header() {
+        let dir = temp_dir("per_mag_dir_formats");
+        let pmd = dir.join("pmd");
+        fs::create_dir_all(&pmd).unwrap();
+        // Headerless 2-column TSV (gene\tKO)
+        fs::write(pmd.join("binA.tsv"), "g1\tK01647\ng2\tK01681\n").unwrap();
+        // Plain 1-column KO list
+        fs::write(pmd.join("binB.tsv"), "K01647\nK01681\n").unwrap();
+        // eggNOG-mapper style with `##` comments and `#query\t...\tKEGG_ko` header
+        fs::write(
+            pmd.join("binC.tsv"),
+            "## emapper-2.1.12\n\
+             #query\tseed_ortholog\tKEGG_ko\tdescription\n\
+             g1\ts1\tko:K01647\tcitrate synthase\n\
+             g2\ts2\tko:K01681\taconitate hydratase\n",
+        )
+        .unwrap();
+
+        let loaded = modules::load_mag_ko_sets(&pmd.to_string_lossy()).unwrap();
+        for mag in ["binA", "binB", "binC"] {
+            let kos = loaded.get(mag).expect("missing MAG");
+            assert!(kos.contains("K01647"), "{mag} missing K01647");
+            assert!(kos.contains("K01681"), "{mag} missing K01681");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_composite_modules_defined_by_other_modules() {
+        let m1 = modules::CompiledModule {
+            id: "M00161".to_string(),
+            name: "PSII".to_string(),
+            category: "Photo".to_string(),
+            expr: KeggExpr::parse("K02703 K02704").unwrap(),
+        };
+        let m2 = modules::CompiledModule {
+            id: "M00163".to_string(),
+            name: "PSI".to_string(),
+            category: "Photo".to_string(),
+            expr: KeggExpr::parse("K02689 K02690").unwrap(),
+        };
+        // Put composite module FIRST to verify fixed-point resolution does not depend on order.
+        let m_comp = modules::CompiledModule {
+            id: "M00611".to_string(),
+            name: "Photosynthesis composite".to_string(),
+            category: "Photo".to_string(),
+            expr: KeggExpr::parse("M00161 M00163").unwrap(),
+        };
+        let mods = vec![m_comp, m1, m2];
+
+        let kos_full = ko_set(&["K02703", "K02704", "K02689", "K02690"]);
+        let evals_full = modules::evaluate_modules_with_composites(&mods, &kos_full, ComplexMode::Strict);
+        assert!((evals_full[0].completeness - 1.0).abs() < 1e-9, "composite module M00611 must be 1.0");
+
+        let kos_half = ko_set(&["K02703", "K02704", "K02689"]);
+        let evals_half = modules::evaluate_modules_with_composites(&mods, &kos_half, ComplexMode::Strict);
+        assert!((evals_half[0].completeness - 0.5).abs() < 1e-9, "half-complete composite module M00611 must be 0.5");
+    }
+
+    #[test]
+    fn test_minpath_reports_unproven_optimality_when_max_nodes_exhausted() {
+        // Irreducible cyclic 6-element / 6-pathway 3-regular cover (cannot be reduced by
+        // forced/dominance rules): max_nodes=0 exhausts budget immediately, while sufficient
+        // budget proves exact optimality (cardinality 2).
+        let pws: Vec<minpath::PathwayDef> = (0..6usize)
+            .map(|i| minpath::PathwayDef {
+                id: format!("map0000{i}"),
+                name: format!("pw_{i}"),
+                families: vec![
+                    format!("K9000{}", i),
+                    format!("K9000{}", (i + 1) % 6),
+                    format!("K9000{}", (i + 2) % 6),
+                ],
+            })
+            .collect();
+        let kos = ko_set(&["K90000", "K90001", "K90002", "K90003", "K90004", "K90005"]);
+        let (_rows_lim, opt_lim) = minpath::solve_minpath_for_kos_checked(&kos, &pws, 0);
+        assert!(!opt_lim, "exhausted max_nodes budget must flag optimality as unproven");
+        let (rows_full, opt_full) = minpath::solve_minpath_for_kos_checked(&kos, &pws, 10_000);
+        assert!(opt_full, "sufficient node budget must prove optimality");
+        assert_eq!(rows_full.iter().filter(|r| r.minpath).count(), 2);
+    }
 }

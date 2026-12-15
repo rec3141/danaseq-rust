@@ -353,14 +353,20 @@ pub fn classify_read(seq: &[u8], index: &RrnaIndex, min_hits: usize, min_id: f64
         let mean_diag = sum_diag / (n.max(1) as i64);
         seq_cands.push((seq_id, rel_strand, mean_diag, cnt));
     }
-    seq_cands.sort_by(|a, b| b.3.cmp(&a.3));
+    // Sort candidate chains deterministically by hit count desc, then (seq_id, rel_strand, mean_diag) asc.
+    seq_cands.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     if let Some(&(best_seq_id, best_strand, best_diag, best_cnt)) = seq_cands.first() {
         // Exact banded alignment verification when 2-bit sequences are stored in the index.
         if index.has_seqs() {
             let qlen = seq.len();
             let flank = 20usize;
-            let mut checked_seqs: Vec<u32> = Vec::with_capacity(4);
+            let mut checked_seqs: Vec<u32> = Vec::with_capacity(16);
             let mut best_verified: Option<(u32, u8, u32, f64)> = None;
             let mut tied_tax_seqs: Vec<(u32, f64)> = Vec::new();
             let mut q_rc_cache: Option<Vec<u8>> = None;
@@ -368,6 +374,11 @@ pub fn classify_read(seq: &[u8], index: &RrnaIndex, min_hits: usize, min_id: f64
             for &(cand_sid, cand_strand, cand_diag, cand_cnt) in &seq_cands {
                 if checked_seqs.contains(&cand_sid) {
                     continue;
+                }
+                // Check all candidates near the top seed hit count, plus up to 16 distinct candidates
+                // so LCA spans every equally good reference deterministically.
+                if checked_seqs.len() >= 16 && cand_cnt + 2 < best_cnt {
+                    break;
                 }
                 checked_seqs.push(cand_sid);
                 let meta = &index.seqs[cand_sid as usize];
@@ -391,18 +402,14 @@ pub fn classify_read(seq: &[u8], index: &RrnaIndex, min_hits: usize, min_id: f64
                         tied_tax_seqs.push((cand_sid, ident));
                         let replace = match best_verified {
                             None => true,
-                            Some((_, _, _, prev_id)) => ident > prev_id,
+                            Some((prev_sid, _, _, prev_id)) => {
+                                ident > prev_id || (ident == prev_id && cand_sid < prev_sid)
+                            }
                         };
                         if replace {
                             best_verified = Some((cand_sid, cand_strand, cand_cnt, ident));
                         }
-                        if ident >= 0.96 && checked_seqs.len() >= 2 {
-                            break;
-                        }
                     }
-                }
-                if checked_seqs.len() >= 6 {
-                    break;
                 }
             }
 
@@ -471,21 +478,24 @@ pub fn classify_read(seq: &[u8], index: &RrnaIndex, min_hits: usize, min_id: f64
 
     // 2. Fallback to aggregate saturated-motif chains (handles conserved universal rRNA blocks
     //    in very large databases where individual seq postings are capped at max_occ).
-    let mut best_type_chain: Option<(u8, u8, Vec<usize>)> = None;
-    for ((t, strand, _bin), idxs) in type_chains {
+    let mut best_type_chain: Option<(u8, u8, i32, Vec<usize>)> = None;
+    for ((t, strand, bin), idxs) in type_chains {
         if idxs.len() < min_hits {
             continue;
         }
         let replace = match &best_type_chain {
             None => true,
-            Some((_, _, prev)) => idxs.len() > prev.len(),
+            Some((pt, pstrand, pbin, prev)) => {
+                idxs.len() > prev.len()
+                    || (idxs.len() == prev.len() && (t, strand, bin) < (*pt, *pstrand, *pbin))
+            }
         };
         if replace {
-            best_type_chain = Some((t, strand, idxs));
+            best_type_chain = Some((t, strand, bin, idxs));
         }
     }
 
-    if let Some((t, strand, idxs)) = best_type_chain {
+    if let Some((t, strand, _bin, idxs)) = best_type_chain {
         let mut covered = vec![false; seq.len()];
         let mut distinct_pos: Vec<usize> = Vec::with_capacity(idxs.len());
         let mut exact_cnt = 0usize;

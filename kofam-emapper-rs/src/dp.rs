@@ -1395,8 +1395,10 @@ pub fn forward_score_scalar(prof: &Profile, seq: &[u8], ws: &mut DpWorkspace) ->
     (tot_nats - null1_nats(l)) * INV_LN2
 }
 
-/// Unihit (`nj = 0`, single-domain) Forward score in bits on a subsequence `subseq`.
-fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f64 {
+/// Unihit (`nj = 0`, single-domain) Forward score in bits on an isolated domain envelope
+/// `subseq` within a full sequence of length `full_len`, using HMMER3's unihit
+/// length parameterization (`t_loop = ln(L/(L+2))`, `t_move = ln(2/(L+2))`, `E->C = 1.0`).
+fn forward_unihit_bits(prof: &Profile, subseq: &[u8], full_len: usize, ws: &mut DpWorkspace) -> f64 {
     let m = prof.length;
     let l = subseq.len();
     if l == 0 || m == 0 {
@@ -1405,7 +1407,7 @@ fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f
     let stride = m + 1;
     let lut = logsum_lut();
 
-    let lf = l as f64;
+    let lf = full_len.max(l) as f64;
     let t_loop = (lf / (lf + 2.0)).ln() as f32;
     let t_move = (2.0 / (lf + 2.0)).ln() as f32;
 
@@ -1468,8 +1470,9 @@ fn forward_unihit_bits(prof: &Profile, subseq: &[u8], ws: &mut DpWorkspace) -> f
         std::mem::swap(&mut ws.fwd_d_prev, &mut ws.fwd_d_cur);
     }
 
-    let tot_nats = (x_c + t_move) as f64;
-    (tot_nats - null1_nats(l)) * INV_LN2
+    let flank_loops = (full_len.saturating_sub(l) as f64) * (t_loop as f64);
+    let tot_nats = (x_c + t_move) as f64 + flank_loops;
+    (tot_nats - null1_nats(full_len.max(l))) * INV_LN2
 }
 
 /// Stage 3b: Full Forward + Backward + Null2 composition bias + domain envelope post-processing.
@@ -1640,11 +1643,9 @@ pub fn evaluate_hit_full(
         b_c = b_c_cur;
     }
 
-    // Posterior aligned probabilities, expected domain count, and per-residue Null2 contributions.
+    // Posterior aligned probabilities and expected domain count.
     // Guarding `diff > -27.6` avoids calling `exp()` on negligible/subnormal cells (>99% of matrix).
     let mut exp_dom = 0.0_f64;
-    let mut null2_full = [0.0_f64; ALPH_SIZE + 1];
-    let mut z_emit_full = 0.0_f64;
 
     for i in 1..=l {
         let diff_e = (ws.fb_fe[i] as f64) + (ws.fb_be[i] as f64) - tot;
@@ -1656,29 +1657,20 @@ pub fn evaluate_hit_full(
         for k in 1..=m {
             let diff_m = (ws.fb_fm[row + k] as f64) + (ws.fb_bm[row + k] as f64) - tot;
             if diff_m > -27.6 {
-                let pm = diff_m.exp();
-                pa += pm;
-                for a in 0..ALPH_SIZE {
-                    null2_full[a] += pm * (prof.em_ratio[a * stride + k] as f64);
-                }
+                pa += diff_m.exp();
             }
             if k < m {
                 let diff_i = (ws.fb_fi[row + k] as f64) + (ws.fb_bi[row + k] as f64) - tot;
                 if diff_i > -27.6 {
-                    let pi = diff_i.exp();
-                    pa += pi;
-                    for a in 0..ALPH_SIZE {
-                        null2_full[a] += pi * (prof.ei_ratio[a * stride + k] as f64);
-                    }
+                    pa += diff_i.exp();
                 }
             }
         }
         ws.p_align[i] = pa.clamp(0.0, 1.0) as f32;
-        z_emit_full += pa;
     }
 
-    // Compute Null2 composition bias over the full alignment.
-    let compute_null2_bias = |start: usize, end: usize, null2_vec: &[f64; ALPH_SIZE + 1], z: f64, p_aln: &[f32]| -> f64 {
+    // Compute raw Null2 log-likelihood ratio (nats) over an envelope `[start..=end]`.
+    let compute_null2_ll = |start: usize, end: usize, null2_vec: &[f64; ALPH_SIZE + 1], z: f64, p_aln: &[f32]| -> f64 {
         if !use_bias || z <= 1e-6 {
             return 0.0;
         }
@@ -1691,64 +1683,92 @@ pub fn evaluate_hit_full(
             let r = ((1.0 - pa) + pa * ratio).max(1e-30);
             ll += r.ln();
         }
+        ll
+    };
+    let ll_to_bias_bits = |ll: f64| -> f64 {
+        if !use_bias || ll <= 0.0 {
+            return 0.0;
+        }
         let bias_nats = logsumexp_exact(0.0, NULL2_OMEGA.ln() + ll);
         (bias_nats * INV_LN2).max(0.0)
     };
 
-    let seq_bias = compute_null2_bias(1, l, &null2_full, z_emit_full, &ws.p_align);
-    let seq_score = raw_fwd_bits - seq_bias;
-    let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
-
-    // Segment contiguous domain envelopes from posterior aligned probabilities `p_align[1..=l]`.
-    let mut envelopes: Vec<(usize, usize)> = Vec::new();
+    // Segment domain envelopes from posterior aligned probabilities `p_align[1..=l]` and
+    // inter-domain J-state posterior `p_j[1..=l]`. Bridging low-posterior interior loops when
+    // `p_j` stays low prevents splitting weak homologs into partial fragments.
+    let mut raw_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
     let mut i = 1usize;
     while i <= l {
-        if ws.p_align[i] >= 0.10 {
+        if ws.p_align[i] >= 0.02 && ws.p_j[i] < 0.50 {
             let start = i;
             let mut peak = ws.p_align[i];
+            let mut mass = ws.p_align[i] as f64;
             let mut end = i;
             i += 1;
             while i <= l {
-                if ws.p_align[i] >= 0.10 && ws.p_j[i] < 0.35 {
+                if ws.p_j[i] >= 0.50 {
+                    break;
+                }
+                if ws.p_align[i] >= 0.02 {
                     if ws.p_align[i] > peak {
                         peak = ws.p_align[i];
                     }
+                    mass += ws.p_align[i] as f64;
                     end = i;
                     i += 1;
                 } else {
                     break;
                 }
             }
-            if peak >= 0.35 {
-                envelopes.push((start, end));
-            }
+            raw_segs.push((start, end, peak, mass));
         } else {
             i += 1;
         }
     }
+
+    // Merge adjacent segments separated by a short interior gap without a J-state boundary.
+    let mut merged_segs: Vec<(usize, usize, f32, f64)> = Vec::new();
+    for (s0, s1, peak, mass) in raw_segs {
+        if let Some(prev) = merged_segs.last_mut() {
+            let gap_start = prev.1 + 1;
+            let gap_end = s0.saturating_sub(1);
+            let gap_len = s0.saturating_sub(prev.1 + 1);
+            let has_j_boundary = (gap_start..=gap_end).any(|pos| ws.p_j[pos] >= 0.50);
+            if !has_j_boundary && (gap_len <= 40 || exp_dom < 1.35) {
+                prev.1 = s1;
+                prev.2 = prev.2.max(peak);
+                prev.3 += mass;
+                continue;
+            }
+        }
+        merged_segs.push((s0, s1, peak, mass));
+    }
+
+    let mut envelopes: Vec<(usize, usize)> = merged_segs
+        .into_iter()
+        .filter(|&(_, _, peak, mass)| peak >= 0.25 && mass >= 2.0)
+        .map(|(s, e, _, _)| (s, e))
+        .collect();
     if envelopes.is_empty() {
         envelopes.push((1, l));
     }
 
-    // Evaluate each domain envelope with unihit Forward + envelope Null2 bias.
+    // Evaluate each domain envelope with isolated unihit Forward + per-envelope Null2 bias,
+    // and combine per-domain Null2 corrections for the full-sequence score.
     let n_env = envelopes.len() as u32;
     let mut best_dom_score = f64::NEG_INFINITY;
     let mut best_dom_bias = 0.0_f64;
     let mut best_dom_evalue = f64::INFINITY;
+    let mut best_dom_ll = 0.0_f64;
+    let mut sum_pos_ll = 0.0_f64;
+    let mut n_pos_doms = 0u32;
     let mut inc_count = 0u32;
 
     for &(env_a, env_b) in &envelopes {
-        let env_raw = if envelopes.len() == 1 && env_a == 1 && env_b == l && exp_dom < 1.35 {
-            // Single full-length envelope: unihit Forward avoids redundant work only when identical.
-            forward_unihit_bits(prof, &seq[env_a - 1..env_b], ws)
-        } else {
-            forward_unihit_bits(prof, &seq[env_a - 1..env_b], ws)
-        };
+        let env_raw = forward_unihit_bits(prof, &seq[env_a - 1..env_b], l, ws);
 
-        let env_bias = if !use_bias {
+        let env_ll = if !use_bias {
             0.0
-        } else if envelopes.len() == 1 {
-            seq_bias
         } else {
             let mut n2 = [0.0_f64; ALPH_SIZE + 1];
             let mut z_env = 0.0_f64;
@@ -1775,11 +1795,17 @@ pub fn evaluate_hit_full(
                     }
                 }
             }
-            compute_null2_bias(env_a, env_b, &n2, z_env, &ws.p_align)
+            compute_null2_ll(env_a, env_b, &n2, z_env, &ws.p_align)
         };
+        let env_bias = ll_to_bias_bits(env_ll);
 
         let d_score = env_raw - env_bias;
         let d_eval = (n_seqs as f64) * exp_pvalue(d_score, prof.stats_fwd);
+
+        if d_score > 0.0 {
+            sum_pos_ll += env_ll.max(0.0);
+            n_pos_doms += 1;
+        }
 
         if let Some(dt) = dom_inc_thresh {
             if d_score >= dt {
@@ -1793,8 +1819,26 @@ pub fn evaluate_hit_full(
             best_dom_score = d_score;
             best_dom_bias = env_bias;
             best_dom_evalue = d_eval;
+            best_dom_ll = env_ll;
         }
     }
+
+    let (mut seq_bias, mut seq_score) = if !use_bias {
+        (0.0, raw_fwd_bits)
+    } else if n_pos_doms <= 1 && envelopes.len() > 1 {
+        // Only a single domain contributes positive signal (spurious secondary envelopes must not
+        // penalize or inflate the full-sequence score).
+        (best_dom_bias, best_dom_score)
+    } else {
+        let total_ll = if n_pos_doms > 0 { sum_pos_ll } else { best_dom_ll };
+        let b = ll_to_bias_bits(total_ll);
+        (b, raw_fwd_bits - b)
+    };
+    if best_dom_score > seq_score {
+        seq_score = best_dom_score;
+        seq_bias = best_dom_bias;
+    }
+    let seq_evalue = (n_seqs as f64) * exp_pvalue(seq_score, prof.stats_fwd);
 
     HitEval {
         raw_fwd_bits,

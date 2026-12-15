@@ -113,9 +113,10 @@ fn analytical_codon_probs(code: GeneticCode, gc: f64) -> ([f64; 64], [f64; 64]) 
     let at = 1.0 - g;
     let table = code.aa_table();
 
-    // Universal bacterial positional GC trends: GC3 absorbs most genomic GC shift.
-    let gc1 = (0.42 + 0.56 * g).clamp(0.25, 0.85);
-    let gc3 = (-0.28 + 1.88 * g).clamp(0.06, 0.95);
+    // Universal bacterial positional GC trends (Muto & Osawa): GC3 absorbs most genomic GC shift
+    // while keeping the overall coding GC centered near the target genome GC `g`.
+    let gc1 = (0.30 + 0.54 * g).clamp(0.25, 0.82);
+    let gc3 = (-0.36 + 1.76 * g).clamp(0.06, 0.95);
 
     // Compute unnormalized amino acid totals and synonymous codon weights.
     let mut aa_group_sum = [0.0f64; 26];

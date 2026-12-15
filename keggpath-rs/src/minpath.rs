@@ -216,14 +216,15 @@ fn missing_pathways_message() -> String {
     )
 }
 
-/// Solves MinPath parsimony for a single observed KO set against `pathways`.
-pub fn solve_minpath_for_kos(
+/// Solves MinPath parsimony for a single observed KO set against `pathways`, returning
+/// `(rows, optimality_proven)` where `optimality_proven` is false if `--max-nodes` was exhausted.
+pub fn solve_minpath_for_kos_checked(
     kos: &KoSet,
     pathways: &[PathwayDef],
     max_nodes: usize,
-) -> Vec<PathwayResult> {
+) -> (Vec<PathwayResult>, bool) {
     if kos.is_empty() || pathways.is_empty() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     // 1. Identify naive pathways (found_families >= 1) and observed families covered by them.
@@ -254,15 +255,17 @@ pub fn solve_minpath_for_kos(
     let n_cand = cand_pw_orig.len();
     let n_fam = fam_to_idx.len();
     if n_cand == 0 {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     // 2. Run exact minimum-set-cover reduction + connected components + BnB.
+    let mut truncated = false;
     let selected_flags = solve_min_set_cover(
         n_fam,
         &cand_pw_fams,
         &cand_completeness,
         max_nodes,
+        &mut truncated,
     );
 
     // 3. Emit report for all naive pathways (matching MinPath.py output).
@@ -278,16 +281,27 @@ pub fn solve_minpath_for_kos(
             found_families: cand_pw_fams[ci].len(),
         });
     }
-    results
+    (results, !truncated)
+}
+
+/// Solves MinPath for a single KO set, discarding the optimality flag for callers that only need rows.
+pub fn solve_minpath_for_kos(
+    kos: &KoSet,
+    pathways: &[PathwayDef],
+    max_nodes: usize,
+) -> Vec<PathwayResult> {
+    solve_minpath_for_kos_checked(kos, pathways, max_nodes).0
 }
 
 /// Solves minimum set cover over `n_fam` universe elements and `pw_fams` candidate sets,
-/// maximizing `completeness` sum on equal-cardinality ties.
+/// maximizing `completeness` sum on equal-cardinality ties. Sets `*truncated = true` when
+/// branch-and-bound hits `max_nodes`.
 fn solve_min_set_cover(
     n_fam: usize,
     pw_fams: &[Vec<usize>],
     completeness: &[f64],
     max_nodes: usize,
+    truncated: &mut bool,
 ) -> Vec<bool> {
     let n_pw = pw_fams.len();
     let mut selected = vec![false; n_pw];
@@ -467,13 +481,16 @@ fn solve_min_set_cover(
             }
         }
 
-        let comp_chosen = solve_component_bnb(
+        let (comp_chosen, comp_trunc) = solve_component_bnb(
             &comp_fams,
             &comp_pws,
             pw_fams,
             completeness,
             max_nodes,
         );
+        if comp_trunc {
+            *truncated = true;
+        }
         for p in comp_chosen {
             selected[p] = true;
         }
@@ -506,7 +523,7 @@ fn solve_component_bnb(
     global_pw_fams: &[Vec<usize>],
     global_comp: &[f64],
     max_nodes: usize,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
     let nf = comp_fams.len();
     let np = comp_pws.len();
     let mut f_remap: HashMap<usize, usize> = HashMap::with_capacity(nf);
@@ -549,6 +566,7 @@ fn solve_component_bnb(
         comp: &'a [f64],
         max_nodes: usize,
         nodes: usize,
+        truncated: bool,
         best_card: usize,
         best_tie: f64,
         best_sol: Vec<usize>,
@@ -628,6 +646,7 @@ fn solve_component_bnb(
         uncov_total: usize,
     ) {
         if ctx.nodes >= ctx.max_nodes {
+            ctx.truncated = true;
             return;
         }
         ctx.nodes += 1;
@@ -738,6 +757,7 @@ fn solve_component_bnb(
         comp: &local_comp,
         max_nodes,
         nodes: nodes_visited,
+        truncated: false,
         best_card,
         best_tie,
         best_sol: std::mem::take(&mut best_sol),
@@ -746,7 +766,10 @@ fn solve_component_bnb(
     dfs(&mut ctx, &mut covered_cnt, &mut forbidden, &mut cur_sol, 0.0, nf);
     let _ = &mut nodes_visited;
 
-    ctx.best_sol.into_iter().map(|lp| comp_pws[lp]).collect()
+    (
+        ctx.best_sol.into_iter().map(|lp| comp_pws[lp]).collect(),
+        ctx.truncated,
+    )
 }
 
 fn greedy_cover(nf: usize, pw_fams: &[Vec<usize>], comp: &[f64]) -> (Vec<usize>, f64) {
@@ -807,14 +830,14 @@ pub fn run_minpath(cfg: &MinPathArgs) -> Result<(usize, usize, usize), String> {
     let n_mags = mag_list.len();
     let n_threads = cfg.threads.min(n_mags.max(1)).max(1);
 
-    let per_mag_results: Vec<Vec<PathwayResult>> = if n_threads <= 1 || n_mags < 4 {
+    let per_mag_results: Vec<(Vec<PathwayResult>, bool)> = if n_threads <= 1 || n_mags < 4 {
         mag_list
             .iter()
-            .map(|(_, kos)| solve_minpath_for_kos(kos, &pathways, cfg.max_nodes))
+            .map(|(_, kos)| solve_minpath_for_kos_checked(kos, &pathways, cfg.max_nodes))
             .collect()
     } else {
         let chunk_size = n_mags.div_ceil(n_threads);
-        let mut out_chunks: Vec<Vec<Vec<PathwayResult>>> = Vec::with_capacity(n_threads);
+        let mut out_chunks: Vec<Vec<(Vec<PathwayResult>, bool)>> = Vec::with_capacity(n_threads);
         std::thread::scope(|s| {
             let mut handles = Vec::new();
             for chunk in mag_list.chunks(chunk_size) {
@@ -823,7 +846,7 @@ pub fn run_minpath(cfg: &MinPathArgs) -> Result<(usize, usize, usize), String> {
                 handles.push(s.spawn(move || {
                     chunk
                         .iter()
-                        .map(|(_, kos)| solve_minpath_for_kos(kos, pws_ref, max_nodes))
+                        .map(|(_, kos)| solve_minpath_for_kos_checked(kos, pws_ref, max_nodes))
                         .collect::<Vec<_>>()
                 }));
             }
@@ -843,7 +866,13 @@ pub fn run_minpath(cfg: &MinPathArgs) -> Result<(usize, usize, usize), String> {
     let mut total_naive = 0usize;
     let mut total_parsimonious = 0usize;
 
-    for ((mag_id, _), rows) in mag_list.iter().zip(per_mag_results.iter()) {
+    for ((mag_id, _), (rows, is_optimal)) in mag_list.iter().zip(per_mag_results.iter()) {
+        if !*is_optimal {
+            eprintln!(
+                "[WARN] MinPath branch-and-bound hit --max-nodes ({}) for MAG '{}'; returning best cover found (optimality not proven)",
+                cfg.max_nodes, mag_id
+            );
+        }
         if let Some(ref det_dir) = cfg.details {
             let rpath = Path::new(det_dir).join(format!("{mag_id}.report.txt"));
             let mut rf = fs::File::create(&rpath)

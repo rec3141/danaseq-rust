@@ -40,9 +40,10 @@ fn print_kofam_help() {
            -o, --output <file>           Output file path (default: stdout)\n\
            -f, --format <fmt>            detail-tsv (default), detail, mapper, mapper-one-line\n\
            --threshold-scale <f>         Multiplier on ko_list thresholds (default: 1.0)\n\
-           -E, --evalue <f>              Max E-value for non-significant detail rows (default: 0.01)\n\
+           -E, --evalue <f>              Max E-value required for significance (*) (default: none)\n\
            --significant-only            Emit only hits passing adaptive threshold (*)\n\
-           --report-unannotated          Include unannotated genes in mapper formats\n\
+           --report-unannotated          Include unannotated genes (default: on for mapper, off for detail)\n\
+           --no-report-unannotated       Omit unannotated genes\n\
            --ko-filter <K00001,K00002>   Restrict native search to listed KOs\n\
            --max-profiles <N>            Cap number of HMM profiles searched\n\
            --threads, --cpu <N>          Worker threads (default: 2)\n\
@@ -132,12 +133,14 @@ fn run_kofam_cli(args: &[String]) -> Result<(), String> {
             }
             "-E" | "--evalue" => {
                 let v = next_val(args, &mut i, a)?;
-                cfg.max_evalue = v
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid --evalue '{}'", v))?;
+                cfg.max_evalue = Some(
+                    v.parse::<f64>()
+                        .map_err(|_| format!("invalid --evalue '{}'", v))?,
+                );
             }
             "--significant-only" => cfg.significant_only = true,
-            "--report-unannotated" => cfg.report_unannotated = true,
+            "--report-unannotated" => cfg.report_unannotated = Some(true),
+            "--no-report-unannotated" => cfg.report_unannotated = Some(false),
             "--max" => cfg.max_mode = true,
             "--nobias" => cfg.use_bias = false,
             "--ko-filter" => {

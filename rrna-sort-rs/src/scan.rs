@@ -13,8 +13,9 @@ use crate::index::{unpack_posting, RrnaIndex};
 use crate::kmer::{for_each_contiguous_kmer, revcomp, BASE_TO_2BIT};
 use crate::motifs::{
     MotifBlock, ARC_16S_BLOCKS, ARC_16S_BLOCKS_LEN, ARC_23S_BLOCKS, ARC_23S_BLOCKS_LEN,
-    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, RF00001_5S_CORES,
-    RF00001_5S_LEN, RF00001_5S_PWM,
+    BAC_16S_BLOCKS, BAC_16S_BLOCKS_LEN, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN, EUK_18S_BLOCKS,
+    EUK_18S_BLOCKS_LEN, EUK_28S_BLOCKS, EUK_28S_BLOCKS_LEN, RF00001_5S_CORES, RF00001_5S_LEN,
+    RF00001_5S_PWM,
 };
 use crate::taxonomy::{Kingdom, RrnaType};
 
@@ -24,6 +25,7 @@ pub enum ScanKingdom {
     All,
     Bac,
     Arc,
+    Euk,
 }
 
 /// Configuration for `rrna-sort-rs scan`.
@@ -373,7 +375,11 @@ fn scan_blocks_on_strand(
         let last = dedup[*chain_idxs.last().unwrap()];
         let near_edge = first.contig_pos < 400 || last.contig_pos + 400 > orig_len;
         let min_blocks = if near_edge { 3 } else { 4 };
-        let min_total_score = if rrna_type == RrnaType::R23S { 460 } else { 420 };
+        let min_total_score = if matches!(rrna_type, RrnaType::R23S | RrnaType::R28S) {
+            460
+        } else {
+            420
+        };
 
         if chain_idxs.len() < min_blocks || best_sc < min_total_score {
             if chain_idxs.len() < 3 {
@@ -382,16 +388,33 @@ fn scan_blocks_on_strand(
             continue;
         }
 
-        // Project 5' and 3' boundaries from the outermost anchored conserved blocks.
-        let est_start_0 = first.contig_pos.saturating_sub(first.model_pos);
-        let tail_rem = model_len.saturating_sub(last.model_pos);
-        let est_end_excl = (last.contig_pos + tail_rem).min(orig_len);
+        // Only project terminal overhangs when the outermost model block itself matched;
+        // partial fragments stop at the matched block boundaries rather than extending into flanking DNA.
+        let project_5p = first.block_idx == 0;
+        let project_3p = last.block_idx + 1 == blocks.len();
+        let est_start_0 = if project_5p {
+            first.contig_pos.saturating_sub(first.model_pos)
+        } else {
+            first.contig_pos
+        };
+        let est_end_excl = if project_3p {
+            let tail_rem = model_len.saturating_sub(last.model_pos);
+            (last.contig_pos + tail_rem).min(orig_len)
+        } else {
+            (last.contig_pos + 16).min(orig_len)
+        };
         if est_end_excl <= est_start_0 {
             continue;
         }
         let gene_len = est_end_excl - est_start_0;
-        let expected = rrna_type.expected_len();
-        let completeness = ((gene_len as f64) / (expected as f64)).min(1.0);
+        let aligned_model_start = if project_5p { 0 } else { first.model_pos };
+        let aligned_model_end = if project_3p {
+            model_len
+        } else {
+            (last.model_pos + 16).min(model_len)
+        };
+        let aligned_model_span = aligned_model_end.saturating_sub(aligned_model_start);
+        let completeness = ((gene_len.min(aligned_model_span) as f64) / (model_len as f64)).min(1.0);
         if completeness < min_completeness {
             continue;
         }
@@ -733,7 +756,7 @@ fn scan_contig_with_index(
 
             let best_seq = seq_votes
                 .into_iter()
-                .max_by_key(|&(_, c)| c)
+                .max_by_key(|&(sid, c)| (c, std::cmp::Reverse(sid)))
                 .map(|(sid, _)| sid);
 
             let (best_match, taxonomy_str, ref_len, kingdom) = if let Some(sid) = best_seq {
@@ -746,13 +769,13 @@ fn scan_contig_with_index(
                     meta.kingdom,
                 )
             } else {
-                // Use highest-voted informative LCA tax_id
+                // Use highest-voted informative LCA tax_id with deterministic tie-breaking.
                 let best_tax = sum_tax_votes
                     .into_iter()
-                    .max_by_key(|&(tid, c)| (c, index.taxonomy.nodes[tid as usize].depth))
+                    .max_by_key(|&(tid, c)| (c, index.taxonomy.nodes[tid as usize].depth, std::cmp::Reverse(tid)))
                     .map(|(tid, _)| tid)
                     .unwrap_or(0);
-                let k_idx = (0..3).max_by_key(|&i| king_votes[i]).unwrap_or(0);
+                let k_idx = (0..3).max_by_key(|&i| (king_votes[i], std::cmp::Reverse(i))).unwrap_or(0);
                 (
                     String::new(),
                     index.taxonomy.lineage_string(best_tax),
@@ -765,17 +788,22 @@ fn scan_contig_with_index(
             let first_h = &cl[0];
             let last_h = &cl[cl.len() - 1];
 
-            // Project boundaries using forward or reverse reference coordinates.
+            // Only project small terminal overhangs (<= 80 bp) where minimizers may not hit gene tips.
+            const MAX_TIP_PROJ: usize = 80;
             let (est_start_0, est_end_excl) = if rel_strand == 0 {
-                let s = first_h.cpos.saturating_sub(first_h.rpos);
-                let tail = expected.saturating_sub(last_h.rpos);
-                let e = (last_h.cpos + tail).min(seq.len());
+                let head_proj = if first_h.rpos <= MAX_TIP_PROJ { first_h.rpos } else { 0 };
+                let tail_rem = expected.saturating_sub(last_h.rpos + k);
+                let tail_proj = if tail_rem <= MAX_TIP_PROJ { tail_rem } else { 0 };
+                let s = first_h.cpos.saturating_sub(head_proj);
+                let e = (last_h.cpos + k + tail_proj).min(seq.len());
                 (s, e)
             } else {
                 // Reverse strand: first_h on contig corresponds to 3' end of ref, last_h to 5' end.
-                let head = expected.saturating_sub(first_h.rpos);
-                let s = first_h.cpos.saturating_sub(head);
-                let e = (last_h.cpos + last_h.rpos + k).min(seq.len());
+                let head_rem = expected.saturating_sub(first_h.rpos + k);
+                let head_proj = if head_rem <= MAX_TIP_PROJ { head_rem } else { 0 };
+                let tail_proj = if last_h.rpos <= MAX_TIP_PROJ { last_h.rpos } else { 0 };
+                let s = first_h.cpos.saturating_sub(head_proj);
+                let e = (last_h.cpos + k + tail_proj).min(seq.len());
                 (s, e)
             };
 
@@ -872,6 +900,8 @@ struct BuiltinTables {
     bac_23s: [u32; 4096],
     arc_16s: [u32; 4096],
     arc_23s: [u32; 4096],
+    euk_18s: [u32; 4096],
+    euk_28s: [u32; 4096],
     s5: [u8; 4096],
 }
 
@@ -882,6 +912,8 @@ impl BuiltinTables {
             bac_23s: build_block_core_table(BAC_23S_BLOCKS),
             arc_16s: build_block_core_table(ARC_16S_BLOCKS),
             arc_23s: build_block_core_table(ARC_23S_BLOCKS),
+            euk_18s: build_block_core_table(EUK_18S_BLOCKS),
+            euk_28s: build_block_core_table(EUK_28S_BLOCKS),
             s5: build_5s_core_table(),
         }
     }
@@ -934,6 +966,7 @@ fn scan_one_contig(
         let rc = revcomp(seq);
         let run_bac = matches!(kingdom, ScanKingdom::All | ScanKingdom::Bac);
         let run_arc = matches!(kingdom, ScanKingdom::All | ScanKingdom::Arc);
+        let run_euk = matches!(kingdom, ScanKingdom::All | ScanKingdom::Euk);
 
         for (strand_seq, is_rev) in [(seq, false), (rc.as_slice(), true)] {
             if run_bac {
@@ -995,6 +1028,38 @@ fn scan_one_contig(
                     ARC_23S_BLOCKS_LEN,
                     ARC_23S_BLOCKS,
                     &tables.arc_23s,
+                    min_completeness,
+                    max_evalue,
+                    &mut calls,
+                );
+            }
+            if run_euk {
+                scan_blocks_on_strand(
+                    strand_seq,
+                    orig_len,
+                    is_rev,
+                    mag_id,
+                    contig_id,
+                    RrnaType::R18S,
+                    Kingdom::Eukaryota,
+                    EUK_18S_BLOCKS_LEN,
+                    EUK_18S_BLOCKS,
+                    &tables.euk_18s,
+                    min_completeness,
+                    max_evalue,
+                    &mut calls,
+                );
+                scan_blocks_on_strand(
+                    strand_seq,
+                    orig_len,
+                    is_rev,
+                    mag_id,
+                    contig_id,
+                    RrnaType::R28S,
+                    Kingdom::Eukaryota,
+                    EUK_28S_BLOCKS_LEN,
+                    EUK_28S_BLOCKS,
+                    &tables.euk_28s,
                     min_completeness,
                     max_evalue,
                     &mut calls,
@@ -1138,20 +1203,35 @@ pub fn run_scan(cfg: &ScanConfig) -> io::Result<ScanReport> {
         let mut n_18s = 0usize;
         let mut n_28s = 0usize;
         let mut n_5_8s = 0usize;
+        let mut has_16s = false;
+        let mut has_23s = false;
+        let mut has_5s = false;
         for c in &mag_calls {
             match c.rrna_type {
-                RrnaType::R16S => n_16s += 1,
-                RrnaType::R23S => n_23s += 1,
-                RrnaType::R5S => n_5s += 1,
+                RrnaType::R16S => {
+                    n_16s += 1;
+                    if !c.partial {
+                        has_16s = true;
+                    }
+                }
+                RrnaType::R23S => {
+                    n_23s += 1;
+                    if !c.partial {
+                        has_23s = true;
+                    }
+                }
+                RrnaType::R5S => {
+                    n_5s += 1;
+                    if !c.partial {
+                        has_5s = true;
+                    }
+                }
                 RrnaType::R18S => n_18s += 1,
                 RrnaType::R28S => n_28s += 1,
                 RrnaType::R5_8S => n_5_8s += 1,
                 RrnaType::Unknown => {}
             }
         }
-        let has_16s = n_16s > 0;
-        let has_23s = n_23s > 0;
-        let has_5s = n_5s > 0;
 
         summaries.push(MagMimagSummary {
             mag_id,

@@ -8,6 +8,7 @@ use crate::fasta::{read_fasta, Contig};
 use crate::genetic_code::{CodeMode, GeneticCode};
 use crate::output::{write_faa, write_ffn, write_gbff, write_gff3, write_summary_txt, write_tsv};
 use crate::pipeline::{annotate_contigs, AnnotateConfig};
+use crate::rrna_motifs::{MotifBlock, BAC_23S_BLOCKS, BAC_23S_BLOCKS_LEN};
 use crate::trna::TrnaScanner;
 
 /// Helper to build a `Contig` from an uppercase/lowercase DNA string.
@@ -510,4 +511,169 @@ fn test_tmrna_motif_detection() {
         "expected tag ending in LAA, got {}",
         tmrnas[0].tag_peptide
     );
+}
+
+fn synthesize_rrna_from_blocks(len: usize, blocks: &[MotifBlock], seed: u64) -> String {
+    const BASES: [u8; 4] = *b"ACGT";
+    let mut seq = pseudo_random_dna(len, seed).into_bytes();
+    for blk in blocks {
+        let pos = blk.model_pos as usize;
+        if pos + 16 <= len {
+            for j in 0..16 {
+                let best_b = (0..4).max_by_key(|&b| blk.pwm[j][b]).unwrap_or(0);
+                seq[pos + j] = BASES[best_b];
+            }
+        }
+    }
+    String::from_utf8(seq).unwrap()
+}
+
+#[test]
+fn test_partial_rrna_fragment_does_not_mask_upstream_cds() {
+    // Place two complete CDSs immediately upstream of a 700 bp 3' 23S rRNA fragment.
+    let cds1 = synthetic_cds_variant(250, GeneticCode::Code11, 1);
+    let cds2 = synthetic_cds_variant(250, GeneticCode::Code11, 2);
+    let full_23s = synthesize_rrna_from_blocks(BAC_23S_BLOCKS_LEN, BAC_23S_BLOCKS, 444);
+    let frag_23s = &full_23s[full_23s.len() - 700..];
+    let sep = "TTTTTAAAAATTTTTAAAAA";
+    let dna = format!(
+        "{}{}{}{}{}{}{}",
+        pseudo_random_dna(500, 101),
+        cds1,
+        sep,
+        cds2,
+        sep,
+        frag_23s,
+        pseudo_random_dna(500, 102)
+    );
+    let contig = make_contig("frag_mask_test", &dna);
+    let mut cfg = AnnotateConfig::default();
+    cfg.cds_cfg.use_em = false;
+    cfg.threads = 1;
+    let res = annotate_contigs(&[contig], &cfg, None, None);
+
+    let cds_count = res
+        .features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Cds)
+        .count();
+    let rrnas: Vec<_> = res
+        .features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Rrna)
+        .collect();
+    assert!(
+        cds_count >= 2,
+        "upstream CDSs must not be masked by partial 23S fragment; features={:?}",
+        res.features
+            .iter()
+            .map(|f| (f.kind, f.start, f.end, f.strand))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rrnas.len(), 1);
+    assert!(rrnas[0].end - rrnas[0].start <= 720, "partial 23S span over-projected: {}..{}", rrnas[0].start, rrnas[0].end);
+    assert!(rrnas[0].note.as_deref().unwrap_or("").contains("partial"));
+}
+
+#[test]
+fn test_uniref_header_metadata_stripping() {
+    let rec = crate::annotate::parse_ref_header(
+        "UniRef90_P00561 Bifunctional aspartokinase/homoserine dehydrogenase n=12 Tax=Prochlorococcus marinus TaxID=1219 RepID=AKH_PROMA",
+        vec![0, 1, 2],
+    );
+    assert_eq!(rec.product, "Bifunctional aspartokinase/homoserine dehydrogenase");
+    assert_eq!(rec.dbxref.as_deref(), Some("UniRef:UniRef90_P00561"));
+}
+
+#[test]
+fn test_at_rich_island_cds_detected_in_gc_rich_contig() {
+    // Build a 60% GC contig containing several core GC-rich CDSs and an AT-rich (~35% GC) island CDS.
+    let mut dna = String::new();
+    let sep = "GCGCGCGCGCGCGCGCGCGC";
+    let gc_codons = ["GCG", "GCC", "GGC", "CTG", "CCG", "CGC", "CAG", "GAG", "GAC", "GTG", "ACC", "AGC"];
+    let at_codons = [
+        "ATT", "AAA", "AAT", "TTT", "TTA", "TAT", "GAT", "GAA", "CAA", "TCA", "ACA", "GCT",
+        "GGT", "GTT", "CTT", "ACT", "AGT", "ATG", "TAT",
+    ];
+
+    for g in 0..8usize {
+        dna.push_str(sep);
+        dna.push_str("AGGAGGTAAAAAATG");
+        for i in 0..300 {
+            dna.push_str(gc_codons[(i * 5 + g) % gc_codons.len()]);
+        }
+        dna.push_str("TGA");
+    }
+    dna.push_str(sep);
+    let island_start = dna.len();
+    dna.push_str("AGGAGGTAAAAAATG");
+    for i in 0..350 {
+        dna.push_str(at_codons[(i * 7 + 1) % at_codons.len()]);
+    }
+    dna.push_str("TAA");
+    let island_end = dna.len();
+    dna.push_str(sep);
+
+    let contig = make_contig("island_contig", &dna);
+    let mut cfg = AnnotateConfig::default();
+    cfg.cds_cfg.use_em = true;
+    cfg.threads = 1;
+    let res = annotate_contigs(&[contig], &cfg, None, None);
+
+    let has_island = res
+        .features
+        .iter()
+        .any(|f| f.kind == FeatureKind::Cds && f.start >= island_start && f.end <= island_end + 3 && f.end - f.start >= 900);
+    assert!(
+        has_island,
+        "AT-rich island CDS ({island_start}..{island_end}) inside GC-rich contig must be called; features={:?}",
+        res.features
+            .iter()
+            .map(|f| (f.kind, f.start, f.end, f.strand))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_type_ii_trna_ser_and_permuted_tmrna_and_degenerate_crispr_trailer() {
+    // 1. Type II tRNA-Ser(gga) with A33 and 4-nt D-to-anticodon junction.
+    let ser_seq = "CCGCCATTAGCTCATCAGGAAGAGCAGACGACAACCAGGATTGTTGTATGGTACGGGGTTCGAGGCCTCGATGGCGGTCCA";
+    let dna_ser = format!("{}{}{}", pseudo_random_dna(150, 901), ser_seq, pseudo_random_dna(150, 902));
+    let c_ser = make_contig("ser_contig", &dna_ser);
+    let scanner = TrnaScanner::new();
+    let (trnas, _) = scanner.scan_contig(&c_ser, &c_ser.revcomp());
+    assert_eq!(trnas.len(), 1, "expected tRNA-Ser(gga) call, got {:?}", trnas);
+    assert_eq!(trnas[0].amino_acid, "Ser");
+    assert_eq!(trnas[0].anticodon, "gga");
+
+    // 2. Permuted two-piece tmRNA (3' T-arm precedes 5' acceptor stem + tag ORF).
+    let perm_tmrna = concat!(
+        "AAAATCTGTCAGAATATATATGTCCATTTTGAATGGACTAGGTGATTCAC",
+        "ACCATTATCTCGGACAGCGGTTCGATTCCGCTCAGCTCCATCTATTCTGG",
+        "GGCTGCAATGGCTTCGACGGGGTTCTAGGAGTTTGACTGAAACCTGCTCG",
+        "GTTAGAGCAAAACCATAACTGCTAACAAAATCGTTAGTTTCTCCCGTCAA",
+        "ACAGCACCTGTTGCTGCTTGACCTTATAAAGGAGATGGGGTTAGATCAGC",
+        "CTTATCAACCAAATGATCCATTGGGCTTGGAAGAGCCCTTTTCATAATCT",
+        "TCACGATGGTAA"
+    );
+    let dna_perm = format!("{}{}{}", pseudo_random_dna(120, 903), perm_tmrna, pseudo_random_dna(120, 904));
+    let c_perm = make_contig("perm_tmrna", &dna_perm);
+    let (_, tmrnas) = scanner.scan_contig(&c_perm, &c_perm.revcomp());
+    assert_eq!(tmrnas.len(), 1, "expected permuted tmRNA call, got {:?}", tmrnas);
+    assert_eq!(tmrnas[0].tag_peptide, "ANKIVSFSRQTAPVAA");
+
+    // 3. CRISPR array with degenerate terminal trailer repeat (22/30 identical to consensus).
+    let rep = "GTTCACAGCCTAACTAAAAGGAATGGAAAC";
+    let trailer = "GTTCACAGCCTAACTACTAAGGGGAGCACT"; // 8 mismatches in 3' half, 22/30 identical
+    let mut crispr_dna = pseudo_random_dna(120, 910);
+    for s in 0..4usize {
+        crispr_dna.push_str(rep);
+        crispr_dna.push_str(&pseudo_random_dna(36, 920 + s as u64));
+    }
+    crispr_dna.push_str(trailer);
+    crispr_dna.push_str(&pseudo_random_dna(120, 930));
+    let c_cr = make_contig("crispr_trailer", &crispr_dna);
+    let arrays = crate::crispr::scan_crispr_contig(&c_cr, &crate::crispr::CrisprConfig::default());
+    assert_eq!(arrays.len(), 1);
+    assert_eq!(arrays[0].num_repeats, 5, "degenerate trailer repeat should be included");
 }

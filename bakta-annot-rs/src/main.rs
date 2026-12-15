@@ -83,7 +83,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut outdir = PathBuf::from(".");
     let mut proteins_path: Option<String> = None;
     let mut hmm_tblout_path: Option<String> = None;
-    let mut hmm_evalue = 1e-5f64;
+    let mut hmm_evalue = 1e-6f64;
     let mut cfg = AnnotateConfig::default();
     let mut quiet = false;
 

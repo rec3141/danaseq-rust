@@ -7,7 +7,7 @@
 //!    pure-Rust Plan-7 MSV/Viterbi/Forward/Null2 scorer (or delegates via `--hmmscan-bin`)
 //!    directly on `.hmm` profiles and gates hits against `ko_list` in one pass.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::dp::{
-    bias_filter_bits, evaluate_hit_full, exp_pvalue, forward_score_fast, gumbel_inv_pvalue,
-    msv_score, viterbi_score, DpWorkspace, MsvOutcome,
+    bias_filter_bits, evaluate_hit_full, forward_score_fast, gumbel_inv_pvalue, msv_score,
+    viterbi_score, DpWorkspace, MsvOutcome,
 };
 use crate::fasta::ProteinDb;
 use crate::hmm::{parse_hmm_file, Profile};
@@ -85,9 +85,12 @@ pub struct KofamConfig {
     pub json_out: Option<PathBuf>,
     pub format: KofamFormat,
     pub threshold_scale: f64,
-    pub max_evalue: f64,
+    /// Optional E-value cutoff (`-E`): when `Some`, hits with E > cutoff are marked non-significant
+    /// (matching KofamScan's `WithThresholdScaleAndEvalueThreshold`). Defaults to `None`.
+    pub max_evalue: Option<f64>,
     pub significant_only: bool,
-    pub report_unannotated: bool,
+    /// When `None`, defaults to `true` for mapper formats and `false` for detail formats (matching KofamScan).
+    pub report_unannotated: Option<bool>,
     pub threads: usize,
     pub f1: f64,
     pub f2: f64,
@@ -111,9 +114,9 @@ impl Default for KofamConfig {
             json_out: None,
             format: KofamFormat::DetailTsv,
             threshold_scale: 1.0,
-            max_evalue: 0.01,
+            max_evalue: None,
             significant_only: false,
-            report_unannotated: false,
+            report_unannotated: None,
             threads: 2,
             f1: 0.02,
             f2: 0.001,
@@ -400,7 +403,7 @@ pub fn gate_hits(
     raw_hits: &[RawHmmHit],
     ko_list: &HashMap<String, KoEntry>,
     threshold_scale: f64,
-    max_evalue: f64,
+    max_evalue: Option<f64>,
     significant_only: bool,
 ) -> Vec<KofamHit> {
     // Deduplicate identical (gene, ko) pairs by keeping the strongest score.
@@ -418,16 +421,15 @@ pub fn gate_hits(
             ScoreType::Full | ScoreType::None => (raw.full_score, raw.full_evalue),
         };
 
-        let scaled_thresh = raw_thresh.map(|t| t * threshold_scale);
-        let significant = match scaled_thresh {
-            Some(t) if score_type != ScoreType::None => score >= t,
-            _ => false,
-        };
+        let scaled_thresh = raw_thresh.map(|t| (t * threshold_scale * 1e5).round() / 1e5);
+        let evalue_ok = max_evalue.map_or(true, |cutoff| evalue <= cutoff);
+        let significant = evalue_ok
+            && match scaled_thresh {
+                Some(t) if score_type != ScoreType::None => score >= t,
+                _ => false,
+            };
 
         if significant_only && !significant {
-            continue;
-        }
-        if !significant && evalue > max_evalue {
             continue;
         }
 
@@ -445,9 +447,7 @@ pub fn gate_hits(
         let key = (raw.gene.as_str(), raw.ko.as_str());
         match best_pair.get_mut(&key) {
             Some(cur) => {
-                if (candidate.significant && !cur.significant)
-                    || (candidate.significant == cur.significant && candidate.score > cur.score)
-                {
+                if candidate.score > cur.score {
                     *cur = candidate;
                 }
             }
@@ -457,29 +457,16 @@ pub fn gate_hits(
         }
     }
 
+    // Sort hits per gene by raw bitscore descending (matching KofamScan's `sort_by(&:score).reverse`).
     let mut out: Vec<KofamHit> = best_pair.into_values().collect();
     out.sort_by(|a, b| {
         a.gene
             .cmp(&b.gene)
-            .then_with(|| b.significant.cmp(&a.significant))
-            .then_with(|| {
-                let ra = score_ratio(a);
-                let rb = score_ratio(b);
-                rb.total_cmp(&ra)
-            })
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.evalue.total_cmp(&b.evalue))
             .then_with(|| a.ko.cmp(&b.ko))
     });
     out
-}
-
-#[inline]
-fn score_ratio(hit: &KofamHit) -> f64 {
-    match hit.threshold {
-        Some(t) if t > 0.0 => hit.score / t,
-        _ => 0.0,
-    }
 }
 
 /// Resolves `--profiles` (single `.hmm`, `.hal` list, or directory of `.hmm` files) into paths.
@@ -655,11 +642,9 @@ pub fn run_native_hmm_search(
                                 if fwd_bits + 0.15 < floor {
                                     continue;
                                 }
-                            } else {
-                                let fwd_p = exp_pvalue(fwd_bits + 0.15, prof.stats_fwd);
-                                if (n_seqs as f64) * fwd_p > cfg.max_evalue {
-                                    continue;
-                                }
+                            } else if fwd_bits + 0.15 < 0.0 {
+                                // Match KofamScan (`hmmsearch -T 0`): retain all hits with score >= 0.
+                                continue;
                             }
                         }
 
@@ -668,7 +653,7 @@ pub fn run_native_hmm_search(
                         let keep = if let Some(floor) = sig_floor {
                             eval.seq_score >= floor || eval.dom_score >= floor
                         } else {
-                            eval.seq_evalue <= cfg.max_evalue || eval.dom_evalue <= cfg.max_evalue
+                            eval.seq_score >= 0.0 || eval.dom_score >= 0.0
                         };
                         if keep {
                             local_hits.push((
@@ -731,6 +716,87 @@ fn load_profiles(
     Ok(profiles)
 }
 
+/// Materializes resolved/filtered HMM profile files into a single temporary `.hmm`
+/// file when `--profiles` is a directory, `.hal`, or filtered by `--ko-filter`/`--max-profiles`.
+fn prepare_external_hmm_bundle(
+    profile_path: &Path,
+    cfg: &KofamConfig,
+) -> io::Result<(PathBuf, Option<PathBuf>, usize)> {
+    let paths = resolve_profile_paths(
+        profile_path,
+        cfg.ko_filter.as_ref(),
+        cfg.max_profiles,
+    )?;
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no HMM profiles resolved from '{}'", profile_path.display()),
+        ));
+    }
+    let needs_bundle = paths.len() > 1
+        || profile_path.is_dir()
+        || profile_path.extension().and_then(|e| e.to_str()) == Some("hal")
+        || paths[0].extension().and_then(|e| e.to_str()) == Some("gz")
+        || cfg.ko_filter.is_some()
+        || cfg.max_profiles.is_some();
+
+    if !needs_bundle {
+        return Ok((paths[0].clone(), None, 1));
+    }
+
+    let bundle_path = std::env::temp_dir().join(format!(
+        "kofam_emapper_rs_bundle_{}_{}.hmm",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let mut out = BufWriter::new(File::create(&bundle_path)?);
+    let mut kept_models = 0usize;
+    let mut block = String::new();
+    let mut block_name = String::new();
+
+    'outer: for p in &paths {
+        let reader = open_maybe_gzip(p)?;
+        let br = BufReader::new(reader);
+        block.clear();
+        block_name.clear();
+        for line_res in br.lines() {
+            let line = line_res?;
+            if let Some(rest) = line.strip_prefix("NAME") {
+                block_name = rest.trim().to_string();
+            }
+            block.push_str(&line);
+            block.push('\n');
+            if line.trim() == "//" {
+                let ko = normalize_ko_name(&block_name);
+                let include = cfg
+                    .ko_filter
+                    .as_ref()
+                    .map_or(true, |filt| filt.contains(ko));
+                if include {
+                    out.write_all(block.as_bytes())?;
+                    kept_models += 1;
+                    if let Some(lim) = cfg.max_profiles {
+                        if kept_models >= lim {
+                            break 'outer;
+                        }
+                    }
+                }
+                block.clear();
+                block_name.clear();
+            }
+        }
+    }
+    out.flush()?;
+    if kept_models == 0 {
+        let _ = fs::remove_file(&bundle_path);
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no HMM profiles matched --ko-filter / --max-profiles",
+        ));
+    }
+    Ok((bundle_path.clone(), Some(bundle_path), kept_models))
+}
+
 /// Delegates HMM search to an external `hmmsearch` / `hmmscan-rs` binary and parses its `--tblout`.
 fn run_external_hmmscan(
     bin: &Path,
@@ -738,7 +804,9 @@ fn run_external_hmmscan(
     faa_path: &Path,
     ko_list: &HashMap<String, KoEntry>,
     cfg: &KofamConfig,
-) -> io::Result<Vec<RawHmmHit>> {
+) -> io::Result<(Vec<RawHmmHit>, usize)> {
+    let (effective_prof, cleanup_bundle, n_models) =
+        prepare_external_hmm_bundle(profile_path, cfg)?;
     let tmp_path = std::env::temp_dir().join(format!(
         "kofam_emapper_rs_{}_{}.tbl",
         std::process::id(),
@@ -752,28 +820,35 @@ fn run_external_hmmscan(
     let mut cmd = Command::new(bin);
     if bin_name.contains("hmmscan-rs") {
         cmd.arg("search")
-            .arg(profile_path)
+            .arg(&effective_prof)
             .arg(faa_path)
             .arg("--tblout")
             .arg(&tmp_path)
             .arg("--threads")
             .arg(cfg.threads.to_string())
-            .arg("-E")
-            .arg(cfg.max_evalue.max(1.0).to_string());
+            .arg("-T")
+            .arg("0");
     } else {
         cmd.arg("--noali")
             .arg("--notextw")
+            .arg("-o")
+            .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
             .arg("--cpu")
             .arg(cfg.threads.to_string())
-            .arg("-E")
-            .arg(cfg.max_evalue.max(1.0).to_string())
+            .arg("-T")
+            .arg("0")
             .arg("--tblout")
             .arg(&tmp_path)
-            .arg(profile_path)
+            .arg(&effective_prof)
             .arg(faa_path);
     }
+    cmd.stdout(std::process::Stdio::null());
 
-    let status = cmd.status()?;
+    let status = cmd.status();
+    if let Some(bp) = cleanup_bundle {
+        let _ = fs::remove_file(bp);
+    }
+    let status = status?;
     if !status.success() {
         let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
@@ -783,58 +858,120 @@ fn run_external_hmmscan(
     }
     let hits = parse_tblout(&tmp_path, ko_list);
     let _ = fs::remove_file(&tmp_path);
-    hits
+    hits.map(|h| (h, n_models))
 }
 
-/// Formats an E-value compactly matching KofamScan style (`1.2e-45`, `0.0031`).
-fn format_evalue_clean(e: f64) -> String {
-    if e == 0.0 {
-        return "0".to_string();
+/// Formats an E-value matching C/Ruby `%.2g` style (`0`, `3.9e-07`, `0.0031`, `1.2e-120`).
+fn format_evalue_g2(e: f64) -> String {
+    if e == 0.0 || !e.is_finite() {
+        return if e == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{e}")
+        };
     }
-    if e < 1e-3 || e >= 1e4 {
-        format!("{:.1e}", e)
-    } else if e < 0.01 {
-        format!("{:.4}", e)
-    } else if e < 0.1 {
-        format!("{:.3}", e)
+    let abs = e.abs();
+    let exp = abs.log10().floor() as i32;
+    if exp < -4 || exp >= 2 {
+        // Scientific notation with 2 significant digits (`%.1e`) and >= 2-digit exponent.
+        let s = format!("{:.1e}", e);
+        if let Some((mant, ex)) = s.split_once('e') {
+            let (sign, digits) = if let Some(rest) = ex.strip_prefix('-') {
+                ("-", rest)
+            } else if let Some(rest) = ex.strip_prefix('+') {
+                ("+", rest)
+            } else {
+                ("+", ex)
+            };
+            let mant_clean = mant.trim_end_matches('0').trim_end_matches('.');
+            let exp_num: u32 = digits.parse().unwrap_or(0);
+            format!("{mant_clean}e{sign}{exp_num:02}")
+        } else {
+            s
+        }
     } else {
-        format!("{:.2}", e)
+        // Fixed-point with 2 significant digits, stripping trailing zeros.
+        let decimals = (1 - exp).max(0) as usize;
+        let s = format!("{:.prec$}", e, prec = decimals);
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
     }
 }
 
-/// Writes gated KofamScan hits in the selected format.
+/// Writes gated KofamScan hits in the selected format, preserving query-FASTA order
+/// when `all_genes` is provided and matching KofamScan's default unannotated reporting.
 pub fn write_kofam_output<W: Write>(
     writer: &mut W,
     hits: &[KofamHit],
     all_genes: Option<&[String]>,
     format: KofamFormat,
-    report_unannotated: bool,
+    report_unannotated: Option<bool>,
 ) -> io::Result<()> {
+    let eff_unannotated = report_unannotated
+        .unwrap_or_else(|| matches!(format, KofamFormat::Mapper | KofamFormat::MapperOneLine));
+
+    // Group hits by gene, preserving within-gene score-descending order from `gate_hits`.
+    let mut hits_by_gene: HashMap<&str, Vec<&KofamHit>> = HashMap::new();
+    for h in hits {
+        hits_by_gene.entry(h.gene.as_str()).or_default().push(h);
+    }
+
+    // Build ordered list of gene names: query-FASTA order first, then any remaining hit genes sorted.
+    let mut ordered_genes: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(genes) = all_genes {
+        for g in genes {
+            if seen.insert(g.as_str()) {
+                ordered_genes.push(g.as_str());
+            }
+        }
+    }
+    let mut extra_genes: Vec<&str> = hits_by_gene
+        .keys()
+        .copied()
+        .filter(|g| !seen.contains(g))
+        .collect();
+    extra_genes.sort_unstable();
+    ordered_genes.extend(extra_genes);
+
     let mut w = BufWriter::with_capacity(256 * 1024, writer);
     match format {
         KofamFormat::DetailTsv => {
-            writeln!(w, "#\tgene name\tKO\tthrshld\tscore\tE-value\tKO definition")?;
+            writeln!(
+                w,
+                "#\tgene name\tKO\tthrshld\tscore\tE-value\t\"KO definition\""
+            )?;
             writeln!(
                 w,
                 "#\t---------\t------\t-------\t------\t---------\t-------------"
             )?;
-            for h in hits {
-                let mark = if h.significant { "*" } else { "" };
-                let thr = match h.threshold {
-                    Some(t) => format!("{:.2}", t),
-                    None => "-".to_string(),
-                };
-                writeln!(
-                    w,
-                    "{}\t{}\t{}\t{}\t{:.1}\t{}\t{}",
-                    mark,
-                    h.gene,
-                    h.ko,
-                    thr,
-                    h.score,
-                    format_evalue_clean(h.evalue),
-                    h.definition
-                )?;
+            for g in ordered_genes {
+                if let Some(ghits) = hits_by_gene.get(g) {
+                    for h in ghits {
+                        let mark = if h.significant { "*" } else { "" };
+                        let thr = match h.threshold {
+                            Some(t) => format!("{:.2}", t),
+                            None => String::new(),
+                        };
+                        let def_escaped = h.definition.replace('"', "\"\"");
+                        writeln!(
+                            w,
+                            "{}\t{}\t{}\t{}\t{:.1}\t{}\t\"{}\"",
+                            mark,
+                            h.gene,
+                            h.ko,
+                            thr,
+                            h.score,
+                            format_evalue_g2(h.evalue),
+                            def_escaped
+                        )?;
+                    }
+                } else if eff_unannotated {
+                    writeln!(w, "\t{}\t\t\t\t\t", g)?;
+                }
             }
         }
         KofamFormat::Detail => {
@@ -846,83 +983,75 @@ pub fn write_kofam_output<W: Write>(
                 w,
                 "# ----------------------- ------ ------- ------ --------- ---------------------"
             )?;
-            for h in hits {
-                let mark = if h.significant { "*" } else { " " };
-                let thr = match h.threshold {
-                    Some(t) => format!("{:7.2}", t),
-                    None => "      -".to_string(),
-                };
-                writeln!(
-                    w,
-                    "{} {:<23} {:<6} {} {:6.1} {:>9} {}",
-                    mark,
-                    h.gene,
-                    h.ko,
-                    thr,
-                    h.score,
-                    format_evalue_clean(h.evalue),
-                    h.definition
-                )?;
+            for g in ordered_genes {
+                if let Some(ghits) = hits_by_gene.get(g) {
+                    for h in ghits {
+                        let mark = if h.significant { "*" } else { " " };
+                        let thr = match h.threshold {
+                            Some(t) => format!("{:7.2}", t),
+                            None => "      -".to_string(),
+                        };
+                        writeln!(
+                            w,
+                            "{} {:<23} {:<6} {} {:6.1} {:>9} {}",
+                            mark,
+                            h.gene,
+                            h.ko,
+                            thr,
+                            h.score,
+                            format_evalue_g2(h.evalue),
+                            h.definition
+                        )?;
+                    }
+                } else if eff_unannotated {
+                    writeln!(w, "  {:<23}", g)?;
+                }
             }
         }
         KofamFormat::Mapper => {
-            let mut by_gene: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for h in hits {
-                if h.significant {
-                    by_gene.entry(h.gene.as_str()).or_default().push(h.ko.as_str());
-                }
-            }
-            if report_unannotated {
-                if let Some(genes) = all_genes {
-                    for g in genes {
-                        if let Some(kos) = by_gene.get(g.as_str()) {
-                            for ko in kos {
-                                writeln!(w, "{}\t{}", g, ko)?;
-                            }
-                        } else {
-                            writeln!(w, "{}\t", g)?;
-                        }
+            for g in ordered_genes {
+                let sig_kos: Vec<&str> = hits_by_gene
+                    .get(g)
+                    .map(|gh| {
+                        gh.iter()
+                            .filter(|h| h.significant)
+                            .map(|h| h.ko.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if sig_kos.is_empty() {
+                    if eff_unannotated {
+                        writeln!(w, "{}", g)?;
                     }
-                    w.flush()?;
-                    return Ok(());
-                }
-            }
-            for (g, kos) in by_gene {
-                for ko in kos {
-                    writeln!(w, "{}\t{}", g, ko)?;
+                } else {
+                    for ko in sig_kos {
+                        writeln!(w, "{}\t{}", g, ko)?;
+                    }
                 }
             }
         }
         KofamFormat::MapperOneLine => {
-            let mut by_gene: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for h in hits {
-                if h.significant {
-                    by_gene.entry(h.gene.as_str()).or_default().push(h.ko.as_str());
-                }
-            }
-            if report_unannotated {
-                if let Some(genes) = all_genes {
-                    for g in genes {
-                        if let Some(kos) = by_gene.get(g.as_str()) {
-                            write!(w, "{}", g)?;
-                            for ko in kos {
-                                write!(w, "\t{}", ko)?;
-                            }
-                            writeln!(w)?;
-                        } else {
-                            writeln!(w, "{}", g)?;
-                        }
+            for g in ordered_genes {
+                let sig_kos: Vec<&str> = hits_by_gene
+                    .get(g)
+                    .map(|gh| {
+                        gh.iter()
+                            .filter(|h| h.significant)
+                            .map(|h| h.ko.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if sig_kos.is_empty() {
+                    if eff_unannotated {
+                        writeln!(w, "{}", g)?;
                     }
-                    w.flush()?;
-                    return Ok(());
+                } else {
+                    write!(w, "{}", g)?;
+                    for ko in sig_kos {
+                        write!(w, "\t{}", ko)?;
+                    }
+                    writeln!(w)?;
                 }
-            }
-            for (g, kos) in by_gene {
-                write!(w, "{}", g)?;
-                for ko in kos {
-                    write!(w, "\t{}", ko)?;
-                }
-                writeln!(w)?;
             }
         }
     }
@@ -966,25 +1095,38 @@ pub fn execute_kofam(cfg: &KofamConfig) -> Result<KofamStats, String> {
     let mut all_genes: Option<Vec<String>> = None;
     let raw_hits = if let Some(ref tbl) = cfg.tblout {
         stats.mode = "tblout_gating".to_string();
+        if let Some(ref faa) = cfg.faa {
+            let db = ProteinDb::from_path(faa)
+                .map_err(|e| format!("failed reading proteins '{}': {}", faa.display(), e))?;
+            stats.proteins_searched = db.len();
+            all_genes = Some((0..db.len()).map(|i| db.id(i).to_string()).collect());
+        }
         parse_tblout(tbl, &ko_list)
             .map_err(|e| format!("failed reading tblout '{}': {}", tbl.display(), e))?
     } else if let Some(ref dom) = cfg.domtblout {
         stats.mode = "domtblout_gating".to_string();
-        parse_domtblout(dom, &ko_list)
-            .map_err(|e| format!("failed reading domtblout '{}': {}", dom.display(), e))?
-    } else if let (Some(ref faa), Some(ref prof_path)) = (&cfg.faa, &cfg.profiles) {
-        if let Some(ref bin) = cfg.hmmscan_bin {
-            stats.mode = "external_hmmscan_gating".to_string();
-            run_external_hmmscan(bin, prof_path, faa, &ko_list, cfg)
-                .map_err(|e| format!("external hmmscan failed: {}", e))?
-        } else {
-            stats.mode = "native_plan7_hmm".to_string();
+        if let Some(ref faa) = cfg.faa {
             let db = ProteinDb::from_path(faa)
                 .map_err(|e| format!("failed reading proteins '{}': {}", faa.display(), e))?;
             stats.proteins_searched = db.len();
-            let genes: Vec<String> = (0..db.len()).map(|i| db.id(i).to_string()).collect();
-            all_genes = Some(genes);
+            all_genes = Some((0..db.len()).map(|i| db.id(i).to_string()).collect());
+        }
+        parse_domtblout(dom, &ko_list)
+            .map_err(|e| format!("failed reading domtblout '{}': {}", dom.display(), e))?
+    } else if let (Some(ref faa), Some(ref prof_path)) = (&cfg.faa, &cfg.profiles) {
+        let db = ProteinDb::from_path(faa)
+            .map_err(|e| format!("failed reading proteins '{}': {}", faa.display(), e))?;
+        stats.proteins_searched = db.len();
+        all_genes = Some((0..db.len()).map(|i| db.id(i).to_string()).collect());
 
+        if let Some(ref bin) = cfg.hmmscan_bin {
+            stats.mode = "external_hmmscan_gating".to_string();
+            let (hits, n_prof) = run_external_hmmscan(bin, prof_path, faa, &ko_list, cfg)
+                .map_err(|e| format!("external hmmscan failed: {}", e))?;
+            stats.profiles_searched = n_prof;
+            hits
+        } else {
+            stats.mode = "native_plan7_hmm".to_string();
             let profile_paths = resolve_profile_paths(
                 prof_path,
                 cfg.ko_filter.as_ref(),

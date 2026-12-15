@@ -169,14 +169,22 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
     } else {
         let mut reader = open_reader(p)?;
         let mut first_line = String::new();
-        let n = reader
-            .read_line(&mut first_line)
-            .map_err(|e| format!("Read error in {input_path}: {e}"))?;
-        if n == 0 {
-            return Ok(mag_kos);
+        loop {
+            first_line.clear();
+            let n = reader
+                .read_line(&mut first_line)
+                .map_err(|e| format!("Read error in {input_path}: {e}"))?;
+            if n == 0 {
+                return Ok(mag_kos);
+            }
+            trim_line_end(&mut first_line);
+            if first_line.is_empty() || first_line.starts_with("##") {
+                continue;
+            }
+            break;
         }
-        trim_line_end(&mut first_line);
-        let cols: Vec<&str> = first_line.split('\t').collect();
+        let header_line = first_line.strip_prefix('#').unwrap_or(&first_line);
+        let cols: Vec<&str> = header_line.split('\t').collect();
         let idx_bin = cols.iter().position(|&c| {
             c.eq_ignore_ascii_case("bin_id")
                 || c.eq_ignore_ascii_case("mag_id")
@@ -187,6 +195,7 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
                 || c.eq_ignore_ascii_case("ko_ids")
                 || c.eq_ignore_ascii_case("ko_id")
                 || c.eq_ignore_ascii_case("ko")
+                || c.eq_ignore_ascii_case("kegg_ko")
         });
 
         let mut line = String::with_capacity(256);
@@ -227,21 +236,24 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
                 }
             }
         } else {
-            // Headerless 2-column format: `<mag_id>\t<KO>` or `<mag>_<protein>\t<KO>`.
-            let mut process_pair = |l: &str| {
+            // Headerless 2-column format: `<mag_id>\t<KO>` or KEGG-Decoder `<mag>_<protein>\t<KO>`.
+            let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+            let mut push_pair = |l: &str| {
                 if l.is_empty() || l.starts_with('#') {
                     return;
                 }
                 if let Some((left, right)) = l.split_once('\t') {
-                    let mag = left.trim();
-                    if !mag.is_empty() {
-                        for_each_ko(right, |k| {
-                            mag_kos.entry(mag.to_owned()).or_default().insert(k);
-                        });
+                    let id = left.trim();
+                    if !id.is_empty() {
+                        let mut kos_row = Vec::new();
+                        for_each_ko(right, |k| kos_row.push(k.to_owned()));
+                        if !kos_row.is_empty() {
+                            pairs.push((id.to_owned(), kos_row));
+                        }
                     }
                 }
             };
-            process_pair(&first_line);
+            push_pair(&first_line);
             loop {
                 line.clear();
                 let n = reader
@@ -251,7 +263,20 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
                     break;
                 }
                 trim_line_end(&mut line);
-                process_pair(&line);
+                push_pair(&line);
+            }
+
+            let use_decoder_prefix = detect_mag_protein_ids(&pairs);
+            for (left, kos_row) in pairs {
+                let mag = if use_decoder_prefix {
+                    left.split_once('_').map(|(p, _)| p).unwrap_or(left.as_str())
+                } else {
+                    left.as_str()
+                };
+                let entry = mag_kos.entry(mag.to_owned()).or_default();
+                for k in kos_row {
+                    entry.insert(&k);
+                }
             }
         }
     }
@@ -259,22 +284,82 @@ pub fn load_mag_ko_sets(input_path: &str) -> Result<BTreeMap<String, KoSet>, Str
     Ok(mag_kos)
 }
 
+/// Returns true when headerless 2-column left IDs follow KEGG-Decoder `<mag>_<protein>`
+/// syntax rather than direct `<mag_id>` keys.
+fn detect_mag_protein_ids(pairs: &[(String, Vec<String>)]) -> bool {
+    if pairs.is_empty() {
+        return false;
+    }
+    if !pairs.iter().all(|(id, _)| id.contains('_')) {
+        return false;
+    }
+    let mut left_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut prefix_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut has_multi_underscore = false;
+    let mut has_protein_suffix = false;
+
+    for (id, _) in pairs {
+        *left_counts.entry(id.as_str()).or_insert(0) += 1;
+        if let Some((pref, rest)) = id.split_once('_') {
+            prefix_set.insert(pref);
+            if rest.contains('_') {
+                has_multi_underscore = true;
+            }
+            if looks_like_protein_suffix(rest) {
+                has_protein_suffix = true;
+            }
+        }
+    }
+
+    let unique_lefts = left_counts.len();
+    let max_count = left_counts.values().copied().max().unwrap_or(0);
+    // Repeated identical left-hand IDs (e.g. `MAG_1` across many KO rows) indicate `<mag_id>\tKO`.
+    if max_count >= 2 && unique_lefts * 2 <= pairs.len() {
+        return false;
+    }
+    prefix_set.len() < unique_lefts || has_multi_underscore || has_protein_suffix
+}
+
+fn looks_like_protein_suffix(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for pref in ["gene", "prot", "cds", "orf", "peg", "g", "p"] {
+        if let Some(tail) = lower.strip_prefix(pref) {
+            let tail = tail.trim_start_matches(['_', '-', '.']);
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
     let mut reader = open_reader(path)?;
-    let mut header = String::new();
-    let n = reader
-        .read_line(&mut header)
-        .map_err(|e| format!("Read error in {}: {e}", path.display()))?;
-    if n == 0 {
-        return Ok(KoSet::new());
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        let n = reader
+            .read_line(&mut first_line)
+            .map_err(|e| format!("Read error in {}: {e}", path.display()))?;
+        if n == 0 {
+            return Ok(KoSet::new());
+        }
+        trim_line_end(&mut first_line);
+        if first_line.is_empty() || first_line.starts_with("##") {
+            continue;
+        }
+        break;
     }
-    trim_line_end(&mut header);
-    let cols: Vec<&str> = header.split('\t').collect();
+
+    let header_cand = first_line.strip_prefix('#').unwrap_or(&first_line);
+    let cols: Vec<&str> = header_cand.split('\t').collect();
     let idx_ko = cols.iter().position(|&c| {
-        c.eq_ignore_ascii_case("KO")
-            || c.eq_ignore_ascii_case("ko_ids")
-            || c.eq_ignore_ascii_case("ko_id")
-            || c.eq_ignore_ascii_case("ko")
+        let t = c.trim();
+        t.eq_ignore_ascii_case("KO")
+            || t.eq_ignore_ascii_case("ko_ids")
+            || t.eq_ignore_ascii_case("ko_id")
+            || t.eq_ignore_ascii_case("ko")
+            || t.eq_ignore_ascii_case("kegg_ko")
     });
 
     let mut kos = KoSet::new();
@@ -290,7 +375,7 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
                 break;
             }
             trim_line_end(&mut line);
-            if line.is_empty() {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if let Some(ko_raw) = line.split('\t').nth(ik) {
@@ -300,8 +385,10 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
             }
         }
     } else {
-        // Fallback: scan plain KO list (one KO per line or col 1).
-        for_each_ko(&header, |k| kos.insert(k));
+        // Fallback: scan plain KO list or headerless multi-column TSV (e.g. `gene_id\tK01647`).
+        if !first_line.starts_with('#') {
+            for_each_ko(&first_line, |k| kos.insert(k));
+        }
         loop {
             line.clear();
             let n = reader
@@ -311,8 +398,18 @@ fn read_single_mag_kos(path: &Path) -> Result<KoSet, String> {
                 break;
             }
             trim_line_end(&mut line);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             for_each_ko(&line, |k| kos.insert(k));
         }
+    }
+
+    if kos.is_empty() {
+        eprintln!(
+            "[WARN] No valid KO identifiers found in per-MAG file {}",
+            path.display()
+        );
     }
 
     Ok(kos)
@@ -579,21 +676,29 @@ fn parse_kegg_flat_modules(lines: &[String]) -> Result<Vec<CompiledModule>, Stri
         if line.starts_with("///") {
             if !cur_id.is_empty() && !cur_def.is_empty() {
                 let def_str = cur_def.join("\n");
-                if let Ok(expr) = KeggExpr::parse(&def_str) {
-                    mods.push(CompiledModule {
-                        id: cur_id.clone(),
-                        name: if cur_name.is_empty() {
-                            cur_id.clone()
-                        } else {
-                            cur_name.clone()
-                        },
-                        category: if cur_cat.is_empty() {
-                            "KEGG".to_string()
-                        } else {
-                            cur_cat.clone()
-                        },
-                        expr,
-                    });
+                match KeggExpr::parse(&def_str) {
+                    Ok(expr) => {
+                        mods.push(CompiledModule {
+                            id: cur_id.clone(),
+                            name: if cur_name.is_empty() {
+                                cur_id.clone()
+                            } else {
+                                cur_name.clone()
+                            },
+                            category: if cur_cat.is_empty() {
+                                "KEGG".to_string()
+                            } else {
+                                cur_cat.clone()
+                            },
+                            expr,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] Skipping KEGG flat module '{}' with unparseable DEFINITION: {e}",
+                            cur_id
+                        );
+                    }
                 }
             }
             cur_id.clear();
@@ -643,12 +748,10 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
     let n_mags = mag_list.len();
     let n_mods = modules.len();
 
-    // Evaluate module matrix in parallel across MAGs.
+    // Evaluate module matrix in parallel across MAGs, resolving composite module references
+    // (e.g. `M00611 = M00161 M00163`) via fixed-point passes.
     let eval_matrix: Vec<Vec<ModuleEval>> = eval_parallel(&mag_list, cfg.threads, |kos| {
-        modules
-            .iter()
-            .map(|m| m.expr.evaluate(kos, cfg.complex_mode))
-            .collect()
+        evaluate_modules_with_composites(&modules, kos, cfg.complex_mode)
     });
 
     // Write matrix TSV matching danaSeq `module_completeness.tsv` header.
@@ -752,6 +855,36 @@ pub fn run_modules(cfg: &ModulesArgs) -> Result<(usize, usize), String> {
         cfg.output
     );
     Ok((n_mags, n_mods))
+}
+
+/// Evaluates all modules against `kos`, iteratively inserting any completed module ID
+/// (e.g. `M00161`) into the evaluation set so composite modules defined in terms of other
+/// modules evaluate accurately without infinite recursion on cycles.
+pub fn evaluate_modules_with_composites(
+    modules: &[CompiledModule],
+    kos: &KoSet,
+    mode: ComplexMode,
+) -> Vec<ModuleEval> {
+    let mut eval_kos = kos.clone();
+    let mut evals: Vec<ModuleEval> = Vec::with_capacity(modules.len());
+    let max_passes = modules.len().clamp(1, 16);
+
+    for _pass in 0..max_passes {
+        evals.clear();
+        let mut added_any = false;
+        for m in modules {
+            let ev = m.expr.evaluate(&eval_kos, mode);
+            if ev.total_steps > 0 && ev.completeness >= 1.0 - 1e-9 && !eval_kos.contains(&m.id) {
+                eval_kos.insert(&m.id);
+                added_any = true;
+            }
+            evals.push(ev);
+        }
+        if !added_any {
+            break;
+        }
+    }
+    evals
 }
 
 fn eval_parallel<T, F>(mag_list: &[(&String, &KoSet)], threads: usize, f: F) -> Vec<T>

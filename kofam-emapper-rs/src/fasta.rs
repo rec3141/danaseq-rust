@@ -116,6 +116,8 @@ impl ProteinDb {
         let mut cur_desc_len: u32 = 0;
         let mut cur_seq_off: usize = 0;
         let mut has_rec = false;
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cur_id = String::new();
 
         loop {
             line.clear();
@@ -139,10 +141,29 @@ impl ProteinDb {
                             seq_off: cur_seq_off,
                             seq_len,
                         });
+                    } else {
+                        eprintln!("[WARN] Skipping zero-length protein sequence '{}'", cur_id);
                     }
                 }
                 let hdr = std::str::from_utf8(&trimmed[1..]).unwrap_or("").trim();
                 let (id, desc) = split_header(hdr);
+                if id.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unnamed query sequence found in FASTA; each query must have a unique name",
+                    ));
+                }
+                if !seen_ids.insert(id.to_string()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Non-unique query name found: '{}'; each query must have a unique name",
+                            id
+                        ),
+                    ));
+                }
+                cur_id.clear();
+                cur_id.push_str(id);
                 cur_id_off = text_arena.len() as u32;
                 cur_id_len = id.len() as u32;
                 text_arena.push_str(id);
@@ -172,6 +193,8 @@ impl ProteinDb {
                     seq_off: cur_seq_off,
                     seq_len,
                 });
+            } else {
+                eprintln!("[WARN] Skipping zero-length protein sequence '{}'", cur_id);
             }
         }
 

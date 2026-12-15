@@ -211,9 +211,12 @@ fn load_kofam_gene_kos(path: &Path) -> io::Result<HashMap<String, Vec<String>>> 
         }
         let cols: Vec<&str> = trimmed.split('\t').collect();
         tmp.clear();
-        if cols.len() >= 5 {
-            // KofamScan detail-tsv: col 0 is '*' when significant, col 1 is gene, col 2 is KO.
-            if cols[0].trim() != "*" {
+        // Distinguish KofamScan detail-tsv (`[*|""]\tgene\tKO\tthrshld\tscore\tE-value\tdef`)
+        // from mapper / mapper-one-line (`gene\tKO1[\tKO2\tKO3\tKO4...]`).
+        let c0 = cols[0].trim();
+        let is_detail_tsv = cols.len() >= 6 && (c0 == "*" || c0.is_empty());
+        if is_detail_tsv {
+            if c0 != "*" {
                 continue;
             }
             extract_kos(cols[2], &mut tmp);
@@ -228,7 +231,7 @@ fn load_kofam_gene_kos(path: &Path) -> io::Result<HashMap<String, Vec<String>>> 
                 extract_kos(c, &mut tmp);
             }
             if !tmp.is_empty() {
-                map.entry(cols[0].trim().to_string())
+                map.entry(c0.to_string())
                     .or_default()
                     .extend(tmp.drain(..));
             }
@@ -400,37 +403,72 @@ fn collect_genome_kos(
             let reader = open_maybe_gzip(&p)
                 .map_err(|e| format!("failed reading '{}': {}", p.display(), e))?;
             let br = BufReader::new(reader);
-            let mut header: Vec<String> = Vec::new();
+            let mut idx_ko: Option<usize> = None;
+            let mut idx_gene: Option<usize> = None;
+            let mut header_checked = false;
+            let mut had_non_empty = false;
+            let mut mag_ko_count = 0usize;
             for line_res in br.lines() {
                 let line = line_res.map_err(|e| format!("read error: {}", e))?;
                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed.is_empty() || trimmed.starts_with('#') {
+                if trimmed.is_empty() || trimmed.starts_with("##") {
+                    continue;
+                }
+                had_non_empty = true;
+                if !header_checked {
+                    header_checked = true;
+                    let hdr_line = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                    let hdr_cols: Vec<String> = hdr_line
+                        .split('\t')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    idx_ko = hdr_cols
+                        .iter()
+                        .position(|h| h == "ko" || h == "kegg_ko" || h == "ko_id" || h == "ko_ids");
+                    idx_gene = hdr_cols.iter().position(|h| {
+                        h == "query" || h == "protein_id" || h == "gene_id" || h == "gene"
+                    });
+                    if idx_ko.is_some() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                }
+                if trimmed.starts_with('#') {
                     continue;
                 }
                 let cols: Vec<&str> = trimmed.split('\t').collect();
-                if header.is_empty() {
-                    header = cols.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
-                    continue;
-                }
-                let idx_ko = header.iter().position(|h| h == "ko" || h == "kegg_ko");
-                let idx_gene = header
-                    .iter()
-                    .position(|h| h == "protein_id" || h == "gene_id" || h == "gene");
-                let Some(ki) = idx_ko else { continue };
-                let Some(&ko_raw) = cols.get(ki) else { continue };
                 tmp.clear();
-                extract_kos(ko_raw, &mut tmp);
-                let gene_id = idx_gene
-                    .and_then(|i| cols.get(i).copied())
-                    .unwrap_or("gene")
-                    .trim();
+                let gene_id = if let Some(ki) = idx_ko {
+                    let Some(&ko_raw) = cols.get(ki) else { continue };
+                    extract_kos(ko_raw, &mut tmp);
+                    idx_gene
+                        .and_then(|i| cols.get(i).copied())
+                        .unwrap_or("gene")
+                        .trim()
+                } else {
+                    // Headerless TSV (`gene\tKO...`) or plain 1-column KO list.
+                    for c in &cols {
+                        extract_kos(c, &mut tmp);
+                    }
+                    if cols.len() >= 2 {
+                        cols[0].trim()
+                    } else {
+                        "gene"
+                    }
+                };
                 for ko in tmp.drain(..) {
                     genome_kos.entry(mag_id.clone()).or_default().insert(ko.clone());
                     community_kos.insert(ko.clone());
+                    mag_ko_count += 1;
                     if cfg.write_decoder_input.is_some() {
                         raw_entries.push((mag_id.clone(), gene_id.to_string(), ko));
                     }
                 }
+            }
+            if had_non_empty && mag_ko_count == 0 {
+                eprintln!(
+                    "[WARN] No valid KO identifiers found in per-MAG file '{}'",
+                    p.display()
+                );
             }
         }
     } else if cfg.kofam.is_some() || cfg.emapper.is_some() {

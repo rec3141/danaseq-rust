@@ -452,15 +452,33 @@ fn scan_blocks_on_strand(
             continue;
         }
 
-        let est_start_0 = first.contig_pos.saturating_sub(first.model_pos);
-        let tail_rem = model_len.saturating_sub(last.model_pos);
-        let est_end_excl = (last.contig_pos + tail_rem).min(orig_len);
+        // Only project terminal overhangs when the outermost model block itself matched;
+        // partial fragments stop at the matched block boundaries so adjacent CDSs are not masked.
+        let project_5p = first.block_idx == 0;
+        let project_3p = last.block_idx + 1 == blocks.len();
+        let est_start_0 = if project_5p {
+            first.contig_pos.saturating_sub(first.model_pos)
+        } else {
+            first.contig_pos
+        };
+        let est_end_excl = if project_3p {
+            let tail_rem = model_len.saturating_sub(last.model_pos);
+            (last.contig_pos + tail_rem).min(orig_len)
+        } else {
+            (last.contig_pos + 16).min(orig_len)
+        };
         if est_end_excl <= est_start_0 {
             continue;
         }
         let gene_len = est_end_excl - est_start_0;
-        let expected = rrna_type.expected_len();
-        let completeness = ((gene_len as f64) / (expected as f64)).min(1.0);
+        let aligned_model_start = if project_5p { 0 } else { first.model_pos };
+        let aligned_model_end = if project_3p {
+            model_len
+        } else {
+            (last.model_pos + 16).min(model_len)
+        };
+        let aligned_model_span = aligned_model_end.saturating_sub(aligned_model_start);
+        let completeness = ((gene_len.min(aligned_model_span) as f64) / (model_len as f64)).min(1.0);
         if completeness < min_completeness {
             continue;
         }
