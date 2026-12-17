@@ -51,12 +51,11 @@ cargo build --release
 cargo test --release
 ```
 
-### Build All Production Crates & Install Drop-In Shims
+### Build All Crates & Install Drop-In Shims
 
 ```bash
-# Build every production & optional crate (69 crates; excludes the 3 experimental prototypes)
-for manifest in $(find . -maxdepth 3 -name Cargo.toml \
-    ! -path './dbg-asm-rs/*' ! -path './lr-asm-rs/*' ! -path './myloasm-rs/*' | sort); do
+# Build all 72 crates
+for manifest in $(find . -maxdepth 3 -name Cargo.toml | sort); do
   cargo build --release --manifest-path "$manifest"
 done
 
@@ -88,7 +87,7 @@ source <(./download-databases.sh --db_dir "$db" --env)
 
 ## Container Usage
 
-A multi-stage [Dockerfile](Dockerfile) builds all 69 production and optional binaries into `/opt/danaseq-rust/bin` on `debian:bookworm-slim` (with strict fail-fast completeness verification), sets `DANASEQ_BIN_DIR=/opt/danaseq-rust/bin`, and installs all license and notice documents in `/usr/share/doc/danaseq-rust/`, with zero bundled third-party databases or credentials.
+A multi-stage [Dockerfile](Dockerfile) builds all 72 binaries, including the experimental assemblers, into `/opt/danaseq-rust/bin` on `debian:bookworm-slim` (with strict fail-fast completeness verification), sets `DANASEQ_BIN_DIR=/opt/danaseq-rust/bin`, and installs all license and notice documents in `/usr/share/doc/danaseq-rust/`, with zero bundled third-party databases or credentials.
 
 ```bash
 # Build locally

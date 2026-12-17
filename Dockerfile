@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . /src
 
-ARG INCLUDE_EXPERIMENTAL=0
 ARG CARGO_BUILD_JOBS=4
 
 RUN <<'EOF'
@@ -30,11 +29,6 @@ expected_bins=()
 for manifest in "${manifests[@]}"; do
     crate_dir="$(dirname "$manifest")"
     crate_rel="${crate_dir#/src/}"
-    if [ "$INCLUDE_EXPERIMENTAL" != "1" ] && \
-       { [ "$crate_rel" = "dbg-asm-rs" ] || [ "$crate_rel" = "lr-asm-rs" ] || [ "$crate_rel" = "myloasm-rs" ]; }; then
-        echo "Skipping experimental prototype: $crate_rel"
-        continue
-    fi
     bin_name="$(basename "$crate_dir")"
     echo "Building $crate_rel ($bin_name)..."
     cargo build --release -j "$CARGO_BUILD_JOBS" --manifest-path "$manifest" || exit 1
@@ -49,10 +43,7 @@ for manifest in "${manifests[@]}"; do
     rm -rf "$crate_dir/target"
 done
 
-expected_count=69
-if [ "$INCLUDE_EXPERIMENTAL" = "1" ]; then
-    expected_count=72
-fi
+expected_count=72
 if [ "${#expected_bins[@]}" -ne "$expected_count" ]; then
     echo "ERROR: Built ${#expected_bins[@]} binaries, expected $expected_count" >&2
     exit 1
