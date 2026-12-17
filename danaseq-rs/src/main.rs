@@ -690,35 +690,28 @@ NODE_2_2             -          Ribosomal_S7         PF00177.16   0.5       12.0
     }
 
     #[test]
-    fn test_doctor_discovers_flat_bin_dir_69_binaries() {
+    fn test_doctor_discovers_flat_bin_dir_72_binaries() {
         let dir = temp_test_dir("flat_bin_dir");
         let flat_bin = dir.join("opt_bin");
         fs::create_dir_all(&flat_bin).unwrap();
         let json_path = dir.join("doctor_flat.json");
 
-        let experimental = ["dbg-asm-rs", "lr-asm-rs", "myloasm-rs"];
-        let mut expected = 0usize;
         for spec in registry::TOOL_REGISTRY {
-            if experimental.contains(&spec.name) {
-                continue;
-            }
             let p = flat_bin.join(spec.name);
             let script = format!("#!/bin/sh\necho \"{} 0.2.0 usage\"\n", spec.name);
             fs::write(&p, script).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-            expected += 1;
         }
-        assert_eq!(expected, 69);
 
         let found = doctor::discover_binaries(&flat_bin);
-        assert_eq!(found.len(), 69);
+        assert_eq!(found.len(), 72);
 
         let reports = doctor::run_doctor(&flat_bin, Some(&json_path)).unwrap();
         assert_eq!(reports.len(), 72);
         let ok_count = reports.iter().filter(|r| r.found && r.executable && r.help_ok).count();
-        assert_eq!(ok_count, 69);
+        assert_eq!(ok_count, 72);
         let jtxt = fs::read_to_string(&json_path).unwrap();
-        assert!(jtxt.contains("\"verified_ok\": 69"));
+        assert!(jtxt.contains("\"verified_ok\": 72"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -5,8 +5,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-const EXPERIMENTAL: [&str; 3] = ["dbg-asm-rs", "lr-asm-rs", "myloasm-rs"];
-
 #[test]
 fn doctor_discovers_flat_danaseq_bin_dir_env() {
     let base = std::env::temp_dir().join(format!(
@@ -22,7 +20,7 @@ fn doctor_discovers_flat_danaseq_bin_dir_env() {
     fs::create_dir_all(&flat_bin).unwrap();
     fs::create_dir_all(&empty_work).unwrap();
 
-    // Populate a flat bin directory with 69 synthetic executable tools (all non-experimental crates).
+    // Populate a flat bin directory with all 72 crates as synthetic executable tools.
     let crate_names = [
         "fastprep-rs", "fastqc-rs", "bbduk-rs", "bbnorm-rs", "bbmask-repair-rs", "dedupe-rs",
         "bbkmer-rs", "bbsplit-rs", "bbmap-rs", "bbvar-rs", "sketch-rs", "rrna-sort-rs",
@@ -36,11 +34,10 @@ fn doctor_discovers_flat_danaseq_bin_dir_env() {
         "kofam-emapper-rs", "keggpath-rs", "amr-scan-rs", "bgc-defense-rs", "metaeuk-rs",
         "pangenome-rs", "featcount-rs", "salmon-rs", "diffexpr-rs", "mge-scan-rs",
         "plasmid-link-rs", "ecodiv-rs", "fastsne-rs", "vizprep-rs", "multiqc-rs", "live-db-rs",
-        "danaseq-rs",
+        "danaseq-rs", "dbg-asm-rs", "lr-asm-rs", "myloasm-rs",
     ];
-    assert_eq!(crate_names.len(), 69);
+    assert_eq!(crate_names.len(), 72);
     for name in crate_names {
-        assert!(!EXPERIMENTAL.contains(&name));
         let p = flat_bin.join(name);
         let script = format!("#!/bin/sh\necho \"{} 0.2.0 usage\"\n", name);
         fs::write(&p, script).unwrap();
@@ -63,7 +60,7 @@ fn doctor_discovers_flat_danaseq_bin_dir_env() {
     );
     let jtxt = fs::read_to_string(&json_out).unwrap();
     assert!(jtxt.contains("\"registered_crates\": 72"), "{jtxt}");
-    assert!(jtxt.contains("\"verified_ok\": 69"), "{jtxt}");
+    assert!(jtxt.contains("\"verified_ok\": 72"), "{jtxt}");
 
     let _ = fs::remove_dir_all(&base);
 }
