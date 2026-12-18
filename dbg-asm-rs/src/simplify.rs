@@ -10,12 +10,26 @@ pub struct SimplifyStats {
     pub tips_clipped: usize,
     pub bubbles_popped: usize,
     pub chimeric_links_pruned: usize,
+    pub low_local_removed: usize,
+}
+
+/// Depth-relative pruning thresholds; 0 disables a step.
+#[derive(Debug, Clone, Copy)]
+pub struct PruneConfig {
+    /// Cut a branch link whose target carries at most this share of the branch's total coverage.
+    pub weak_link_ratio: f64,
+    /// Remove a short unitig whose coverage is below this share of its neighbours' mean.
+    pub low_local_ratio: f64,
+    /// Pop a bubble arm only at or below this share of the stronger arm's coverage (or at a
+    /// coverage of 2.5, where repeats of one error are common). Arms above it are strain variants
+    /// and stay in the graph. 1 pops every arm that is similar enough.
+    pub bubble_ratio: f64,
 }
 
 /// Run iterative tip clipping, bubble popping, chimeric link pruning, and re-compaction.
-pub fn simplify_graph(mut graph: UnitigGraph) -> (UnitigGraph, SimplifyStats) {
+pub fn simplify_graph(mut graph: UnitigGraph, prune: PruneConfig) -> (UnitigGraph, SimplifyStats) {
     let mut stats = SimplifyStats::default();
-    let max_rounds = 8;
+    let max_rounds = 12;
 
     for round in 0..max_rounds {
         let mut changed = false;
@@ -27,14 +41,23 @@ pub fn simplify_graph(mut graph: UnitigGraph) -> (UnitigGraph, SimplifyStats) {
             changed = true;
         }
 
-        let bubbles = pop_bubbles(&mut graph);
+        let bubbles = pop_bubbles(&mut graph, prune.bubble_ratio);
         if bubbles > 0 {
             stats.bubbles_popped += bubbles;
             graph = graph.recompact();
             changed = true;
         }
 
-        let chim = prune_chimeric_links(&mut graph);
+        if prune.low_local_ratio > 0.0 {
+            let low = remove_low_local(&mut graph, prune.low_local_ratio);
+            if low > 0 {
+                stats.low_local_removed += low;
+                graph = graph.recompact();
+                changed = true;
+            }
+        }
+
+        let chim = prune_chimeric_links(&mut graph, prune.weak_link_ratio);
         if chim > 0 {
             stats.chimeric_links_pruned += chim;
             graph = graph.recompact();
@@ -165,7 +188,7 @@ fn clip_tips(graph: &mut UnitigGraph) -> usize {
 }
 
 /// Pop simple parallel bubbles (`s -> a -> t` and `s -> b -> t`) caused by SNPs or small indels.
-fn pop_bubbles(graph: &mut UnitigGraph) -> usize {
+fn pop_bubbles(graph: &mut UnitigGraph, ratio: f64) -> usize {
     let max_bubble_len = 3 * graph.k + 20;
     let max_len_diff = (graph.k / 2).max(15);
     let n = graph.unitigs.len();
@@ -217,9 +240,13 @@ fn pop_bubbles(graph: &mut UnitigGraph) -> usize {
                     continue;
                 }
                 let winner_seq = graph.oriented_seq(winner);
+                let max_error_cov = (ratio * graph.unitigs[winner.id].mean_coverage(graph.k)).max(2.5);
 
                 for &loser in &branches[1..] {
                     if !graph.is_alive(loser.id) || loser.id == winner.id {
+                        continue;
+                    }
+                    if graph.unitigs[loser.id].mean_coverage(graph.k) > max_error_cov {
                         continue;
                     }
                     let loser_seq = graph.oriented_seq(loser);
@@ -227,6 +254,8 @@ fn pop_bubbles(graph: &mut UnitigGraph) -> usize {
                         continue;
                     }
                     if sequence_identity(&winner_seq, &loser_seq) >= 0.85 {
+                        // The reads of the popped arm still count towards the depth of the locus.
+                        graph.unitigs[winner.id].kmer_count_sum += graph.unitigs[loser.id].kmer_count_sum;
                         graph.delete_unitig(loser.id);
                         popped += 1;
                     }
@@ -238,8 +267,42 @@ fn pop_bubbles(graph: &mut UnitigGraph) -> usize {
     popped
 }
 
+/// Remove linked short unitigs (`len < 4*k`) covered far below their neighbours.
+///
+/// The number of times a sequencing error recurs grows with the depth of the genome it came from,
+/// so in a metagenome no fixed count separates errors from rare species; only local depth does.
+fn remove_low_local(graph: &mut UnitigGraph, ratio: f64) -> usize {
+    const WINDOW: usize = 1000;
+    let k = graph.k;
+    let mut short: Vec<(f64, usize)> = (0..graph.unitigs.len())
+        .filter(|&id| graph.is_alive(id) && graph.unitigs[id].len() < 4 * k)
+        .map(|id| (graph.unitigs[id].mean_coverage(k), id))
+        .collect();
+    // Weakest first, so an error is judged before the real sequence it touches.
+    short.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut removed = 0usize;
+    for (cov, id) in short {
+        let (mut sum, mut weight) = (0.0f64, 0usize);
+        for strand in [Strand::Plus, Strand::Minus] {
+            for &v in graph.out_edges(Oriented::new(id, strand)) {
+                if v.id != id && graph.is_alive(v.id) {
+                    let w = graph.unitigs[v.id].n_kmers(k).min(WINDOW);
+                    sum += graph.unitigs[v.id].mean_coverage(k) * w as f64;
+                    weight += w;
+                }
+            }
+        }
+        if weight > 0 && cov < ratio * sum / weight as f64 {
+            graph.delete_unitig(id);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Prune low-coverage chimeric branch links where a high-coverage node connects to a very weak bridge.
-fn prune_chimeric_links(graph: &mut UnitigGraph) -> usize {
+fn prune_chimeric_links(graph: &mut UnitigGraph, weak_link_ratio: f64) -> usize {
     let n = graph.unitigs.len();
     let short_thresh = 2 * graph.k;
     let mut to_remove: Vec<(Oriented, Oriented)> = Vec::new();
@@ -263,16 +326,22 @@ fn prune_chimeric_links(graph: &mut UnitigGraph) -> usize {
                     }
                 }
             }
-            if max_cov < 10.0 {
-                continue;
-            }
+            let total_cov: f64 = outs
+                .iter()
+                .filter(|v| v.id != id && graph.is_alive(v.id))
+                .map(|v| graph.unitigs[v.id].mean_coverage(graph.k))
+                .sum();
             for &v in outs {
                 if v.id == id || !graph.is_alive(v.id) {
                     continue;
                 }
                 let vc = graph.unitigs[v.id].mean_coverage(graph.k);
                 let vlen = graph.unitigs[v.id].len();
-                if vc <= 2.5 && vc < 0.08 * max_cov && (graph.in_deg(v) >= 2 || vlen < short_thresh)
+                let chimeric = max_cov >= 10.0
+                    && vc <= 2.5
+                    && vc < 0.08 * max_cov
+                    && (graph.in_deg(v) >= 2 || vlen < short_thresh);
+                if chimeric || vc <= weak_link_ratio * total_cov
                 {
                     to_remove.push((s, v));
                 }
