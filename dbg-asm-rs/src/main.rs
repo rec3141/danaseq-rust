@@ -8,7 +8,8 @@ use std::process;
 use std::time::Instant;
 
 use dbg_asm_rs::fastq::ReadStore;
-use dbg_asm_rs::{assemble, AssembleConfig, AssembleResult};
+use dbg_asm_rs::simplify::PruneConfig;
+use dbg_asm_rs::{assemble, AssembleConfig, AssembleResult, Junctions};
 
 struct CliArgs {
     r1: Option<PathBuf>,
@@ -25,6 +26,8 @@ struct CliArgs {
     min_pe_links: usize,
     enable_scaffold: bool,
     max_pairs: Option<usize>,
+    prune: PruneConfig,
+    junctions: Junctions,
 }
 
 fn print_usage() {
@@ -47,6 +50,11 @@ fn print_usage() {
            --threads <INT>         Worker threads [default: 2]\n\
            --stats <FILE>          Write JSON summary statistics\n\
            --min-pe-links <INT>    Minimum mate-pair links for repeat/scaffold [default: 3]\n\
+           --junctions <MODE>      k-mers kept at each larger k: recount (>= min-count), rescue (also single reads\n\
+                                   through the previous graph), graph (only those) [default: rescue]\n\
+           --weak-link-ratio <F>   Cut branch links carrying <= F of the branch coverage [default: 0.05]\n\
+           --bubble-ratio <F>      Pop a bubble arm only below F of the other arm's coverage [default: 0.05]\n\
+           --low-local-ratio <F>   Remove short unitigs below F of their neighbours' coverage [default: 0.05]\n\
            --max-pairs <INT>       Optional limit on input read pairs\n\
            --no-scaffold           Disable paired-end repeat resolution & scaffolding\n\
            -h, --help              Print help\n\
@@ -76,6 +84,8 @@ fn parse_args() -> Result<CliArgs, String> {
         min_pe_links: 3,
         enable_scaffold: true,
         max_pairs: None,
+        prune: AssembleConfig::default().prune,
+        junctions: AssembleConfig::default().junctions,
     };
 
     let mut i = 0usize;
@@ -158,6 +168,29 @@ fn parse_args() -> Result<CliArgs, String> {
                         .parse()
                         .map_err(|_| "invalid --max-pairs".to_string())?,
                 );
+            }
+            "--weak-link-ratio" | "--low-local-ratio" | "--bubble-ratio" => {
+                let name = flag.to_string();
+                let v = next_val(&mut i, &name)?;
+                let r: f64 = v.parse().map_err(|_| format!("invalid {name}: {v}"))?;
+                if !(0.0..=1.0).contains(&r) {
+                    return Err(format!("{name} must be in [0, 1], got {v}"));
+                }
+                if name == "--weak-link-ratio" {
+                    cli.prune.weak_link_ratio = r;
+                } else if name == "--bubble-ratio" {
+                    cli.prune.bubble_ratio = r;
+                } else {
+                    cli.prune.low_local_ratio = r;
+                }
+            }
+            "--junctions" => {
+                cli.junctions = match next_val(&mut i, "--junctions")?.as_str() {
+                    "recount" => Junctions::Recount,
+                    "rescue" => Junctions::Rescue,
+                    "graph" => Junctions::GraphOnly,
+                    other => return Err(format!("--junctions must be recount, rescue or graph, got {other}")),
+                }
             }
             "--no-scaffold" => cli.enable_scaffold = false,
             other => return Err(format!("unknown argument: {other}")),
@@ -270,8 +303,8 @@ fn write_stats_json(
         )?;
         writeln!(
             f,
-            "      \"chimeric_links_pruned\": {},",
-            kr.simplify_stats.chimeric_links_pruned
+            "      \"chimeric_links_pruned\": {},\n      \"low_local_removed\": {},",
+            kr.simplify_stats.chimeric_links_pruned, kr.simplify_stats.low_local_removed
         )?;
         writeln!(f, "      \"final_unitigs\": {},", kr.final_unitigs)?;
         writeln!(f, "      \"final_links\": {},", kr.final_links)?;
@@ -362,6 +395,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         min_pe_links: cli.min_pe_links,
         enable_scaffold: cli.enable_scaffold,
         keep_all_k_gfa: cli.keep_all_k_gfa,
+        prune: cli.prune,
+        junctions: cli.junctions,
     };
 
     let res = assemble(&reads, &cfg)?;

@@ -12,7 +12,7 @@ Builds de Bruijn graphs over a series of k values and emits sequence and graph f
 
 Paired or interleaved reads, a k-mer list, abundance cutoffs, FASTA and GFA output.
 
-**Selected options**  `-1`, `-2`, `--interleaved`, `--k-list`, `--min-count`, `--min-contig`, `--out-fasta`, `--out-gfa`, `--keep-all-k-gfa`, `--threads`, `--stats`, `--min-pe-links`, `--max-pairs`, `--no-scaffold`
+**Selected options**  `-1`, `-2`, `--interleaved`, `--k-list`, `--min-count`, `--min-contig`, `--out-fasta`, `--out-gfa`, `--keep-all-k-gfa`, `--threads`, `--stats`, `--min-pe-links`, `--max-pairs`, `--no-scaffold`, `--junctions`, `--weak-link-ratio`, `--bubble-ratio`, `--low-local-ratio`
 
 ## Excluded options and limits
 

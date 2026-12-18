@@ -1157,3 +1157,102 @@ fn test_seed_only_soft_masking_preserves_pident_and_blocks_pure_repeat_seeds() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
+#[test]
+fn test_batched_and_duplicate_queries_match_single_searches() {
+    let dir = tmp_dir("batches");
+    let ref_faa = dir.join("refs.faa");
+    let idx_path = dir.join("refs.pdbidx");
+    let aa = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut x = 12345u64;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let refs: Vec<Vec<u8>> = (0..200)
+        .map(|_| (0..80).map(|_| aa[next(20)]).collect())
+        .collect();
+    let mut fa = String::new();
+    for (i, r) in refs.iter().enumerate() {
+        fa += &format!(">r{}\n{}\n", i, std::str::from_utf8(r).unwrap());
+    }
+    fs::write(&ref_faa, fa).unwrap();
+    build_index(&read_fasta_file(&ref_faa).unwrap(), &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+
+    // More distinct queries than the first batch holds, then repeats of earlier ones.
+    let mut queries: Vec<ProteinRecord> = (0..19_000)
+        .map(|i| {
+            let mut s = refs[next(200)].clone();
+            for _ in 0..6 {
+                s[next(80)] = aa[next(20)];
+            }
+            ProteinRecord { id: format!("q{}", i), title: String::new(), seq: encode_seq(&s) }
+        })
+        .collect();
+    for i in 0..500 {
+        let mut q = queries[i * 37].clone();
+        q.id = format!("dup{}", i);
+        queries.push(q);
+    }
+    let opts = SearchOptions { max_target_seqs: 3, threads: 4, max_candidate_bytes: 1, ..Default::default() };
+    let hits = search_queries(&meta, &idx_path, &queries, &opts).unwrap();
+    assert!(hits.windows(2).all(|w| w[0].query_idx <= w[1].query_idx));
+    let key = |h: &protalign_rs::search::SearchHit| (h.subject_idx, h.raw_score, h.qstart, h.qend, h.sstart, h.send);
+    for qi in (0..queries.len()).step_by(97).chain([16_383, 16_384, 17_408, 19_499]) {
+        let alone = search_queries(&meta, &idx_path, &queries[qi..qi + 1], &opts).unwrap();
+        let batched: Vec<_> = hits.iter().filter(|h| h.query_idx == qi).map(key).collect();
+        assert!(!alone.is_empty());
+        assert_eq!(batched, alone.iter().map(key).collect::<Vec<_>>(), "query {}", qi);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_family_larger_than_seed_cap_is_still_found() {
+    let dir = tmp_dir("thin");
+    let (ref_faa, idx_path) = (dir.join("refs.faa"), dir.join("refs.pdbidx"));
+    let core = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    let other = "MTRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRN";
+    let mut fa: String = (0..300).map(|i| format!(">fam{}\n{}\n", i, core)).collect();
+    fa += &format!(">single\n{}\n", other);
+    fs::write(&ref_faa, fa).unwrap();
+    build_index(&read_fasta_file(&ref_faa).unwrap(), &default_shapes(), 20, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+    let q = |s: &str| ProteinRecord { id: "q".into(), title: "q".into(), seq: encode_seq(s.as_bytes()) };
+    let opts = SearchOptions { max_target_seqs: 100, ..Default::default() };
+    let hits = search_queries(&meta, &idx_path, &[q(core), q(other)], &opts).unwrap();
+    // The cap bounds the family to the same 20 members at every seed.
+    assert_eq!(hits.iter().filter(|h| h.query_idx == 0).count(), 20);
+    assert_eq!(hits.iter().filter(|h| h.query_idx == 1).count(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_coverage_cutoff_reaches_past_better_scoring_long_subjects() {
+    let dir = tmp_dir("coverage");
+    let (ref_faa, idx_path) = (dir.join("refs.faa"), dir.join("refs.pdbidx"));
+    let q = "MKVLAIGTGPVGRTVAQLARELGHEVTVVERDPKAFWYNQSTILVMCHGAKDLFPWYRQSTVMLKCHDE";
+    let pad = "TRPEQILVAFWGYHCKRNDSPTALVMEQFKWYGHPCDRSNTILVMQAKRWYFGHCPEDSTALVMIKRNGSTPLIVEQRAKDNWYF";
+    // Same length as the query but a weaker match than every long protein containing it exactly.
+    let mut weak = q.as_bytes().to_vec();
+    for i in (5..65).step_by(9) {
+        weak[i] = if weak[i] == b'A' { b'S' } else { b'A' };
+    }
+    let mut fa: String = (0..200).map(|i| format!(">long{}\n{}{}{}\n", i, pad, q, pad)).collect();
+    fa += &format!(">fits\n{}\n", String::from_utf8(weak).unwrap());
+    fs::write(&ref_faa, fa).unwrap();
+    build_index(&read_fasta_file(&ref_faa).unwrap(), &default_shapes(), 2000, &idx_path).unwrap();
+    let meta = PdbIndexMeta::open(&idx_path).unwrap();
+    let query = [ProteinRecord { id: "q".into(), title: "q".into(), seq: encode_seq(q.as_bytes()) }];
+    let top = |min_scov| {
+        let opts = SearchOptions { max_target_seqs: 1, min_qcov: 80.0, min_scov, ..Default::default() };
+        let hits = search_queries(&meta, &idx_path, &query, &opts).unwrap();
+        hits.iter().map(|h| meta.id(h.subject_idx).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(top(80.0), ["fits"]);
+    assert!(top(0.0)[0].starts_with("long"));
+    let _ = fs::remove_dir_all(&dir);
+}

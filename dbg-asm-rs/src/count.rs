@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::fastq::ReadStore;
-use crate::kmer::{for_each_canonical_kmer, Kmer};
+use crate::kmer::{encode_base, for_each_canonical_kmer, Kmer};
 
 const N_SHARDS: usize = 64;
 const SHARD_SHIFT: u32 = 58; // Top 6 bits select shard 0..63.
@@ -312,13 +312,176 @@ pub struct CountStats {
     pub total_kmer_obs: u64,
     pub solid_kmers: usize,
     pub prev_unitigs_carried: usize,
+    /// K-mers added by `bridge_gaps`; included in `solid_kmers`.
+    pub gap_kmers: usize,
     pub used_bloom_prefilter: bool,
 }
 
+/// Marks, for each start position of a read, whether the previous graph holds the k-mer there.
+pub type PresenceFn = dyn Fn(&[u8], &mut Vec<bool>) + Sync;
+
+/// The previous iteration's graph, as seen by the next one.
+pub struct PrevGraph<'a> {
+    pub k: usize,
+    pub present: &'a PresenceFn,
+    /// Take k-mers only through the previous graph, so whatever it dropped stays dropped.
+    pub only: bool,
+}
+
+/// Table of every k-mer in `unitigs`.
+pub fn unitig_kmers<K: Kmer>(unitigs: &[Vec<u8>], k: usize) -> KmerTable<K> {
+    let shards: Vec<Mutex<KmerShard<K>>> =
+        (0..N_SHARDS).map(|_| Mutex::new(KmerShard::with_capacity(256))).collect();
+    insert_prev_unitigs(&shards, unitigs, k, true);
+    KmerTable { shards: shards.into_iter().map(|m| m.into_inner().unwrap()).collect() }
+}
+
+/// Fills `out[i]` with whether `table` holds the k-mer starting at `seq[i]`.
+pub fn mark_present<K: Kmer>(table: &KmerTable<K>, k: usize, seq: &[u8], out: &mut Vec<bool>) {
+    out.clear();
+    out.resize((seq.len() + 1).saturating_sub(k), false);
+    let mut start = 0usize;
+    // N breaks a read into runs; positions inside a run are consecutive.
+    for run in seq.split(|&c| encode_base(c).is_none()) {
+        let mut i = start;
+        for_each_canonical_kmer::<K, _>(run, k, |km| {
+            out[i] = table.contains(km);
+            i += 1;
+        });
+        start += run.len() + 1;
+    }
+}
+
+/// Insert every k-mer of a read whose shorter k-mers all lie in the previous graph.
+///
+/// One read is enough: each part is already known to be real, and at a few-fold depth most
+/// junctions between unitigs are spanned by a single read once k nears the read length.
+fn insert_through_graph<K: Kmer>(
+    shards: &[Mutex<KmerShard<K>>],
+    reads: &ReadStore,
+    prev: &PrevGraph,
+    k: usize,
+    n_threads: usize,
+) {
+    let window = k - prev.k + 1;
+    let n_reads = reads.num_reads();
+    let chunk = ((n_reads + n_threads - 1) / n_threads).max(1);
+    std::thread::scope(|s| {
+        for start in (0..n_reads).step_by(chunk) {
+            let end = (start + chunk).min(n_reads);
+            s.spawn(move || {
+                let mut bufs: Vec<Vec<K>> = (0..N_SHARDS).map(|_| Vec::with_capacity(1024)).collect();
+                let mut present = Vec::new();
+                let flush = |sh: usize, buf: &mut Vec<K>| {
+                    let mut guard = shards[sh].lock().unwrap();
+                    for &km in buf.iter() {
+                        guard.insert_or_inc(km, true);
+                    }
+                    buf.clear();
+                };
+                for r in start..end {
+                    let seq = reads.read_seq(r);
+                    if seq.len() < k {
+                        continue;
+                    }
+                    (prev.present)(seq, &mut present);
+                    let mut i = 0usize;
+                    while i < present.len() {
+                        if !present[i] {
+                            i += 1;
+                            continue;
+                        }
+                        let run = i;
+                        while i < present.len() && present[i] {
+                            i += 1;
+                        }
+                        if i - run >= window {
+                            for_each_canonical_kmer::<K, _>(&seq[run..i - 1 + prev.k], k, |km| {
+                                let sh = (km.hash64() >> SHARD_SHIFT) as usize;
+                                bufs[sh].push(km);
+                                if bufs[sh].len() >= 1024 {
+                                    flush(sh, &mut bufs[sh]);
+                                }
+                            });
+                        }
+                    }
+                }
+                for (sh, buf) in bufs.iter_mut().enumerate() {
+                    flush(sh, buf);
+                }
+            });
+        }
+    });
+}
+
+/// Fill coverage gaps that one read crosses between two dead ends of the solid k-mer graph.
+/// Returns how many k-mers were added.
+///
+/// A sequencing error never qualifies where the true sequence is solid, because the k-mer before
+/// the error then has a solid successor.
+pub fn bridge_gaps<K: Kmer>(
+    table: &mut KmerTable<K>,
+    reads: &ReadStore,
+    k: usize,
+    n_threads: usize,
+) -> usize {
+    let n_reads = reads.num_reads();
+    let chunk = ((n_reads + n_threads.max(1) - 1) / n_threads.max(1)).max(1);
+    let solid: &KmerTable<K> = table;
+    let continues = |seq: &[u8], right: bool| {
+        let km = K::from_slice(seq).expect("solid k-mers hold only ACGT");
+        (0..4u8).any(|b| {
+            let next = if right { km.push_right(b, k) } else { km.push_left(b, k) };
+            solid.contains(next.canonical(k).0)
+        })
+    };
+    let continues = &continues;
+    let found: Vec<Vec<K>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_reads)
+            .step_by(chunk)
+            .map(|start| {
+                s.spawn(move || {
+                    let mut found = Vec::new();
+                    let mut present = Vec::new();
+                    for r in start..(start + chunk).min(n_reads) {
+                        let seq = reads.read_seq(r);
+                        mark_present(solid, k, seq, &mut present);
+                        let mut last: Option<usize> = None;
+                        for j in 0..present.len() {
+                            if !present[j] {
+                                continue;
+                            }
+                            if let Some(i) = last.filter(|&i| j - i > 1) {
+                                let gap = &seq[i + 1..j - 1 + k];
+                                if gap.iter().all(|&c| encode_base(c).is_some())
+                                    && !continues(&seq[i..i + k], true)
+                                    && !continues(&seq[j..j + k], false)
+                                {
+                                    for_each_canonical_kmer::<K, _>(gap, k, |km| found.push(km));
+                                }
+                            }
+                            last = Some(j);
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let before = table.len();
+    for km in found.into_iter().flatten() {
+        table.shards[KmerTable::shard_idx(km)].insert_or_inc(km, false);
+    }
+    table.len() - before
+}
+
 /// Count solid canonical k-mers from `reads` plus solid pseudo-reads in `prev_unitigs`.
+/// With `prev`, k-mers spelled out by the previous graph are solid at any read count.
 pub fn count_solid_kmers<K: Kmer>(
     reads: &ReadStore,
     prev_unitigs: &[Vec<u8>],
+    prev: Option<&PrevGraph>,
     k: usize,
     min_count: u32,
     threads: usize,
@@ -326,7 +489,8 @@ pub fn count_solid_kmers<K: Kmer>(
     let n_threads = threads.max(1);
     let n_reads = reads.num_reads();
     let total_bp = reads.total_bases();
-    let use_bloom = min_count >= 2 && total_bp >= 1_000_000;
+    let graph_only = prev.map_or(false, |p| p.only);
+    let use_bloom = !graph_only && min_count >= 2 && total_bp >= 1_000_000;
 
     let locked_shards: Vec<Mutex<KmerShard<K>>> = (0..N_SHARDS)
         .map(|_| Mutex::new(KmerShard::with_capacity(256)))
@@ -334,10 +498,13 @@ pub fn count_solid_kmers<K: Kmer>(
 
     let total_obs = AtomicU64::new(0);
 
-    if use_bloom {
+    if use_bloom || graph_only {
+        if use_bloom {
         // Single-word (64-bit) blocked Bloom filter with 3 bits per k-mer.
         // Each probe is one linearizable AtomicU64::fetch_or, eliminating races across threads.
-        let n_words = (total_bp / 16).clamp(1 << 16, 1 << 24).next_power_of_two();
+        // Sized at 4-8 bits per input base: a smaller filter saturates on a full metagenome and
+        // passes singleton error k-mers into the table, which then holds billions of them.
+        let n_words = (total_bp / 16).clamp(1 << 16, 1 << 32).next_power_of_two();
         let word_mask = n_words - 1;
         let bloom: Vec<AtomicU64> = (0..n_words).map(|_| AtomicU64::new(0)).collect();
 
@@ -393,6 +560,10 @@ pub fn count_solid_kmers<K: Kmer>(
             }
         });
         drop(bloom);
+        }
+        if let Some(p) = prev {
+            insert_through_graph(&locked_shards, reads, p, k, n_threads);
+        }
 
         // Carry forward previous-k simplified unitigs as solid k-mers.
         insert_prev_unitigs(&locked_shards, prev_unitigs, k, true);
@@ -433,7 +604,8 @@ pub fn count_solid_kmers<K: Kmer>(
             total_kmer_obs: total_obs.load(Ordering::Relaxed),
             solid_kmers: solid_table.len(),
             prev_unitigs_carried: prev_unitigs.iter().filter(|u| u.len() >= k).count(),
-            used_bloom_prefilter: true,
+            gap_kmers: 0,
+            used_bloom_prefilter: use_bloom,
         };
         (solid_table, stats)
     } else {
@@ -480,6 +652,9 @@ pub fn count_solid_kmers<K: Kmer>(
             }
         });
 
+        if let Some(p) = prev {
+            insert_through_graph(&locked_shards, reads, p, k, n_threads);
+        }
         insert_prev_unitigs(&locked_shards, prev_unitigs, k, false);
 
         let mut shards: Vec<KmerShard<K>> = locked_shards
@@ -493,6 +668,7 @@ pub fn count_solid_kmers<K: Kmer>(
             total_kmer_obs: total_obs.load(Ordering::Relaxed),
             solid_kmers: solid_table.len(),
             prev_unitigs_carried: prev_unitigs.iter().filter(|u| u.len() >= k).count(),
+            gap_kmers: 0,
             used_bloom_prefilter: false,
         };
         (solid_table, stats)

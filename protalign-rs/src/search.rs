@@ -7,7 +7,7 @@
 //! in parallel across candidate subjects, applies Karlin-Altschul E-value / identity /
 //! coverage cutoffs, and ranks hits per query.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -109,6 +109,8 @@ pub struct SearchOptions {
     /// Enable composition-based statistics score rescaling (matches DIAMOND `--comp-based-stats 1`).
     pub comp_based_stats: bool,
     pub threads: usize,
+    /// Target ceiling for stage 1 candidate memory; larger query sets run in several batches.
+    pub max_candidate_bytes: usize,
 }
 
 impl Default for SearchOptions {
@@ -123,6 +125,7 @@ impl Default for SearchOptions {
             masking: true,
             comp_based_stats: true,
             threads: 2,
+            max_candidate_bytes: 16 << 30,
         }
     }
 }
@@ -217,8 +220,15 @@ pub fn validate_search_options(opts: &SearchOptions) -> io::Result<()> {
     Ok(())
 }
 
+/// Unique queries in the first batch; its measured candidate memory sizes the later ones.
+const FIRST_BATCH: usize = 16_384;
+
 /// Runs the two-stage DIAMOND-style protein search for `queries` against `.pdbidx` at `db_path`.
 /// Returns a flat vector of hits ordered by `(query_idx, -raw_score, evalue, subject_idx)`.
+///
+/// Identical query sequences are searched once. Stage 1 holds every candidate diagonal of a batch
+/// in memory, so batches are sized to keep that under `opts.max_candidate_bytes`. Queries are
+/// independent of each other, so neither step changes the hits.
 pub fn search_queries(
     meta: &PdbIndexMeta,
     db_path: &Path,
@@ -230,6 +240,46 @@ pub fn search_queries(
         return Ok(Vec::new());
     }
 
+    let mut first_seen: HashMap<&[u8], usize> = HashMap::with_capacity(queries.len());
+    let mut unique: Vec<&ProteinRecord> = Vec::new();
+    let mut unique_of: Vec<usize> = Vec::with_capacity(queries.len());
+    for q in queries {
+        let u = *first_seen.entry(q.seq.as_slice()).or_insert_with(|| {
+            unique.push(q);
+            unique.len() - 1
+        });
+        unique_of.push(u);
+    }
+    drop(first_seen);
+
+    let mut unique_hits: Vec<Vec<SearchHit>> = Vec::with_capacity(unique.len());
+    let mut batch_len = FIRST_BATCH;
+    while unique_hits.len() < unique.len() {
+        let lo = unique_hits.len();
+        let hi = lo.saturating_add(batch_len).min(unique.len());
+        let (hits, cand_bytes) = search_batch(meta, db_path, &unique[lo..hi], opts)?;
+        unique_hits.extend(hits);
+        let per_query = (cand_bytes / (hi - lo)).max(1);
+        batch_len = (opts.max_candidate_bytes / per_query).max(1024);
+    }
+
+    let mut all_hits = Vec::with_capacity(unique_hits.iter().map(|v| v.len()).sum());
+    for (query_idx, &u) in unique_of.iter().enumerate() {
+        all_hits.extend(unique_hits[u].iter().map(|h| SearchHit {
+            query_idx,
+            ..h.clone()
+        }));
+    }
+    Ok(all_hits)
+}
+
+/// Searches one batch. Returns the hits of each query and the bytes its candidates occupied.
+fn search_batch(
+    meta: &PdbIndexMeta,
+    db_path: &Path,
+    queries: &[&ProteinRecord],
+    opts: &SearchOptions,
+) -> io::Result<(Vec<Vec<SearchHit>>, usize)> {
     let threads = opts.threads.max(1);
     let typical_min_raw =
         min_raw_score_for_evalue(250, meta.total_residues, meta.num_seqs as u64, opts.max_evalue);
@@ -377,6 +427,10 @@ pub fn search_queries(
     }
     drop(table);
     drop(db_file);
+    let cand_bytes = per_query_cands
+        .iter()
+        .map(|c| c.capacity() * std::mem::size_of::<DiagCandidate>())
+        .sum();
 
     // Stage 2: parallel banded Gotoh affine-gap alignment with dynamic chunk stealing.
     let mut per_query_hits: Vec<Vec<SearchHit>> = (0..queries.len()).map(|_| Vec::new()).collect();
@@ -429,12 +483,7 @@ pub fn search_queries(
         }
     }
 
-    let total_hits: usize = per_query_hits.iter().map(|v| v.len()).sum();
-    let mut all_hits = Vec::with_capacity(total_hits);
-    for mut v in per_query_hits {
-        all_hits.append(&mut v);
-    }
-    Ok(all_hits)
+    Ok((per_query_hits, cand_bytes))
 }
 
 #[inline(always)]
@@ -603,6 +652,20 @@ fn min_raw_score_for_evalue(qlen: usize, db_residues: u64, db_seqs: u64, max_eva
     s
 }
 
+/// Whether an alignment near the group's diagonals could span enough of both sequences.
+///
+/// On diagonal `d` (subject minus query position) at most the overlap of the two sequences can be
+/// aligned; indels can stretch either side of it by the slack.
+fn coverage_possible(qlen: usize, slen: usize, g: &SubjectGroup, opts: &SearchOptions) -> bool {
+    let (q, s) = (qlen as i64, slen as i64);
+    let slack = (q.min(s) / 8).max(16);
+    let (lo, hi) = (g.d_lo_core as i64 - slack, g.d_hi_core as i64 + slack);
+    let q_span = q.min(s - lo) - (-hi).max(0);
+    let s_span = s.min(q + hi) - lo.max(0);
+    q_span as f64 * 100.0 >= opts.min_qcov * q as f64
+        && s_span as f64 * 100.0 >= opts.min_scov * s as f64
+}
+
 fn align_query_candidates(
     meta: &PdbIndexMeta,
     query_idx: usize,
@@ -682,15 +745,27 @@ fn align_query_candidates(
             .then_with(|| a.seq_id.cmp(&b.seq_id))
     });
 
+    // Identity, coverage and length cutoffs reject whole alignments, so the best-scoring subjects
+    // can all fail while a weaker one passes: a fragment of a gene scores highest against long
+    // proteins that contain it. Subjects that cannot reach the coverage are dropped before the
+    // evaluation limit applies, and the limit is relaxed while too few subjects have passed.
     let max_eval = (opts.max_target_seqs.saturating_mul(8)).clamp(20, 128);
-    if groups.len() > max_eval {
-        groups.truncate(max_eval);
+    let filtered = opts.min_pident > 0.0
+        || opts.min_qcov > 0.0
+        || opts.min_scov > 0.0
+        || opts.min_length > 0;
+    if opts.min_qcov > 0.0 || opts.min_scov > 0.0 {
+        groups.retain(|g| coverage_possible(qlen, meta.seq(g.seq_id).len(), g, opts));
     }
+    groups.truncate(if filtered { max_eval * 32 } else { max_eval });
 
     let mut hits: Vec<SearchHit> = Vec::with_capacity(opts.max_target_seqs.min(groups.len()));
     let mut worst_kept_score = min_raw;
 
     for (rank, g) in groups.iter().enumerate() {
+        if rank >= max_eval && hits.len() >= opts.max_target_seqs {
+            break;
+        }
         // Early stop if we already filled max_target_seqs and remaining ungapped ranks are far weaker.
         if hits.len() >= opts.max_target_seqs
             && rank >= opts.max_target_seqs.max(6)

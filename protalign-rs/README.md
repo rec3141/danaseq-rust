@@ -10,7 +10,7 @@ Uses Murphy-11 spaced seeds and affine-gap alignment against a local index. The 
 
 **Commands**  `makedb`, `blastp`
 
-**Selected options**  `--in`, `--db`, `--sensitive`, `--max-seed-freq`, `--query`, `--out`, `--outfmt`, `--max-target-seqs`, `--evalue`, `--min-pident`, `--id`, `--query-cover`, `--subject-cover`, `--min-length`, `--masking`, `--comp-based-stats`, `--threads`, `--marferret-rollup`, `--marferret-proteins`, `--taxonomy`
+**Selected options**  `--in`, `--db`, `--sensitive`, `--max-seed-freq`, `--max-candidate-gb`, `--query`, `--out`, `--outfmt`, `--max-target-seqs`, `--evalue`, `--min-pident`, `--id`, `--query-cover`, `--subject-cover`, `--min-length`, `--masking`, `--comp-based-stats`, `--threads`, `--marferret-rollup`, `--marferret-proteins`, `--taxonomy`
 
 <details>
 <summary>Additional command-line options</summary>

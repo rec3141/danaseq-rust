@@ -248,6 +248,19 @@ impl ShapeTable {
     }
 }
 
+/// Moves `keep` of the postings of one over-frequent seed to the front of `run`, in index order.
+///
+/// Dropping the seed instead would hide the most conserved families of a redundant database, since
+/// all their seeds are frequent. Ranking by a hash of the sequence keeps the same sequences for
+/// every seed of a family, so a query meets few distinct candidates, each with many seeds.
+fn thin_run(run: &mut [SeedEntry], keep: usize) {
+    run.select_nth_unstable_by_key(keep, |e| {
+        let x = (e.seq_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 16, e.seq_id, e.pos)
+    });
+    run[..keep].sort_unstable_by_key(|e| e.sort_key());
+}
+
 /// Chooses `prefix_bits` in `[18, 22]` so average bucket occupancy stays ~2–6 entries.
 fn choose_prefix_bits(total_residues: u64) -> u32 {
     let target = (total_residues / 4).max(1);
@@ -514,7 +527,7 @@ pub fn build_index_parallel(
                 }
             }
 
-            // Sort each fine bucket by (rem, seq_id, pos) and compact out runs > freq_cap in-place.
+            // Sort each fine bucket by (rem, seq_id, pos) and thin runs > freq_cap in-place.
             let mut write_idx = 0usize;
             for fb in 0..num_fine {
                 let f0 = local_off[fb] as usize;
@@ -535,12 +548,14 @@ pub fn build_index_parallel(
                         j += 1;
                     }
                     let run_len = j - i;
-                    if run_len <= freq_cap {
-                        if write_idx != i {
-                            entries.copy_within(i..j, write_idx);
-                        }
-                        write_idx += run_len;
+                    let keep = run_len.min(freq_cap);
+                    if keep < run_len {
+                        thin_run(&mut entries[i..j], keep);
                     }
+                    if write_idx != i {
+                        entries.copy_within(i..i + keep, write_idx);
+                    }
+                    write_idx += keep;
                     i = j;
                 }
             }

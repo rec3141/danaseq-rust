@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+use dbg_asm_rs::simplify::PruneConfig;
 use dbg_asm_rs::count::count_solid_kmers;
 use dbg_asm_rs::fastq::ReadStore;
 use dbg_asm_rs::kmer::{revcomp_dna, Kmer, Kmer128, Kmer256, Kmer64};
@@ -329,6 +330,8 @@ fn test_snp_bubble_popping_and_tip_clipping() {
         min_contig: 100,
         threads: 2,
         enable_scaffold: false,
+        // Cutoffs above the variant's share of the depth, so that popping is what gets tested.
+        prune: PruneConfig { weak_link_ratio: 0.1, low_local_ratio: 0.2, bubble_ratio: 0.1 },
         ..AssembleConfig::default()
     };
     let res = assemble(&reads, &cfg).unwrap();
@@ -466,7 +469,7 @@ fn test_interleaved_fastq_and_bloom_exactness() {
     }
     assert!(store.total_bases() >= 1_000_000);
 
-    let (table_bloom, stats_bloom) = count_solid_kmers::<Kmer64>(&store, &[], 31, 2, 2);
+    let (table_bloom, stats_bloom) = count_solid_kmers::<Kmer64>(&store, &[], None, 31, 2, 2);
     assert!(stats_bloom.used_bloom_prefilter);
     // Exact k-mer count for 10,000 bp genome at k=31 is 10000 - 31 + 1 = 9970.
     assert_eq!(table_bloom.len(), 10_000 - 31 + 1);
@@ -516,6 +519,8 @@ fn test_indel_bubble_popping() {
         min_contig: 100,
         threads: 2,
         enable_scaffold: false,
+        // Cutoffs above the variant's share of the depth, so that popping is what gets tested.
+        prune: PruneConfig { weak_link_ratio: 0.1, low_local_ratio: 0.2, bubble_ratio: 0.1 },
         ..AssembleConfig::default()
     };
     let res = assemble(&reads, &cfg).unwrap();
@@ -649,6 +654,8 @@ fn test_chimeric_link_pruning() {
         min_count: 2,
         min_contig: 100,
         threads: 2,
+        // Leave the bridge for the link-pruning step to handle.
+        prune: PruneConfig { weak_link_ratio: 0.1, low_local_ratio: 0.0, bubble_ratio: 1.0 },
         enable_scaffold: false,
         ..AssembleConfig::default()
     };
@@ -658,6 +665,59 @@ fn test_chimeric_link_pruning() {
         "2x chimeric bridge between 24x genomes must be pruned"
     );
     assert_eq!(res.assembly_stats.n_contigs, 2, "both true genomes must stay intact and separate");
+}
+
+#[test]
+fn test_recurrent_chimera_between_deep_genomes_is_cut() {
+    let mut rng = Rng::new(4242);
+    let g1 = rng.gen_dna(3000);
+    let g2 = rng.gen_dna(3000);
+    let mut reads = simulate_pe_linear(&g1, 120, 260, 2, 2);
+    let r2 = simulate_pe_linear(&g2, 120, 260, 2, 2);
+    for p in 0..r2.n_pairs {
+        let (a, b) = r2.pair_seqs(p);
+        reads.push_pair(a, b);
+    }
+    // A bridge seen 6 times is well above any fixed low-count cutoff, yet ~5% of local depth.
+    let chim = [&g1[1440..1500], &g2[1500..1560]].concat();
+    for _ in 0..6 {
+        reads.push_read(&chim);
+    }
+    let contigs = |prune| {
+        let cfg = AssembleConfig {
+            k_list: vec![31],
+            min_contig: 1000,
+            enable_scaffold: false,
+            prune,
+            ..AssembleConfig::default()
+        };
+        assemble(&reads, &cfg).unwrap().assembly_stats
+    };
+    let on = contigs(AssembleConfig::default().prune);
+    assert_eq!(on.n_contigs, 2);
+    assert!(on.total_bp > 5800, "both genomes must be whole, got {} bp", on.total_bp);
+    let off = contigs(PruneConfig { weak_link_ratio: 0.0, low_local_ratio: 0.0, bubble_ratio: 1.0 });
+    assert_eq!(off.n_contigs, 4, "without depth-relative pruning the bridge splits both genomes");
+}
+
+#[test]
+fn test_low_depth_genome_survives_next_to_deep_one() {
+    let mut rng = Rng::new(777);
+    let deep = rng.gen_dna(3000);
+    let rare = rng.gen_dna(3000);
+    let mut reads = simulate_pe_linear(&deep, 120, 260, 2, 2);
+    let r2 = simulate_pe_linear(&rare, 120, 260, 40, 2);
+    for p in 0..r2.n_pairs {
+        let (a, b) = r2.pair_seqs(p);
+        reads.push_pair(a, b);
+    }
+    let cfg = AssembleConfig {
+        k_list: vec![31],
+        min_contig: 1000,
+        enable_scaffold: false,
+        ..AssembleConfig::default()
+    };
+    assert_eq!(assemble(&reads, &cfg).unwrap().assembly_stats.n_contigs, 2);
 }
 
 #[test]
@@ -796,4 +856,68 @@ fn test_malformed_fastq_rejected() {
     assert!(!out.status.success());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_single_read_junctions_hold_low_depth_genomes_together() {
+    use dbg_asm_rs::Junctions;
+    let mut rng = Rng::new(31337);
+    // A 70-bp repeat every 1.5 kb, so only k > 70 can join the pieces. At ~8x of 150-bp reads the
+    // mean k-mer depth at k=99 is below 3, so many of the joining k-mers are seen once.
+    let repeat = rng.gen_dna(70);
+    let mut genome = Vec::new();
+    for _ in 0..40 {
+        genome.extend(rng.gen_dna(1500));
+        genome.extend_from_slice(&repeat);
+    }
+    let mut reads = ReadStore::new();
+    for _ in 0..3300 {
+        let r = rng.gen_dna(8).iter().fold(0usize, |a, &b| a * 4 + (b as usize >> 1 & 3));
+        let s = r * 7919 % (genome.len() - 150);
+        reads.push_read(&genome[s..s + 150]);
+    }
+    let run = |junctions| {
+        let cfg = AssembleConfig {
+            k_list: vec![21, 55, 99],
+            min_contig: 500,
+            enable_scaffold: false,
+            junctions,
+            ..AssembleConfig::default()
+        };
+        let res = assemble(&reads, &cfg).unwrap();
+        let (fwd, rev) = (String::from_utf8(genome.clone()).unwrap(), String::from_utf8(revcomp_dna(&genome)).unwrap());
+        for u in res.graph.unitigs.iter().filter(|u| u.alive) {
+            let s = std::str::from_utf8(&u.seq).unwrap();
+            assert!(fwd.contains(s) || rev.contains(s), "every unitig must be a true substring");
+        }
+        res.assembly_stats.n50
+    };
+    let (recount, rescue, graph) = (run(Junctions::Recount), run(Junctions::Rescue), run(Junctions::GraphOnly));
+    eprintln!("n50 recount {recount} rescue {rescue} graph {graph}");
+    assert!(rescue > recount && graph > recount);
+}
+
+#[test]
+fn test_supported_variant_stays_in_graph_and_rare_one_is_popped() {
+    let mut rng = Rng::new(2024);
+    let major = rng.gen_dna(3000);
+    let mut minor = major.clone();
+    minor[1500] = if minor[1500] == b'A' { b'C' } else { b'A' };
+    let alt = String::from_utf8(minor[1485..1516].to_vec()).unwrap();
+    let alt_rc = String::from_utf8(revcomp_dna(&minor[1485..1516])).unwrap();
+    let has_alt = |n_minor: usize| {
+        let mut reads = simulate_pe_linear(&major, 120, 260, 3, 2);
+        for i in 0..n_minor {
+            reads.push_read(&minor[1400 + 4 * i..1520 + 4 * i]);
+        }
+        let cfg = AssembleConfig { k_list: vec![31], enable_scaffold: false, ..AssembleConfig::default() };
+        let g = assemble(&reads, &cfg).unwrap().graph;
+        let found = g.unitigs.iter().filter(|u| u.alive).any(|u| {
+            let s = std::str::from_utf8(&u.seq).unwrap();
+            s.contains(&alt) || s.contains(&alt_rc)
+        });
+        found
+    };
+    assert!(has_alt(20), "a variant at a quarter of the depth is a strain");
+    assert!(!has_alt(2), "a variant seen twice at ~80x is an error");
 }

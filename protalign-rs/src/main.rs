@@ -259,6 +259,13 @@ fn run_blastp(args: &[String]) -> io::Result<()> {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --threads '{}'", v))
                 })?;
             }
+            "--max-candidate-gb" => {
+                let v = next_arg(args, &mut i, "--max-candidate-gb")?;
+                let gb: usize = v.parse().ok().filter(|&g| g > 0 && g < 1 << 20).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --max-candidate-gb '{}'", v))
+                })?;
+                opts.max_candidate_bytes = gb << 30;
+            }
             "--outfmt" | "-f" => {
                 let fmt = next_arg(args, &mut i, "--outfmt")?;
                 // Accept either `"6 qseqid sseqid ..."` as one argument or `6` followed by field tokens.
