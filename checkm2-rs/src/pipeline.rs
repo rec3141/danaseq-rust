@@ -806,7 +806,7 @@ fn run_diamond_alignment(
 
         write_concatenated_faa(chunk, &query_faa)?;
 
-        let status = if is_pdbidx {
+        let output = if is_pdbidx {
             Command::new(&aligner_bin)
                 .arg("blastp")
                 .arg("--db")
@@ -828,8 +828,8 @@ fn run_diamond_alignment(
                 .arg("-t")
                 .arg(threads.max(1).to_string())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .stderr(Stdio::piped())
+                .output()
                 .map_err(|e| format!("Failed to run protalign-rs: {}", e))?
         } else {
             let block_size = if lowmem { "0.5" } else { "2.0" };
@@ -864,15 +864,22 @@ fn run_diamond_alignment(
                 .arg(&tmp_dir)
                 .arg("--quiet")
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .stderr(Stdio::piped())
+                .output()
                 .map_err(|e| format!("Failed to run diamond blastp: {}", e))?;
             let _ = fs::remove_dir_all(&tmp_dir);
             st
         };
 
-        if !status.success() {
-            return Err(format!("Protein aligner failed with status {}", status));
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let tail: Vec<&str> = err.trim().lines().rev().take(5).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!(
+                "Protein aligner failed with {}: {}",
+                output.status,
+                tail.join(" | ")
+            ));
         }
         fs::rename(&tmp_tsv, &out_tsv).map_err(|e| {
             format!(
